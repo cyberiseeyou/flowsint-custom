@@ -17,6 +17,7 @@ from .asn import ASN
 from .bank_account import BankAccount
 from .breach import Breach
 from .cidr import CIDR
+from .court_case import CourtCase
 from .credential import Credential
 from .credit_card import CreditCard
 from .device import Device
@@ -30,6 +31,7 @@ from .gravatar import Gravatar
 from .individual import Individual
 from .ip import Ip
 from .leak import Leak
+from .license import License
 from .malware import Malware
 from .message import Message
 from .organization import Organization
@@ -64,6 +66,7 @@ __all__ = [
     "BankAccount",
     "Breach",
     "CIDR",
+    "CourtCase",
     "Credential",
     "CreditCard",
     "Device",
@@ -76,6 +79,7 @@ __all__ = [
     "Individual",
     "Ip",
     "Leak",
+    "License",
     "Malware",
     "Message",
     "Organization",
@@ -123,6 +127,7 @@ TYPE_TO_MODEL: Dict[str, Type[BaseModel]] = {
     "socialaccount": SocialAccount,
     "asn": ASN,
     "cidr": CIDR,
+    "courtcase": CourtCase,
     "cryptowallet": CryptoWallet,
     "cryptowallettransaction": CryptoWalletTransaction,
     "cryptonft": CryptoNFT,
@@ -145,6 +150,7 @@ TYPE_TO_MODEL: Dict[str, Type[BaseModel]] = {
     "dnsrecord": DNSRecord,
     "gravatar": Gravatar,
     "leak": Leak,
+    "license": License,
     "message": Message,
     "reputationscore": ReputationScore,
     "riskprofile": RiskProfile,
