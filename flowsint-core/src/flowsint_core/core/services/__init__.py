@@ -9,6 +9,17 @@ from .analysis_service import AnalysisService, create_analysis_service
 from .auth_service import AuthService, create_auth_service
 from .base import BaseService
 from .chat_service import ChatService, create_chat_service
+from .collection_base import SketchScopedService
+from .collection_service import CollectionService, create_collection_service
+from .collection_suggestion_service import (
+    CollectionSuggestionService,
+    create_collection_suggestion_service,
+)
+from .evidence_service import EvidenceService, create_evidence_service
+from .relationship_classification_service import (
+    RelationshipClassificationService,
+    create_relationship_classification_service,
+)
 from .custom_type_service import CustomTypeService, create_custom_type_service
 from .enricher_service import EnricherService, create_enricher_service
 from .enricher_template_service import (
@@ -85,6 +96,16 @@ __all__ = [
     "create_enricher_template_service",
     "TemplateGeneratorService",
     "create_template_generator_service",
+    # Advanced Collections - Phase 2
+    "SketchScopedService",
+    "CollectionService",
+    "create_collection_service",
+    "CollectionSuggestionService",
+    "create_collection_suggestion_service",
+    "EvidenceService",
+    "create_evidence_service",
+    "RelationshipClassificationService",
+    "create_relationship_classification_service",
     # Vault
     "VaultService",
     "create_vault_service",
