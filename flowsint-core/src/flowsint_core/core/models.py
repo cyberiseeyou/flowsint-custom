@@ -5,11 +5,13 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     Float,
     ForeignKey,
     Index,
+    Integer,
     LargeBinary,
     String,
     Text,
@@ -23,7 +25,14 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
-from flowsint_core.core.enums import EventLevel
+from flowsint_core.core.enums import (
+    ClassificationKind,
+    CollectionMemberType,
+    EventLevel,
+    EvidenceTargetType,
+    SuggestionStatus,
+    VerificationStatus,
+)
 from flowsint_core.core.types import Role
 
 
@@ -161,6 +170,9 @@ class Sketch(Base):
     investigation = relationship("Investigation", back_populates="sketches")
     last_updated_at = mapped_column(DateTime(timezone=True), server_default=func.now())
     scans = relationship("Scan", back_populates="sketch")
+    collections = relationship(
+        "Collection", back_populates="sketch", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         Index("idx_sketches_investigation_id", "investigation_id"),
@@ -408,4 +420,268 @@ class EnricherTemplate(Base):
         Index("idx_enricher_templates_name", "name"),
         Index("idx_enricher_templates_category", "category"),
         Index("idx_enricher_templates_is_public", "is_public"),
+    )
+
+
+class Collection(Base):
+    """An organizational grouping of graph nodes/relationships in a sketch.
+
+    Collections never modify investigative facts: they only reference
+    Neo4j objects by their durable uuid property (never the elementId).
+    Deleting a collection removes its membership rows, never the
+    referenced nodes, relationships, or evidence.
+    """
+
+    __tablename__ = "collections"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    parent_collection_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("collections.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    color: Mapped[str] = mapped_column(String, nullable=True)
+    icon: Mapped[str] = mapped_column(String, nullable=True)
+    is_automatic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    # Relationships
+    sketch = relationship("Sketch", back_populates="collections")
+    members = relationship(
+        "CollectionMember", back_populates="collection", cascade="all, delete-orphan"
+    )
+    parent = relationship(
+        "Collection", remote_side=[id], back_populates="children"
+    )
+    children = relationship(
+        "Collection", back_populates="parent", passive_deletes=True
+    )
+
+    __table_args__ = (
+        Index("idx_collections_sketch_id", "sketch_id"),
+        Index("idx_collections_parent_collection_id", "parent_collection_id"),
+        Index("idx_collections_created_by", "created_by"),
+    )
+
+
+class CollectionMember(Base):
+    """One member of a collection: a node or relationship, referenced by
+    its durable Neo4j uuid property (member_id), never the elementId."""
+
+    __tablename__ = "collection_members"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    collection_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("collections.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    member_type = Column(SQLEnum(CollectionMemberType), nullable=False)
+    member_id: Mapped[str] = mapped_column(String, nullable=False)
+    added_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    added_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    # Relationships
+    collection = relationship("Collection", back_populates="members")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "collection_id",
+            "member_type",
+            "member_id",
+            name="uq_collection_member",
+        ),
+        Index("idx_collection_members_collection_id", "collection_id"),
+        Index("idx_collection_members_member_id", "member_id"),
+    )
+
+
+class RelationshipClassification(Base):
+    """Investigator classification of one Neo4j relationship.
+
+    The relationship is referenced by its durable uuid property
+    (relationship_uuid), never the elementId. The label is the
+    relationship type as stored in Neo4j; classification is the
+    investigator's interpretation of it. Verification status is a
+    lifecycle field, independent of confidence.
+
+    Confidence uses the Admiralty Code: source reliability A-F
+    (confidence_source) crossed with information credibility 1-6
+    (confidence_credibility). Both are optional at creation and
+    constrained to their valid ranges when present.
+    """
+
+    __tablename__ = "relationship_classifications"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    relationship_uuid: Mapped[str] = mapped_column(String, nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    classification = Column(SQLEnum(ClassificationKind), nullable=False)
+    custom_type: Mapped[str] = mapped_column(String, nullable=True)
+    verification_status = Column(
+        SQLEnum(VerificationStatus),
+        nullable=False,
+        default=VerificationStatus.UNVERIFIED,
+    )
+    confidence_source: Mapped[str] = mapped_column(String(1), nullable=True)
+    confidence_credibility: Mapped[int] = mapped_column(Integer, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=True)
+    classified_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "relationship_uuid", name="uq_relationship_classification_uuid"
+        ),
+        CheckConstraint(
+            "confidence_source IS NULL OR confidence_source IN "
+            "('A', 'B', 'C', 'D', 'E', 'F')",
+            name="ck_classification_confidence_source",
+        ),
+        CheckConstraint(
+            "confidence_credibility IS NULL OR "
+            "(confidence_credibility BETWEEN 1 AND 6)",
+            name="ck_classification_confidence_credibility",
+        ),
+        Index(
+            "idx_relationship_classifications_relationship_uuid",
+            "relationship_uuid",
+        ),
+        Index(
+            "idx_relationship_classifications_verification_status",
+            "verification_status",
+        ),
+    )
+
+
+class EvidenceRecord(Base):
+    """A piece of evidence (document, source, note) that can be linked to
+    graph nodes, relationships, or collections. Evidence is never deleted
+    as a side effect of deleting a collection."""
+
+    __tablename__ = "evidence_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    source_type: Mapped[str] = mapped_column(String, nullable=True)
+    source_url: Mapped[str] = mapped_column(Text, nullable=True)
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    collected_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # Relationships
+    links = relationship(
+        "EvidenceLink", back_populates="evidence", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("idx_evidence_records_created_by", "created_by"),
+    )
+
+
+class EvidenceLink(Base):
+    """Links an evidence record to one target: a graph node or relationship
+    (by durable Neo4j uuid) or a collection (by its UUID)."""
+
+    __tablename__ = "evidence_links"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    evidence_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("evidence_records.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    target_type = Column(SQLEnum(EvidenceTargetType), nullable=False)
+    target_uuid: Mapped[str] = mapped_column(String, nullable=False)
+    link_type: Mapped[str] = mapped_column(String, nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    # Relationships
+    evidence = relationship("EvidenceRecord", back_populates="links")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "evidence_id",
+            "target_type",
+            "target_uuid",
+            name="uq_evidence_link_target",
+        ),
+        Index("idx_evidence_links_evidence_id", "evidence_id"),
+        Index("idx_evidence_links_target_uuid", "target_uuid"),
+    )
+
+
+class CollectionSuggestion(Base):
+    """A deterministic rule-based suggestion for a collection, awaiting
+    investigator approval. Suggestions never manufacture facts: accepting
+    one only creates a Collection and its membership rows."""
+
+    __tablename__ = "collection_suggestions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    suggested_name: Mapped[str] = mapped_column(Text, nullable=False)
+    rule_name: Mapped[str] = mapped_column(String, nullable=False)
+    member_uuids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    confidence_source: Mapped[str] = mapped_column(String(1), nullable=True)
+    confidence_credibility: Mapped[int] = mapped_column(Integer, nullable=True)
+    status = Column(
+        SQLEnum(SuggestionStatus),
+        nullable=False,
+        default=SuggestionStatus.PENDING,
+    )
+    reviewed_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "confidence_source IS NULL OR confidence_source IN "
+            "('A', 'B', 'C', 'D', 'E', 'F')",
+            name="ck_suggestion_confidence_source",
+        ),
+        CheckConstraint(
+            "confidence_credibility IS NULL OR "
+            "(confidence_credibility BETWEEN 1 AND 6)",
+            name="ck_suggestion_confidence_credibility",
+        ),
+        Index("idx_collection_suggestions_sketch_id", "sketch_id"),
+        Index("idx_collection_suggestions_status", "status"),
     )

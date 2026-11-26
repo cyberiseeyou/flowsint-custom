@@ -11,6 +11,15 @@ from .key_repository import KeyRepository
 from .flow_repository import FlowRepository
 from .custom_type_repository import CustomTypeRepository
 from .enricher_template_repository import EnricherTemplateRepository
+from .collection_repository import (
+    CollectionMemberRepository,
+    CollectionRepository,
+)
+from .evidence_repository import EvidenceRepository
+from .relationship_classification_repository import (
+    RelationshipClassificationRepository,
+)
+from .collection_suggestion_repository import CollectionSuggestionRepository
 
 __all__ = [
     "BaseRepository",
@@ -25,4 +34,9 @@ __all__ = [
     "FlowRepository",
     "CustomTypeRepository",
     "EnricherTemplateRepository",
+    "CollectionRepository",
+    "CollectionMemberRepository",
+    "EvidenceRepository",
+    "RelationshipClassificationRepository",
+    "CollectionSuggestionRepository",
 ]
