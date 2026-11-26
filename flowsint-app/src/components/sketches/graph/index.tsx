@@ -23,6 +23,8 @@ import { useHighlightState } from './hooks/use-highlight-state'
 import { useComputedHighlights } from './hooks/use-computed-highlights'
 import { useTooltip } from './hooks/use-tooltip'
 import { transformGraphData } from './utils/graph-data-transformer'
+import { virtualNodeId } from './utils/collection-graph-projection'
+import { useCollectionStore } from '@/stores/collection-store'
 import { useGraphLayout } from './hooks/use-graph-layout'
 import { useGraphEvents } from './hooks/use-graph-events'
 import { useGraphInitialization } from './hooks/use-graph-initialization'
@@ -124,7 +126,14 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
 
   const { theme } = useTheme()
 
-  const selectedNodeIds = useMemo(() => new Set(selectedNodes.map((n) => n.id)), [selectedNodes])
+  // The selected collection's virtual node renders highlighted like a
+  // selected graph node, even though it is not in selectedNodes.
+  const selectedCollectionId = useCollectionStore((s) => s.selectedCollectionId)
+  const selectedNodeIds = useMemo(() => {
+    const ids = new Set(selectedNodes.map((n) => n.id))
+    if (selectedCollectionId) ids.add(virtualNodeId(selectedCollectionId))
+    return ids
+  }, [selectedNodes, selectedCollectionId])
 
   const selectedNodeIdsRef = useRef(selectedNodeIds)
   useEffect(() => {

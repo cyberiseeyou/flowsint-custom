@@ -13,6 +13,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import { ClassificationPanel } from './classification-panel'
+import { EvidencePanel } from './evidence-panel'
 
 const EdgeDetailsPanel = memo(() => {
   const { canEdit } = usePermissions()
@@ -314,6 +316,16 @@ const EdgeDetailsPanel = memo(() => {
             </div>
           </div>
         </div>
+
+        {/* Classification (Advanced Collections) */}
+        <ClassificationPanel edge={edge} />
+
+        {/* Evidence linked to this relationship */}
+        <EvidencePanel
+          targetType="relationship"
+          targetUuid={edge.uuid ?? ''}
+          targetLabel={edge.label || 'this relationship'}
+        />
       </div>
     </div>
   )

@@ -1,5 +1,5 @@
 import { useGraphStore } from '@/stores/graph-store'
-import React, { useRef, useCallback, useMemo, SetStateAction, Dispatch } from 'react'
+import React, { useRef, useCallback, useMemo, SetStateAction, Dispatch, useEffect } from 'react'
 import GraphViewer from '../index'
 import NodeContextMenu from '../context-menu/node-context-menu'
 import BackgroundContextMenu from '../context-menu/background-context-menu'
@@ -11,6 +11,12 @@ import { useLinkCreation } from '../hooks/use-link-creation'
 import { useQuickAdd } from '../hooks/use-quick-add'
 import { QuickAddOverlay } from './quick-add-overlay'
 import { usePermissions } from '@/hooks/use-can'
+import { useCollectionStore } from '@/stores/collection-store'
+import {
+  isVirtualCollectionNode,
+  projectGraphData,
+  virtualNodeCollectionId
+} from '../utils/collection-graph-projection'
 
 type BaseContextMenuProps = {
   rawTop: number
@@ -57,6 +63,35 @@ const GraphMain = () => {
   const [edgeMenu, setEdgeMenu] = React.useState<EdgeContextMenuProps | null>(null)
   const [background, setBackgroundMenu] = React.useState<BackgroundContextMenuProps | null>(null)
 
+  // --- Collections: load per sketch, project collapsed/filtered graph. ---
+  const collections = useCollectionStore((s) => s.collections)
+  const membersByCollection = useCollectionStore((s) => s.membersByCollection)
+  const collapsedIds = useCollectionStore((s) => s.collapsedIds)
+  const filterCollectionId = useCollectionStore((s) => s.filterCollectionId)
+  const loadCollections = useCollectionStore((s) => s.load)
+  const resetCollections = useCollectionStore((s) => s.reset)
+  const selectCollection = useCollectionStore((s) => s.selectCollection)
+  const toggleCollectionCollapse = useCollectionStore((s) => s.toggleCollapse)
+
+  useEffect(() => {
+    if (!sketchId) return
+    loadCollections(sketchId)
+    return () => resetCollections()
+  }, [sketchId, loadCollections, resetCollections])
+
+  const projected = useMemo(
+    () =>
+      projectGraphData({
+        nodes: filteredNodes,
+        edges: filteredEdges,
+        collections,
+        membersByCollection,
+        collapsedIds,
+        filterCollectionId
+      }),
+    [filteredNodes, filteredEdges, collections, membersByCollection, collapsedIds, filterCollectionId]
+  )
+
   const {
     linkCreation,
     shiftHeld,
@@ -70,8 +105,35 @@ const GraphMain = () => {
   const { quickAdd, openQuickAdd, closeQuickAdd, setQuickAddText, submitQuickAdd } =
     useQuickAdd(sketchId)
 
+  const lastCollectionClickRef = useRef<{ id: string | null; time: number }>({
+    id: null,
+    time: 0
+  })
+
   const handleNodeClick = useCallback(
     (node: any, event: MouseEvent) => {
+      // Virtual collection nodes are not graph nodes: single-click selects
+      // the collection, double-click toggles its collapsed state.
+      if (isVirtualCollectionNode(node)) {
+        const collectionId = virtualNodeCollectionId(node)
+        if (!collectionId) return
+        const now = Date.now()
+        if (
+          lastCollectionClickRef.current.id === collectionId &&
+          now - lastCollectionClickRef.current.time < 400
+        ) {
+          lastCollectionClickRef.current = { id: null, time: 0 }
+          toggleCollectionCollapse(collectionId)
+          return
+        }
+        lastCollectionClickRef.current = { id: collectionId, time: now }
+        selectCollection(collectionId)
+        setCurrentNodeId(null)
+        clearSelectedNodes()
+        clearSelectedEdges()
+        setCurrentEdgeId(null)
+        return
+      }
       const isMultiSelect = event.ctrlKey || event.shiftKey
       if (isMultiSelect) {
         toggleNodeSelection(node, true)
@@ -80,7 +142,15 @@ const GraphMain = () => {
         clearSelectedNodes()
       }
     },
-    [toggleNodeSelection, setCurrentNodeId, clearSelectedNodes]
+    [
+      toggleNodeSelection,
+      setCurrentNodeId,
+      clearSelectedNodes,
+      clearSelectedEdges,
+      setCurrentEdgeId,
+      selectCollection,
+      toggleCollectionCollapse
+    ]
   )
 
   const lastBgClickRef = useRef(0)
@@ -127,6 +197,8 @@ const GraphMain = () => {
   const onNodeContextMenu = useCallback(
     (node: any, event: MouseEvent) => {
       if (!containerRef.current || !node) return
+      // Virtual collection nodes have no graph actions — no context menu.
+      if (isVirtualCollectionNode(node)) return
 
       const pane = containerRef.current.getBoundingClientRect()
       const relativeX = event.clientX - pane.left
@@ -251,8 +323,8 @@ const GraphMain = () => {
   return (
     <div ref={containerRef} className="relative h-full w-full bg-background">
       <GraphViewer
-        nodes={filteredNodes}
-        edges={filteredEdges}
+        nodes={projected.nodes}
+        edges={projected.edges}
         onNodeClick={handleNodeClick}
         onNodeRightClick={onNodeContextMenu}
         onEdgeRightClick={onEdgeContextMenu}

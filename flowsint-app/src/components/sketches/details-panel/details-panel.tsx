@@ -36,6 +36,7 @@ import { queryKeys } from '@/api/query-keys'
 import IconPicker from '@/components/shared/icon-picker'
 import Relationships from './relationships'
 import NeighborsGraph from './neighbors'
+import { EvidencePanel } from './evidence-panel'
 import { Circle, Square, Triangle, Hexagon } from 'lucide-react'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Slider } from '@/components/ui/slider'
@@ -553,6 +554,12 @@ const DetailsPanel = memo(() => {
             >
               Relations
             </TabsTrigger>
+            <TabsTrigger
+              value="evidence"
+              className="flex-1 rounded-none border-0 border-b-2 border-transparent data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none text-xs h-full"
+            >
+              Evidence
+            </TabsTrigger>
             {canEdit && (
               <TabsTrigger
                 value="appearance"
@@ -676,6 +683,15 @@ const DetailsPanel = memo(() => {
               nodeLength={nodesLength}
             />
           </div>
+        </TabsContent>
+
+        {/* Evidence tab (Advanced Collections) */}
+        <TabsContent value="evidence" className="flex-1 min-h-0 overflow-y-auto mt-0 pb-6">
+          <EvidencePanel
+            targetType="node"
+            targetUuid={node.uuid ?? ''}
+            targetLabel={node.nodeLabel || 'this entity'}
+          />
         </TabsContent>
 
         {/* Appearance tab */}

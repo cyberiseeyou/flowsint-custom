@@ -22,6 +22,8 @@ export type NodeShape = 'circle' | 'square' | 'hexagon' | 'triangle'
 
 export type GraphNode = {
   id: string
+  /** Durable Neo4j uuid (Phase 1) — stable across dump/restore, unlike `id`. */
+  uuid?: string
   nodeType: string
   nodeLabel: string
   nodeProperties: NodeProperties
@@ -44,6 +46,8 @@ export type GraphEdge = {
   target: GraphNode['id']
   date?: string
   id: string
+  /** Durable Neo4j uuid (Phase 1) — stable across dump/restore, unlike `id`. */
+  uuid?: string
   label: string
   caption?: string
   type?: string

@@ -1,8 +1,9 @@
 import { useGraphStore } from '@/stores/graph-store'
 import NodesPanel from './nodes-panel'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { UserPlus, Users } from 'lucide-react'
+import { Folder, UserPlus, Users } from 'lucide-react'
 import { ItemsPanel } from './items-panel'
+import { CollectionsSidebar } from '@/components/sketches/collections/collections-sidebar'
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 import { useLayoutStore } from '@/stores/layout-store'
 import SelectedItemsPanel from './selected-items-panel'
@@ -26,6 +27,9 @@ const GraphNavigation = () => {
         <TabsList className="w-full p-0 rounded-none my-0 border-b">
           <TabsTrigger value="entities">
             <Users className="h-3 w-3 opacity-60" /> Entities
+          </TabsTrigger>
+          <TabsTrigger value="collections">
+            <Folder className="h-3 w-3 opacity-60" /> Collections
           </TabsTrigger>
           {canEdit && (
             <TabsTrigger value="items">
@@ -64,6 +68,12 @@ const GraphNavigation = () => {
               <NodesPanel nodes={nodes} />
             </ResizablePanel>
           </ResizablePanelGroup>
+        </TabsContent>
+        <TabsContent
+          value="collections"
+          className="grow flex flex-col min-h-0 min-w-0 overflow-hidden"
+        >
+          <CollectionsSidebar />
         </TabsContent>
         {canEdit && (
           <TabsContent value="items" className="my-0 grow h-full overflow-hidden min-h-0">
