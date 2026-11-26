@@ -55,7 +55,21 @@ class keyService(BaseService):
         return self._vault_service.get_secret(user_id, name_or_id)
 
     def chat_key_exist(self, user_id: UUID) -> bool:
-        return self._key_repo.chat_key_exist(user_id)
+        if self._key_repo.chat_key_exist(user_id):
+            return True
+        # The chat provider resolves its key from the vault first, then
+        # from the environment (see llm factory). A key supplied via env
+        # for the configured provider (e.g. OPENAI_API_KEY for a local
+        # OpenAI-compatible model) counts as an available chat key, so the
+        # UI does not demand a vault entry that is not needed.
+        import os
+
+        provider = os.environ.get("LLM_PROVIDER", "mistral")
+        env_var = {
+            "mistral": "MISTRAL_API_KEY",
+            "openai": "OPENAI_API_KEY",
+        }.get(provider)
+        return bool(env_var and os.environ.get(env_var))
 
 
 def create_key_service(db: Session) -> keyService:
