@@ -1,0 +1,44 @@
+from datetime import datetime
+from typing import Optional
+
+from pydantic import BaseModel, UUID4
+
+from flowsint_core.core.enums import ClassificationKind, VerificationStatus
+
+from .base import ORMBase
+
+
+class ClassificationCreate(BaseModel):
+    relationship_uuid: str
+    label: Optional[str] = None
+    classification: ClassificationKind
+    custom_type: Optional[str] = None
+    verification_status: Optional[VerificationStatus] = None
+    confidence_source: Optional[str] = None
+    confidence_credibility: Optional[int] = None
+    notes: Optional[str] = None
+
+
+class ClassificationUpdate(BaseModel):
+    label: Optional[str] = None
+    classification: Optional[ClassificationKind] = None
+    custom_type: Optional[str] = None
+    verification_status: Optional[VerificationStatus] = None
+    confidence_source: Optional[str] = None
+    confidence_credibility: Optional[int] = None
+    notes: Optional[str] = None
+
+
+class ClassificationRead(ORMBase):
+    id: UUID4
+    relationship_uuid: str
+    label: str
+    classification: ClassificationKind
+    custom_type: Optional[str]
+    verification_status: VerificationStatus
+    confidence_source: Optional[str]
+    confidence_credibility: Optional[int]
+    notes: Optional[str]
+    classified_by: Optional[UUID4]
+    created_at: datetime
+    updated_at: datetime
