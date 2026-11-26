@@ -9,6 +9,8 @@ from flowsint_core.core.services import (
     NotFoundError,
     create_chat_service,
 )
+from flowsint_core.core.services.chat_tools import ChatToolExecutor
+from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -17,10 +19,18 @@ from app.api.schemas.chat import ChatCreate, ChatRead
 
 router = APIRouter()
 
+# Load the enricher registry once so the chat assistant can list and run
+# enrichers by their exact names.
+load_all_enrichers()
+
 
 class ChatRequest(BaseModel):
     prompt: str
     context: Optional[List[str]] = None
+    # Optional sketch to scope the assistant's tools to. When omitted the
+    # tools resolve the sketch from the chat's investigation (single sketch,
+    # or the most recently updated one when there are several).
+    sketch_id: Optional[str] = None
 
 
 @router.get("", response_model=List[ChatRead])
@@ -65,8 +75,25 @@ async def stream_chat(
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+    # Tool support (prototype): the assistant can inspect and change the
+    # sketch it is chatting about. If the provider cannot call tools, the
+    # service falls back to the plain streaming path.
+    tool_executor = None
+    if hasattr(provider, "complete_with_tools"):
+        try:
+            catalog = ENRICHER_REGISTRY.list()
+        except Exception:
+            catalog = []
+        tool_executor = ChatToolExecutor(
+            db=db,
+            user_id=current_user.id,
+            investigation_id=chat.investigation_id,
+            sketch_id=payload.sketch_id,
+            enricher_catalog=catalog,
+        )
+
     return StreamingResponse(
-        service.stream_response(chat_id, llm_messages, provider),
+        service.stream_response(chat_id, llm_messages, provider, tool_executor),
         media_type="text/event-stream",
         headers={"x-vercel-ai-ui-message-stream": "v1"},
     )
