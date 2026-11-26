@@ -201,7 +201,8 @@ class CryptoWalletAddressToTransactions(Enricher):
                     tx.sketch_id = $sketch_id,
                     tx.label = $hash,
                     tx.caption = $hash,
-                    tx.type = "transaction"
+                    tx.type = "transaction",
+                    tx.uuid = coalesce(tx.uuid, randomUUID())
                 """
                 self._graph_service.query(
                     tx_query,

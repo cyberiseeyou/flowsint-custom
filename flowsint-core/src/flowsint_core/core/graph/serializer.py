@@ -117,6 +117,7 @@ class GraphSerializer:
         )
         return GraphNode(
             id=node_id,
+            uuid=node_dict.get("uuid"),
             nodeLabel=nodeLabel,
             nodeType=node_type,
             nodeColor=node_dict.get("nodeColor"),
@@ -164,13 +165,20 @@ class GraphSerializer:
         neo4j_dict_flatten.pop(
             "nodeProperties.nodeLabel", None
         )  # remove nodeLabel from original pydantic
+        # Never write a null uuid into Neo4j: SET with a null value deletes
+        # the property, and the repository heals a missing uuid with
+        # coalesce(n.uuid, randomUUID()) on write.
+        if neo4j_dict_flatten.get("uuid") is None:
+            neo4j_dict_flatten.pop("uuid", None)
         return neo4j_dict_flatten
 
     @staticmethod
     def neo4j_dict_to_graph_edge(edge_dict: Dict[str, Any]) -> GraphEdge:
         """Convert a Neo4j relationship record to a GraphEdge instance."""
+        edge_data = edge_dict.get("data") or {}
         return GraphEdge(
             id=str(edge_dict.get("id")),
+            uuid=edge_data.get("uuid"),
             source=str(edge_dict.get("source")),
             target=str(edge_dict.get("target")),
             label=str(edge_dict.get("type")),

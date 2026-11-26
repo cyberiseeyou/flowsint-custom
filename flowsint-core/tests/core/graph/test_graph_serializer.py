@@ -320,3 +320,75 @@ class TestGraphDictToGraphNodeErrors:
         node_dict = {"id": "123"}
         with pytest.raises(Exception, match="Could not find node data"):
             GraphSerializer.neo4j_dict_to_graph_node(node_dict)
+
+
+class TestUuidSerialization:
+    """The durable Neo4j uuid property round-trips through the serializer."""
+
+    def test_node_deserialization_exposes_uuid(self):
+        node = {
+            "id": "4:abc:1",
+            "data": {
+                "nodeLabel": "example.com",
+                "nodeType": "domain",
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "nodeProperties.domain": "example.com",
+                "nodeMetadata.created_at": "2026-01-01T00:00:00",
+            },
+        }
+        result = GraphSerializer.neo4j_dict_to_graph_node(node)
+        assert result.id == "4:abc:1"
+        assert result.uuid == "11111111-2222-3333-4444-555555555555"
+
+    def test_node_deserialization_uuid_defaults_to_none(self):
+        node = {
+            "id": "4:abc:1",
+            "data": {
+                "nodeLabel": "example.com",
+                "nodeType": "domain",
+                "nodeProperties.domain": "example.com",
+                "nodeMetadata.created_at": "2026-01-01T00:00:00",
+            },
+        }
+        result = GraphSerializer.neo4j_dict_to_graph_node(node)
+        assert result.uuid is None
+
+    def test_edge_deserialization_exposes_uuid(self):
+        edge_dict = {
+            "id": "5:abc:2",
+            "source": "n1",
+            "target": "n2",
+            "type": "CONNECTS",
+            "data": {"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},
+        }
+        result = GraphSerializer.neo4j_dict_to_graph_edge(edge_dict)
+        assert result.id == "5:abc:2"
+        assert result.uuid == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    def test_edge_deserialization_uuid_defaults_to_none(self):
+        edge_dict = {"id": "e1", "source": "n1", "target": "n2", "type": "CONNECTS"}
+        result = GraphSerializer.neo4j_dict_to_graph_edge(edge_dict)
+        assert result.uuid is None
+
+    def test_node_to_neo4j_dict_keeps_uuid_when_set(self):
+        node = GraphNode(
+            id="4:abc:1",
+            uuid="11111111-2222-3333-4444-555555555555",
+            nodeLabel="example.com",
+            nodeType="domain",
+            nodeProperties=Domain(domain="example.com", nodeLabel="example.com"),
+            nodeMetadata=NodeMetadata(),
+        )
+        result = GraphSerializer.graph_node_to_neo4j_dict(node)
+        assert result["uuid"] == "11111111-2222-3333-4444-555555555555"
+
+    def test_node_to_neo4j_dict_omits_null_uuid(self):
+        node = GraphNode(
+            id="4:abc:1",
+            nodeLabel="example.com",
+            nodeType="domain",
+            nodeProperties=Domain(domain="example.com", nodeLabel="example.com"),
+            nodeMetadata=NodeMetadata(),
+        )
+        result = GraphSerializer.graph_node_to_neo4j_dict(node)
+        assert "uuid" not in result

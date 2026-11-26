@@ -27,6 +27,10 @@ class GraphNode(BaseModel):
     """
 
     id: Optional[str]
+    # Durable UUID stored as a Neo4j property (uuid). Unlike `id`, which is
+    # the Neo4j elementId and is not stable across dump/restore, this value
+    # is the permanent reference used by PostgreSQL (collections, evidence).
+    uuid: Optional[str] = None
     nodeLabel: str
     nodeType: str
     nodeSize: Optional[int] = None
@@ -45,6 +49,8 @@ class GraphNode(BaseModel):
 
 class GraphEdge(BaseModel):
     id: str
+    # Durable UUID stored as a Neo4j property (uuid). See GraphNode.uuid.
+    uuid: Optional[str] = None
     source: str
     target: str
     label: str

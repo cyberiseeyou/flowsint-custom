@@ -5,6 +5,7 @@ This module provides a repository pattern implementation for Neo4j,
 handling raw GraphDict object and operations with batching support.
 """
 
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -121,6 +122,7 @@ class Neo4jGraphRepository:
         ON CREATE SET n.created_at = $created_at
         SET n += $props
         SET n.deleted_at = null
+        SET n.uuid = coalesce(n.uuid, randomUUID())
         RETURN elementId(n) AS id
         """
 
@@ -152,6 +154,7 @@ class Neo4jGraphRepository:
         MERGE (from)-[r:{rel_label} {{sketch_id: $sketch_id}}]->(to)
         SET r += $props
         SET r.deleted_at = null
+        SET r.uuid = coalesce(r.uuid, randomUUID())
         """
 
         return query, params
@@ -360,6 +363,9 @@ class Neo4jGraphRepository:
                 MATCH (from) WHERE elementId(from) = $from_id_{idx}
                 MATCH (to) WHERE elementId(to) = $to_id_{idx}
                 MERGE (from)-[r:`{rel_label}` {rel_props}]->(to)
+                ON CREATE SET r.uuid = randomUUID()
+                ON MATCH SET r.uuid = coalesce(r.uuid, randomUUID())
+                SET r.deleted_at = null
                 """
 
                 # Build params with unique keys for batch execution
@@ -401,6 +407,7 @@ class Neo4jGraphRepository:
         MATCH (n)
         WHERE elementId(n) = $element_id AND n.sketch_id = $sketch_id AND n.deleted_at IS NULL
         SET n += $props
+        SET n.uuid = coalesce(n.uuid, randomUUID())
         RETURN elementId(n) AS id
         """
 
@@ -579,6 +586,7 @@ class Neo4jGraphRepository:
             SET r2 = old_props
             SET r2 += $props
             SET r2.deleted_at = null
+            SET r2.uuid = coalesce(r2.uuid, randomUUID())
             RETURN
                 elementId(r2) AS id,
                 type(r2) AS type,
@@ -589,6 +597,7 @@ class Neo4jGraphRepository:
             MATCH ()-[r]->()
             WHERE elementId(r) = $element_id AND r.sketch_id = $sketch_id AND r.deleted_at IS NULL
             SET r += $props
+            SET r.uuid = coalesce(r.uuid, randomUUID())
             RETURN
                 elementId(r) AS id,
                 type(r) AS type,
@@ -636,6 +645,7 @@ class Neo4jGraphRepository:
         MATCH (b) WHERE elementId(b) = $to_id AND b.deleted_at IS NULL
         MERGE (a)-[r:`{rel_label}` {rel_props}]->(b)
         SET r.deleted_at = null
+        SET r.uuid = coalesce(r.uuid, randomUUID())
         RETURN properties(r) as rel
         """
 
@@ -757,12 +767,13 @@ class Neo4jGraphRepository:
             create_query = f"""
             MATCH (n)
             WHERE elementId(n) = $nodeId AND n.sketch_id = $sketch_id AND n.deleted_at IS NULL
-            SET {set_clause}
+            SET {set_clause}, n.uuid = coalesce(n.uuid, randomUUID())
             RETURN elementId(n) as newElementId
             """
             params = {"nodeId": new_node_id, "sketch_id": sketch_id, **properties}
         else:
             properties["created_at"] = datetime.now(timezone.utc).isoformat()
+            properties["uuid"] = str(uuid.uuid4())
             create_query = f"""
             CREATE (n:`{node_type}`)
             SET n = $properties
@@ -793,6 +804,7 @@ class Neo4jGraphRepository:
         MERGE (src)-[newRel:RELATED_TO {sketch_id: $sketch_id}]->(new)
         SET newRel = relProps
                 SET newRel.deleted_at = null
+                SET newRel.uuid = coalesce(newRel.uuid, randomUUID())
 
         WITH new, $oldNodeIds as oldNodeIds
         UNWIND oldNodeIds AS oldNodeId
@@ -807,6 +819,7 @@ class Neo4jGraphRepository:
         MERGE (new)-[newRel:RELATED_TO {sketch_id: $sketch_id}]->(dst)
         SET newRel = relProps
                 SET newRel.deleted_at = null
+                SET newRel.uuid = coalesce(newRel.uuid, randomUUID())
         """
 
         self._connection.query(
@@ -871,6 +884,7 @@ class Neo4jGraphRepository:
 
             elementId(r)     AS rel_id,
             type(r)          AS rel_label,
+            properties(r)    AS rel_data,
 
             elementId(other) AS other_id,
             properties(other) AS other_data,
@@ -924,6 +938,7 @@ class Neo4jGraphRepository:
                     "source": source,
                     "target": target,
                     "label": record["rel_label"],
+                    "data": record.get("rel_data"),
                 }
 
         return {

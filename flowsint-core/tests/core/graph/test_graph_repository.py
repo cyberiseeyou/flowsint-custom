@@ -725,6 +725,7 @@ class TestGetNeighbors:
                 "center_data": {"nodeLabel": "center"},
                 "rel_id": "rel-1",
                 "rel_label": "CONNECTS",
+                "rel_data": {"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},
                 "other_id": "node-2",
                 "other_data": {"nodeLabel": "neighbor"},
                 "direction": "outgoing",
@@ -736,6 +737,9 @@ class TestGetNeighbors:
 
         assert len(result["nodes"]) == 2
         assert len(result["edges"]) == 1
+        assert result["edges"][0]["data"] == {
+            "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        }
 
     def test_get_neighbors_no_relationships(self):
         mock_connection = MagicMock()
@@ -781,6 +785,7 @@ class TestGetNeighbors:
                 "center_data": {"nodeLabel": "center"},
                 "rel_id": "rel-1",
                 "rel_label": "CONNECTS",
+                "rel_data": {"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},
                 "other_id": "node-2",
                 "other_data": {"nodeLabel": "neighbor"},
                 "direction": "incoming",
@@ -794,6 +799,7 @@ class TestGetNeighbors:
         edge = result["edges"][0]
         assert edge["source"] == "node-2"
         assert edge["target"] == "node-1"
+        assert edge["data"] == {"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
 
 
 class TestCountNodesBySketch:
@@ -865,3 +871,166 @@ class TestContextManager:
         # Should have cleared, not flushed
         mock_connection.execute_batch.assert_not_called()
         assert len(repo._batch_operations) == 0
+
+
+class TestUuidAssignment:
+    """Durable UUIDs are assigned on every node/relationship write path.
+
+    The uuid property is the permanent reference used by PostgreSQL
+    (collections, evidence). Neo4j elementIds are not stable across
+    dump/restore, so every creation path must guarantee a uuid exists:
+    fresh writes get one, existing records keep theirs (coalesce).
+    """
+
+    def test_build_node_query_assigns_uuid(self):
+        mock_connection = MagicMock()
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        query, _ = repo._build_node_query(
+            {"nodeLabel": "example.com", "nodeType": "domain"},
+            sketch_id="sketch-1",
+        )
+
+        assert "n.uuid = coalesce(n.uuid, randomUUID())" in query
+
+    def test_build_relationship_query_assigns_uuid(self):
+        mock_connection = MagicMock()
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        query, _ = repo._build_relationship_query(
+            {
+                "from_type": "domain",
+                "from_label": "source.com",
+                "to_type": "ip",
+                "to_label": "1.1.1.1",
+                "rel_label": "RESOLVES_TO",
+            },
+            sketch_id="sketch-1",
+        )
+
+        assert "r.uuid = coalesce(r.uuid, randomUUID())" in query
+
+    def test_batch_create_edges_by_element_id_assigns_uuid(self):
+        mock_connection = MagicMock()
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.batch_create_edges_by_element_id(
+            [
+                {
+                    "from_element_id": "elem-1",
+                    "to_element_id": "elem-2",
+                    "rel_label": "CONNECTS",
+                }
+            ],
+            sketch_id="sketch-1",
+        )
+
+        batch = mock_connection.execute_batch.call_args[0][0]
+        query = batch[0][0]
+        assert "ON CREATE SET r.uuid = randomUUID()" in query
+        assert "ON MATCH SET r.uuid = coalesce(r.uuid, randomUUID())" in query
+
+    def test_create_relationship_by_element_id_assigns_uuid(self):
+        mock_connection = MagicMock()
+        mock_connection.query.return_value = [{"rel": {}}]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.create_relationship_by_element_id(
+            "elem-1", "elem-2", "CONNECTS", sketch_id="sketch-1"
+        )
+
+        query = mock_connection.query.call_args[0][0]
+        assert "r.uuid = coalesce(r.uuid, randomUUID())" in query
+
+    def test_update_node_heals_missing_uuid(self):
+        mock_connection = MagicMock()
+        mock_connection.query.return_value = [{"id": "elem-1"}]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.update_node("elem-1", {"nodeLabel": "x"}, sketch_id="sketch-1")
+
+        query = mock_connection.query.call_args[0][0]
+        assert "n.uuid = coalesce(n.uuid, randomUUID())" in query
+
+    def test_update_relationship_assigns_uuid(self):
+        mock_connection = MagicMock()
+        mock_connection.query.return_value = [{"id": "rel-1"}]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.update_relationship("rel-1", {"caption": "x"}, sketch_id="sketch-1")
+
+        query = mock_connection.query.call_args[0][0]
+        assert "r.uuid = coalesce(r.uuid, randomUUID())" in query
+
+    def test_update_relationship_new_label_keeps_uuid(self):
+        mock_connection = MagicMock()
+        mock_connection.query.return_value = [{"id": "rel-1"}]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.update_relationship(
+            "rel-1", {"label": "NEW_LABEL"}, sketch_id="sketch-1"
+        )
+
+        query = mock_connection.query.call_args[0][0]
+        assert "r2.uuid = coalesce(r2.uuid, randomUUID())" in query
+
+    def test_merge_nodes_new_node_gets_uuid(self):
+        import uuid as uuid_module
+
+        mock_connection = MagicMock()
+        mock_connection.query.side_effect = [
+            [{"newElementId": "new-elem-1"}],
+            None,
+            None,
+        ]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.merge_nodes(
+            old_node_ids=["old-1", "old-2"],
+            new_node_data={"type": "domain"},
+            new_node_id=None,
+            sketch_id="sketch-1",
+        )
+
+        create_params = mock_connection.query.call_args_list[0][0][1]
+        assert "uuid" in create_params["properties"]
+        # Must be a valid UUID string, not a placeholder.
+        uuid_module.UUID(create_params["properties"]["uuid"])
+
+    def test_merge_nodes_reuse_path_heals_uuid(self):
+        mock_connection = MagicMock()
+        mock_connection.query.side_effect = [
+            [{"newElementId": "old-1"}],
+            None,
+            None,
+        ]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.merge_nodes(
+            old_node_ids=["old-1", "old-2"],
+            new_node_data={"type": "domain"},
+            new_node_id="old-1",
+            sketch_id="sketch-1",
+        )
+
+        create_query = mock_connection.query.call_args_list[0][0][0]
+        assert "n.uuid = coalesce(n.uuid, randomUUID())" in create_query
+
+    def test_merge_nodes_copied_relationships_get_uuid(self):
+        mock_connection = MagicMock()
+        mock_connection.query.side_effect = [
+            [{"newElementId": "new-elem-1"}],
+            None,
+            None,
+        ]
+        repo = Neo4jGraphRepository(neo4j_connection=mock_connection)
+
+        repo.merge_nodes(
+            old_node_ids=["old-1", "old-2"],
+            new_node_data={"type": "domain"},
+            new_node_id=None,
+            sketch_id="sketch-1",
+        )
+
+        copy_query = mock_connection.query.call_args_list[1][0][0]
+        assert copy_query.count("newRel.uuid = coalesce(newRel.uuid, randomUUID())") == 2
