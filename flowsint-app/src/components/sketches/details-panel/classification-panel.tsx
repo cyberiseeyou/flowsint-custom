@@ -61,17 +61,29 @@ export const ClassificationPanel = memo(function ClassificationPanel({
     setLabel(edge.label ?? '')
   }, [edge.uuid, edge.label, loadedUuid, loadClassification])
 
+  const applyClassificationToForm = (row: {
+    classification: ClassificationKind
+    custom_type?: string | null
+    label: string
+    verification_status: VerificationStatus
+    confidence_source?: string | null
+    confidence_credibility?: number | null
+    notes?: string | null
+  }) => {
+    setClassification(row.classification)
+    setCustomType(row.custom_type ?? '')
+    setLabel(row.label)
+    setVerificationStatus(row.verification_status)
+    setConfidenceSource(row.confidence_source ?? '')
+    setConfidenceCredibility(
+      row.confidence_credibility != null ? String(row.confidence_credibility) : ''
+    )
+    setNotes(row.notes ?? '')
+  }
+
   useEffect(() => {
     if (!stored) return
-    setClassification(stored.classification)
-    setCustomType(stored.custom_type ?? '')
-    setLabel(stored.label)
-    setVerificationStatus(stored.verification_status)
-    setConfidenceSource(stored.confidence_source ?? '')
-    setConfidenceCredibility(
-      stored.confidence_credibility != null ? String(stored.confidence_credibility) : ''
-    )
-    setNotes(stored.notes ?? '')
+    applyClassificationToForm(stored)
   }, [stored])
 
   const handleSave = async () => {
@@ -80,7 +92,7 @@ export const ClassificationPanel = memo(function ClassificationPanel({
       return
     }
     try {
-      await classifyEdge({
+      const saved = await classifyEdge({
         relationshipUuid: edge.uuid,
         label: label.trim() || edge.label,
         classification,
@@ -90,6 +102,10 @@ export const ClassificationPanel = memo(function ClassificationPanel({
         confidenceCredibility: confidenceCredibility ? Number(confidenceCredibility) : null,
         notes: notes.trim() || null
       })
+      // Refresh the form from the saved row (the store re-reads the row
+      // after the upsert): the displayed values must match what persisted,
+      // not the pre-save draft.
+      applyClassificationToForm(saved)
       toast.success('Classification saved.')
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to save classification.')

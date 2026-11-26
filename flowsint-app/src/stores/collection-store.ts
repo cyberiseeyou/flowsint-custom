@@ -390,11 +390,19 @@ export const useCollectionStore = create<CollectionState>()((set, get) => ({
         confidence_credibility: input.confidenceCredibility ?? null,
         notes: input.notes ?? null
       })
+      // Re-read the row: the upsert response is the pre-refresh row, and
+      // the panel must display exactly what persisted (the backend
+      // normalizes values, e.g. upper-cases the Admiralty source).
+      // NOTE: the backend treats an explicit null as "leave unchanged",
+      // so clearing a field does not persist — the re-read surfaces the
+      // true stored values instead of letting the form show a clear that
+      // never happened. True field-clearing needs a backend change.
+      const fresh = await collectionService.getClassification(sketchId, saved.relationship_uuid)
       set((state) => ({
-        classifications: { ...state.classifications, [saved.relationship_uuid]: saved },
+        classifications: { ...state.classifications, [fresh.relationship_uuid]: fresh },
         saving: false
       }))
-      return saved
+      return fresh
     } catch (error) {
       set({ saving: false, error: toErrorMessage(error) })
       throw error
