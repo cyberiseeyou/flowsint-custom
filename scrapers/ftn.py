@@ -20,7 +20,6 @@ The results table (#summaryResults) carries a per-row detail link
 URL. The /record/<id> perma-link is NOT directly fetchable (404).
 """
 
-import os
 import re
 import time
 from pathlib import Path
@@ -31,12 +30,7 @@ from lxml import html as lxml_html
 from scrapling.fetchers import StealthyFetcher
 
 BASE = "https://www.familytreenow.com"
-PROFILE_DIR = Path(
-    os.environ.get(
-        "FTN_PROFILE_DIR",
-        str(Path.home() / ".maltego" / "ftn" / "_ftn_profile"),
-    )
-)
+PROFILE_DIR = Path("/home/elliot/.maltego/ftn/_ftn_profile")
 
 _BROWSER_KWARGS = dict(
     headless=False,
@@ -302,6 +296,7 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
         "birth_month": None, "birth_year": None, "age": None,
         "aliases": [], "current_address": None, "past_addresses": [],
         "phones": [], "relatives": [], "associates": [],
+        "collected_at": None,
     }
     # Title carries "Name - City, State - (phone)".
     title = tree.xpath("//title/text()")
@@ -389,6 +384,9 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
                 f"{name} Age {m.group(2)}, Born {m.group(3)}"
             )
             out[key].append(person)
+    from name_variants import now_iso
+
+    out["collected_at"] = now_iso()
     return out
 
 
@@ -481,11 +479,35 @@ def search_person(
 
     Opens a Chrome session (connects to Mat's running Chrome, or launches
     one and closes it when done) and runs the lookup inside it.
+
+    Nickname fallback: if no candidates and the first name is a known
+    nickname (e.g. Jim), retry with the formal name (James).
     """
     try:
         from chrome_cdp import ChromeSession
 
         with ChromeSession() as browser:
-            return _search_person_with(browser, first, middle, last, citystatezip, age)
+            result = _search_person_with(browser, first, middle, last, citystatezip, age)
     except Exception:
-        return _search_person_with(None, first, middle, last, citystatezip, age)
+        result = _search_person_with(None, first, middle, last, citystatezip, age)
+    if result.get("status") in ("no_results", "error") and not result.get("candidates"):
+        try:
+            from name_variants import formal_first_name
+
+            formal = formal_first_name(first)
+            if formal and formal.lower() != (first or "").strip().lower():
+                try:
+                    from chrome_cdp import ChromeSession
+
+                    with ChromeSession() as browser:
+                        retry = _search_person_with(browser, formal, middle, last, citystatezip, age)
+                except Exception:
+                    retry = _search_person_with(None, formal, middle, last, citystatezip, age)
+                if retry.get("status") == "success":
+                    retry["name_variant_used"] = True
+                    retry["requested_name"] = f"{first} {last}".strip()
+                    retry["searched_name"] = f"{formal} {last}".strip()
+                    return retry
+        except Exception:
+            pass
+    return result

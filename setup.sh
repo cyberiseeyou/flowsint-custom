@@ -365,7 +365,7 @@ else
                     cp "$f" "$ENR_BASE/$group/$short"
                 done
             done
-            ok "custom enrichers installed (19)"
+            ok "custom enrichers installed (20)"
             note "restart the api/celery containers to pick them up:"
             note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d"
         fi

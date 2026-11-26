@@ -1,0 +1,1213 @@
+"""Entity resolution / merge system for Flowsint OSINT investigations.
+
+Compares Individual nodes in a sketch, decides which ones are the same
+person, and merges them — without ever deleting data. A merged-away
+duplicate is kept with a ``merged_into`` annotation and a MERGED_INTO
+edge to the canonical node, per Mat's data-retention rule.
+
+Two stages (Option D, hybrid):
+  1. Deterministic scoring (``score_pair``): normalizes names (nickname
+     expansion, case, punctuation), then matches on strong identifiers
+     (birth month/year, phone, email, address). STRONG matches auto-merge;
+     MEDIUM matches go to the LLM; WEAK matches are distinct.
+  2. LLM review (``llm_review_pair``): the local FLM model (qwen3.5:9b)
+     reviews ambiguous pairs and returns a strict-JSON verdict. It may
+     use ONLY the fields provided — inventing data is forbidden.
+
+The merge itself (``merge_properties``) prefers non-empty values, breaks
+conflicts by the later ``collected_at`` timestamp, unions aliases, and
+keeps provenance (``merged_from``, ``merge_sources``).
+
+Graph access is through the Flowsint REST API (``resolve_sketch``), so
+both the host API endpoint and the enricher share this code. The
+canonical node inherits copies of the duplicate's edges; the duplicate
+keeps its original edges (nothing is deleted or moved).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Nickname map
+# ---------------------------------------------------------------------------
+
+#: Nickname (lowercase) -> formal first name. Used to expand a search
+#: name and to match "Jim Behnke" against "James Behnke".
+NICKNAMES: Dict[str, str] = {
+    "jim": "james", "jimmy": "james", "jamie": "james",
+    "bob": "robert", "bobby": "robert", "rob": "robert", "robbie": "robert",
+    "bill": "william", "billy": "william", "will": "william", "willie": "william",
+    "tom": "thomas", "tommy": "thomas",
+    "dick": "richard", "rick": "richard", "ricky": "richard", "rich": "richard",
+    "mike": "michael", "mickey": "michael", "mick": "michael",
+    "dave": "david", "davey": "david",
+    "joe": "joseph", "joey": "joseph",
+    "dan": "daniel", "danny": "daniel",
+    "chris": "christopher", "topher": "christopher",
+    "matt": "matthew", "matty": "matthew",
+    "nick": "nicholas", "nicky": "nicholas",
+    "sam": "samuel", "sammy": "samuel",
+    "ben": "benjamin", "benny": "benjamin",
+    "alex": "alexander", "al": "alexander",
+    "andy": "andrew", "drew": "andrew",
+    "josh": "joshua",
+    "zach": "zachary", "zack": "zachary",
+    "steve": "steven", "stevie": "steven",
+    "john": "john", "johnny": "john", "jack": "john",
+    "charlie": "charles", "chuck": "charles", "chas": "charles",
+    "ed": "edward", "eddie": "edward", "ted": "edward",
+    "frank": "francis", "frankie": "francis",
+    "george": "george", "georgie": "george",
+    "henry": "henry", "harry": "henry",
+    "jerry": "gerald", "gerry": "gerald",
+    "larry": "lawrence",
+    "pete": "peter",
+    "ray": "raymond",
+    "ron": "ronald", "ronnie": "ronald",
+    "tony": "anthony",
+    "vince": "vincent",
+    "walt": "walter",
+    "fred": "frederick", "freddie": "frederick",
+    "greg": "gregory",
+    "jeff": "jeffrey",
+    "ken": "kenneth", "kenny": "kenneth",
+    "kevin": "kevin", "kev": "kevin",
+    "leo": "leonard",
+    "lou": "louis",
+    "mark": "mark", "marc": "mark",
+    "paul": "paul", "paulie": "paul",
+    "randy": "randall",
+    "scott": "scott", "scotty": "scott",
+    "sean": "sean", "shawn": "sean",
+    "tim": "timothy", "timmy": "timothy",
+    "todd": "todd",
+    "tyler": "tyler", "ty": "tyler",
+    "victor": "victor", "vic": "victor",
+    "warren": "warren",
+    "adam": "adam",
+    "alan": "alan", "al": "alan",
+    "albert": "albert", "bert": "albert",
+    "arthur": "arthur", "art": "arthur",
+    "carl": "carl",
+    "clint": "clinton",
+    "cody": "cody",
+    "craig": "craig",
+    "curtis": "curtis", "curt": "curtis",
+    "doug": "douglas",
+    "earl": "earl",
+    "ernie": "ernest",
+    "gabriel": "gabriel", "gabe": "gabriel",
+    "homer": "homer",
+    "isaac": "isaac", "ike": "isaac",
+    "jared": "jared",
+    "jerome": "jerome",
+    "kyle": "kyle",
+    "lance": "lance",
+    "manuel": "manuel", "manny": "manuel",
+    "martin": "martin", "marty": "martin",
+    "max": "maxwell",
+    "nathan": "nathan", "nate": "nathan",
+    "oscar": "oscar",
+    "phil": "philip",
+    "russell": "russell", "russ": "russell",
+    "stanley": "stanley", "stan": "stanley",
+    "terry": "terrence",
+    "travis": "travis",
+    "vernon": "vernon", "vern": "vernon",
+    "wesley": "wesley", "wes": "wesley",
+    "aaron": "aaron",
+    "antonio": "antonio",
+    "brandon": "brandon",
+    "brian": "brian",
+    "bryan": "bryan",
+    "calvin": "calvin",
+    "cameron": "cameron",
+    "chad": "chad",
+    "claude": "claude",
+    "colin": "colin",
+    "dallas": "dallas",
+    "damon": "damon",
+    "derek": "derek",
+    "don": "donald", "donnie": "donald",
+    "dwight": "dwight",
+    "edwin": "edwin",
+    "floyd": "floyd",
+    "forrest": "forrest",
+    "garrett": "garrett",
+    "gilbert": "gilbert",
+    "glen": "glenn",
+    "gordon": "gordon",
+    "grant": "grant",
+    "harvey": "harvey",
+    "herman": "herman",
+    "hugh": "hugh",
+    "ian": "ian",
+    "jacob": "jacob", "jake": "jacob",
+    "jonathan": "jonathan", "jon": "jonathan",
+    "jordan": "jordan",
+    "julian": "julian",
+    "keith": "keith",
+    "kent": "kent",
+    "kirk": "kirk",
+    "lee": "lee",
+    "leon": "leon",
+    "lester": "lester",
+    "logan": "logan",
+    "lucas": "lucas", "luke": "lucas",
+    "marshall": "marshall",
+    "melvin": "melvin",
+    "mitchell": "mitchell", "mitch": "mitchell",
+    "morris": "morris",
+    "neil": "neil",
+    "norman": "norman",
+    "owen": "owen",
+    "patrick": "patrick", "pat": "patrick",
+    "perry": "perry",
+    "preston": "preston",
+    "reginald": "reginald", "reggie": "reginald",
+    "rodney": "rodney",
+    "roger": "roger",
+    "roy": "roy",
+    "shane": "shane",
+    "spencer": "spencer",
+    "stephen": "stephen",
+    "stuart": "stuart", "stu": "stuart",
+    "theodore": "theodore", "ted": "theodore", "teddy": "theodore",
+    "troy": "troy",
+    "van": "van",
+    "wallace": "wallace", "wally": "wallace",
+    "wayne": "wayne",
+    "willard": "willard",
+    "xavier": "xavier",
+    "yvonne": "yvonne",
+}
+
+# Reverse map: formal name -> set of nicknames (for expansion).
+_FORMAL_TO_NICKS: Dict[str, List[str]] = {}
+for _nick, _formal in NICKNAMES.items():
+    _FORMAL_TO_NICKS.setdefault(_formal, []).append(_nick)
+
+
+# ---------------------------------------------------------------------------
+# Normalization
+# ---------------------------------------------------------------------------
+
+def _clean_str(value: Any) -> str:
+    """Return a stripped string, or '' for None/empty."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def normalize_name(name: str) -> str:
+    """Normalize a full name for comparison.
+
+    Lowercases, strips punctuation (except hyphens/apostrophes inside
+    words), collapses whitespace, and expands a leading nickname to
+    its formal form (``Jim Behnke`` -> ``james behnke``).
+
+    Args:
+        name: Full name, e.g. "Jim Behnke" or "Conder, Malcolm L Jr".
+
+    Returns:
+        Normalized name string, e.g. "james behnke".
+    """
+    name = _clean_str(name).lower()
+    if not name:
+        return ""
+    # "LAST, FIRST MIDDLE" -> "FIRST MIDDLE LAST".
+    if "," in name:
+        parts = [p.strip() for p in name.split(",", 1)]
+        if len(parts) == 2 and parts[1]:
+            name = f"{parts[1]} {parts[0]}"
+    # Strip suffixes (jr, sr, ii, iii, iv).
+    tokens = re.split(r"\s+", name)
+    tokens = [t for t in tokens if t not in ("jr", "sr", "ii", "iii", "iv", "v")]
+    # Expand a nickname first name to its formal form.
+    if tokens:
+        tokens[0] = NICKNAMES.get(tokens[0], tokens[0])
+    name = " ".join(tokens)
+    # Remove punctuation except internal hyphens/apostrophes.
+    name = re.sub(r"[^\w\s'\-]", " ", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
+
+def normalize_phone(phone: str) -> str:
+    """Normalize a phone number to 10 digits (US).
+
+    Args:
+        phone: Phone in any common format.
+
+    Returns:
+        10-digit string, or "" if it cannot be parsed.
+    """
+    digits = re.sub(r"\D", "", _clean_str(phone))
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return digits if len(digits) == 10 else ""
+
+
+def normalize_email(email: str) -> str:
+    """Normalize an email address (lowercase, strip).
+
+    Args:
+        email: Email address.
+
+    Returns:
+        Lowercase email, or "" if empty.
+    """
+    return _clean_str(email).lower()
+
+
+def birth_key(props: Dict[str, Any]) -> str:
+    """Extract a birth month/year key from node properties.
+
+    Accepts ``birth_date`` in "YYYY-MM", "YYYY-MM-DD", "Month YYYY",
+    or "MM/YYYY" form, and falls back to nothing (age alone is not
+    a birth key — two people can share an age).
+
+    Args:
+        props: Node property dict.
+
+    Returns:
+        "YYYY-MM" string, or "" if no birth month/year is known.
+    """
+    raw = _clean_str(props.get("birth_date") or props.get("birth_month_year") or "")
+    if not raw:
+        return ""
+    # "YYYY-MM" or "YYYY-MM-DD".
+    m = re.match(r"^(\d{4})-(\d{1,2})", raw)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2)):02d}"
+    # "MM/YYYY".
+    m = re.match(r"^(\d{1,2})/(\d{4})$", raw)
+    if m:
+        return f"{m.group(2)}-{int(m.group(1)):02d}"
+    # "Month YYYY" (e.g. "January 1956", "Jan 1956").
+    months = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+    m = re.match(r"^([A-Za-z]+)\s+(\d{4})$", raw)
+    if m and m.group(1)[:3].lower() in months:
+        return f"{m.group(2)}-{months[m.group(1)[:3].lower()]:02d}"
+    return ""
+
+
+def _get_phones(props: Dict[str, Any]) -> List[str]:
+    """Collect normalized phone numbers from node properties."""
+    phones: List[str] = []
+    for key in ("phone", "phones", "phone_number", "phone_numbers"):
+        val = props.get(key)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                p = normalize_phone(str(item))
+                if p:
+                    phones.append(p)
+        elif val:
+            p = normalize_phone(str(val))
+            if p:
+                phones.append(p)
+    return sorted(set(phones))
+
+
+def _get_emails(props: Dict[str, Any]) -> List[str]:
+    """Collect normalized emails from node properties."""
+    emails: List[str] = []
+    for key in ("email", "emails", "email_address"):
+        val = props.get(key)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                e = normalize_email(str(item))
+                if e:
+                    emails.append(e)
+        elif val:
+            e = normalize_email(str(val))
+            if e:
+                emails.append(e)
+    return sorted(set(emails))
+
+
+def _get_addresses(props: Dict[str, Any]) -> List[str]:
+    """Collect normalized address strings from node properties."""
+    addrs: List[str] = []
+    for key in ("place_of_residence", "address", "addresses", "residence",
+                "mailing_address", "current_address"):
+        val = props.get(key)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                a = re.sub(r"\s+", " ", str(item)).strip().lower()
+                if a:
+                    addrs.append(a)
+        elif val:
+            a = re.sub(r"\s+", " ", str(val)).strip().lower()
+            if a:
+                addrs.append(a)
+    return sorted(set(addrs))
+
+
+def _get_city(props: Dict[str, Any]) -> str:
+    """Return the normalized city, if known."""
+    for key in ("city", "place_of_residence_city"):
+        val = _clean_str(props.get(key)).lower()
+        if val:
+            return val
+    # Try to pull the city out of a "street, city, ST zip" address.
+    # "City, ST" (2 parts) -> city is parts[0]; "street, city, ST" (3+)
+    # -> city is the second-to-last part (the last part is state/zip).
+    for addr in _get_addresses(props):
+        parts = [p.strip() for p in addr.split(",")]
+        if len(parts) >= 3:
+            return parts[-2]
+        if len(parts) == 2:
+            return parts[0]
+        if len(parts) == 1:
+            return parts[0]
+    return ""
+
+
+def _get_age(props: Dict[str, Any]) -> Optional[int]:
+    """Return the age as an int, if known."""
+    raw = props.get("age")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _name_parts(normalized: str) -> Tuple[str, str, str]:
+    """Split a normalized name into (first, middle, last)."""
+    tokens = normalized.split()
+    if not tokens:
+        return ("", "", "")
+    if len(tokens) == 1:
+        return (tokens[0], "", "")
+    return (tokens[0], " ".join(tokens[1:-1]), tokens[-1])
+
+
+def _is_nickname_variant(name_a: str, name_b: str) -> bool:
+    """Check whether two normalized names differ only by nickname.
+
+    Args:
+        name_a: First normalized name.
+        name_b: Second normalized name.
+
+    Returns:
+        True if the first names are nickname variants of each other
+        and the last names match.
+    """
+    fa, _ma, la = _name_parts(name_a)
+    fb, _mb, lb = _name_parts(name_b)
+    if la != lb or not la:
+        return False
+    if fa == fb:
+        return False
+    return NICKNAMES.get(fa, fa) == NICKNAMES.get(fb, fb)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic scoring (Part A)
+# ---------------------------------------------------------------------------
+
+def score_pair(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Score whether two Individual property dicts are the same person.
+
+    Verdicts:
+      - "merge": strong evidence — auto-merge.
+      - "review": medium evidence — send to the LLM.
+      - "distinct": weak/no evidence — different people.
+
+    STRONG (auto-merge) rules:
+      - same normalized full name + same birth month/year
+      - same normalized name + same phone
+      - same normalized name + same email
+      - same phone + same birth month/year
+      - same email + same birth month/year
+    MEDIUM (LLM review) rules:
+      - same last name + same first initial + same city
+      - same normalized name + same age (no DOB on either)
+      - same normalized name + same address (no DOB on either)
+      - nickname-variant name + same birth month/year
+    Everything else is distinct.
+
+    Args:
+        props_a: First Individual's properties.
+        props_b: Second Individual's properties.
+
+    Returns:
+        {"verdict": "merge"|"review"|"distinct", "confidence": 0-1,
+         "reasons": [...], "matched_fields": [...]}.
+    """
+    name_a = normalize_name(props_a.get("full_name") or "")
+    name_b = normalize_name(props_b.get("full_name") or "")
+    # Fall back to first+last if full_name is missing.
+    if not name_a:
+        name_a = normalize_name(
+            f"{props_a.get('first_name') or ''} {props_a.get('last_name') or ''}"
+        )
+    if not name_b:
+        name_b = normalize_name(
+            f"{props_b.get('first_name') or ''} {props_b.get('last_name') or ''}"
+        )
+    birth_a = birth_key(props_a)
+    birth_b = birth_key(props_b)
+    phones_a = set(_get_phones(props_a))
+    phones_b = set(_get_phones(props_b))
+    emails_a = set(_get_emails(props_a))
+    emails_b = set(_get_emails(props_b))
+    addrs_a = set(_get_addresses(props_a))
+    addrs_b = set(_get_addresses(props_b))
+    city_a = _get_city(props_a)
+    city_b = _get_city(props_b)
+    age_a = _get_age(props_a)
+    age_b = _get_age(props_b)
+
+    same_name = bool(name_a and name_a == name_b)
+    nickname_variant = bool(
+        name_a and name_b and _is_nickname_variant(name_a, name_b)
+    )
+    same_birth = bool(birth_a and birth_a == birth_b)
+    shared_phones = phones_a & phones_b
+    shared_emails = emails_a & emails_b
+    shared_addrs = addrs_a & addrs_b
+    same_city = bool(city_a and city_a == city_b)
+    same_age = age_a is not None and age_a == age_b
+
+    fa, _ma, la = _name_parts(name_a)
+    fb, _mb, lb = _name_parts(name_b)
+    same_last = bool(la and la == lb)
+    same_first_initial = bool(fa and fb and fa[0] == fb[0])
+
+    reasons: List[str] = []
+    matched: List[str] = []
+
+    # --- STRONG: auto-merge ---
+    if same_name and same_birth:
+        reasons.append(f"same name ({name_a}) and same birth month/year ({birth_a})")
+        matched += ["full_name", "birth_date"]
+        return {"verdict": "merge", "confidence": 0.95, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if same_name and shared_phones:
+        reasons.append(f"same name ({name_a}) and shared phone {sorted(shared_phones)[0]}")
+        matched += ["full_name", "phone"]
+        return {"verdict": "merge", "confidence": 0.95, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if same_name and shared_emails:
+        reasons.append(f"same name ({name_a}) and shared email {sorted(shared_emails)[0]}")
+        matched += ["full_name", "email"]
+        return {"verdict": "merge", "confidence": 0.95, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if shared_phones and same_birth:
+        reasons.append(f"shared phone {sorted(shared_phones)[0]} and same birth month/year ({birth_a})")
+        matched += ["phone", "birth_date"]
+        return {"verdict": "merge", "confidence": 0.93, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if shared_emails and same_birth:
+        reasons.append(f"shared email {sorted(shared_emails)[0]} and same birth month/year ({birth_a})")
+        matched += ["email", "birth_date"]
+        return {"verdict": "merge", "confidence": 0.93, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+
+    # --- HARD DISTINCT: conflicting birth month/year overrides any
+    # MEDIUM signal. Two different DOBs = two different people, even
+    # if the name and city match (this is the most common false
+    # positive in real data: same-name relatives). ---
+    if birth_a and birth_b and birth_a != birth_b:
+        reasons.append(
+            f"different birth month/year ({birth_a} vs {birth_b}) — "
+            "different people despite name/city similarity"
+        )
+        matched += ["birth_date"]
+        return {"verdict": "distinct", "confidence": 0.9, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+
+    # --- MEDIUM: LLM review ---
+    if nickname_variant and same_birth:
+        reasons.append(
+            f"nickname variant ({name_a} vs {name_b}) and same birth month/year ({birth_a})"
+        )
+        matched += ["full_name", "birth_date"]
+        return {"verdict": "review", "confidence": 0.75, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if same_name and same_age and not birth_a and not birth_b:
+        reasons.append(f"same name ({name_a}) and same age ({age_a}), no birth date on either")
+        matched += ["full_name", "age"]
+        return {"verdict": "review", "confidence": 0.65, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if same_name and shared_addrs and not birth_a and not birth_b:
+        reasons.append(f"same name ({name_a}) and shared address, no birth date on either")
+        matched += ["full_name", "address"]
+        return {"verdict": "review", "confidence": 0.65, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if same_last and same_first_initial and same_city:
+        reasons.append(
+            f"same last name ({la}), same first initial ({fa[0]}), same city ({city_a})"
+        )
+        matched += ["last_name", "city"]
+        return {"verdict": "review", "confidence": 0.6, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+
+    # --- WEAK: distinct ---
+    if same_name:
+        reasons.append(f"same name ({name_a}) but no shared identifier (DOB, phone, email, address)")
+    elif nickname_variant:
+        reasons.append(f"nickname variant ({name_a} vs {name_b}) but no shared identifier")
+    elif same_last:
+        reasons.append(f"same last name ({la}) only — not enough to match")
+    else:
+        reasons.append("no name match and no shared identifier")
+    if birth_a and birth_b and birth_a != birth_b:
+        reasons.append(f"different birth month/year ({birth_a} vs {birth_b})")
+    if age_a is not None and age_b is not None and age_a != age_b:
+        reasons.append(f"different age ({age_a} vs {age_b})")
+    return {"verdict": "distinct", "confidence": 0.85, "reasons": reasons,
+            "matched_fields": sorted(set(matched))}
+
+
+# ---------------------------------------------------------------------------
+# Merge (Part A)
+# ---------------------------------------------------------------------------
+
+def _parse_collected_at(value: Any) -> float:
+    """Parse a collected_at timestamp to epoch seconds (0 if unparseable)."""
+    if not value:
+        return 0.0
+    try:
+        text = str(value).replace("Z", "+00:00")
+        return datetime.fromisoformat(text).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _merge_list_values(a: Any, b: Any) -> List[Any]:
+    """Union two values into a deduped list (preserving order)."""
+    out: List[Any] = []
+    for val in (a, b):
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                if item not in out:
+                    out.append(item)
+        elif val not in (None, "", []):
+            if val not in out:
+                out.append(val)
+    return out
+
+
+def merge_properties(
+    canonical: Dict[str, Any], duplicate: Dict[str, Any]
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Merge a duplicate's properties into the canonical property set.
+
+    Rules:
+      - Prefer non-empty values; an empty canonical field takes the
+        duplicate's value.
+      - On conflict (both non-empty, different), prefer the value with
+        the later ``collected_at`` timestamp.
+      - Aliases are unioned (both nodes' aliases + each other's names).
+      - Provenance is kept: ``merged_from`` (duplicate node ids) and
+        ``merge_sources`` (which source each field came from) are
+        accumulated, never overwritten.
+
+    Args:
+        canonical: Canonical node's properties.
+        duplicate: Duplicate node's properties.
+
+    Returns:
+        (merged properties dict, list of field names that changed).
+    """
+    merged: Dict[str, Any] = dict(canonical)
+    changed: List[str] = []
+    canon_ts = _parse_collected_at(canonical.get("collected_at"))
+    dup_ts = _parse_collected_at(duplicate.get("collected_at"))
+
+    # Fields that are lists / unions, not single values.
+    list_fields = {"aliases", "alias", "phone_numbers", "phones",
+                   "emails", "addresses", "merged_from"}
+    # Identity fields — never copied from the duplicate.
+    identity_fields = {"element_id", "id", "node_type", "nodeType",
+                       "nodeLabel", "node_label", "sketch_id"}
+
+    for key, dup_val in duplicate.items():
+        if key in ("merged_into", "status", "merged_from", "merge_sources",
+                   "needs_review", "review_reason", "distinct_from"):
+            # Provenance / merge bookkeeping handled below, not copied.
+            continue
+        if key in identity_fields:
+            continue
+        if key == "full_name":
+            # Prefer the formal name: if the canonical's first name is
+            # a nickname and the duplicate's is the formal version,
+            # take the duplicate's; otherwise keep the canonical's.
+            canon_first = _clean_str(merged.get("full_name")).split()
+            dup_first = _clean_str(dup_val).split()
+            canon_nick = canon_first[0].lower() if canon_first else ""
+            dup_nick = dup_first[0].lower() if dup_first else ""
+            if (canon_nick in NICKNAMES and dup_nick == NICKNAMES[canon_nick]
+                    and str(merged.get("full_name")) != str(dup_val)):
+                merged["full_name"] = dup_val
+                changed.append("full_name")
+            continue
+        if key in list_fields:
+            merged_list = _merge_list_values(merged.get(key), dup_val)
+            if merged_list != merged.get(key):
+                merged[key] = merged_list
+                changed.append(key)
+            continue
+        canon_val = merged.get(key)
+        if canon_val in (None, "", []):
+            if dup_val not in (None, "", []):
+                merged[key] = dup_val
+                changed.append(key)
+        elif dup_val not in (None, "", []) and str(canon_val) != str(dup_val):
+            # Conflict: later collected_at wins.
+            if dup_ts > canon_ts:
+                merged[key] = dup_val
+                changed.append(key)
+
+    # Aliases: union both names + existing aliases.
+    aliases = _merge_list_values(merged.get("aliases"), duplicate.get("aliases"))
+    for name_val in (canonical.get("full_name"), duplicate.get("full_name")):
+        if name_val and str(name_val) not in aliases:
+            aliases.append(str(name_val))
+    if aliases:
+        merged["aliases"] = aliases
+
+    # Provenance.
+    merged_from = _merge_list_values(
+        merged.get("merged_from"), duplicate.get("element_id") or duplicate.get("id")
+    )
+    if merged_from:
+        merged["merged_from"] = merged_from
+    sources = dict(merged.get("merge_sources") or {})
+    dup_source = duplicate.get("source") or duplicate.get("merge_sources") or {}
+    if isinstance(dup_source, dict):
+        sources.update(dup_source)
+    if sources:
+        merged["merge_sources"] = sources
+
+    merged["collected_at"] = datetime.now(timezone.utc).isoformat()
+    return merged, changed
+
+
+# ---------------------------------------------------------------------------
+# LLM review (Part B)
+# ---------------------------------------------------------------------------
+
+LLM_SYSTEM = (
+    "You are an entity-resolution judge for an OSINT investigation. "
+    "You are given the known fields of two person records. Decide whether "
+    "they are the same person. Use ONLY the fields provided — never invent, "
+    "assume, or infer a value that is not shown (no guessing a birth date, "
+    "phone, email, or address). If a field is missing from a record, treat "
+    "it as unknown, not as a mismatch. Keep reasons SHORT (max 3 reasons, "
+    "each under 12 words). Reply with strict JSON only, no other text: "
+    "{\"same_person\": true|false|\"unsure\", "
+    "\"confidence\": 0.0-1.0, \"reasons\": [\"...\", ...]}."
+)
+
+
+def _pair_summary(props: Dict[str, Any]) -> str:
+    """Render one record's relevant fields as compact JSON for the LLM."""
+    keep = ["full_name", "first_name", "middle_name", "last_name",
+            "birth_date", "age", "place_of_residence", "address",
+            "city", "phone", "phones", "email", "emails", "aliases"]
+    out = {k: props[k] for k in keep if props.get(k) not in (None, "", [])}
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _extract_json(text: str) -> Optional[Dict[str, Any]]:
+    """Extract the first complete JSON object from LLM output.
+
+    Finds the first ``{`` and scans forward tracking brace depth,
+    ignoring braces inside strings, so a truncated or fence-wrapped
+    reply still yields a usable object when one is present. Returns
+    None when no complete JSON object is found.
+    """
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        parsed = json.loads(text[start:i + 1])
+                        return parsed if isinstance(parsed, dict) else None
+                    except ValueError:
+                        return None
+    return None
+
+
+def llm_review_pair(
+    props_a: Dict[str, Any],
+    props_b: Dict[str, Any],
+    reasons: List[str],
+) -> Dict[str, Any]:
+    """Ask FLM whether two Individual records are the same person.
+
+    Uses the local FLM server (qwen3.5:9b) via llm.py's chat_completion
+    (temperature 0.1, strict JSON, one retry on HTTP 5xx — the NPU
+    occasionally drops a decode). The model may use ONLY the provided
+    fields.
+
+    Args:
+        props_a: First Individual's properties.
+        props_b: Second Individual's properties.
+        reasons: Deterministic reasons the pair reached review.
+
+    Returns:
+        {"same_person": True|False|"unsure", "confidence": 0-1,
+         "reasons": [...]}. On LLM failure returns unsure with
+         confidence 0 and the error as a reason.
+    """
+    try:
+        from llm import chat_completion
+    except ImportError:
+        return {"same_person": "unsure", "confidence": 0.0,
+                "reasons": ["LLM module (llm.py) not available"]}
+    user = (
+        "Record A:\n" + _pair_summary(props_a) + "\n\n"
+        "Record B:\n" + _pair_summary(props_b) + "\n\n"
+        "Why this pair was flagged for review:\n"
+        + "\n".join(f"- {r}" for r in reasons)
+        + "\n\nAre A and B the same person? Reply with strict JSON only."
+    )
+    try:
+        text = chat_completion(
+            LLM_SYSTEM, user, max_tokens=600, temperature=0.1
+        )
+    except Exception as exc:  # noqa: BLE001 - LLM down -> unsure
+        return {"same_person": "unsure", "confidence": 0.0,
+                "reasons": [f"LLM call failed: {exc}"]}
+    # Extract the JSON object. The model sometimes wraps it in fences
+    # or trails off; find the first { and its matching } (brace-count).
+    verdict = _extract_json(text)
+    if verdict is None:
+        return {"same_person": "unsure", "confidence": 0.0,
+                "reasons": [f"LLM returned non-JSON: {text[:120]}"]}
+    same = verdict.get("same_person")
+    if same not in (True, False, "unsure"):
+        same = "unsure"
+    try:
+        conf = float(verdict.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    conf = max(0.0, min(1.0, conf))
+    v_reasons = verdict.get("reasons") or []
+    if isinstance(v_reasons, str):
+        v_reasons = [v_reasons]
+    return {"same_person": same, "confidence": conf,
+            "reasons": [str(r) for r in v_reasons]}
+
+
+# ---------------------------------------------------------------------------
+# Full sketch resolution (Part C core)
+# ---------------------------------------------------------------------------
+
+def _now_iso() -> str:
+    """Current UTC time as an ISO 8601 string."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _node_props(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract flat properties from a Flowsint graph node dict.
+
+    The API returns nodes with ``nodeProperties`` whose keys are dotted
+    (``nodeProperties.full_name``). This unwraps them into a plain dict
+    and adds the graph element id as ``element_id``.
+    """
+    raw = node.get("nodeProperties") or node.get("node_properties") or {}
+    props: Dict[str, Any] = {}
+    for key, val in raw.items():
+        short = key.split(".", 1)[-1] if "." in key else key
+        props[short] = val
+    props["element_id"] = node.get("id", "")
+    props["node_type"] = node.get("nodeType") or node.get("node_type") or ""
+    return props
+
+
+def _is_individual(props: Dict[str, Any]) -> bool:
+    """Check whether a node is an Individual (either label case)."""
+    label = (props.get("nodeLabel") or props.get("node_type") or "").lower()
+    ntype = (props.get("nodeType") or props.get("node_type") or "").lower()
+    return "individual" in label or "individual" in ntype
+
+
+def _already_merged(props: Dict[str, Any]) -> bool:
+    """Check whether a node was already merged into another."""
+    return bool(props.get("merged_into")) or props.get("status") == "merged"
+
+
+def _was_reviewed_distinct(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Check whether this pair was already reviewed and found distinct."""
+    a_id = a.get("element_id", "")
+    b_id = b.get("element_id", "")
+    a_distinct = a.get("distinct_from") or []
+    b_distinct = b.get("distinct_from") or []
+    if isinstance(a_distinct, str):
+        a_distinct = [a_distinct]
+    if isinstance(b_distinct, str):
+        b_distinct = [b_distinct]
+    return b_id in a_distinct or a_id in b_distinct
+
+
+def resolve_individuals(
+    individuals: List[Dict[str, Any]],
+    *,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+    """Resolve duplicates among a list of Individual property dicts.
+
+    Each dict must carry ``element_id``. Already-merged nodes are
+    skipped. Pairs already reviewed as distinct are skipped.
+
+    Args:
+        individuals: List of Individual property dicts.
+        use_llm: Whether to send MEDIUM pairs to the LLM. If False,
+            MEDIUM pairs are flagged for human review instead.
+
+    Returns:
+        {"merges": [{"canonical_id", "duplicate_id", "merged_props",
+                     "changed_fields", "verdict", "confidence", "reasons"}],
+         "flagged": [{"a_id", "b_id", "reasons", "confidence"}],
+         "distinct": [{"a_id", "b_id", "reasons"}],
+         "reviewed": int}
+    """
+    merges: List[Dict[str, Any]] = []
+    flagged: List[Dict[str, Any]] = []
+    distinct: List[Dict[str, Any]] = []
+    reviewed = 0
+    # Track which nodes have been merged away, so they are not used
+    # as canonical targets afterwards.
+    merged_away: set = set()
+    # Working copy of properties (merged props accumulate here).
+    working: Dict[str, Dict[str, Any]] = {
+        p["element_id"]: dict(p) for p in individuals if p.get("element_id")
+    }
+
+    ids = list(working.keys())
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            a_id, b_id = ids[i], ids[j]
+            if a_id in merged_away or b_id in merged_away:
+                continue
+            a = working[a_id]
+            b = working[b_id]
+            if _already_merged(a) or _already_merged(b):
+                continue
+            if _was_reviewed_distinct(a, b):
+                continue
+            reviewed += 1
+            result = score_pair(a, b)
+            verdict = result["verdict"]
+            if verdict == "merge":
+                # Canonical = the one with more identifying data; tie
+                # goes to the earlier-created node.
+                score_a = sum(1 for k in ("birth_date", "phone", "email",
+                                          "place_of_residence", "age")
+                              if a.get(k))
+                score_b = sum(1 for k in ("birth_date", "phone", "email",
+                                          "place_of_residence", "age")
+                              if b.get(k))
+                if score_b > score_a:
+                    a, b = b, a
+                    a_id, b_id = b_id, a_id
+                merged_props, changed = merge_properties(a, b)
+                working[a_id] = merged_props
+                merged_away.add(b_id)
+                merges.append({
+                    "canonical_id": a_id,
+                    "duplicate_id": b_id,
+                    "merged_props": merged_props,
+                    "changed_fields": changed,
+                    "verdict": "merge",
+                    "confidence": result["confidence"],
+                    "reasons": result["reasons"],
+                })
+            elif verdict == "review":
+                if use_llm:
+                    llm = llm_review_pair(a, b, result["reasons"])
+                    same = llm["same_person"]
+                    conf = llm["confidence"]
+                    if same is True and conf >= 0.7:
+                        score_a = sum(1 for k in ("birth_date", "phone", "email",
+                                                  "place_of_residence", "age")
+                                      if a.get(k))
+                        score_b = sum(1 for k in ("birth_date", "phone", "email",
+                                                  "place_of_residence", "age")
+                                      if b.get(k))
+                        if score_b > score_a:
+                            a, b = b, a
+                            a_id, b_id = b_id, a_id
+                        merged_props, changed = merge_properties(a, b)
+                        working[a_id] = merged_props
+                        merged_away.add(b_id)
+                        merges.append({
+                            "canonical_id": a_id,
+                            "duplicate_id": b_id,
+                            "merged_props": merged_props,
+                            "changed_fields": changed,
+                            "verdict": "merge_llm",
+                            "confidence": conf,
+                            "reasons": llm["reasons"],
+                        })
+                    elif same is False and conf >= 0.7:
+                        distinct.append({
+                            "a_id": a_id, "b_id": b_id,
+                            "reasons": llm["reasons"],
+                        })
+                    else:
+                        flagged.append({
+                            "a_id": a_id, "b_id": b_id,
+                            "reasons": llm["reasons"] or result["reasons"],
+                            "confidence": conf,
+                        })
+                else:
+                    flagged.append({
+                        "a_id": a_id, "b_id": b_id,
+                        "reasons": result["reasons"],
+                        "confidence": result["confidence"],
+                    })
+            else:
+                distinct.append({
+                    "a_id": a_id, "b_id": b_id,
+                    "reasons": result["reasons"],
+                })
+
+    return {"merges": merges, "flagged": flagged,
+            "distinct": distinct, "reviewed": reviewed}
+
+
+def resolve_sketch(
+    sketch_id: str,
+    anchor_id: Optional[str],
+    api_base: str,
+    auth_token: str,
+    *,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+    """Run entity resolution on a sketch via the Flowsint REST API.
+
+    Fetches the sketch graph, resolves Individual duplicates (anchored
+    on ``anchor_id`` when given, otherwise all pairs), and writes the
+    results back: canonical nodes get merged properties, duplicates get
+    ``merged_into`` + ``status="merged"``, a MERGED_INTO edge links
+    them, flagged pairs get ``needs_review`` + a NEEDS_REVIEW edge, and
+    distinct pairs are recorded in ``distinct_from`` so they are not
+    re-reviewed. The canonical node inherits copies of the duplicate's
+    edges (the duplicate keeps its originals — nothing is deleted).
+
+    Args:
+        sketch_id: Flowsint sketch UUID.
+        anchor_id: Graph element id to anchor on, or None for all pairs.
+        api_base: Flowsint API base URL (e.g. http://127.0.0.1:5001/api).
+        auth_token: JWT for the Flowsint API.
+        use_llm: Whether to send MEDIUM pairs to the LLM.
+
+    Returns:
+        {"status", "merges": [...], "flagged": [...], "distinct": [...],
+         "reviewed": int, "error": str|None}.
+    """
+    import urllib.request
+    import urllib.error
+
+    headers = {"Authorization": f"Bearer {auth_token}",
+               "Content-Type": "application/json"}
+
+    def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            api_base + path, data=data, method=method, headers=headers
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.load(resp)
+
+    # --- Fetch the graph ---
+    try:
+        graph = _req("GET", f"/sketches/{sketch_id}/graph")
+    except Exception as exc:  # noqa: BLE001 - surface as error
+        return {"status": "error", "error": f"failed to fetch graph: {exc}",
+                "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
+
+    nodes = graph.get("nds", []) or []
+    edges = graph.get("rls", []) or []
+    individuals: List[Dict[str, Any]] = []
+    for node in nodes:
+        props = _node_props(node)
+        if _is_individual(props) and not _already_merged(props):
+            individuals.append(props)
+
+    if anchor_id:
+        anchor = next(
+            (p for p in individuals if p["element_id"] == anchor_id), None
+        )
+        if anchor is None:
+            return {"status": "error",
+                    "error": f"anchor node {anchor_id} not found or already merged",
+                    "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
+        # Resolve the anchor against every other Individual.
+        pairs = [anchor] + [p for p in individuals if p["element_id"] != anchor_id]
+        outcome = resolve_individuals(pairs, use_llm=use_llm)
+    else:
+        outcome = resolve_individuals(individuals, use_llm=use_llm)
+
+    # --- Apply the merges ---
+    applied: List[Dict[str, Any]] = []
+    existing_edges = {
+        (e.get("source"), e.get("target"), e.get("type"))
+        for e in edges
+    }
+    # Fields that must never be sent as node updates (identity / internal).
+    _strip = {"element_id", "id", "node_type", "nodeType", "nodeLabel",
+              "node_label", "sketch_id"}
+    for m in outcome["merges"]:
+        canon_id = m["canonical_id"]
+        dup_id = m["duplicate_id"]
+        # Sanitize merged props: drop identity fields and nulls so the
+        # update cannot overwrite good data with null or corrupt the id.
+        clean_props = {
+            k: v for k, v in (m.get("merged_props") or {}).items()
+            if k not in _strip and v is not None
+        }
+        try:
+            # 1. Canonical node gets merged properties. Updates must be
+            # nested under "nodeProperties" — the service flattens them
+            # to dotted keys (nodeProperties.full_name, ...). Flat keys
+            # would land as top-level Neo4j properties the graph API
+            # never returns, so the merge would look unapplied.
+            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+                "nodeId": canon_id, "updates": {"nodeProperties": clean_props},
+            })
+            # 2. Duplicate is annotated, not deleted.
+            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+                "nodeId": dup_id, "updates": {"nodeProperties": {
+                    "merged_into": canon_id,
+                    "status": "merged",
+                    "collected_at": _now_iso(),
+                }},
+            })
+            # 3. MERGED_INTO edge duplicate -> canonical. The edge is
+            # best-effort: a failure here must not undo the node updates
+            # above or hide the merge from the report.
+            try:
+                _req("POST", f"/sketches/{sketch_id}/relations/add", {
+                    "source": dup_id, "target": canon_id,
+                    "type": "one-way", "label": "MERGED_INTO",
+                })
+            except Exception:  # noqa: BLE001 - edge is best-effort
+                pass
+            # 4. Canonical inherits copies of the duplicate's edges.
+            for e in edges:
+                src = e.get("source")
+                tgt = e.get("target")
+                etype = e.get("type")
+                if src == dup_id and tgt != canon_id:
+                    key = (canon_id, tgt, etype)
+                    if key not in existing_edges:
+                        try:
+                            _req("POST", f"/sketches/{sketch_id}/relations/add", {
+                                "source": canon_id, "target": tgt,
+                                "type": "one-way", "label": etype,
+                            })
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
+                        existing_edges.add(key)
+                elif tgt == dup_id and src != canon_id:
+                    key = (src, canon_id, etype)
+                    if key not in existing_edges:
+                        try:
+                            _req("POST", f"/sketches/{sketch_id}/relations/add", {
+                                "source": src, "target": canon_id,
+                                "type": "one-way", "label": etype,
+                            })
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
+                        existing_edges.add(key)
+            applied.append(m)
+        except Exception as exc:  # noqa: BLE001 - log and continue
+            m["apply_error"] = str(exc)
+
+    # --- Apply flags (needs human review) ---
+    for f in outcome["flagged"]:
+        try:
+            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+                "nodeId": f["a_id"], "updates": {"nodeProperties": {
+                    "needs_review": True,
+                    "review_reason": "; ".join(f["reasons"]),
+                    "collected_at": _now_iso(),
+                }},
+            })
+            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+                "nodeId": f["b_id"], "updates": {"nodeProperties": {
+                    "needs_review": True,
+                    "review_reason": "; ".join(f["reasons"]),
+                    "collected_at": _now_iso(),
+                }},
+            })
+            _req("POST", f"/sketches/{sketch_id}/relations/add", {
+                "source": f["a_id"], "target": f["b_id"],
+                "type": "one-way", "label": "NEEDS_REVIEW",
+            })
+        except Exception:  # noqa: BLE001 - flagging is best-effort
+            pass
+
+    # --- Record distinct pairs (so they are not re-reviewed) ---
+    # Accumulate per-node so a node distinct from several people keeps
+    # all of them (a plain PUT would overwrite the list).
+    distinct_map: Dict[str, List[str]] = {}
+    for d in outcome["distinct"]:
+        distinct_map.setdefault(d["a_id"], []).append(d["b_id"])
+        distinct_map.setdefault(d["b_id"], []).append(d["a_id"])
+    # Seed with any distinct_from already on the nodes.
+    for props in individuals:
+        existing = props.get("distinct_from") or []
+        if isinstance(existing, str):
+            existing = [existing]
+        if existing:
+            cur = distinct_map.setdefault(props["element_id"], [])
+            for item in existing:
+                if item not in cur:
+                    cur.append(item)
+    for node_id, others in distinct_map.items():
+        try:
+            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+                "nodeId": node_id, "updates": {"nodeProperties": {
+                    "distinct_from": sorted(set(others)),
+                    "collected_at": _now_iso(),
+                }},
+            })
+        except Exception:  # noqa: BLE001 - best-effort
+            pass
+
+    return {"status": "success",
+            "merges": applied,
+            "flagged": outcome["flagged"],
+            "distinct": outcome["distinct"],
+            "reviewed": outcome["reviewed"],
+            "error": None}

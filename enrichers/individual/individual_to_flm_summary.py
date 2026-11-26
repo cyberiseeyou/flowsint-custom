@@ -1,11 +1,3 @@
-"""Flowsint enricher: Individual -> FLM intelligence summary.
-
-Sends an Individual's known data to the local FLM model (via the host
-API / LLM endpoint) and writes the returned intelligence report as a
-Document node linked to the Individual. Uses the local qwen3.5 model;
-no data leaves the machine.
-"""
-
 import json
 import requests
 from typing import Any, Dict, List, Optional, Union
@@ -16,6 +8,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Individual
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 FASTFLOW_API_BASE = "http://host.docker.internal:52625/v1"
 
@@ -186,8 +179,8 @@ class IndividualToFLMSummaryEnricher(Enricher):
             individual = extraction["individual"]
             doc = extraction["doc"]
             
-            self.create_node(individual)
-            self.create_node(doc)
+            self.create_node(stamp(individual))
+            self.create_node(stamp(doc))
             self.create_relationship(individual, doc, "HAS_REPORT")
             
         return results

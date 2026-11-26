@@ -17,6 +17,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import CourtCase, Document
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 HOST_API_URL = "http://host.docker.internal:8000/trigger-mycase-docs"
 FLM_API_URL = "http://host.docker.internal:52625/v1/chat/completions"
@@ -191,7 +192,7 @@ class CourtCaseToFlmDocsEnricher(Enricher):
         for extraction in self._extracted_data:
             case = extraction["case"]
             doc = extraction["doc"]
-            self.create_node(case)
-            self.create_node(doc)
+            self.create_node(stamp(case))
+            self.create_node(stamp(doc))
             self.create_relationship(case, doc, "HAS_SUMMARY")
         return results

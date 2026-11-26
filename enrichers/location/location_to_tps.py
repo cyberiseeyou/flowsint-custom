@@ -15,6 +15,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Email, Individual, Location, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 TPS_API_URL = "http://host.docker.internal:8000/trigger-tps-address"
 
@@ -87,7 +88,7 @@ class LocationToTpsEnricher(Enricher):
         if not address:
             return None
         citystatezip = ", ".join(
-            p for p in ((location.city or "").strip(), (location.state or "").strip()) if p
+            p for p in ((location.city or "").strip(), (getattr(location, "state", None) or "").strip()) if p
         ) or None
         Logger.info(
             self.sketch_id,
@@ -121,6 +122,8 @@ class LocationToTpsEnricher(Enricher):
 
     def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
         """Build an Individual from a TPS person dict."""
+        from flowsint_enrichers.common import age_from_yyyy_mm, born_to_yyyy_mm
+
         name = (
             person.get("canonical_name")
             or person.get("name")
@@ -128,17 +131,24 @@ class LocationToTpsEnricher(Enricher):
             or ""
         )
         ind = Individual.from_string(name) if name else Individual(full_name=name)
+        # Birth date: TPS gives month + year only ("January 1956");
+        # store as "YYYY-MM" and set age (from TPS, else computed).
+        born = person.get("born")
+        yyyy_mm = born_to_yyyy_mm(born) if born else None
+        if yyyy_mm:
+            ind.birth_date = yyyy_mm
         if person.get("age"):
             try:
                 ind.age = int(person["age"])
             except (TypeError, ValueError):
                 pass
+        elif yyyy_mm:
+            computed = age_from_yyyy_mm(yyyy_mm)
+            if computed is not None:
+                ind.age = computed
         aliases = person.get("aliases") or []
         if aliases:
             ind.aliases = list(aliases)
-        born = person.get("born")
-        if born:
-            ind.birth_date = str(born)
         return ind
 
     def _convert_tps_address_to_location(self, addr: dict) -> Location:
@@ -183,7 +193,7 @@ class LocationToTpsEnricher(Enricher):
                         "detail_url": detail_url,
                     }
                 )
-                enriched.append(individual)
+                enriched.append(stamp(individual))
 
         return enriched
 
@@ -202,8 +212,8 @@ class LocationToTpsEnricher(Enricher):
             if key in seen:
                 continue
             seen.add(key)
-            self.create_node(individual)
-            self.create_node(location)
+            self.create_node(stamp(individual))
+            self.create_node(stamp(location))
             self.create_relationship(individual, location, "LIVES_AT")
 
         return results

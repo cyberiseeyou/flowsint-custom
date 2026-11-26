@@ -2709,6 +2709,7 @@ def parse_detail_html(
         "possible_associates": associates,
         "background_profile": profile.get("description"),
         "faqs": faqs,
+        "collected_at": datetime.now(UTC).isoformat(),
     }
 
     return {
@@ -5410,18 +5411,38 @@ def lookup_person(
         manual_wait_seconds=manual_wait_seconds,
         save_html=save_html,
     )
-    return _run_with_chrome(
-        client,
-        lambda c: c.lookup(
-            name,
+
+    def _do_lookup(c: TruePeopleSearch, search_name: str) -> LookupOutcome:
+        return c.lookup(
+            search_name,
             citystatezip=location,
             pick=pick,
             auto_select_best=auto_select_best,
             interactive=interactive,
             prompt_for_missing=prompt_for_missing,
             display_candidates=interactive,
-        ),
-    )
+        )
+
+    outcome = _run_with_chrome(client, lambda c: _do_lookup(c, name))
+    # Nickname fallback: if no candidates and the first name is a known
+    # nickname (e.g. Jim), retry with the formal name (James).
+    if not outcome.candidates and name:
+        try:
+            from name_variants import split_name, name_variants
+
+            parts = split_name(name)
+            variants = name_variants(parts["first"], parts["last"])
+            if len(variants) > 1:
+                formal = variants[0]
+                outcome = _run_with_chrome(client, lambda c: _do_lookup(c, formal))
+                if outcome.candidates:
+                    outcome.query_name = formal
+                    outcome.name_variant_used = True
+                    outcome.requested_name = name
+                    outcome.searched_name = formal
+        except Exception:
+            pass
+    return outcome
 
 
 def lookup_address(

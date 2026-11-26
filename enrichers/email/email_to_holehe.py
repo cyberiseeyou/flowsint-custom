@@ -15,6 +15,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Email, Website
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-holehe"
 
@@ -158,13 +159,13 @@ class EmailToHoleheEnricher(Enricher):
         seen: Set[str] = set()
         for extraction in self._extracted_data:
             email = extraction["email"]
-            self.create_node(email)
+            self.create_node(stamp(email))
             for site in extraction["sites"]:
                 key = str(site.url)
                 if key in seen:
                     continue
                 seen.add(key)
-                self.create_node(site)
+                self.create_node(stamp(site))
                 self.create_relationship(email, site, "REGISTERED_ON")
 
         return results

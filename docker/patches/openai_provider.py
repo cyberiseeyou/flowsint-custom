@@ -12,7 +12,7 @@ See also docker/patches/factory.py note in the README (the factory must
 read OPENAI_BASE_URL from the environment).
 """
 
-from typing import AsyncIterator, List, Optional
+from typing import AsyncIterator, Dict, List, Optional
 
 from ..types import ChatMessage
 
@@ -40,7 +40,20 @@ class OpenAIProvider:
         self._model = model
 
     def _build_messages(self, messages: List[ChatMessage]):
-        return [{"role": m.role.value, "content": m.content} for m in messages]
+        """Convert internal messages to OpenAI API dicts.
+
+        Carries tool calls on assistant messages and tool_call_id on tool
+        result messages through unchanged, so multi-turn tool loops work.
+        """
+        out: List[Dict] = []
+        for m in messages:
+            entry: Dict = {"role": m.role.value, "content": m.content}
+            if m.tool_calls:
+                entry["tool_calls"] = m.tool_calls
+            if m.tool_call_id:
+                entry["tool_call_id"] = m.tool_call_id
+            out.append(entry)
+        return out
 
     async def stream(self, messages: List[ChatMessage]) -> AsyncIterator[str]:
         sdk_messages = self._build_messages(messages)
@@ -67,3 +80,44 @@ class OpenAIProvider:
         )
 
         return response.choices[0].message.content
+
+    async def complete_with_tools(
+        self, messages: List[ChatMessage], tools: List[Dict]
+    ) -> Dict:
+        """One non-streaming completion that may return tool calls.
+
+        ``tools`` are OpenAI function schemas. Returns a dict with:
+        - ``content``: final text, or None when the model only called tools.
+        - ``tool_calls``: list of {"id", "type", "function": {"name",
+          "arguments"}} dicts, or None when the model answered directly.
+        - ``finish_reason``: "stop" or "tool_calls" (or "error" variants).
+
+        Verified against FLM qwen3.5:9b (2026-11-26): native tool_calls work,
+        both streaming and non-streaming.
+        """
+        sdk_messages = self._build_messages(messages)
+
+        response = await self._client.chat.completions.create(
+            model=self._model, messages=sdk_messages, tools=tools,
+            tool_choice="auto", temperature=0.1, top_p=0.9,
+        )
+
+        message = response.choices[0].message
+        tool_calls = None
+        if message.tool_calls:
+            tool_calls = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                }
+                for tc in message.tool_calls
+            ]
+        return {
+            "content": message.content,
+            "tool_calls": tool_calls,
+            "finish_reason": response.choices[0].finish_reason,
+        }

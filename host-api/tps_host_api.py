@@ -21,6 +21,10 @@ Endpoints:
     POST /trigger-ftn             -> person search (FamilyTreeNow, structured)
     POST /trigger-beacon-name     -> Beacon parcel search by owner name
     POST /trigger-beacon-address  -> Beacon parcel search by property address
+    POST /trigger-merge           -> entity resolution: merge duplicate
+                                     Individual nodes in a sketch
+                                     (deterministic scoring + FLM review;
+                                     never deletes nodes)
 
 Request/response shapes match what the Flowsint enrichers read:
   * /trigger-tps* return {"match_found", "match_status", "person",
@@ -601,12 +605,7 @@ def _run_blackbird(target: str, mode: str) -> Dict[str, Any]:
 
     project_dir = Path(__file__).resolve().parent
     venv_py = str(project_dir / ".venv-sdk" / "bin" / "python")
-    blackbird_dir = Path(
-        os.environ.get(
-            "BLACKBIRD_DIR",
-            str(Path.home() / "Projects" / "OSINT" / "Tools" / "blackbird"),
-        )
-    )
+    blackbird_dir = Path("/home/elliot/Projects/OSINT/Tools/blackbird")
     blackbird_py = str(blackbird_dir / "blackbird.py")
     flag = "-u" if mode == "username" else "-e"
     # Blackbird reads its site list from data/wmn-data.json relative to the
@@ -652,6 +651,46 @@ def _run_blackbird(target: str, mode: str) -> Dict[str, Any]:
         err = (proc.stderr or proc.stdout or "").strip()[-300:]
         return {"found": [], "count": 0, "error": err or "blackbird failed"}
     return {"found": found, "count": len(found), "error": None}
+
+
+FLOWSINT_API_BASE = os.environ.get(
+    "FLOWSINT_API_BASE", "http://127.0.0.1:5001/api"
+)
+FLOWSINT_ENV = Path(os.environ.get(
+    "FLOWSINT_ENV", "/home/elliot/Github/flowsint/.env"
+))
+
+
+def _flowsint_token() -> str:
+    """Mint a Flowsint API JWT (sub=mathewconder3@gmail.com, HS256).
+
+    Reads AUTH_SECRET from the Flowsint repo .env. Used by the
+    /trigger-merge endpoint to call the Flowsint REST API.
+    """
+    import base64
+    import hashlib
+    import hmac
+
+    secret = ""
+    try:
+        for line in FLOWSINT_ENV.read_text().splitlines():
+            if line.startswith("AUTH_SECRET="):
+                secret = line.split("=", 1)[1].strip().strip('"').strip("'")
+                break
+    except OSError:
+        pass
+    if not secret:
+        raise RuntimeError("AUTH_SECRET not found in Flowsint .env")
+
+    def _b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    header = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    payload = _b64(json.dumps({"sub": "mathewconder3@gmail.com"}).encode())
+    sig = _b64(hmac.new(
+        secret.encode(), f"{header}.{payload}".encode(), hashlib.sha256
+    ).digest())
+    return f"{header}.{payload}.{sig}"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -730,6 +769,8 @@ class _Handler(BaseHTTPRequestHandler):
                 result = self._handle_beacon_name(body)
             elif path == "/trigger-beacon-address":
                 result = self._handle_beacon_address(body)
+            elif path == "/trigger-merge":
+                result = self._handle_merge(body)
             else:
                 self._send_json(404, {"error": "not found"})
                 return
@@ -889,6 +930,45 @@ class _Handler(BaseHTTPRequestHandler):
             return beacon.search_by_address(address)
         except Exception as exc:  # noqa: BLE001 - return the failure, never crash
             logger.exception("Beacon address lookup failed")
+            return {"status": "error", "error": str(exc)}
+
+    def _handle_merge(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve duplicate Individual nodes in a sketch.
+
+        POST {"sketch_id": str, "node_id": str|None, "use_llm": bool}.
+        node_id anchors the resolution on one Individual; omit it (or
+        pass null) to resolve all Individual pairs in the sketch.
+        Runs the deterministic scorer, sends MEDIUM pairs to the local
+        LLM, merges STRONG matches, flags ambiguous ones for review,
+        and records distinct pairs so they are not re-reviewed.
+        Duplicates are never deleted — they are annotated merged_into
+        and linked with a MERGED_INTO edge.
+        """
+        sketch_id = str(body.get("sketch_id") or "").strip()
+        if not sketch_id:
+            return {"status": "error", "error": "sketch_id is required"}
+        node_id = body.get("node_id")
+        if node_id is not None:
+            node_id = str(node_id).strip() or None
+        use_llm = body.get("use_llm", True)
+        if not isinstance(use_llm, bool):
+            use_llm = str(use_llm).lower() not in ("false", "0", "no")
+        logger.info("Merge resolution: sketch=%s node=%s llm=%s",
+                    sketch_id, node_id, use_llm)
+        try:
+            import entity_resolution
+        except ImportError as exc:
+            return {"status": "error", "error": f"entity_resolution unavailable: {exc}"}
+        try:
+            token = _flowsint_token()
+        except Exception as exc:  # noqa: BLE001 - surface as error
+            return {"status": "error", "error": f"failed to mint Flowsint token: {exc}"}
+        try:
+            return entity_resolution.resolve_sketch(
+                sketch_id, node_id, FLOWSINT_API_BASE, token, use_llm=use_llm
+            )
+        except Exception as exc:  # noqa: BLE001 - return the failure, never crash
+            logger.exception("Merge resolution failed")
             return {"status": "error", "error": str(exc)}
 
     def _handle_ftn(self, body: Dict[str, Any]) -> Dict[str, Any]:

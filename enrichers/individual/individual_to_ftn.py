@@ -18,6 +18,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Individual, Location, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-ftn"
 
@@ -144,6 +145,8 @@ class IndividualToFtnEnricher(Enricher):
 
     def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
         """Build an Individual from an FTN person dict."""
+        from flowsint_enrichers.common import age_from_yyyy_mm
+
         name = person.get("name") or ""
         ind = Individual.from_string(name) if name else Individual(full_name=name)
         if person.get("age"):
@@ -151,10 +154,24 @@ class IndividualToFtnEnricher(Enricher):
                 ind.age = int(person["age"])
             except (TypeError, ValueError):
                 pass
+        # Birth date: FTN gives birth month + year; store as "YYYY-MM".
         born_month = person.get("birth_month")
         born_year = person.get("birth_year")
         if born_year:
-            ind.birth_date = f"{born_month} {born_year}" if born_month else str(born_year)
+            months = {
+                "january": "01", "february": "02", "march": "03", "april": "04",
+                "may": "05", "june": "06", "july": "07", "august": "08",
+                "september": "09", "october": "10", "november": "11", "december": "12",
+                "jan": "01", "feb": "02", "mar": "03", "apr": "04",
+                "jun": "06", "jul": "07", "aug": "08", "sep": "09",
+                "oct": "10", "nov": "11", "dec": "12",
+            }
+            mm = months.get(str(born_month).lower(), "") if born_month else ""
+            ind.birth_date = f"{born_year}-{mm}" if mm else str(born_year)
+            if not ind.age and mm:
+                computed = age_from_yyyy_mm(ind.birth_date)
+                if computed is not None:
+                    ind.age = computed
         return ind
 
     def _addr_to_location(self, addr: Dict[str, Any]) -> Location:
@@ -183,10 +200,29 @@ class IndividualToFtnEnricher(Enricher):
             if not person:
                 continue
             enriched_ind = self._person_to_individual(person)
+            # Name-variant update: if FTN found a different (formal) name
+            # than the seed (e.g. seed "Jim Behnke", found "James Behnke"),
+            # update the seed node to the formal name and keep the seed
+            # name as an alias instead of creating a duplicate node.
+            from flowsint_enrichers.common import names_match
+
+            found_name = (person.get("name") or "").strip()
+            seed_name = (ind.full_name or "").strip()
+            if found_name and seed_name and not names_match(found_name, seed_name):
+                if ind.aliases is None:
+                    ind.aliases = []
+                if seed_name not in ind.aliases:
+                    ind.aliases.append(seed_name)
+                ind.full_name = found_name
+                parts = found_name.split()
+                if len(parts) >= 2:
+                    ind.first_name = parts[0]
+                    ind.last_name = parts[-1]
+                    ind.middle_name = " ".join(parts[1:-1])
             self._extracted_data.append(
                 {"individual": ind, "enriched": enriched_ind, "person": person}
             )
-            enriched.append(enriched_ind)
+            enriched.append(stamp(enriched_ind))
 
         return enriched
 
@@ -206,8 +242,8 @@ class IndividualToFtnEnricher(Enricher):
             enriched = extraction["enriched"]
             person = extraction["person"]
 
-            self.create_node(ind)
-            self.create_node(enriched)
+            self.create_node(stamp(ind))
+            self.create_node(stamp(enriched))
             self.create_relationship(enriched, ind, "SAME_AS")
 
             curr = person.get("current_address") or {}
@@ -216,7 +252,7 @@ class IndividualToFtnEnricher(Enricher):
                 key = f"{loc.address}_{loc.city}_{loc.zip}"
                 if key not in seen_addresses:
                     seen_addresses.add(key)
-                    self.create_node(loc)
+                    self.create_node(stamp(loc))
                     self.create_relationship(enriched, loc, "LIVES_AT")
 
             for addr in person.get("past_addresses", []):
@@ -226,7 +262,7 @@ class IndividualToFtnEnricher(Enricher):
                 key = f"{loc.address}_{loc.city}_{loc.zip}"
                 if key not in seen_addresses:
                     seen_addresses.add(key)
-                    self.create_node(loc)
+                    self.create_node(stamp(loc))
                     self.create_relationship(enriched, loc, "LIVED_AT")
 
             for phone_info in person.get("phones", []):
@@ -234,7 +270,7 @@ class IndividualToFtnEnricher(Enricher):
                 if num and num not in seen_phones:
                     seen_phones.add(num)
                     phone_obj = Phone(number=num)
-                    self.create_node(phone_obj)
+                    self.create_node(stamp(phone_obj))
                     self.create_relationship(enriched, phone_obj, "HAS_PHONE")
 
             for rel in person.get("relatives", []):
@@ -242,7 +278,7 @@ class IndividualToFtnEnricher(Enricher):
                 if name and name not in seen_people:
                     seen_people.add(name)
                     rel_ind = self._person_to_individual(rel)
-                    self.create_node(rel_ind)
+                    self.create_node(stamp(rel_ind))
                     self.create_relationship(enriched, rel_ind, "RELATED_TO")
 
             for assoc in person.get("associates", []):
@@ -250,7 +286,7 @@ class IndividualToFtnEnricher(Enricher):
                 if name and name not in seen_people:
                     seen_people.add(name)
                     assoc_ind = self._person_to_individual(assoc)
-                    self.create_node(assoc_ind)
+                    self.create_node(stamp(assoc_ind))
                     self.create_relationship(enriched, assoc_ind, "ASSOCIATED_WITH")
 
         return results

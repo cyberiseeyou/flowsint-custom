@@ -1,12 +1,3 @@
-"""Flowsint enricher: Individual -> Indiana marriage licenses (MLPL).
-
-Calls the host API /trigger-imll, which searches the Indiana Marriage
-License Public Lookup for the Individual. Creates License nodes and
-MARRIED_TO edges to the spouse (name matching is done server-side;
-the API returns the spouse directly). The source only gives the
-officiant's title, not a name.
-"""
-
 import json
 import requests
 from typing import Any, Dict, List, Optional, Set, Union
@@ -16,6 +7,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import License, Individual
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-imll"
 
@@ -189,8 +181,8 @@ class IndividualToIMLLEnricher(Enricher):
             license_obj = extraction["license"]
             record = extraction["record"]
 
-            self.create_node(individual)
-            self.create_node(license_obj)
+            self.create_node(stamp(individual))
+            self.create_node(stamp(license_obj))
             self.create_relationship(individual, license_obj, "HOLDS_LICENSE")
 
             # The other applicant (the spouse). The host API computes this
@@ -211,7 +203,7 @@ class IndividualToIMLLEnricher(Enricher):
 
             if other_applicant:
                 other_ind = Individual.from_string(other_applicant)
-                self.create_node(other_ind)
+                self.create_node(stamp(other_ind))
                 self.create_relationship(other_ind, license_obj, "HOLDS_LICENSE")
                 self.create_relationship(individual, other_ind, "MARRIED_TO")
 

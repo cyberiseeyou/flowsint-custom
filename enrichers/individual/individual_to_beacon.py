@@ -12,13 +12,14 @@ beacon.py (curl + session cookies from a real browser session).
 
 import re
 import requests
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Individual, Location
+from flowsint_types import Document, Individual, Location
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import formal_first_name, names_match, stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-beacon-name"
 SUFFIXES = {"Jr", "Sr", "II", "III", "IV", "V"}
@@ -103,6 +104,75 @@ def parcel_to_location(parcel: Dict[str, Any]) -> Optional[Location]:
         photo_files=media_files.get("photos", []),
         sketch_file=media_files.get("sketch", ""),
     )
+
+
+def parcel_media_documents(parcel: Dict[str, Any]) -> List[Tuple[Document, str]]:
+    """Build a Document node for each parcel photo and for the sketch.
+
+    Each photo/sketch gets its own node (linked to the Location with
+    HAS_PHOTO / HAS_SKETCH) so Mat can review the images in the graph.
+    The Document carries the local file path, the source URL, and the
+    parcel ID. Returns [(Document, edge_type), ...].
+    """
+    docs: List[Tuple[Document, str]] = []
+    media = parcel.get("media") or {}
+    media_files = parcel.get("media_files") or {}
+    parcel_id = parcel.get("parcel_id", "")
+    addr = parcel.get("address") or {}
+    street = addr.get("street", "") or parcel_id
+    photos = media_files.get("photos") or []
+    photo_urls = media.get("photos") or []
+    for i, path in enumerate(photos):
+        url = photo_urls[i] if i < len(photo_urls) else ""
+        docs.append((
+            stamp(Document(
+                title=f"{street} — photo {i + 1}",
+                doc_type="photo",
+                file_path=str(path),
+                source_url=url,
+                parcel_id=parcel_id,
+            )),
+            "HAS_PHOTO",
+        ))
+    sketch_path = media_files.get("sketch") or ""
+    if sketch_path:
+        docs.append((
+            stamp(Document(
+                title=f"{street} — building sketch",
+                doc_type="sketch",
+                file_path=str(sketch_path),
+                source_url=media.get("sketch", ""),
+                parcel_id=parcel_id,
+            )),
+            "HAS_SKETCH",
+        ))
+    return docs
+
+
+def owner_matches_seed(seed: Individual, found: Dict[str, str]) -> bool:
+    """True if a parsed Beacon owner is the seed Individual.
+
+    Matches on last name + first name, where the found first name may
+    be the formal version of the seed's nickname (Jim -> James).
+    """
+    seed_first = (seed.first_name or "").strip()
+    seed_last = (seed.last_name or "").strip()
+    if not seed_first and seed.full_name:
+        parts = seed.full_name.strip().split()
+        if len(parts) >= 2:
+            seed_first, seed_last = parts[0], parts[-1]
+    found_first = (found.get("first") or "").strip()
+    found_last = (found.get("last") or "").strip()
+    if not seed_last or not found_last:
+        return False
+    if seed_last.lower() != found_last.lower():
+        return False
+    if not seed_first or not found_first:
+        return True
+    if seed_first.lower() == found_first.lower():
+        return True
+    # Found first name is the formal version of the seed's nickname.
+    return formal_first_name(seed_first) == found_first
 
 
 @flowsint_enricher
@@ -229,14 +299,14 @@ class IndividualToBeaconEnricher(Enricher):
             self._extracted_data.append(
                 {"individual": ind, "location": loc, "parcel": parcel}
             )
-            enriched.append(loc)
+            enriched.append(stamp(loc))
 
         return enriched
 
     def postprocess(
         self, results: List[OutputType], original_input: List[InputType]
     ) -> List[OutputType]:
-        """Create the parcel node, owner nodes, and OWNS relationships."""
+        """Create the parcel node, owner nodes, media nodes, and relationships."""
         if not self._graph_service:
             return results
 
@@ -247,23 +317,53 @@ class IndividualToBeaconEnricher(Enricher):
             loc = extraction["location"]
             parcel = extraction["parcel"]
 
-            self.create_node(ind)
-            self.create_node(loc)
+            owner_name = (parcel.get("owner") or {}).get("name", "")
+            owners = parse_beacon_owner(owner_name)
+
+            # Name-variant update FIRST: if a parsed owner IS the seed
+            # Individual (possibly under a formal name — Jim vs James),
+            # update the seed node to the formal name and keep the seed
+            # name as an alias, so no duplicate node is created.
+            for person in owners:
+                if owner_matches_seed(ind, person):
+                    seed_name = (ind.full_name or "").strip()
+                    full = person["full"]
+                    if seed_name and not names_match(full, seed_name):
+                        if ind.aliases is None:
+                            ind.aliases = []
+                        if seed_name not in ind.aliases:
+                            ind.aliases.append(seed_name)
+                        ind.full_name = full
+                        ind.first_name = person["first"]
+                        ind.middle_name = person["middle"]
+                        ind.last_name = person["last"]
+                    break
+
+            self.create_node(stamp(ind))
+            self.create_node(stamp(loc))
             self.create_relationship(ind, loc, "OWNS")
 
-            owner_name = (parcel.get("owner") or {}).get("name", "")
-            for person in parse_beacon_owner(owner_name):
+            # Photo + sketch Document nodes for review.
+            for doc, edge in parcel_media_documents(parcel):
+                self.create_node(doc)
+                self.create_relationship(loc, doc, edge)
+
+            for person in owners:
                 full = person["full"]
                 if not full or full in seen_people:
                     continue
                 seen_people.add(full)
-                owner_ind = Individual(
-                    first_name=person["first"],
-                    middle_name=person["middle"],
-                    last_name=person["last"],
-                    full_name=full,
-                )
-                self.create_node(owner_ind)
+                if owner_matches_seed(ind, person):
+                    # Already the seed node (updated above); link it.
+                    owner_ind = ind
+                else:
+                    owner_ind = Individual(
+                        first_name=person["first"],
+                        middle_name=person["middle"],
+                        last_name=person["last"],
+                        full_name=full,
+                    )
+                    self.create_node(stamp(owner_ind))
                 self.create_relationship(owner_ind, loc, "OWNS")
                 # If the owner's mailing address is the parcel, they live there.
                 mailing = (parcel.get("owner") or {}).get("mailing_address", "")

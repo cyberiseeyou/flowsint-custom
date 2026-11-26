@@ -18,7 +18,7 @@
 > **Designed by [CyberISeeYou](https://github.com/cyberiseeyou)**
 
 Custom OSINT tooling built on top of [Flowsint](https://github.com/reconurge/flowsint)
-— 19 custom enrichers, three bot-resistant scrapers, a host API bridge, and
+— 20 custom enrichers, three bot-resistant scrapers, a host API bridge, and
 a Maltego transform server — all running locally with a local LLM. No data
 leaves the machine except the queries the scrapers themselves make to public
 sources.
@@ -35,7 +35,7 @@ the two.
 - [What this is](#what-this-is)
 - [Architecture](#architecture)
 - [Repository layout](#repository-layout)
-- [The 19 custom enrichers](#the-19-custom-enrichers)
+- [The 20 custom enrichers](#the-20-custom-enrichers)
 - [The scrapers](#the-scrapers)
 - [The CDP bot-avoidance pattern](#the-cdp-bot-avoidance-pattern)
 - [The host API](#the-host-api)
@@ -55,7 +55,7 @@ A self-hosted OSINT workbench for an investigator:
 
 - **Flowsint** (upstream) provides the graph UI, Neo4j storage, and the
   enricher framework.
-- **19 custom enrichers** add sources Flowsint does not ship:
+- **20 custom enrichers** add sources Flowsint does not ship:
   TruePeopleSearch, Indiana MyCase court records, Indiana marriage
   licenses, FamilyTreeNow, Beacon/Schneider property records, and the
   username/email/phone tools Sherlock, Holehe, Maigret, Tookie,
@@ -130,7 +130,7 @@ flowsint-osint/
 ├── README.md
 ├── LICENSE                  # MIT
 ├── .gitignore
-├── enrichers/               # 19 custom Flowsint enrichers
+├── enrichers/               # 20 custom Flowsint enrichers
 │   ├── individual/          # individual_to_tps, _mycase, _imll,
 │   │                        #   _flm_summary, _ftn, _beacon
 │   ├── phone/               # phone_to_tps, phone_to_phoneinfoga
@@ -178,7 +178,7 @@ flowsint-osint/
         └── key_service.py           # env fallback for the chat key
 ```
 
-## The 19 custom enrichers
+## The 20 custom enrichers
 
 Grouped by source. Every enricher calls the host API (or FLM) and adds
 structured nodes/edges to the sketch — never raw text.
@@ -274,6 +274,32 @@ The Location node carries `parcel_id`, `tax_id`, `legal_description`,
 downloaded photo/sketch files. Owner names like
 "Conder Malcolm L Jr & Rhonda L" are split into two Individuals (the
 second inherits the last name).
+
+### Entity resolution (merge) — 1
+
+| Enricher | Input → Output |
+|---|---|
+| `individual_to_merge` | Individual → merged canonical Individual |
+
+Compares one Individual against every other Individual in the sketch
+and merges duplicates. Deterministic rules auto-merge clear cases
+(same normalized name + same birth month/year, phone, or email);
+ambiguous pairs go to the local FLM model for review. A merge never
+deletes: the duplicate is marked `status="merged"` with a
+`merged_into` pointer and a `MERGED_INTO` edge, the canonical node
+inherits the duplicate's edges, and provenance (`merged_from`,
+`merge_sources`) is kept. Pairs checked and found distinct are
+recorded in `distinct_from` and never re-reviewed; uncertain pairs
+get a `needs_review` flag and a `NEEDS_REVIEW` edge for the
+investigator. Run it one Individual at a time (or
+`POST /trigger-merge` on the host API).
+
+Shared data-quality rules across all enrichers: nickname → formal-name
+retry (`Jim` → `James`, 40+ mappings), TPS/FTN birth month-year +
+age on every person, Beacon address searches send the street only
+then verify city/state from the parcel report, every node carries a
+`collected_at` timestamp, and Beacon parcel photos + sketch become
+`Document` nodes (`HAS_PHOTO` / `HAS_SKETCH`).
 
 ## The scrapers
 
@@ -466,7 +492,7 @@ What `setup.sh` does, in order:
 6. Installs Docker if missing, clones upstream Flowsint, generates
    `.env` with random `AUTH_SECRET` / `MASTER_VAULT_KEY_V1` (never
    overwrites an existing `.env`), applies the compose override, copies
-   the 19 enrichers into the tree, and starts the stack.
+   the 20 enrichers into the tree, and starts the stack.
 7. Installs the runtime files (scrapers, host API, Maltego) and the
    systemd user units, and enables linger.
 
@@ -532,17 +558,40 @@ checkout; `setup.sh` does not apply them automatically, see below):
 
 - **`openai_provider.py`** — the stock `OpenAIProvider` hard-codes
   `api.openai.com` and takes no `base_url`. This version accepts one,
-  so the provider can point at FLM. Copy to
+  so the provider can point at FLM, and adds `complete_with_tools()`
+  for native tool calling. Copy to
   `flowsint-core/src/flowsint_core/core/llm/providers/openai.py`.
   The factory must also read `OPENAI_BASE_URL` from the environment.
+- **`factory.py`** — the provider factory reads `OPENAI_BASE_URL`
+  from the environment. Copy to
+  `flowsint-core/src/flowsint_core/core/llm/factory.py`.
+- **`llm_types.py`** — adds tool-call support to the chat types
+  (`tool_calls` on `ChatMessage`, `TOOL` role). Copy to
+  `flowsint-core/src/flowsint_core/core/llm/types.py`.
 - **`chat_service.py`** — strict grounding system prompt (use ONLY the
   provided context; never invent a name, phone, email, or address),
-  `temperature=0.1, top_p=0.9`, and the context cap raised 2000 → 12000
-  chars. Without this the assistant hallucinates relatives and contact
-  details.
+  `temperature=0.1, top_p=0.9`, context cap raised 2000 → 12000
+  chars, plus the tool loop: the assistant reads the graph, runs
+  enrichers, merges nodes, and adds notes via the 8 tools in
+  `chat_tools.py`. Without the grounding prompt the assistant
+  hallucinates relatives and contact details.
+- **`chat_tools.py`** — NEW file (not a patch to an existing one):
+  the 8 graph tools (`get_graph`, `list_sketches`, `list_enrichers`,
+  `get_node`, `update_node_properties`, `add_note`, `merge_nodes`,
+  `run_enricher`). Copy to
+  `flowsint-core/src/flowsint_core/core/services/chat_tools.py`.
+  Merges never delete nodes; every touched node gets a
+  `collected_at` stamp.
+- **`chat_route.py`** — the chat stream endpoint accepts an optional
+  `sketch_id` in the request body, and the enricher catalog endpoint
+  lists the live registry. Copy to
+  `flowsint-api/app/api/routes/chat.py`.
 - **`key_repository.py`** — `CHAT_KEY_NAMES` extended with
   `OPENAI_API_KEY`, so the UI key-gate recognises the FLM key.
 - **`key_service.py`** — environment fallback for the chat key.
+- **`chat_inactive.tsx`** — the frontend key-gate mentions
+  `OPENAI_API_KEY` as well as `MISTRAL_API_KEY`. Copy to
+  `flowsint-app/src/components/chat/chat-inactive.tsx`.
 
 Apply them with:
 
@@ -550,12 +599,22 @@ Apply them with:
 F=~/Github/flowsint
 cp docker/patches/openai_provider.py \
    $F/flowsint-core/src/flowsint_core/core/llm/providers/openai.py
+cp docker/patches/factory.py \
+   $F/flowsint-core/src/flowsint_core/core/llm/factory.py
+cp docker/patches/llm_types.py \
+   $F/flowsint-core/src/flowsint_core/core/llm/types.py
 cp docker/patches/chat_service.py \
-   $F/flowsint-core/src/flowsint_core/core/chat_service.py
+   $F/flowsint-core/src/flowsint_core/core/services/chat_service.py
+cp docker/patches/chat_tools.py \
+   $F/flowsint-core/src/flowsint_core/core/services/chat_tools.py
+cp docker/patches/chat_route.py \
+   $F/flowsint-api/app/api/routes/chat.py
 cp docker/patches/key_repository.py \
-   $F/flowsint-core/src/flowsint_core/core/key_repository.py
+   $F/flowsint-core/src/flowsint_core/core/repositories/key_repository.py
 cp docker/patches/key_service.py \
-   $F/flowsint-core/src/flowsint_core/core/key_service.py
+   $F/flowsint-core/src/flowsint_core/core/services/key_service.py
+cp docker/patches/chat_inactive.tsx \
+   $F/flowsint-app/src/components/chat/chat-inactive.tsx
 # then rebuild / restart the api container
 ```
 
@@ -615,7 +674,7 @@ To verify the registry picked up the custom enrichers:
 docker exec flowsint-api-dev python -c \
   "from flowsint_enrichers.registry import load_all_enrichers, ENRICHER_REGISTRY; \
    load_all_enrichers(); print(len(ENRICHER_REGISTRY))"
-# expect 69 (50 upstream + 19 custom)
+# expect 70 (50 upstream + 20 custom)
 ```
 
 A module with a syntax error fails import **silently** and vanishes from

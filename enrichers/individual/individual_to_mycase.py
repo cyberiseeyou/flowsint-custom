@@ -1,11 +1,3 @@
-"""Flowsint enricher: Individual -> Indiana MyCase court records.
-
-Calls the host API /trigger-mycase, which searches the Indiana MyCase
-public case index for the Individual (name + optional DOB filter to
-separate same-name people). Creates CourtCase nodes with the full
-docket. MyCase does not bypass CAPTCHA; blocks surface as errors.
-"""
-
 import json
 import requests
 from typing import Any, Dict, List, Optional, Set, Union
@@ -15,6 +7,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import CourtCase, Individual
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-mycase"
 
@@ -188,8 +181,8 @@ class IndividualToMyCaseEnricher(Enricher):
             individual = extraction["individual"]
             case = extraction["case"]
             
-            self.create_node(individual)
-            self.create_node(case)
+            self.create_node(stamp(individual))
+            self.create_node(stamp(case))
             self.create_relationship(individual, case, "INVOLVED_IN")
 
         return results

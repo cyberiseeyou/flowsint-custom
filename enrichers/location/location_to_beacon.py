@@ -18,7 +18,9 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Individual, Location
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import extract_street_address, stamp
 from flowsint_enrichers.individual.to_beacon import (
+    parcel_media_documents,
     parse_beacon_owner,
     parcel_to_location,
 )
@@ -89,10 +91,13 @@ class LocationToBeaconEnricher(Enricher):
         return cleaned
 
     def _address_string(self, loc: Location) -> str:
-        """Address string for the search (street + city + state if present)."""
-        parts = [loc.address, loc.city]
-        addr = ", ".join(p for p in parts if p).strip()
-        return addr
+        """Street address ONLY for the Beacon search.
+
+        Beacon address search must send just the street (e.g. "1911
+        Spang Ave"), never the city/state/zip. The city/state are
+        verified from the parcel report afterwards.
+        """
+        return extract_street_address(loc.address or "")
 
     def __run_on_host(self, address: str) -> Optional[Dict[str, Any]]:
         Logger.info(
@@ -145,10 +150,45 @@ class LocationToBeaconEnricher(Enricher):
             enriched_loc = parcel_to_location(parcel)
             if not enriched_loc:
                 continue
+            # City/state verification: compare the parcel's city/state
+            # (from the report) with the seed Location's city/state.
+            # On a match, confirm; on a mismatch, keep the parcel's
+            # values and flag it for review (never silently overwrite).
+            # NOTE: the Flowsint Location type has no `state` field, so
+            # use getattr — a seed Location usually carries only city.
+            parcel_addr = parcel.get("address") or {}
+            parcel_city = (parcel_addr.get("city") or "").strip()
+            parcel_state = (parcel_addr.get("state") or "").strip()
+            seed_city = (loc.city or "").strip()
+            seed_state = (getattr(loc, "state", None) or "").strip()
+            if seed_city and parcel_city:
+                verified = parcel_city.lower() == seed_city.lower()
+                if seed_state and parcel_state:
+                    verified = verified and parcel_state.upper() == seed_state.upper()
+                enriched_loc.city_state_verified = verified
+                if not verified:
+                    enriched_loc.city_state_mismatch = {
+                        "expected_city": seed_city,
+                        "expected_state": seed_state,
+                        "parcel_city": parcel_city,
+                        "parcel_state": parcel_state,
+                    }
+                    Logger.info(
+                        self.sketch_id,
+                        {"message": f"[Beacon] City/state mismatch for {address}: "
+                                    f"expected {seed_city}, {seed_state} but parcel "
+                                    f"is {parcel_city}, {parcel_state}"},
+                    )
+            else:
+                enriched_loc.city_state_verified = True
+            # Also carry the scraper's own verification flag if present.
+            if parcel.get("city_state_verified") is False:
+                enriched_loc.city_state_verified = False
+                enriched_loc.city_state_mismatch = parcel.get("city_state_mismatch", {})
             self._extracted_data.append(
                 {"location": loc, "enriched": enriched_loc, "parcel": parcel}
             )
-            enriched.append(enriched_loc)
+            enriched.append(stamp(enriched_loc))
 
         return enriched
 
@@ -166,9 +206,14 @@ class LocationToBeaconEnricher(Enricher):
             enriched = extraction["enriched"]
             parcel = extraction["parcel"]
 
-            self.create_node(loc)
-            self.create_node(enriched)
+            self.create_node(stamp(loc))
+            self.create_node(stamp(enriched))
             self.create_relationship(enriched, loc, "SAME_AS")
+
+            # Photo + sketch Document nodes for review.
+            for doc, edge in parcel_media_documents(parcel):
+                self.create_node(doc)
+                self.create_relationship(enriched, doc, edge)
 
             owner_name = (parcel.get("owner") or {}).get("name", "")
             for person in parse_beacon_owner(owner_name):
@@ -182,7 +227,7 @@ class LocationToBeaconEnricher(Enricher):
                     last_name=person["last"],
                     full_name=full,
                 )
-                self.create_node(owner_ind)
+                self.create_node(stamp(owner_ind))
                 self.create_relationship(owner_ind, enriched, "OWNS")
                 mailing = (parcel.get("owner") or {}).get("mailing_address", "")
                 addr = parcel.get("address") or {}

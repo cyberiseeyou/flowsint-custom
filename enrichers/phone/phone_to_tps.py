@@ -15,6 +15,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Email, Individual, Location, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 TPS_API_URL = "http://host.docker.internal:8000/trigger-tps-phone"
 
@@ -116,6 +117,8 @@ class PhoneToTpsEnricher(Enricher):
 
     def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
         """Build an Individual from a TPS person dict."""
+        from flowsint_enrichers.common import age_from_yyyy_mm, born_to_yyyy_mm
+
         name = (
             person.get("canonical_name")
             or person.get("name")
@@ -123,17 +126,24 @@ class PhoneToTpsEnricher(Enricher):
             or ""
         )
         ind = Individual.from_string(name) if name else Individual(full_name=name)
+        # Birth date: TPS gives month + year only ("January 1956");
+        # store as "YYYY-MM" and set age (from TPS, else computed).
+        born = person.get("born")
+        yyyy_mm = born_to_yyyy_mm(born) if born else None
+        if yyyy_mm:
+            ind.birth_date = yyyy_mm
         if person.get("age"):
             try:
                 ind.age = int(person["age"])
             except (TypeError, ValueError):
                 pass
+        elif yyyy_mm:
+            computed = age_from_yyyy_mm(yyyy_mm)
+            if computed is not None:
+                ind.age = computed
         aliases = person.get("aliases") or []
         if aliases:
             ind.aliases = list(aliases)
-        born = person.get("born")
-        if born:
-            ind.birth_date = str(born)
         return ind
 
     def _convert_tps_address_to_location(self, addr: dict) -> Location:
@@ -176,7 +186,7 @@ class PhoneToTpsEnricher(Enricher):
                     "tps_data": person_data,
                 }
             )
-            enriched.append(individual)
+            enriched.append(stamp(individual))
 
         return enriched
 
@@ -197,9 +207,9 @@ class PhoneToTpsEnricher(Enricher):
             individual = extraction["individual"]
             tps_data = extraction["tps_data"]
 
-            self.create_node(individual)
+            self.create_node(stamp(individual))
             # Link the owner to the phone that was searched.
-            self.create_node(phone)
+            self.create_node(stamp(phone))
             self.create_relationship(individual, phone, "HAS_PHONE")
 
             for phone_info in tps_data.get("phones", []):
@@ -207,14 +217,14 @@ class PhoneToTpsEnricher(Enricher):
                 if num and num not in processed_phones:
                     processed_phones.add(num)
                     phone_obj = Phone(number=num)
-                    self.create_node(phone_obj)
+                    self.create_node(stamp(phone_obj))
                     self.create_relationship(individual, phone_obj, "HAS_PHONE")
 
             for em in tps_data.get("emails", []):
                 if em and em not in processed_emails:
                     processed_emails.add(em)
                     email_obj = Email(email=em)
-                    self.create_node(email_obj)
+                    self.create_node(stamp(email_obj))
                     self.create_relationship(individual, email_obj, "HAS_EMAIL")
 
             curr_addr = tps_data.get("current_address")
@@ -223,7 +233,7 @@ class PhoneToTpsEnricher(Enricher):
                 addr_id = f"{loc.address}_{loc.city}_{loc.zip}"
                 if addr_id not in processed_addresses:
                     processed_addresses.add(addr_id)
-                    self.create_node(loc)
+                    self.create_node(stamp(loc))
                     self.create_relationship(individual, loc, "LIVES_AT")
 
             for prev_addr in tps_data.get("previous_addresses", []):
@@ -231,7 +241,7 @@ class PhoneToTpsEnricher(Enricher):
                 addr_id = f"{loc.address}_{loc.city}_{loc.zip}"
                 if addr_id not in processed_addresses:
                     processed_addresses.add(addr_id)
-                    self.create_node(loc)
+                    self.create_node(stamp(loc))
                     self.create_relationship(individual, loc, "LIVED_AT")
 
             for category, rel_type in [
@@ -246,7 +256,7 @@ class PhoneToTpsEnricher(Enricher):
                         rel_individual = Individual.from_string(rel_name)
                         if rel_age:
                             rel_individual.age = rel_age
-                        self.create_node(rel_individual)
+                        self.create_node(stamp(rel_individual))
                         self.create_relationship(individual, rel_individual, rel_type)
 
         return results

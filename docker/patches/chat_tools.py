@@ -1,0 +1,699 @@
+"""Chat tools for the Flowsint AI assistant (flowsint-core, NEW file).
+
+Drop-in new file: flowsint_core/core/services/chat_tools.py.
+Provides the 8 tools the assistant can call against the investigation
+graph (get_graph, list_sketches, list_enrichers, get_node,
+update_node_properties, add_note, merge_nodes, run_enricher), with
+native tool calling on the local FLM model. Requires the patched
+chat_service.py (tool loop), llm_types.py (TOOL role + tool_calls),
+and openai_provider.py (complete_with_tools). Merges never delete
+nodes; every touched node gets a collected_at stamp.
+
+Apply with: cp docker/patches/chat_tools.py \
+    <flowsint>/flowsint-core/src/flowsint_core/core/services/chat_tools.py
+"""
+
+"""Tools the Flowsint AI assistant can call while chatting.
+
+Prototype (2026-11-26): lets the chat assistant inspect and change the
+investigation sketch it is chatting about — read the graph, update node
+properties, add observations, merge duplicate Individuals, and run
+enrichers when extra data would help answer the user's question.
+
+Safety rules enforced here (not left to the model):
+- Every tool is scoped to ONE sketch, resolved from the chat's
+  investigation (or an explicit sketch_id from the request). Tools refuse
+  to touch any other sketch.
+- Nothing is ever deleted. Merges go through the host API /trigger-merge,
+  which marks duplicates ``merged_into`` + ``status="merged"`` and links
+  them with a MERGED_INTO edge.
+- Every node a tool touches gets ``collected_at`` stamped with the current
+  UTC time.
+- Tool results are returned as short JSON strings so a small local model
+  (FLM qwen3.5:9b) can use them reliably.
+"""
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+HOST_API_BASE = os.environ.get(
+    "CHAT_HOST_API_BASE", "http://host.docker.internal:8000"
+)
+MAX_TOOL_RESULT_CHARS = 6000
+MAX_GRAPH_NODES = 60
+MAX_GRAPH_EDGES = 80
+ENRICHER_POLL_SECONDS = 180
+ENRICHER_POLL_INTERVAL = 10
+
+# Property keys the assistant may never overwrite through tools.
+_BLOCKED_PROPERTY_KEYS = {"id", "sketch_id", "deleted_at", "elementId", "type"}
+_MAX_PROPERTIES_PER_UPDATE = 20
+_MAX_STRING_VALUE = 1000
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) > limit:
+        return text[:limit] + "..."
+    return text
+
+
+CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_graph",
+            "description": (
+                "Get a summary of all nodes and edges in the active "
+                "investigation sketch. Use this first when a question is "
+                "about what is in the sketch."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_sketches",
+            "description": (
+                "List the sketches in this investigation, with their ids, "
+                "titles, and which one is currently active for tools."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_enrichers",
+            "description": (
+                "List enrichers that can gather more data, optionally "
+                "filtered by the node type they accept (Individual, "
+                "Location, Phone, Email, CourtCase, Username, Website)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input_type": {
+                        "type": "string",
+                        "description": "Node type the enricher must accept",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_node",
+            "description": "Get the full properties of one node by its graph id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the node",
+                    }
+                },
+                "required": ["node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_node_properties",
+            "description": (
+                "Set or add properties on a node. Only set properties "
+                "whose names you have seen on the node or in tool results. "
+                "Do not invent new property names."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the node",
+                    },
+                    "properties": {
+                        "type": "object",
+                        "description": "Property names to values to set",
+                        "additionalProperties": True,
+                    },
+                },
+                "required": ["node_id", "properties"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_note",
+            "description": (
+                "Add an observation note to a node. Use for conclusions or "
+                "observations drawn from the data, so they are recorded on "
+                "the node for review."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the node",
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "The observation to record",
+                    },
+                },
+                "required": ["node_id", "note"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "merge_nodes",
+            "description": (
+                "Merge duplicate Individual nodes in the active sketch. "
+                "Pass a node id to resolve duplicates of that person, or "
+                "omit it to resolve the whole sketch. Duplicates are never "
+                "deleted: they are marked merged and linked to the kept "
+                "node. Ambiguous pairs are flagged for human review, not "
+                "merged."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": (
+                            "Graph element id of the person to deduplicate "
+                            "around; omit to resolve the whole sketch"
+                        ),
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_enricher",
+            "description": (
+                "Run a named enricher on a node to gather more data about "
+                "it (for example individual_to_tps on a person, or "
+                "individual_to_beacon on a person to find property they "
+                "own). Check list_enrichers first for the exact name and "
+                "which node type it accepts. This takes a while; the result "
+                "reports how many nodes and edges were added."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enricher_name": {
+                        "type": "string",
+                        "description": "Exact enricher name from list_enrichers",
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the node to enrich",
+                    },
+                },
+                "required": ["enricher_name", "node_id"],
+            },
+        },
+    },
+]
+
+
+class ChatToolExecutor:
+    """Executes chat tools, scoped to one sketch.
+
+    Args:
+        db: SQLAlchemy session (request-scoped, same one the chat route uses).
+        user_id: UUID of the chatting user; all sketch access is checked
+            against this user.
+        investigation_id: UUID of the chat's investigation, or None.
+        sketch_id: Explicit sketch UUID from the request, or None to resolve
+            from the investigation.
+        enricher_catalog: List of enricher metadata dicts (name, category,
+            description, inputs) from the flowsint-enrichers registry.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        user_id: UUID,
+        investigation_id: Optional[UUID] = None,
+        sketch_id: Optional[str] = None,
+        enricher_catalog: Optional[List[Dict[str, Any]]] = None,
+    ):
+        self._db = db
+        self._user_id = user_id
+        self._investigation_id = investigation_id
+        self._explicit_sketch_id = sketch_id
+        self._enricher_catalog = enricher_catalog or []
+        self._sketch_id: Optional[str] = None
+        self._sketch_resolved = False
+        # Every tool call + outcome, for the server log and the final report.
+        self.log: List[Dict[str, Any]] = []
+
+    # -- sketch resolution -------------------------------------------------
+
+    def resolve_sketch(self) -> Optional[str]:
+        """Return the active sketch id, resolving it once and caching it."""
+        if self._sketch_resolved:
+            return self._sketch_id
+        self._sketch_resolved = True
+        if self._explicit_sketch_id:
+            self._sketch_id = self._explicit_sketch_id
+            return self._sketch_id
+        if not self._investigation_id:
+            return None
+        from flowsint_core.core.repositories.sketch_repository import (
+            SketchRepository,
+        )
+
+        sketches = SketchRepository(self._db).get_by_investigation(
+            self._investigation_id
+        )
+        if not sketches:
+            return None
+        if len(sketches) == 1:
+            self._sketch_id = str(sketches[0].id)
+            return self._sketch_id
+        # Several sketches: use the most recently updated one and say so.
+        sketches.sort(key=lambda s: s.last_updated_at or s.created_at, reverse=True)
+        self._sketch_id = str(sketches[0].id)
+        return self._sketch_id
+
+    def describe_context(self) -> str:
+        """Short paragraph for the system prompt: which sketch tools use."""
+        sketch_id = self.resolve_sketch()
+        if not sketch_id:
+            return (
+                "No sketch is available for tools in this chat: the "
+                "investigation has no sketches, so get_graph, get_node, "
+                "update_node_properties, add_note, merge_nodes and "
+                "run_enricher will all report that no sketch is available. "
+                "Answer from the provided context only."
+            )
+        try:
+            graph = self._get_graph_raw()
+            n_nodes = len(graph.get("nds", []))
+            n_edges = len(graph.get("rls", []))
+        except Exception:
+            n_nodes = n_edges = -1
+        extra = ""
+        if self._investigation_id:
+            from flowsint_core.core.repositories.sketch_repository import (
+                SketchRepository,
+            )
+
+            sketches = SketchRepository(self._db).get_by_investigation(
+                self._investigation_id
+            )
+            if len(sketches) > 1:
+                extra = (
+                    f" The investigation has {len(sketches)} sketches; tools "
+                    "use the most recently updated one. Use list_sketches "
+                    "to see them."
+                )
+        count = (
+            f" It currently has {n_nodes} nodes and {n_edges} edges."
+            if n_nodes >= 0
+            else ""
+        )
+        return (
+            f"Tools operate on sketch {sketch_id}.{count}{extra} Only ever "
+            "operate on this sketch."
+        )
+
+    # -- internal helpers --------------------------------------------------
+
+    def _sketch_service(self):
+        from flowsint_core.core.services import create_sketch_service
+
+        return create_sketch_service(self._db)
+
+    def _require_sketch(self) -> str:
+        sketch_id = self.resolve_sketch()
+        if not sketch_id:
+            raise ValueError("no sketch available in this investigation")
+        return sketch_id
+
+    def _get_graph_raw(self) -> Dict[str, Any]:
+        sketch_id = self._require_sketch()
+        service = self._sketch_service()
+        return service.get_graph(UUID(sketch_id), self._user_id)
+
+    def _find_node(self, node_id: str) -> Optional[Dict[str, Any]]:
+        graph = self._get_graph_raw()
+        for node in graph.get("nds", []):
+            if node.get("id") == node_id:
+                return node
+        return None
+
+    @staticmethod
+    def _clean_properties(properties: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate and sanitize a properties dict from the model."""
+        if not isinstance(properties, dict):
+            raise ValueError("properties must be an object")
+        if len(properties) > _MAX_PROPERTIES_PER_UPDATE:
+            raise ValueError(
+                f"too many properties at once (max {_MAX_PROPERTIES_PER_UPDATE})"
+            )
+        cleaned: Dict[str, Any] = {}
+        for key, value in properties.items():
+            if key in _BLOCKED_PROPERTY_KEYS or key.startswith("_"):
+                raise ValueError(f"property '{key}' may not be set by the assistant")
+            if isinstance(value, str):
+                value = _truncate(value, _MAX_STRING_VALUE)
+            elif isinstance(value, list):
+                value = [
+                    _truncate(v, _MAX_STRING_VALUE) if isinstance(v, str) else v
+                    for v in value[:20]
+                ]
+            elif not isinstance(value, (int, float, bool)) and value is not None:
+                value = _truncate(str(value), _MAX_STRING_VALUE)
+            cleaned[key] = value
+        return cleaned
+
+    # -- tools ---------------------------------------------------------------
+
+    def get_graph(self) -> Dict[str, Any]:
+        graph = self._get_graph_raw()
+        nodes = graph.get("nds", [])
+        edges = graph.get("rls", [])
+        label_by_id = {n.get("id"): n.get("nodeLabel", "?") for n in nodes}
+        node_summaries = []
+        for node in nodes[:MAX_GRAPH_NODES]:
+            props = node.get("nodeProperties") or {}
+            if not isinstance(props, dict):
+                props = {"value": props}
+            kept = {}
+            for key, value in list(props.items())[:12]:
+                text = json.dumps(value, default=str)
+                kept[key] = _truncate(text, 200)
+            node_summaries.append(
+                {
+                    "id": node.get("id"),
+                    "type": node.get("nodeType"),
+                    "label": node.get("nodeLabel"),
+                    "properties": kept,
+                }
+            )
+        edge_summaries = []
+        for edge in edges[:MAX_GRAPH_EDGES]:
+            edge_summaries.append(
+                {
+                    "from": label_by_id.get(edge.get("source"), edge.get("source")),
+                    "label": edge.get("label") or edge.get("type"),
+                    "to": label_by_id.get(edge.get("target"), edge.get("target")),
+                }
+            )
+        return {
+            "sketch_id": self._sketch_id,
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "nodes_truncated": len(nodes) > MAX_GRAPH_NODES,
+            "nodes": node_summaries,
+            "edges": edge_summaries,
+        }
+
+    def list_sketches(self) -> Dict[str, Any]:
+        if not self._investigation_id:
+            return {"sketches": [], "active_sketch_id": self.resolve_sketch()}
+        from flowsint_core.core.repositories.sketch_repository import SketchRepository
+
+        sketches = SketchRepository(self._db).get_by_investigation(
+            self._investigation_id
+        )
+        active = self.resolve_sketch()
+        return {
+            "active_sketch_id": active,
+            "sketches": [
+                {
+                    "id": str(s.id),
+                    "title": s.title,
+                    "last_updated_at": (
+                        s.last_updated_at.isoformat() if s.last_updated_at else None
+                    ),
+                }
+                for s in sketches
+            ],
+        }
+
+    def list_enrichers(self, input_type: Optional[str] = None) -> Dict[str, Any]:
+        items = []
+        for entry in self._enricher_catalog:
+            inputs = entry.get("inputs") or {}
+            # Registry metadata "inputs" is usually a dict of input-type info.
+            inputs_text = json.dumps(inputs, default=str)
+            if input_type and input_type.lower() not in inputs_text.lower():
+                continue
+            items.append(
+                {
+                    "name": entry.get("name"),
+                    "category": entry.get("category"),
+                    "description": _truncate(entry.get("description") or "", 200),
+                    "inputs": inputs_text[:300],
+                }
+            )
+        return {"count": len(items), "enrichers": items[:70]}
+
+    def get_node(self, node_id: str) -> Dict[str, Any]:
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        return {
+            "id": node.get("id"),
+            "type": node.get("nodeType"),
+            "label": node.get("nodeLabel"),
+            "properties": node.get("nodeProperties") or {},
+        }
+
+    def update_node_properties(
+        self, node_id: str, properties: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        cleaned = self._clean_properties(properties)
+        cleaned["collected_at"] = _now_iso()
+        sketch_id = self._require_sketch()
+        # Updates MUST nest under nodeProperties: the graph read path only
+        # returns properties stored as nodeProperties.<key> (flat top-level
+        # keys are written to Neo4j but never read back).
+        self._sketch_service().update_node(
+            UUID(sketch_id), self._user_id, node_id, {"nodeProperties": cleaned}
+        )
+        return {
+            "status": "updated",
+            "node_id": node_id,
+            "properties_set": sorted(cleaned.keys()),
+        }
+
+    def add_note(self, node_id: str, note: str) -> Dict[str, Any]:
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        props = node.get("nodeProperties") or {}
+        observations = props.get("ai_observations")
+        if not isinstance(observations, list):
+            observations = []
+        # Stored as a list of strings: the flatten step drops lists of dicts
+        # ("Neo4j incompatible"), but keeps lists of primitives.
+        observations.append(f"[{_now_iso()}] {_truncate(note, 1000)}")
+        sketch_id = self._require_sketch()
+        # Nest under nodeProperties (see update_node_properties).
+        self._sketch_service().update_node(
+            UUID(sketch_id),
+            self._user_id,
+            node_id,
+            {
+                "nodeProperties": {
+                    "ai_observations": observations,
+                    "collected_at": _now_iso(),
+                }
+            },
+        )
+        return {
+            "status": "note added",
+            "node_id": node_id,
+            "note_count": len(observations),
+        }
+
+    def merge_nodes(self, node_id: Optional[str] = None) -> Dict[str, Any]:
+        sketch_id = self._require_sketch()
+        if node_id and not self._find_node(node_id):
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        body = {"sketch_id": sketch_id, "use_llm": True}
+        if node_id:
+            body["node_id"] = node_id
+        req = urllib.request.Request(
+            HOST_API_BASE + "/trigger-merge",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                result = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            raise ValueError(f"merge service returned HTTP {exc.code}")
+        except urllib.error.URLError as exc:
+            raise ValueError(f"merge service unreachable: {exc.reason}")
+        if isinstance(result, dict) and result.get("status") == "error":
+            raise ValueError(f"merge failed: {result.get('error')}")
+        return result
+
+    def run_enricher(self, enricher_name: str, node_id: str) -> Dict[str, Any]:
+        names = {e.get("name") for e in self._enricher_catalog}
+        if names and enricher_name not in names:
+            raise ValueError(
+                f"unknown enricher '{enricher_name}'. Use list_enrichers "
+                "to see the exact names."
+            )
+        sketch_id = self._require_sketch()
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        before = self._get_graph_raw()
+        before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
+
+        from flowsint_core.core.celery import celery
+        from flowsint_core.core.graph import create_graph_service
+        from flowsint_core.core.services.type_registry_service import (
+            create_type_registry_service,
+        )
+
+        type_registry = create_type_registry_service(self._db)
+        resolver = type_registry.build_type_resolver(self._user_id)
+        graph_service = create_graph_service(
+            sketch_id=sketch_id, type_resolver=resolver
+        )
+        entities = graph_service.get_nodes_by_ids_for_task([node_id])
+        entities = [
+            entity.model_dump(mode="json", serialize_as_any=True)
+            for entity in entities
+        ]
+        if not entities:
+            raise ValueError(f"node {node_id} could not be loaded for enrichment")
+        task = celery.send_task(
+            "run_enricher",
+            args=[enricher_name, entities, sketch_id, str(self._user_id)],
+        )
+
+        # Poll the graph until new nodes/edges appear or the wait expires.
+        # Enrichers run async in Celery; graph counts are the ground truth
+        # for what actually landed.
+        deadline = time.time() + ENRICHER_POLL_SECONDS
+        while time.time() < deadline:
+            time.sleep(ENRICHER_POLL_INTERVAL)
+            try:
+                current = self._get_graph_raw()
+            except Exception:
+                continue
+            after_counts = (len(current.get("nds", [])), len(current.get("rls", [])))
+            if after_counts != before_counts:
+                return {
+                    "status": "completed",
+                    "enricher": enricher_name,
+                    "task_id": task.id,
+                    "nodes_before": before_counts[0],
+                    "nodes_after": after_counts[0],
+                    "edges_before": before_counts[1],
+                    "edges_after": after_counts[1],
+                    "nodes_added": after_counts[0] - before_counts[0],
+                    "edges_added": after_counts[1] - before_counts[1],
+                }
+        return {
+            "status": "still running",
+            "enricher": enricher_name,
+            "task_id": task.id,
+            "nodes_before": before_counts[0],
+            "edges_before": before_counts[1],
+            "note": (
+                f"no new nodes after {ENRICHER_POLL_SECONDS}s; the enricher "
+                "may still be running — check the sketch again shortly."
+            ),
+        }
+
+    # -- dispatch --------------------------------------------------------------
+
+    def execute(self, name: str, arguments: str) -> str:
+        """Run one tool call and return its result as a JSON string.
+
+        Never raises: failures are returned as {"error": ...} so the model
+        can react to them instead of the whole chat breaking.
+        """
+        try:
+            args = json.loads(arguments) if arguments else {}
+        except json.JSONDecodeError:
+            result: Dict[str, Any] = {"error": "tool arguments were not valid JSON"}
+            self._log_call(name, arguments, result, ok=False)
+            return _truncate(json.dumps(result), MAX_TOOL_RESULT_CHARS)
+        try:
+            if name == "get_graph":
+                result = self.get_graph()
+            elif name == "list_sketches":
+                result = self.list_sketches()
+            elif name == "list_enrichers":
+                result = self.list_enrichers(args.get("input_type"))
+            elif name == "get_node":
+                result = self.get_node(str(args["node_id"]))
+            elif name == "update_node_properties":
+                result = self.update_node_properties(
+                    str(args["node_id"]), dict(args["properties"])
+                )
+            elif name == "add_note":
+                result = self.add_note(str(args["node_id"]), str(args["note"]))
+            elif name == "merge_nodes":
+                node_id = args.get("node_id")
+                result = self.merge_nodes(str(node_id) if node_id else None)
+            elif name == "run_enricher":
+                result = self.run_enricher(
+                    str(args["enricher_name"]), str(args["node_id"])
+                )
+            else:
+                result = {"error": f"unknown tool '{name}'"}
+            # NB: some tools return an "error" key set to None on success
+            # (e.g. merge), so check the value, not key presence.
+            ok = not result.get("error")
+        except (KeyError, TypeError, ValueError) as exc:
+            result = {"error": str(exc)}
+            ok = False
+        except Exception as exc:  # noqa: BLE001 - surface as a tool error
+            result = {"error": f"tool failed: {exc}"}
+            ok = False
+        self._log_call(name, arguments, result, ok=ok)
+        return _truncate(
+            json.dumps(result, default=str), MAX_TOOL_RESULT_CHARS
+        )
+
+    def _log_call(
+        self, name: str, arguments: str, result: Dict[str, Any], ok: bool
+    ) -> None:
+        entry = {
+            "tool": name,
+            "arguments": arguments,
+            "ok": ok,
+            "summary": _truncate(json.dumps(result, default=str), 500),
+        }
+        self.log.append(entry)
+        print(f"[chat-tools] {name} ok={ok} args={arguments} -> {entry['summary']}")

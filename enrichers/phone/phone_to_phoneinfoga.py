@@ -17,6 +17,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-phoneinfoga"
 
@@ -145,7 +146,7 @@ class PhoneToPhoneinfogaEnricher(Enricher):
                     "enriched": enriched_phone,
                 }
             )
-            enriched.append(enriched_phone)
+            enriched.append(stamp(enriched_phone))
 
         return enriched
 
@@ -164,8 +165,8 @@ class PhoneToPhoneinfogaEnricher(Enricher):
             if key in seen:
                 continue
             seen.add(key)
-            self.create_node(phone)
-            self.create_node(enriched)
+            self.create_node(stamp(phone))
+            self.create_node(stamp(enriched))
             self.create_relationship(enriched, phone, "SAME_AS")
 
         return results

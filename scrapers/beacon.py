@@ -36,7 +36,6 @@ data/beacon/<parcel_id>/ (the SAS URLs expire ~24h after the page loads).
 """
 
 import json
-import os
 import re
 import subprocess
 import time
@@ -47,19 +46,17 @@ from urllib.parse import quote
 from lxml import html as lxml_html
 from scrapling.fetchers import StealthyFetcher
 
+from name_variants import (
+    born_to_yyyy_mm,
+    extract_street_address,
+    name_variants,
+    now_iso,
+    split_name,
+)
+
 BASE = "https://beacon.schneidercorp.com"
-PROFILE_DIR = Path(
-    os.environ.get(
-        "BEACON_PROFILE_DIR",
-        str(Path.home() / ".maltego" / "beacon" / "_beacon_profile"),
-    )
-)
-MEDIA_DIR = Path(
-    os.environ.get(
-        "BEACON_MEDIA_DIR",
-        str(Path(__file__).resolve().parent / "data" / "beacon"),
-    )
-)
+PROFILE_DIR = Path("/home/elliot/.maltego/beacon/_beacon_profile")
+MEDIA_DIR = Path("/home/elliot/Projects/OSINT_TOOLS/maltego/tps_project/data/beacon")
 
 _BROWSER_KWARGS = dict(
     headless=False,
@@ -489,6 +486,7 @@ def parse_report_html(html: str) -> Dict[str, Any]:
         "valuation": valuation,
         "media": media,
         "media_files": {"photos": [], "sketch": ""},
+        "collected_at": now_iso(),
     }
     return report
 
@@ -548,20 +546,41 @@ def fetch_report(parcel_id: str, portal_url: str = "") -> Dict[str, Any]:
         return _fetch_report_with(None, parcel_id, portal_url)
 
 
-def _search_and_report(browser: Any, query: str) -> Dict[str, Any]:
-    """Search + fetch the best parcel's report in one browser session."""
+def _search_and_report(browser: Any, query: str, prefer_state: str = "Indiana") -> Dict[str, Any]:
+    """Search + fetch the best parcel's report in one browser session.
+
+    Beacon is multi-county: a name search can return parcels from many
+    states. Prefer parcels in Vigo County / Terre Haute (Mat's area),
+    then Indiana, then others — keeping API order within each tier.
+    Try up to 5 parcels in order until one returns a report that
+    parses; the first result is not always a parseable Vigo County
+    parcel (e.g. James Behnke's first hit is in Jessamine County, KY).
+    """
     result = _search_with(browser, query)
     if result["status"] != "success":
         return result
     parcels = result["parcels"]
-    # Pause before opening the report (Cloudflare watches click timing).
-    time.sleep(3)
-    # Prefer the first parcel (the API ranks by relevance).
-    parcel = parcels[0]
-    report = _fetch_report_with(browser, parcel["parcel_id"], parcel.get("url", ""))
-    if report.get("status") != "success":
-        return {"status": "report_error", "error": report.get("error"), "parcels": parcels}
-    return {"status": "success", "parcels": parcels, "parcel": report}
+
+    def _tier(p: Dict[str, Any]) -> int:
+        county = (p.get("county") or "").lower()
+        city = (p.get("city") or "").lower()
+        state = (p.get("state") or "").lower()
+        if "vigo" in county or "terre haute" in city:
+            return 0
+        if state == prefer_state.lower():
+            return 1
+        return 2
+
+    parcels = sorted(parcels, key=_tier)
+    last_error: Dict[str, Any] = {"status": "report_error", "error": "no parcel report parsed", "parcels": parcels}
+    for parcel in parcels[:5]:
+        # Pause before opening the report (Cloudflare watches click timing).
+        time.sleep(3)
+        report = _fetch_report_with(browser, parcel["parcel_id"], parcel.get("url", ""))
+        if report.get("status") == "success":
+            return {"status": "success", "parcels": parcels, "parcel": report}
+        last_error = {"status": "report_error", "error": report.get("error"), "parcels": parcels}
+    return last_error
 
 
 def search_by_name(name: str) -> Dict[str, Any]:
@@ -569,26 +588,107 @@ def search_by_name(name: str) -> Dict[str, Any]:
 
     One Chrome session for the whole lookup (connects to Mat's running
     Chrome, or launches one and closes it when done).
+
+    Nickname fallback: if the first name is a known nickname (e.g. Jim)
+    and the search returns no results, retry with the formal name
+    (James). The result records which name was actually searched.
     """
+    parts = split_name(name)
+    queries = name_variants(parts["first"], parts["last"])
+    if not queries:
+        queries = [name]
+
+    def _try_all(browser: Any) -> Dict[str, Any]:
+        last_result: Dict[str, Any] = {"status": "no_results", "parcels": []}
+        for q in queries:
+            result = _search_and_report(browser, q)
+            if result.get("status") == "success":
+                result["searched_name"] = q
+                result["name_variant_used"] = q != name
+                result["requested_name"] = name
+                return result
+            last_result = result
+        last_result["searched_name"] = queries[-1]
+        last_result["name_variant_used"] = len(queries) > 1
+        last_result["requested_name"] = name
+        last_result["name_variants_tried"] = queries
+        return last_result
+
     try:
         from chrome_cdp import ChromeSession
 
         with ChromeSession() as browser:
-            return _search_and_report(browser, name)
+            return _try_all(browser)
     except Exception:
-        return _search_and_report(None, name)
+        return _try_all(None)
+
+
+def _parse_expected_city_state(address: str) -> Dict[str, str]:
+    """Extract expected city/state from a full address string, if present."""
+    out = {"city": "", "state": ""}
+    if not address:
+        return out
+    parts = [p.strip() for p in address.split(",")]
+    if len(parts) >= 2:
+        out["city"] = parts[1]
+    if len(parts) >= 3:
+        m = re.match(r"^([A-Z]{2})\b", parts[2])
+        if m:
+            out["state"] = m.group(1)
+    return out
 
 
 def search_by_address(address: str) -> Dict[str, Any]:
     """Search Beacon by property address; returns the parcel's full report.
 
-    One Chrome session for the whole lookup (connects to Mat's running
-    Chrome, or launches one and closes it when done).
+    Sends ONLY the street address to Beacon (never city/state/zip).
+    After fetching the parcel, the parcel's city/state (from the report)
+    is compared with the city/state in the input address when present:
+    ``city_state_verified`` is True on a match; on a mismatch the
+    parcel's city/state are kept and the mismatch is flagged in
+    ``city_state_mismatch`` for review (never silently overwritten).
+
+    One Chrome session for the whole lookup.
     """
+    street = extract_street_address(address)
+    if not street:
+        street = address
+    expected = _parse_expected_city_state(address)
+
+    def _run(browser: Any) -> Dict[str, Any]:
+        result = _search_and_report(browser, street)
+        if result.get("status") != "success":
+            result["searched_address"] = street
+            result["requested_address"] = address
+            return result
+        parcel = result.get("parcel", {})
+        addr = parcel.get("address") or {}
+        parcel_city = (addr.get("city") or "").strip()
+        parcel_state = (addr.get("state") or "").strip()
+        if expected["city"] and parcel_city:
+            verified = parcel_city.lower() == expected["city"].lower()
+            if expected["state"] and parcel_state:
+                verified = verified and parcel_state.upper() == expected["state"].upper()
+            parcel["city_state_verified"] = verified
+            if not verified:
+                parcel["city_state_mismatch"] = {
+                    "expected_city": expected["city"],
+                    "expected_state": expected["state"],
+                    "parcel_city": parcel_city,
+                    "parcel_state": parcel_state,
+                }
+        else:
+            # No expected city/state to check against; the parcel's own
+            # city/state are authoritative.
+            parcel["city_state_verified"] = True
+        result["searched_address"] = street
+        result["requested_address"] = address
+        return result
+
     try:
         from chrome_cdp import ChromeSession
 
         with ChromeSession() as browser:
-            return _search_and_report(browser, address)
+            return _run(browser)
     except Exception:
-        return _search_and_report(None, address)
+        return _run(None)

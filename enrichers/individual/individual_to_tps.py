@@ -1,11 +1,3 @@
-"""Flowsint enricher: Individual -> TruePeopleSearch.
-
-Calls the host API /trigger-tps, which searches TruePeopleSearch for
-the Individual (name + location + age) and returns the best-matching
-candidate plus its detail fan-out: addresses, phones, emails,
-relatives, and associates. Only the selected candidate is emitted.
-"""
-
 import json
 import requests
 from typing import Any, Dict, List, Optional, Set, Union
@@ -15,6 +7,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Email, Individual, Location, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 TPS_API_URL = "http://host.docker.internal:8000/trigger-tps"
 
@@ -189,9 +182,52 @@ class IndividualToTpsEnricher(Enricher):
                 enriched_individuals.append(individual)
                 continue
 
-            # Update the individual object with new information
-            individual.age = person_data.get("age")
-            
+            # Update the individual object with new information.
+            # Birth date: TPS gives month + year only ("January 1956");
+            # store as "YYYY-MM" and set age (from TPS, else computed).
+            from flowsint_enrichers.common import (
+                age_from_yyyy_mm,
+                born_to_yyyy_mm,
+                names_match,
+            )
+
+            born = person_data.get("born")
+            yyyy_mm = born_to_yyyy_mm(born) if born else None
+            if yyyy_mm:
+                individual.birth_date = yyyy_mm
+            age_val = person_data.get("age")
+            if age_val:
+                try:
+                    individual.age = int(age_val)
+                except (TypeError, ValueError):
+                    pass
+            elif yyyy_mm:
+                computed = age_from_yyyy_mm(yyyy_mm)
+                if computed is not None:
+                    individual.age = computed
+
+            # Name-variant update: if TPS found a different (formal) name
+            # than the seed (e.g. seed "Jim Behnke", found "James Behnke"),
+            # update the seed node to the formal name and keep the seed
+            # name as an alias instead of creating a duplicate node.
+            found_name = (
+                person_data.get("canonical_name")
+                or person_data.get("name")
+                or ""
+            )
+            seed_name = (individual.full_name or "").strip()
+            if found_name and seed_name and not names_match(found_name, seed_name):
+                if individual.aliases is None:
+                    individual.aliases = []
+                if seed_name not in individual.aliases:
+                    individual.aliases.append(seed_name)
+                individual.full_name = found_name
+                # Also refresh the name parts from the formal name.
+                parts = found_name.split()
+                if len(parts) >= 2:
+                    individual.first_name = parts[0]
+                    individual.last_name = parts[-1]
+                    individual.middle_name = " ".join(parts[1:-1])
             if person_data.get("aliases"):
                 if individual.aliases is None:
                     individual.aliases = []
@@ -232,7 +268,7 @@ class IndividualToTpsEnricher(Enricher):
             individual = extraction["individual"]
             tps_data = extraction["tps_data"]
             
-            self.create_node(individual)
+            self.create_node(stamp(individual))
 
             # Process Phones
             for phone_info in tps_data.get("phones", []):
@@ -240,7 +276,7 @@ class IndividualToTpsEnricher(Enricher):
                 if num and num not in processed_phones:
                     processed_phones.add(num)
                     phone_obj = Phone(number=num)
-                    self.create_node(phone_obj)
+                    self.create_node(stamp(phone_obj))
                     self.create_relationship(individual, phone_obj, "HAS_PHONE")
                     
                     if not individual.phone_numbers:
@@ -252,7 +288,7 @@ class IndividualToTpsEnricher(Enricher):
                 if em and em not in processed_emails:
                     processed_emails.add(em)
                     email_obj = Email(email=em)
-                    self.create_node(email_obj)
+                    self.create_node(stamp(email_obj))
                     self.create_relationship(individual, email_obj, "HAS_EMAIL")
                     
                     if not individual.email_addresses:
@@ -266,7 +302,7 @@ class IndividualToTpsEnricher(Enricher):
                 addr_id = f"{loc.address}_{loc.city}_{loc.zip}"
                 if addr_id not in processed_addresses:
                     processed_addresses.add(addr_id)
-                    self.create_node(loc)
+                    self.create_node(stamp(loc))
                     self.create_relationship(individual, loc, "LIVES_AT")
                     individual.current_address = loc
 
@@ -276,7 +312,7 @@ class IndividualToTpsEnricher(Enricher):
                 addr_id = f"{loc.address}_{loc.city}_{loc.zip}"
                 if addr_id not in processed_addresses:
                     processed_addresses.add(addr_id)
-                    self.create_node(loc)
+                    self.create_node(stamp(loc))
                     self.create_relationship(individual, loc, "LIVED_AT")
                     
                     if not individual.previous_addresses:
@@ -293,7 +329,7 @@ class IndividualToTpsEnricher(Enricher):
                         rel_individual = Individual.from_string(rel_name)
                         if rel_age:
                             rel_individual.age = rel_age
-                        self.create_node(rel_individual)
+                        self.create_node(stamp(rel_individual))
                         self.create_relationship(individual, rel_individual, rel_type)
 
             self.log_graph_message(

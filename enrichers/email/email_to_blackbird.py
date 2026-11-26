@@ -15,6 +15,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Email, SocialAccount
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.common import stamp
 
 API_URL = "http://host.docker.internal:8000/trigger-blackbird"
 
@@ -163,13 +164,13 @@ class EmailToBlackbirdEnricher(Enricher):
         seen: Set[str] = set()
         for extraction in self._extracted_data:
             email = extraction["email"]
-            self.create_node(email)
+            self.create_node(stamp(email))
             for acct in extraction["accounts"]:
                 key = acct.id or acct.profile_url or ""
                 if key and key in seen:
                     continue
                 seen.add(key)
-                self.create_node(acct)
+                self.create_node(stamp(acct))
                 self.create_relationship(email, acct, "HAS_ACCOUNT")
 
         return results
