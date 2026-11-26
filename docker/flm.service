@@ -1,0 +1,20 @@
+[Unit]
+Description=FastFlowLM local LLM server (qwen3.5:9b on the Ryzen AI NPU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=/usr/bin/flm serve qwen3.5:9b --host 0.0.0.0
+Restart=on-failure
+RestartSec=10
+# flm needs pinned memory for the NPU; the PAM limits file only
+# applies at login, so the service sets it directly. Without this
+# flm refuses to start ("Memlock limit is too low").
+LimitMEMLOCK=infinity
+# Serves an OpenAI-compatible API on 0.0.0.0:52625 by default
+# (/v1/chat/completions, /v1/models).
+
+[Install]
+WantedBy=default.target

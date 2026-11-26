@@ -1,0 +1,23 @@
+[Unit]
+Description=TPS Maltego transform server (maltego-transforms SDK)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/OSINT_TOOLS/maltego/tps_project
+Environment=TPS_CAPTURE_DIR=%h/.maltego/tps
+Environment=TPS_HEADLESS=0
+Environment=TPS_REAL_CHROME=1
+Environment=TPS_ROOT_URL=https://127.0.0.1:3000
+Environment=MALTEGO_SERVER_HTTP_ADDR=127.0.0.1
+# LLM enrichment runs on this box via FastFlowLM (flm.service,
+# qwen3.5:9b) instead of a remote llama-server.
+Environment=LLM_BASE_URL=http://127.0.0.1:52625/v1
+Environment=LLM_MODEL=qwen3.5:9b
+ExecStart=/usr/bin/xvfb-run -a %h/Projects/OSINT_TOOLS/maltego/tps_project/.venv-sdk/bin/python sdk_server.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

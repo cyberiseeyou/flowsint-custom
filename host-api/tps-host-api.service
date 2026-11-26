@@ -1,0 +1,19 @@
+[Unit]
+Description=TPS host API for Flowsint enrichers (wraps tps.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/OSINT_TOOLS/maltego/tps_project
+Environment=TPS_CAPTURE_DIR=%h/.maltego/tps
+Environment=TPS_HEADLESS=0
+Environment=TPS_REAL_CHROME=1
+Environment=TPS_HOST_API_HOST=0.0.0.0
+Environment=TPS_HOST_API_PORT=8000
+ExecStart=/usr/bin/xvfb-run -a %h/Projects/OSINT_TOOLS/maltego/tps_project/.venv-sdk/bin/python tps_host_api.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

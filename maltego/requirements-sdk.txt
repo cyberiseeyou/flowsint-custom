@@ -1,0 +1,5 @@
+maltego-transforms==1.4.2
+maltego-transforms-std-entities==1.0.3
+scrapling[fetchers]==0.4.12
+lxml==6.1.1
+pdfplumber==0.11.11

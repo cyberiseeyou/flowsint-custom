@@ -1,0 +1,45 @@
+# Flowsint custom OSINT — docker-compose override
+#
+# Apply on top of a stock upstream Flowsint checkout:
+#
+#   git clone https://github.com/reconurge/flowsint.git
+#   cd flowsint
+#   cp /path/to/flowsint-osint/docker/docker-compose.override.yml .
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml \
+#       -f docker-compose.override.yml up -d
+#
+# Or let setup.sh do it (it clones upstream and applies this file).
+#
+# What this changes vs upstream:
+#   1. redis host port 6380 (instead of 6379) — avoids clashing with a
+#      host redis, and matches the port the host API / tooling expects.
+#   2. api + celery get extra_hosts host.docker.internal:host-gateway so
+#      containers can reach host services (the host API on :8000 and
+#      FLM on :52625) via host.docker.internal.
+#   3. api gets the LLM env block so the Flowsint chat assistant talks to
+#      the local FLM model through its OpenAI-compatible API.
+#      FLM ignores the API key; any non-empty value works. The model tag
+#      must match a model FLM has pulled (default qwen3.5:9b).
+#      OPENAI_API_KEY is intentionally NOT set here — put a placeholder
+#      (e.g. "flm-local") in your .env or let setup.sh generate one.
+#      See docker/.env.example for the full list.
+
+services:
+  redis:
+    ports:
+      - "6380:6379"
+
+  api:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # AI assistant (chat) runs on the local FLM model via its
+      # OpenAI-compatible API. FLM ignores the key; any value works.
+      - LLM_PROVIDER=openai
+      - LLM_MODEL=${LLM_MODEL:-qwen3.5:9b}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-flm-local}
+      - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
+
+  celery:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

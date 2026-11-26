@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+.venv-sdk/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment / secrets — NEVER commit these
+.env
+.env.local
+*.env
+!.env.example
+**/cookies.json
+**/*.har
+**/credentials*.json
+**/*secret*
+**/*.pem
+**/*.key
+id_rsa*
+*.crt
+*.cer
+
+# Data / captures (generated at runtime)
+data/
+captures/
+**/*_candidate_debug.json
+**/*_detail.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Node (upstream flowsint app, if vendored)
+node_modules/

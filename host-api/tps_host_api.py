@@ -1,0 +1,932 @@
+"""OSINT host API for the Flowsint enrichers (Kali-local).
+
+Exposes the bridge-style POST contracts the Flowsint enrichers call, but
+runs entirely on the Kali box (no Manjaro bridge). The enricher containers
+reach this service at ``http://host.docker.internal:8000``.
+
+Endpoints:
+    GET  /health                  -> {"status": "ok"}
+    POST /trigger-tps             -> person lookup (TPS, via tps.py)
+    POST /trigger-tps-phone       -> reverse phone lookup (TPS, via tps.py)
+    POST /trigger-tps-email       -> reverse email lookup (TPS, via tps.py)
+    POST /trigger-tps-address     -> reverse address lookup (TPS, via tps.py)
+    POST /trigger-mycase          -> Indiana MyCase search (MyCaseIndiana lib)
+    POST /trigger-imll            -> Indiana marriage licenses (mlpl.py)
+    POST /trigger-sherlock        -> username search (Sherlock, ~400 sites)
+    POST /trigger-holehe          -> email registration check (Holehe, ~120 sites)
+    POST /trigger-maigret         -> username search (Maigret, 3000+ sites)
+    POST /trigger-tookie          -> username search (Tookie-OSINT, ~400 sites)
+    POST /trigger-phoneinfoga     -> phone metadata (PhoneInfoga local scanner)
+    POST /trigger-blackbird       -> username/email search (Blackbird, 600+ sites)
+    POST /trigger-ftn             -> person search (FamilyTreeNow, structured)
+    POST /trigger-beacon-name     -> Beacon parcel search by owner name
+    POST /trigger-beacon-address  -> Beacon parcel search by property address
+
+Request/response shapes match what the Flowsint enrichers read:
+  * /trigger-tps* return {"match_found", "match_status", "person",
+    "detail_url", "error"} where ``person`` is the TPS person dict.
+    The address endpoint returns {"match_found", "match_status",
+    "residents": [...], "property": {...}, "error"} instead.
+  * /trigger-mycase returns {"processed": [{"case_number", "status", ...}]}
+  * /trigger-imll returns {"records": [{"license_number", "license_id",
+    "marriage_date", "issuing_county", "applicant_1", "applicant_2", ...}]}
+  * /trigger-sherlock / /trigger-maigret / /trigger-tookie return
+    {"found": [{"site", "url", ...}], "count": int, "error": str|None}
+  * /trigger-holehe returns {"registered": [{"site"}], "count": int,
+    "error": str|None}
+  * /trigger-phoneinfoga returns {"phone", "country", "e164", "local",
+    "international", "error": str|None}
+  * /trigger-blackbird returns {"found": [{"site", "url", "category",
+    "metadata"}], "count": int, "error": str|None}
+  * /trigger-ftn returns {"status", "search_url", "candidates": [...],
+    "selected": {...}, "person": {...structured profile...}, "error": str|None}
+  * /trigger-beacon-name and /trigger-beacon-address return {"status",
+    "parcels": [...], "parcel": {...full parcel report...}, "error": str|None}
+    where "parcel" carries parcel_id, address, legal_description, acreage,
+    class, taxing_district, owner {name, mailing_address}, dwelling {...},
+    transfers [...], valuation {years, land, improvements, total}.
+
+Runs under ``xvfb-run`` (headful Chrome for TPS, same as the Maltego
+service) and binds 0.0.0.0 so Docker containers can reach it via
+host.docker.internal. Intended for Mat's private tailnet/LAN only;
+it has no auth.
+"""
+
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+from tps import TruePeopleSearch
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("osint_host_api")
+
+HOST = os.environ.get("TPS_HOST_API_HOST", "0.0.0.0")
+PORT = int(os.environ.get("TPS_HOST_API_PORT", "8000"))
+
+
+def _build_client() -> TruePeopleSearch:
+    """Build the TPS client from env config (mirrors the Maltego service)."""
+    capture_dir = Path(
+        os.environ.get("TPS_CAPTURE_DIR", "~/.maltego/tps")
+    ).expanduser()
+    headless = os.environ.get("TPS_HEADLESS", "1") != "0"
+    real_chrome = os.environ.get("TPS_REAL_CHROME", "1") != "0"
+    save_html = os.environ.get("TPS_SAVE_HTML", "0") == "1"
+    timeout_ms = int(os.environ.get("TPS_TIMEOUT_MS", "60000"))
+    manual_wait = int(os.environ.get("TPS_MANUAL_WAIT", "120"))
+
+    return TruePeopleSearch(
+        capture_dir=capture_dir,
+        headless=headless,
+        real_chrome=real_chrome,
+        timeout_ms=timeout_ms,
+        manual_wait_seconds=manual_wait,
+        save_html=save_html,
+    )
+
+
+def _run_lookup(
+    first: str,
+    last: str,
+    city: str,
+    state: str,
+    age: Optional[int],
+) -> Dict[str, Any]:
+    """Run a TPS person lookup and return the bridge-shaped result dict."""
+    name = f"{first} {last}".strip()
+    location = ", ".join(p for p in (city.strip(), state.strip()) if p) or None
+
+    client = _build_client()
+    outcome = client.lookup(
+        subject_name=name,
+        citystatezip=location,
+        query_age=age,
+        auto_select_best=True,
+        interactive=False,
+        prompt_for_missing=False,
+        display_candidates=False,
+        list_only=False,
+    )
+
+    return {
+        "match_found": bool(outcome.match_found),
+        "match_status": outcome.match_status,
+        "person": outcome.person or {},
+        "detail_url": outcome.detail_url,
+        "error": outcome.error,
+    }
+
+
+def _run_phone_lookup(phone: str) -> Dict[str, Any]:
+    """Run a TPS reverse phone lookup."""
+    client = _build_client()
+    outcome = client.phone_lookup(phone, auto_select_best=True, list_only=False)
+    person = getattr(outcome, "person", {}) or {}
+    return {
+        "match_found": bool(getattr(outcome, "match_found", False)),
+        "match_status": getattr(outcome, "match_status", "error"),
+        "person": person,
+        "detail_url": getattr(outcome, "detail_url", None),
+        "error": getattr(outcome, "error", None),
+    }
+
+
+def _run_email_lookup(email: str) -> Dict[str, Any]:
+    """Run a TPS reverse email lookup."""
+    client = _build_client()
+    outcome = client.email_lookup(email, auto_select_best=True, list_only=False)
+    person = getattr(outcome, "person", {}) or {}
+    return {
+        "match_found": bool(getattr(outcome, "match_found", False)),
+        "match_status": getattr(outcome, "match_status", "error"),
+        "person": person,
+        "detail_url": getattr(outcome, "detail_url", None),
+        "error": getattr(outcome, "error", None),
+    }
+
+
+def _run_address_lookup(address: str, citystatezip: Optional[str]) -> Dict[str, Any]:
+    """Run a TPS reverse address lookup."""
+    client = _build_client()
+    outcome = client.address_lookup(address, citystatezip=citystatezip)
+    residents = getattr(outcome, "residents", []) or []
+    return {
+        "match_found": bool(getattr(outcome, "ok", False)) and bool(residents),
+        "match_status": "selected" if residents else "no_match",
+        "residents": residents,
+        "property": getattr(outcome, "property", {}) or {},
+        "address_url": getattr(outcome, "address_url", None),
+        "error": getattr(outcome, "error", None),
+    }
+
+
+def _format_charge(charge: Dict[str, Any]) -> str:
+    """Format one MyCase charge the way the Maltego transform does."""
+    desc = charge.get("OffenseDescription") or ""
+    statute = charge.get("OffenseStatute") or ""
+    degree = charge.get("OffenseDegree") or ""
+    off_date = charge.get("OffenseDate") or ""
+    arrest = charge.get("ArrestDate") or ""
+    parts = []
+    if desc:
+        parts.append(desc)
+    if statute:
+        parts.append(f"({statute})")
+    if degree:
+        parts.append(f"[{degree}]")
+    if off_date:
+        parts.append(f"offense {off_date}")
+    if arrest:
+        parts.append(f"arrest {arrest}")
+    orig_desc = charge.get("OrigOffenseDescription") or ""
+    if orig_desc:
+        parts.append(f"originally: {orig_desc}")
+    return " ".join(parts)
+
+
+def _run_mycase(first: str, last: str) -> Dict[str, Any]:
+    """Search Indiana MyCase by party name via the MyCaseIndiana library.
+
+    Returns {"processed": [...]} where each case carries the FULL record:
+    case_number, status, court, filing_date, case_type, subtype,
+    county_code, cross_refs, parties (names), charges (formatted strings),
+    docket_events (count), docket_text (full docket), documents (metadata),
+    detail_url. This matches what the Maltego MyCase transform extracts.
+    """
+    from mycase_indiana import (
+        MyCaseClient,
+        MyCaseSearchQuery,
+        case_summary_to_text,
+    )
+
+    client = MyCaseClient()
+    query = MyCaseSearchQuery(first=first, last=last, mode="ByParty")
+    summaries = client.search_case_summaries(query)
+
+    processed: List[Dict[str, Any]] = []
+    for item in summaries or []:
+        summary = item.get("summary") or {}
+        row = item.get("search_row") or {}
+        case_number = (
+            row.get("CaseNumber")
+            or summary.get("CaseNumber")
+            or summary.get("case_number")
+            or ""
+        )
+        if not case_number:
+            continue
+        events = summary.get("Events") or []
+        if not isinstance(events, list):
+            events = []
+        parties = summary.get("Parties") or []
+        if not isinstance(parties, list):
+            parties = []
+        charges = summary.get("Charges") or []
+        if not isinstance(charges, list):
+            charges = []
+        docs: List[Dict[str, Any]] = []
+        for ev in events:
+            for doc in (ev.get("EventDocuments") or []):
+                docs.append(
+                    {
+                        "name": doc.get("Name") or doc.get("DocumentName") or "",
+                        "event_date": ev.get("EventDate") or "",
+                        "document_id": doc.get("DocumentID") or doc.get("ID") or "",
+                    }
+                )
+        cross_refs = summary.get("CrossRefs") or []
+        if not isinstance(cross_refs, list):
+            cross_refs = []
+        docket_text = case_summary_to_text(
+            summary, case_token=item.get("case_token")
+        )
+        processed.append(
+            {
+                "case_number": case_number,
+                "status": row.get("CaseStatus") or summary.get("CaseStatus") or "",
+                "status_date": summary.get("CaseStatusDate") or "",
+                "court": row.get("Court") or summary.get("Court") or "",
+                "filing_date": row.get("FileDate") or summary.get("FileDate") or "",
+                "case_type": row.get("CaseType") or summary.get("CaseType") or "",
+                "subtype": summary.get("CaseSubType") or "",
+                "county_code": summary.get("CountyCode") or "",
+                "cross_refs": cross_refs,
+                "parties": [
+                    p.get("Name") or "" for p in parties if p.get("Name")
+                ],
+                "party_details": [
+                    {
+                        "name": p.get("Name") or "",
+                        "role": p.get("ExtConnCodeDesc") or "",
+                        "warrants": p.get("ActiveWarrants") or 0,
+                    }
+                    for p in parties
+                    if p.get("Name")
+                ],
+                "charges": [_format_charge(ch) for ch in charges],
+                "docket_events": len(events),
+                "docket_text": docket_text,
+                "documents": docs,
+                "detail_url": item.get("detail_url") or "",
+            }
+        )
+    return {"processed": processed}
+
+
+def _run_imll(first: str, last: str) -> Dict[str, Any]:
+    """Search Indiana marriage licenses via mlpl.py.
+
+    Returns {"records": [...]} matching the shape the Flowsint
+    individual_to_imll enricher reads.
+    """
+    import mlpl
+
+    records = mlpl.search_licenses(last, first, max_results=20)
+    out: List[Dict[str, Any]] = []
+    for rec in records or []:
+        out.append(
+            {
+                "license_number": getattr(rec, "license_number", "") or "",
+                "license_id": getattr(rec, "license_id", "") or "",
+                "marriage_date": getattr(rec, "marriage_date", "") or "",
+                "issuing_county": getattr(rec, "county", "") or "",
+                "applicant_1": getattr(rec, "applicant1", "") or "",
+                "applicant_2": getattr(rec, "applicant2", "") or "",
+                "officiant": getattr(rec, "officiant", "") or "",
+                # The other applicant (the subject's spouse), identified by
+                # mlpl.record_spouse which understands the "LAST, FIRST"
+                # name format. The enricher uses this instead of a naive
+                # string comparison that misfires on that format.
+                "spouse": mlpl.record_spouse(rec, last, first) or "",
+                "book": getattr(rec, "book", "") or "",
+                "page": getattr(rec, "page", "") or "",
+                "detail_url": getattr(rec, "detail_url", "") or "",
+            }
+        )
+    return {"records": out}
+
+
+def _run_mycase_case(case_number: str) -> Dict[str, Any]:
+    """Fetch the full MyCase summary + docket text for one case number.
+
+    Returns {"case_number", "docket_text", "documents": [...]} where
+    ``documents`` is metadata (name, event_date, document_id) for each
+    event document. Used by the CourtCase LLM docket-summary enricher.
+    """
+    from mycase_indiana import (
+        MyCaseClient,
+        MyCaseSearchQuery,
+        case_summary_to_text,
+    )
+
+    client = MyCaseClient()
+    query = MyCaseSearchQuery(case_num=case_number, mode="ByCase")
+    summaries = client.search_case_summaries(query)
+    if not summaries:
+        return {"case_number": case_number, "docket_text": "", "documents": [], "error": "case not found"}
+    item = summaries[0]
+    token = item.get("case_token") or ""
+    summary = client.case_summary(token) if token else (item.get("summary") or {})
+    docket_text = case_summary_to_text(summary, case_token=token)
+    docs: List[Dict[str, Any]] = []
+    events = summary.get("events") or summary.get("docket_events") or []
+    for ev in events if isinstance(events, list) else []:
+        for doc in (ev.get("documents") or ev.get("event_documents") or []):
+            docs.append(
+                {
+                    "name": doc.get("name") or doc.get("document_name") or "",
+                    "event_date": ev.get("event_date") or ev.get("date") or "",
+                    "document_id": doc.get("document_id") or doc.get("id") or "",
+                }
+            )
+    return {"case_number": case_number, "docket_text": docket_text, "documents": docs}
+
+
+def _run_mycase_docs(case_number: str) -> Dict[str, Any]:
+    """Download + extract text from a case's event documents (Kali-local).
+
+    Returns {"case_number", "documents": [{filename, name, event_date,
+    page_count, extracted_text, status}]}. Used by the CourtCase LLM
+    document-summary enricher.
+    """
+    from mycase_indiana import MyCaseClient, MyCaseSearchQuery
+    import mycase_docs
+
+    client = MyCaseClient()
+    query = MyCaseSearchQuery(case_num=case_number, mode="ByCase")
+    summaries = client.search_case_summaries(query)
+    if not summaries:
+        return {"case_number": case_number, "documents": [], "error": "case not found"}
+    item = summaries[0]
+    token = item.get("case_token") or ""
+    summary = client.case_summary(token) if token else (item.get("summary") or {})
+    docs = mycase_docs.extract_case_documents(summary)
+    return {"case_number": case_number, "documents": docs}
+
+
+def _site_from_url(url: str) -> str:
+    """Derive a human-readable site name from a profile URL."""
+    try:
+        host = urlparse(url).netloc.lower()
+    except Exception:
+        return url
+    host = host[4:] if host.startswith("www.") else host
+    return host
+
+
+def _run_sherlock(username: str) -> Dict[str, Any]:
+    """Search a username with Sherlock (~400 sites).
+
+    Sherlock's --csv + --output writes one found profile URL per line.
+    Returns {"found": [{"site", "url"}], "count", "error"}.
+    """
+    with tempfile.TemporaryDirectory(prefix="sherlock_") as tmp:
+        out_path = str(Path(tmp) / "out")
+        try:
+            proc = subprocess.run(
+                ["sherlock", "--csv", "--timeout", "10",
+                 "--output", out_path, username],
+                capture_output=True, text=True, timeout=180, cwd=tmp,
+            )
+        except subprocess.TimeoutExpired:
+            return {"found": [], "count": 0, "error": "sherlock timed out"}
+        except FileNotFoundError:
+            return {"found": [], "count": 0, "error": "sherlock not installed"}
+        found: List[Dict[str, str]] = []
+        try:
+            text = Path(out_path).read_text(errors="replace")
+        except FileNotFoundError:
+            text = ""
+        for line in text.splitlines():
+            url = line.strip()
+            if url.startswith("http"):
+                found.append({"site": _site_from_url(url), "url": url})
+        if proc.returncode != 0 and not found:
+            err = (proc.stderr or proc.stdout or "").strip()[-300:]
+            return {"found": [], "count": 0, "error": err or "sherlock failed"}
+        return {"found": found, "count": len(found), "error": None}
+
+
+def _run_holehe(email: str) -> Dict[str, Any]:
+    """Check an email with Holehe (~120 sites).
+
+    Parses the "[+] site.com" lines from holehe's stdout. Returns
+    {"registered": [{"site"}], "count", "error"}.
+    """
+    venv_py = str(Path(__file__).resolve().parent / ".venv-sdk" / "bin" / "holehe")
+    try:
+        proc = subprocess.run(
+            [venv_py, "--only-used", "--no-color", email],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return {"registered": [], "count": 0, "error": "holehe timed out"}
+    except FileNotFoundError:
+        return {"registered": [], "count": 0, "error": "holehe not installed"}
+    registered: List[Dict[str, str]] = []
+    for line in (proc.stdout or "").splitlines():
+        m = re.match(r"\[\+\]\s+(\S+)", line.strip())
+        if m and "." in m.group(1):
+            # Only domain-like names; the summary prints "[+] Email used"
+            # style lines that are not sites.
+            registered.append({"site": m.group(1)})
+    if proc.returncode != 0 and not registered:
+        err = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return {"registered": [], "count": 0, "error": err or "holehe failed"}
+    return {"registered": registered, "count": len(registered), "error": None}
+
+
+def _run_maigret(username: str) -> Dict[str, Any]:
+    """Search a username with Maigret (3000+ sites).
+
+    Maigret writes reports/report_<username>_simple.json in the working
+    directory. Returns {"found": [{"site", "url", "ids"}], "count", "error"}.
+    Only "Claimed" accounts are returned.
+    """
+    venv_py = str(Path(__file__).resolve().parent / ".venv-sdk" / "bin" / "maigret")
+    with tempfile.TemporaryDirectory(prefix="maigret_") as tmp:
+        try:
+            proc = subprocess.run(
+                [venv_py, "--json", "simple", "--no-autoupdate",
+                 "--timeout", "10", username],
+                capture_output=True, text=True, timeout=300, cwd=tmp,
+            )
+        except subprocess.TimeoutExpired:
+            return {"found": [], "count": 0, "error": "maigret timed out"}
+        except FileNotFoundError:
+            return {"found": [], "count": 0, "error": "maigret not installed"}
+        report = Path(tmp) / "reports" / f"report_{username}_simple.json"
+        found: List[Dict[str, Any]] = []
+        try:
+            data = json.loads(report.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            data = {}
+        for site_name, entry in (data or {}).items():
+            status = (entry or {}).get("status") or {}
+            if status.get("status") != "Claimed":
+                continue
+            ids = status.get("ids") or {}
+            if not isinstance(ids, dict):
+                ids = {}
+            found.append({
+                "site": site_name,
+                "url": (entry or {}).get("url_user") or status.get("url") or "",
+                "ids": {k: str(v) for k, v in ids.items() if v not in (None, "")},
+            })
+        if proc.returncode != 0 and not found:
+            err = (proc.stderr or proc.stdout or "").strip()[-300:]
+            return {"found": [], "count": 0, "error": err or "maigret failed"}
+        return {"found": found, "count": len(found), "error": None}
+
+
+def _run_tookie(username: str) -> Dict[str, Any]:
+    """Search a username with Tookie-OSINT (~400 sites).
+
+    Runs brib.py with -o json; it writes <username>.json in the working
+    directory. Returns {"found": [{"site", "url"}], "count", "error"}.
+    Only entries with found=true are returned.
+    """
+    project_dir = Path(__file__).resolve().parent
+    venv_py = str(project_dir / ".venv-sdk" / "bin" / "python")
+    brib_py = str(project_dir / "tookie-osint" / "brib.py")
+    with tempfile.TemporaryDirectory(prefix="tookie_") as tmp:
+        try:
+            proc = subprocess.run(
+                [venv_py, brib_py, "-u", username, "-o", "json", "-t", "10"],
+                capture_output=True, text=True, timeout=180, cwd=tmp,
+            )
+        except subprocess.TimeoutExpired:
+            return {"found": [], "count": 0, "error": "tookie timed out"}
+        except FileNotFoundError:
+            return {"found": [], "count": 0, "error": "tookie not installed"}
+        out_file = Path(tmp) / f"{username}.json"
+        found: List[Dict[str, str]] = []
+        try:
+            data = json.loads(out_file.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            data = []
+        for item in data or []:
+            if isinstance(item, dict) and item.get("found"):
+                url = str(item.get("url") or "")
+                if url.startswith("http"):
+                    found.append({"site": _site_from_url(url), "url": url})
+        if proc.returncode != 0 and not found:
+            err = (proc.stderr or proc.stdout or "").strip()[-300:]
+            return {"found": [], "count": 0, "error": err or "tookie failed"}
+        return {"found": found, "count": len(found), "error": None}
+
+
+def _run_phoneinfoga(phone: str) -> Dict[str, Any]:
+    """Scan a phone number with PhoneInfoga (local scanner only).
+
+    The googlesearch scanner only emits search links (not useful data), so
+    only the "local" scanner section is parsed: country, E164, formatted
+    local/international numbers. The number is normalized to E.164 with a
+    +1 prefix when it looks like a bare 10-digit US number, otherwise
+    libphonenumber misreads it (e.g. 812... as Japan, country code 81).
+    Returns {"phone", "country", "e164", "local", "international", "error"}.
+    """
+    project_dir = Path(__file__).resolve().parent
+    binary = str(project_dir / "tools" / "phoneinfoga")
+    digits = re.sub(r"[^\d+]", "", phone)
+    if re.fullmatch(r"\d{10}", digits):
+        digits = "+1" + digits
+    elif not digits.startswith("+"):
+        digits = "+" + digits
+    try:
+        proc = subprocess.run(
+            [binary, "scan", "-n", digits, "-D", "googlesearch"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return {"phone": phone, "country": None, "e164": None,
+                "local": None, "international": None,
+                "error": "phoneinfoga timed out"}
+    except FileNotFoundError:
+        return {"phone": phone, "country": None, "e164": None,
+                "local": None, "international": None,
+                "error": "phoneinfoga not installed"}
+    out = proc.stdout or ""
+    result: Dict[str, Any] = {
+        "phone": phone, "country": None, "e164": None,
+        "local": None, "international": None, "error": None,
+    }
+    in_local = False
+    for line in out.splitlines():
+        if line.startswith("Results for local"):
+            in_local = True
+            continue
+        if line.startswith("Results for"):
+            in_local = False
+        if not in_local:
+            continue
+        m = re.match(r"\s*(Country|E164|Local|International|Raw local):\s*(.+)", line)
+        if not m:
+            continue
+        key, value = m.group(1).lower(), m.group(2).strip()
+        if key == "country":
+            result["country"] = value
+        elif key == "e164":
+            result["e164"] = value
+        elif key == "local":
+            result["local"] = value
+        elif key == "international":
+            result["international"] = value
+    if proc.returncode != 0 and not result["country"]:
+        err = (proc.stderr or proc.stdout or "").strip()[-300:]
+        result["error"] = err or "phoneinfoga failed"
+    return result
+
+
+def _run_blackbird(target: str, mode: str) -> Dict[str, Any]:
+    """Search a username or email with Blackbird (600+ sites).
+
+    ``mode`` is "username" or "email". Blackbird writes a JSON report to
+    results/<target>_<date>_blackbird/<target>_<date>_blackbird.json in the
+    working directory. Returns {"found": [{"site", "url", "category",
+    "metadata"}], "count", "error"}. Only status == "FOUND" entries.
+    """
+    import glob
+
+    project_dir = Path(__file__).resolve().parent
+    venv_py = str(project_dir / ".venv-sdk" / "bin" / "python")
+    blackbird_dir = Path(
+        os.environ.get(
+            "BLACKBIRD_DIR",
+            str(Path.home() / "Projects" / "OSINT" / "Tools" / "blackbird"),
+        )
+    )
+    blackbird_py = str(blackbird_dir / "blackbird.py")
+    flag = "-u" if mode == "username" else "-e"
+    # Blackbird reads its site list from data/wmn-data.json relative to the
+    # working directory, so it must run from its own directory. Results land
+    # in results/<target>_<date>_blackbird/ under that directory.
+    try:
+        proc = subprocess.run(
+            [venv_py, blackbird_py, flag, target,
+             "--json", "--no-update"],
+            capture_output=True, text=True, timeout=300, cwd=str(blackbird_dir),
+        )
+    except subprocess.TimeoutExpired:
+        return {"found": [], "count": 0, "error": "blackbird timed out"}
+    except FileNotFoundError:
+        return {"found": [], "count": 0, "error": "blackbird not installed"}
+    # Blackbird writes results/<target>_<MM_DD_YYYY>_blackbird/*.json
+    # under the blackbird directory; take the newest one.
+    candidates = sorted(
+        glob.glob(str(blackbird_dir / "results" / "*" / "*.json")),
+        key=lambda p: Path(p).stat().st_mtime,
+    )
+    found: List[Dict[str, Any]] = []
+    if candidates:
+        try:
+            data = json.loads(Path(candidates[-1]).read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            data = []
+        for item in data or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("status") or "").upper() != "FOUND":
+                continue
+            url = str(item.get("url") or "")
+            if not url.startswith("http"):
+                continue
+            found.append({
+                "site": str(item.get("name") or _site_from_url(url)),
+                "url": url,
+                "category": str(item.get("category") or ""),
+                "metadata": item.get("metadata"),
+            })
+    if proc.returncode != 0 and not found:
+        err = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return {"found": [], "count": 0, "error": err or "blackbird failed"}
+    return {"found": found, "count": len(found), "error": None}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """HTTP handler for /health and the /trigger-* endpoints."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        logger.info("%s - %s", self.address_string(), fmt % args)
+
+    def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self) -> Dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON: {exc}") from exc
+
+    def do_GET(self) -> None:
+        if self.path in ("/health", "/"):
+            self._send_json(200, {"status": "ok"})
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        try:
+            body = self._read_body()
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        path = self.path
+        try:
+            if path == "/trigger-tps":
+                result = self._handle_tps_person(body)
+            elif path == "/trigger-tps-phone":
+                result = self._handle_tps_phone(body)
+            elif path == "/trigger-tps-email":
+                result = self._handle_tps_email(body)
+            elif path == "/trigger-tps-address":
+                result = self._handle_tps_address(body)
+            elif path == "/trigger-mycase":
+                result = self._handle_mycase(body)
+            elif path == "/trigger-mycase-case":
+                result = self._handle_mycase_case(body)
+            elif path == "/trigger-mycase-docs":
+                result = self._handle_mycase_docs(body)
+            elif path == "/trigger-imll":
+                result = self._handle_imll(body)
+            elif path == "/trigger-sherlock":
+                result = self._handle_sherlock(body)
+            elif path == "/trigger-holehe":
+                result = self._handle_holehe(body)
+            elif path == "/trigger-maigret":
+                result = self._handle_maigret(body)
+            elif path == "/trigger-tookie":
+                result = self._handle_tookie(body)
+            elif path == "/trigger-phoneinfoga":
+                result = self._handle_phoneinfoga(body)
+            elif path == "/trigger-blackbird":
+                result = self._handle_blackbird(body)
+            elif path == "/trigger-ftn":
+                result = self._handle_ftn(body)
+            elif path == "/trigger-beacon-name":
+                result = self._handle_beacon_name(body)
+            elif path == "/trigger-beacon-address":
+                result = self._handle_beacon_address(body)
+            else:
+                self._send_json(404, {"error": "not found"})
+                return
+        except Exception as exc:  # noqa: BLE001 - surface any failure as JSON
+            logger.exception("lookup failed on %s", path)
+            self._send_json(200, {"error": str(exc)})
+            return
+        self._send_json(200, result)
+
+    def _handle_tps_person(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        first = str(body.get("first") or "").strip()
+        last = str(body.get("last") or "").strip()
+        if not first or not last:
+            return {"error": "first and last are required", "match_found": False}
+        age_raw = body.get("age")
+        age: Optional[int] = None
+        if age_raw is not None:
+            try:
+                age = int(age_raw)
+            except (TypeError, ValueError):
+                age = None
+        logger.info(
+            "TPS lookup: %s %s, city=%r state=%r age=%r",
+            first, last, body.get("city") or "", body.get("state") or "", age,
+        )
+        return _run_lookup(
+            first, last,
+            str(body.get("city") or ""), str(body.get("state") or ""), age,
+        )
+
+    def _handle_tps_phone(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        phone = str(body.get("phone") or "").strip()
+        if not phone:
+            return {"error": "phone is required", "match_found": False}
+        logger.info("TPS phone lookup: %s", phone)
+        return _run_phone_lookup(phone)
+
+    def _handle_tps_email(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        email = str(body.get("email") or "").strip()
+        if not email:
+            return {"error": "email is required", "match_found": False}
+        logger.info("TPS email lookup: %s", email)
+        return _run_email_lookup(email)
+
+    def _handle_tps_address(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        address = str(body.get("address") or body.get("streetaddress") or "").strip()
+        if not address:
+            return {"error": "address is required", "match_found": False}
+        citystatezip = body.get("citystatezip") or None
+        logger.info("TPS address lookup: %s (%s)", address, citystatezip)
+        return _run_address_lookup(address, citystatezip)
+
+    def _handle_mycase(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        first = str(body.get("first") or "").strip()
+        last = str(body.get("last") or "").strip()
+        if not first or not last:
+            return {"error": "first and last are required", "processed": []}
+        logger.info("MyCase lookup: %s %s", first, last)
+        return _run_mycase(first, last)
+
+    def _handle_mycase_case(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        case_number = str(body.get("case_number") or "").strip()
+        if not case_number:
+            return {"error": "case_number is required", "docket_text": ""}
+        logger.info("MyCase case fetch: %s", case_number)
+        return _run_mycase_case(case_number)
+
+    def _handle_mycase_docs(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        case_number = str(body.get("case_number") or "").strip()
+        if not case_number:
+            return {"error": "case_number is required", "documents": []}
+        logger.info("MyCase docs fetch: %s", case_number)
+        return _run_mycase_docs(case_number)
+
+    def _handle_imll(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        first = str(body.get("first") or "").strip()
+        last = str(body.get("last") or "").strip()
+        if not first or not last:
+            return {"error": "first and last are required", "records": []}
+        logger.info("IMLL lookup: %s %s", first, last)
+        return _run_imll(first, last)
+
+    def _handle_sherlock(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        username = str(body.get("username") or "").strip()
+        if not username:
+            return {"error": "username is required", "found": [], "count": 0}
+        logger.info("Sherlock lookup: %s", username)
+        return _run_sherlock(username)
+
+    def _handle_holehe(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        email = str(body.get("email") or "").strip()
+        if not email:
+            return {"error": "email is required", "registered": [], "count": 0}
+        logger.info("Holehe lookup: %s", email)
+        return _run_holehe(email)
+
+    def _handle_maigret(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        username = str(body.get("username") or "").strip()
+        if not username:
+            return {"error": "username is required", "found": [], "count": 0}
+        logger.info("Maigret lookup: %s", username)
+        return _run_maigret(username)
+
+    def _handle_tookie(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        username = str(body.get("username") or "").strip()
+        if not username:
+            return {"error": "username is required", "found": [], "count": 0}
+        logger.info("Tookie lookup: %s", username)
+        return _run_tookie(username)
+
+    def _handle_phoneinfoga(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        phone = str(body.get("phone") or "").strip()
+        if not phone:
+            return {"error": "phone is required", "country": None}
+        logger.info("PhoneInfoga lookup: %s", phone)
+        return _run_phoneinfoga(phone)
+
+    def _handle_blackbird(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        mode = str(body.get("mode") or "").strip().lower()
+        if mode == "email":
+            target = str(body.get("email") or "").strip()
+            if not target:
+                return {"error": "email is required", "found": [], "count": 0}
+        else:
+            mode = "username"
+            target = str(body.get("username") or "").strip()
+            if not target:
+                return {"error": "username is required", "found": [], "count": 0}
+        logger.info("Blackbird lookup (%s): %s", mode, target)
+        return _run_blackbird(target, mode)
+
+    def _handle_beacon_name(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        if not name:
+            return {"status": "error", "error": "name is required"}
+        logger.info("Beacon name lookup: %s", name)
+        try:
+            import beacon
+        except ImportError as exc:
+            return {"status": "error", "error": f"beacon module unavailable: {exc}"}
+        try:
+            return beacon.search_by_name(name)
+        except Exception as exc:  # noqa: BLE001 - return the failure, never crash
+            logger.exception("Beacon name lookup failed")
+            return {"status": "error", "error": str(exc)}
+
+    def _handle_beacon_address(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        address = str(body.get("address") or "").strip()
+        if not address:
+            return {"status": "error", "error": "address is required"}
+        logger.info("Beacon address lookup: %s", address)
+        try:
+            import beacon
+        except ImportError as exc:
+            return {"status": "error", "error": f"beacon module unavailable: {exc}"}
+        try:
+            return beacon.search_by_address(address)
+        except Exception as exc:  # noqa: BLE001 - return the failure, never crash
+            logger.exception("Beacon address lookup failed")
+            return {"status": "error", "error": str(exc)}
+
+    def _handle_ftn(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        first = str(body.get("first") or "").strip()
+        middle = str(body.get("middle") or "").strip()
+        last = str(body.get("last") or "").strip()
+        citystatezip = str(body.get("citystatezip") or "").strip()
+        age = body.get("age")
+        if not first or not last:
+            return {"status": "error", "error": "first and last are required"}
+        if isinstance(age, str):
+            try:
+                age = int(age)
+            except ValueError:
+                age = None
+        logger.info("FamilyTreeNow lookup: %s %s %s (%s)", first, middle, last, citystatezip)
+        try:
+            import ftn
+        except ImportError as exc:
+            return {"status": "error", "error": f"ftn module unavailable: {exc}"}
+        try:
+            return ftn.search_person(first, middle, last, citystatezip, age=age)
+        except Exception as exc:  # noqa: BLE001 - return the failure, never crash
+            logger.exception("FTN lookup failed")
+            return {"status": "error", "error": str(exc)}
+
+
+def main() -> None:
+    """Serve the OSINT host API until stopped."""
+    server = ThreadingHTTPServer((HOST, PORT), _Handler)
+    logger.info("OSINT host API listening on %s:%d", HOST, PORT)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
