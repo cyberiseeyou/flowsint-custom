@@ -23,7 +23,12 @@ import { useHighlightState } from './hooks/use-highlight-state'
 import { useComputedHighlights } from './hooks/use-computed-highlights'
 import { useTooltip } from './hooks/use-tooltip'
 import { transformGraphData } from './utils/graph-data-transformer'
-import { virtualNodeId } from './utils/collection-graph-projection'
+import {
+  isVirtualCollectionNode,
+  resolveCollectionMembers,
+  virtualNodeCollectionId,
+  virtualNodeId
+} from './utils/collection-graph-projection'
 import { useCollectionStore } from '@/stores/collection-store'
 import { useGraphLayout } from './hooks/use-graph-layout'
 import { useGraphEvents } from './hooks/use-graph-events'
@@ -298,18 +303,47 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     return merged
   }, [hoverHighlightLinks, currentNodeHighlights.links, pathHighlightLinks])
 
-  const { tooltip, showTooltip, hideTooltip } = useTooltip(graphRef)
+  const { tooltip, showTooltip, showCollectionTooltip, hideTooltip } = useTooltip(graphRef)
 
   const handleNodeHoverWithTooltip = useCallback(
     (node: any) => {
       if (node) {
-        showTooltip(node)
+        // Collapsed collection (virtual) node: Maltego-style hover card
+        // listing every member, instead of the plain node tooltip.
+        // Stores are read with getState() at hover time (no extra
+        // subscriptions): members come from the collection store, labels
+        // from the unprojected graph nodes.
+        if (isVirtualCollectionNode(node)) {
+          const collectionId = virtualNodeCollectionId(node)
+          const collectionState = useCollectionStore.getState()
+          const collection = collectionId
+            ? collectionState.collections.find((c) => c.id === collectionId)
+            : undefined
+          if (collection) {
+            const resolved = resolveCollectionMembers(
+              collection.id,
+              collectionState.membersByCollection,
+              useGraphStore.getState().nodes
+            )
+            showCollectionTooltip(node, {
+              name: collection.name,
+              color: collection.color,
+              members: resolved.members,
+              memberTypes: resolved.memberTypes,
+              relationshipCount: resolved.relationshipCount
+            })
+          } else {
+            showTooltip(node)
+          }
+        } else {
+          showTooltip(node)
+        }
       } else {
         hideTooltip()
       }
       handleNodeHover(node)
     },
-    [handleNodeHover, showTooltip, hideTooltip]
+    [handleNodeHover, showTooltip, showCollectionTooltip, hideTooltip]
   )
 
   useKeyboardEvents(sketchId)

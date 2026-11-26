@@ -31,10 +31,25 @@ export interface GraphViewerProps {
   }
 }
 
+export interface CollectionHoverMember {
+  label: string
+  type: string
+}
+
 export interface TooltipData {
   label: string
   connections: string
   type: string
+  /** Set for collapsed collection (virtual) nodes: Maltego-style member list. */
+  collectionMembers?: CollectionHoverMember[]
+  /** Total node members in the collection. */
+  collectionMemberCount?: number
+  /** Node members grouped by type. */
+  collectionMemberTypes?: Record<string, number>
+  /** Relationship members are counted, not listed. */
+  collectionRelationshipCount?: number
+  /** Accent color of the collection. */
+  collectionColor?: string
 }
 
 export interface TooltipState {

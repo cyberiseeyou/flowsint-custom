@@ -3,6 +3,7 @@ import {
   buildCollectionTree,
   isVirtualCollectionNode,
   projectGraphData,
+  resolveCollectionMembers,
   virtualNodeId,
   type ProjectGraphDataParams
 } from './collection-graph-projection'
@@ -210,5 +211,59 @@ describe('projectGraphData', () => {
     projectGraphData(params)
     expect(params.nodes.map((n) => n.id)).toEqual(nodesBefore)
     expect(params.edges[0].source).toBe('n1')
+  })
+})
+
+describe('resolveCollectionMembers', () => {
+  it('resolves every node member to label + type, sorted by label', () => {
+    const nodes = [
+      makeNode('n2', 'uuid-n2', { nodeLabel: 'Zoe Zed', nodeType: 'Individual' }),
+      makeNode('n1', 'uuid-n1', { nodeLabel: 'Amy Apple', nodeType: 'Individual' }),
+      makeNode('n3', 'uuid-n3', { nodeLabel: 'Locust St', nodeType: 'Location' })
+    ]
+    const membersByCollection = {
+      c1: [
+        makeMember('c1', 'node', 'uuid-n2'),
+        makeMember('c1', 'node', 'uuid-n1'),
+        makeMember('c1', 'node', 'uuid-n3')
+      ]
+    }
+    const resolved = resolveCollectionMembers('c1', membersByCollection, nodes)
+    expect(resolved.members.map((m) => m.label)).toEqual(['Amy Apple', 'Locust St', 'Zoe Zed'])
+    expect(resolved.members.find((m) => m.label === 'Locust St')?.type).toBe('Location')
+    expect(resolved.memberTypes).toEqual({ Individual: 2, Location: 1 })
+    expect(resolved.relationshipCount).toBe(0)
+  })
+
+  it('counts relationship members instead of listing them', () => {
+    const resolved = resolveCollectionMembers(
+      'c1',
+      {
+        c1: [
+          makeMember('c1', 'node', 'uuid-n1'),
+          makeMember('c1', 'relationship', 'edge-uuid-e1'),
+          makeMember('c1', 'relationship', 'edge-uuid-e2')
+        ]
+      },
+      [makeNode('n1', 'uuid-n1')]
+    )
+    expect(resolved.members).toHaveLength(1)
+    expect(resolved.relationshipCount).toBe(2)
+  })
+
+  it('falls back to a short uuid for members whose node left the graph', () => {
+    const resolved = resolveCollectionMembers(
+      'c1',
+      { c1: [makeMember('c1', 'node', 'uuid-missing-node-abcdef')] },
+      [makeNode('n1', 'uuid-n1')]
+    )
+    expect(resolved.members).toHaveLength(1)
+    expect(resolved.members[0].label).toBe('uuid-mis')
+    expect(resolved.members[0].type).toBe('unknown')
+  })
+
+  it('returns empty lists for an unknown collection', () => {
+    const resolved = resolveCollectionMembers('nope', {}, [makeNode('n1', 'uuid-n1')])
+    expect(resolved).toEqual({ members: [], memberTypes: {}, relationshipCount: 0 })
   })
 })

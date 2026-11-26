@@ -65,6 +65,56 @@ export const buildCollectionTree = (collections: Collection[]): CollectionTreeNo
   return roots
 }
 
+export interface ResolvedCollectionMember {
+  uuid: string
+  label: string
+  type: string
+}
+
+export interface ResolvedCollectionMembers {
+  /** Node members, resolved to labels, sorted by label. */
+  members: ResolvedCollectionMember[]
+  /** Node members grouped by type (label counts). */
+  memberTypes: Record<string, number>
+  /** Relationship members are not listable as nodes — count only. */
+  relationshipCount: number
+}
+
+/**
+ * Resolve a collection's members to displayable rows (Maltego-style hover
+ * card): every node member with its label + type, plus a count of
+ * relationship members. Members whose node is not in the graph (deleted
+ * since it was added) fall back to a short uuid so the row still renders.
+ * Pure and unit-tested; the graph viewer reads the stores with getState()
+ * and calls this at hover time so no extra subscriptions are needed.
+ */
+export const resolveCollectionMembers = (
+  collectionId: string,
+  membersByCollection: Record<string, CollectionMember[]>,
+  nodes: GraphNode[]
+): ResolvedCollectionMembers => {
+  const nodeByUuid = new Map(nodes.filter((n) => n.uuid).map((n) => [n.uuid!, n]))
+  const members: ResolvedCollectionMember[] = []
+  const memberTypes: Record<string, number> = {}
+  let relationshipCount = 0
+  ;(membersByCollection[collectionId] ?? []).forEach((m) => {
+    if (m.member_type === 'relationship') {
+      relationshipCount += 1
+      return
+    }
+    const node = nodeByUuid.get(m.member_id)
+    const type = node?.nodeType ?? 'unknown'
+    memberTypes[type] = (memberTypes[type] ?? 0) + 1
+    members.push({
+      uuid: m.member_id,
+      label: node?.nodeLabel ?? m.member_id.slice(0, 8),
+      type
+    })
+  })
+  members.sort((a, b) => a.label.localeCompare(b.label))
+  return { members, memberTypes, relationshipCount }
+}
+
 export interface ProjectGraphDataParams {
   nodes: GraphNode[]
   edges: GraphEdge[]
