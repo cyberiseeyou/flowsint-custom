@@ -31,7 +31,7 @@ export const ClassificationPanel = memo(function ClassificationPanel({
 }: {
   edge: GraphEdge
 }) {
-  const { canEdit, canManage } = usePermissions()
+  const { canEdit, canManage, roleKnown } = usePermissions()
   const saving = useCollectionStore((s) => s.saving)
   const stored = useCollectionStore((s) => (edge.uuid ? s.classifications[edge.uuid] : undefined))
   const loadClassification = useCollectionStore((s) => s.loadClassification)
@@ -267,9 +267,14 @@ export const ClassificationPanel = memo(function ClassificationPanel({
               {stored ? 'Update classification' : 'Save classification'}
             </Button>
           )}
-          {!canEdit && (
+          {!canEdit && roleKnown && (
             <p className="text-[11px] text-muted-foreground">
               View-only: your role cannot classify relationships.
+            </p>
+          )}
+          {!canEdit && !roleKnown && (
+            <p className="text-[11px] text-muted-foreground">
+              Loading permissions…
             </p>
           )}
         </div>

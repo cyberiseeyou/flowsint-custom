@@ -18,6 +18,15 @@ export type Permissions = {
   isViewer: boolean
   isOwner: boolean
   role: InvestigationRole | null
+  /**
+   * False while the role has not been resolved yet (loader data absent).
+   * Distinct from a known viewer role: capabilities default to denied
+   * while unknown, but callers must not present "View-only" as a verdict
+   * until the role is known — a panel mounted before the role arrived
+   * (e.g. the split node+edge details view right after a reload) would
+   * otherwise freeze on the wrong message.
+   */
+  roleKnown: boolean
 }
 
 const ROLE_LEVEL: Record<InvestigationRole, number> = {
@@ -57,7 +66,8 @@ export function useCan(role: InvestigationRole | null | undefined): Permissions 
       canManage: can('manage'),
       isViewer: r === 'viewer',
       isOwner: r === 'owner',
-      role: r
+      role: r,
+      roleKnown: role !== undefined
     }
   }, [role])
 }
@@ -68,9 +78,12 @@ export function useCan(role: InvestigationRole | null | undefined): Permissions 
  * RootLayout like DetailsPanel, since the route is active when they render.
  */
 export function usePermissions(): Permissions {
+  // Preserve `undefined` (loader data absent / route not matched) instead
+  // of collapsing it to null, so callers can tell "role not loaded yet"
+  // apart from "no role". Capabilities still default to denied.
   const role = useLoaderData({
     from: '/_auth/dashboard/investigations/$investigationId',
-    select: (d: any) => d?.investigation?.current_user_role ?? null,
+    select: (d: any) => d?.investigation?.current_user_role,
     strict: false,
   }) as InvestigationRole | null | undefined
   return useCan(role)

@@ -49,8 +49,14 @@ export default function RootLayout({ children }: LayoutProps) {
     callback: toggleConsole
   })
 
-  // Memoize the details panel section to prevent unnecessary re-renders
-  const detailsPanelSection = useMemo(() => {
+  // The details panel section is intentionally NOT memoized: it renders
+  // <DetailsPanel /> and <EdgeDetailsPanel /> (both memo components with
+  // no props), and freezing the JSX in a useMemo let a panel mounted
+  // while the investigation role was still unresolved keep its
+  // mount-time permission rendering (stuck on "View-only" for the Owner
+  // in the split node+edge view after a reload). Rebuilding the section
+  // on every layout render is cheap — the panels memoize themselves.
+  const detailsPanelSection = (() => {
     if (!id || type != 'graph') return null
 
     // Priority 1: NotesPanel if isOpenAnalysis is true
@@ -119,7 +125,7 @@ export default function RootLayout({ children }: LayoutProps) {
 
     // No panel should be shown
     return null
-  }, [id, currentNode?.id, currentNode?.data, currentEdge?.id, isOpenAnalysis, closeDetails])
+  })()
 
   // Memoize the entire layout content to prevent unnecessary re-renders
   const layoutContent = useMemo(
