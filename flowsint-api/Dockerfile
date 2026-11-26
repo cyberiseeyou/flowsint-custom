@@ -67,7 +67,11 @@ EXPOSE 5001
 ENTRYPOINT ["./entrypoint.sh"]
 
 # Dev command with hot-reload
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5001", "--reload"]
+# --timeout-graceful-shutdown 10: the graph page holds two never-ending SSE
+# streams open (log + status); without a cap uvicorn waits forever for them
+# on reload (7m27s hang, 2026-11-26). The SSE client reconnects with
+# backoff, so force-closing after 10s is safe.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5001", "--reload", "--timeout-graceful-shutdown", "10"]
 
 # PROD
 FROM python:3.12-slim AS production
