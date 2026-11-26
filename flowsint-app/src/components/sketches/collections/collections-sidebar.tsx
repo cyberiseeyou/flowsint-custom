@@ -28,6 +28,7 @@ import { useGraphStore } from '@/stores/graph-store'
 import { useCollectionStore, type Collection } from '@/stores/collection-store'
 import { buildCollectionTree, type CollectionTreeNode } from '@/components/sketches/graph/utils/collection-graph-projection'
 import { SuggestionReview } from './suggestion-review'
+import { computeAddableItems } from './addable-selection'
 import { useConfirm } from '@/components/use-confirm-dialog'
 import { usePermissions } from '@/hooks/use-can'
 import { cn } from '@/lib/utils'
@@ -195,6 +196,8 @@ const CollectionDetail = memo(function CollectionDetail({
   const saving = useCollectionStore((s) => s.saving)
   const selectedNodes = useGraphStore((s) => s.selectedNodes)
   const selectedEdges = useGraphStore((s) => s.selectedEdges)
+  const currentNodeId = useGraphStore((s) => s.currentNodeId)
+  const currentEdgeId = useGraphStore((s) => s.currentEdgeId)
   const nodes = useGraphStore((s) => s.nodes)
   const edges = useGraphStore((s) => s.edges)
   const { canEdit, canManage } = usePermissions()
@@ -215,12 +218,14 @@ const CollectionDetail = memo(function CollectionDetail({
     () => new Set(members.map((m) => `${m.member_type}:${m.member_id}`)),
     [members]
   )
-  const selectableNodes = selectedNodes.filter(
-    (n) => n.uuid && !memberIds.has(`node:${n.uuid}`)
-  )
-  const selectableEdges = selectedEdges.filter(
-    (e) => e.uuid && !memberIds.has(`relationship:${e.uuid}`)
-  )
+  // Single-clicking a node/edge sets the inspector selection
+  // (currentNodeId/currentEdgeId) and clears the multi-selection, so the
+  // addable set is the union of both — otherwise the button never appears
+  // for a single-clicked node.
+  const currentNode = nodes.find((n) => n.id === currentNodeId) ?? null
+  const currentEdge = edges.find((e) => e.id === currentEdgeId) ?? null
+  const { addableNodes: selectableNodes, addableEdges: selectableEdges } =
+    computeAddableItems(selectedNodes, selectedEdges, currentNode, currentEdge, memberIds)
   const addableCount = selectableNodes.length + selectableEdges.length
 
   const forbiddenParents = useMemo(() => {
