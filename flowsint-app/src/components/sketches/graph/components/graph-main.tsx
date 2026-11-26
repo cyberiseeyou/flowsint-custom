@@ -1,5 +1,5 @@
 import { useGraphStore } from '@/stores/graph-store'
-import React, { useRef, useCallback, useMemo, SetStateAction, Dispatch, useEffect } from 'react'
+import React, { useRef, useCallback, useMemo, SetStateAction, Dispatch } from 'react'
 import GraphViewer from '../index'
 import NodeContextMenu from '../context-menu/node-context-menu'
 import BackgroundContextMenu from '../context-menu/background-context-menu'
@@ -64,20 +64,16 @@ const GraphMain = () => {
   const [background, setBackgroundMenu] = React.useState<BackgroundContextMenuProps | null>(null)
 
   // --- Collections: load per sketch, project collapsed/filtered graph. ---
+  // (Load lives here, not in GraphMain: the left-panel Collections tab
+  // outlives the graph view, and GraphMain unmounts when the view
+  // switches to Table/Map — its cleanup used to reset the store, which
+  // emptied the sidebar's Collections tab on every view switch.)
   const collections = useCollectionStore((s) => s.collections)
   const membersByCollection = useCollectionStore((s) => s.membersByCollection)
   const collapsedIds = useCollectionStore((s) => s.collapsedIds)
   const filterCollectionId = useCollectionStore((s) => s.filterCollectionId)
-  const loadCollections = useCollectionStore((s) => s.load)
-  const resetCollections = useCollectionStore((s) => s.reset)
   const selectCollection = useCollectionStore((s) => s.selectCollection)
   const toggleCollectionCollapse = useCollectionStore((s) => s.toggleCollapse)
-
-  useEffect(() => {
-    if (!sketchId) return
-    loadCollections(sketchId)
-    return () => resetCollections()
-  }, [sketchId, loadCollections, resetCollections])
 
   const projected = useMemo(
     () =>

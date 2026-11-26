@@ -18,6 +18,7 @@ import GraphMain from './graph/components/graph-main'
 import Settings, { KeyboardShortcuts } from './settings/settings'
 import { type GraphNode, type GraphEdge } from '@/types'
 import { MergeDialog } from './graph/actions/merge-nodes'
+import { useCollectionStore } from '@/stores/collection-store'
 import { useGraphRefresh } from '@/hooks/use-graph-refresh'
 import { usePermissions } from '@/hooks/use-can'
 const RelationshipsTable = lazy(() => import('@/components/table/relationships-view'))
@@ -59,6 +60,18 @@ const GraphPanel = ({ graphData, isLoading }: GraphPanelProps) => {
 
   // Dedicated hook for graph refresh on transform completion
   useGraphRefresh(params.id)
+
+  // Collections are sketch-scoped and the left-panel Collections tab
+  // outlives the graph view: load here (this panel stays mounted across
+  // Graph/Table/Map view switches) rather than in GraphMain, whose
+  // unmount used to reset the store and empty the sidebar on Table view.
+  const loadCollections = useCollectionStore((s) => s.load)
+  const resetCollections = useCollectionStore((s) => s.reset)
+  useEffect(() => {
+    if (!params.id) return
+    loadCollections(params.id)
+    return () => resetCollections()
+  }, [params.id, loadCollections, resetCollections])
 
   useEffect(() => {
     if (graphData?.nds && graphData?.rls) {
