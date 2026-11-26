@@ -25,7 +25,7 @@ services:
     image: redis:alpine
     container_name: flowsint-redis-dev
     ports:
-      - "6379:6379"
+      - "6380:6379"
     networks:
       - flowsint_network
     healthcheck:
@@ -66,6 +66,8 @@ services:
       dockerfile: flowsint-api/Dockerfile
       target: dev
     container_name: flowsint-api-dev
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     ports:
       - "5001:5001"
@@ -84,6 +86,12 @@ services:
       - AUTH_SECRET=${AUTH_SECRET}
       - MASTER_VAULT_KEY_V1=${MASTER_VAULT_KEY_V1}
       - REDIS_URL=redis://redis:6379/0
+      # AI assistant (chat) runs on the local FLM model via its
+      # OpenAI-compatible API. FLM ignores the key; any value works.
+      - LLM_PROVIDER=openai
+      - LLM_MODEL=qwen3.5:9b
+      - OPENAI_API_KEY=<redacted>
+      - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
     depends_on:
       postgres:
         condition: service_healthy
@@ -105,6 +113,8 @@ services:
       dockerfile: flowsint-api/Dockerfile
       target: dev
     container_name: flowsint-celery-dev
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     command: celery -A flowsint_core.core.celery worker --loglevel=info --pool=threads --concurrency=10
     volumes:
