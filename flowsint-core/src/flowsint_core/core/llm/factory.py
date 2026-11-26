@@ -48,6 +48,11 @@ def create_llm_provider(
     if provider == "openai":
         from .providers.openai import OpenAIProvider
 
+        # Optional base URL for an OpenAI-compatible endpoint (e.g. a local
+        # FLM server). Set OPENAI_BASE_URL to point the chat assistant at it.
+        base_url = os.environ.get("OPENAI_BASE_URL")
+        if base_url:
+            kwargs["base_url"] = base_url
         return OpenAIProvider(**kwargs)
 
     # Unreachable due to the check above, but satisfies type checkers
