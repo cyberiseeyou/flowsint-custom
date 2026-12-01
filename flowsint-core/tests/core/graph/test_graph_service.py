@@ -278,6 +278,24 @@ class TestCreateRelationshipByElementId:
             to_element_id="elem-2",
             rel_label="CONNECTS",
             sketch_id="sketch-1",
+            properties=None,
+        )
+
+    def test_create_relationship_by_element_id_with_properties(self):
+        """Provenance properties pass through to the repository."""
+        mock_repo = MagicMock()
+        mock_repo.create_relationship_by_element_id.return_value = {"sketch_id": "s1"}
+        service = GraphService(sketch_id="sketch-1", repository=mock_repo)
+        service.create_relationship_by_element_id(
+            "elem-1", "elem-2", "HAS_PHONE",
+            properties={"source": "truepeoplesearch", "collected_at": "2026-12-01T00:00:00Z"},
+        )
+        mock_repo.create_relationship_by_element_id.assert_called_once_with(
+            from_element_id="elem-1",
+            to_element_id="elem-2",
+            rel_label="HAS_PHONE",
+            sketch_id="sketch-1",
+            properties={"source": "truepeoplesearch", "collected_at": "2026-12-01T00:00:00Z"},
         )
 
 

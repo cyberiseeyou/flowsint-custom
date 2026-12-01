@@ -619,6 +619,7 @@ class Neo4jGraphRepository:
         to_element_id: str,
         rel_label: str,
         sketch_id: str,
+        properties: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Create a relationship between two nodes using their element IDs.
@@ -640,10 +641,25 @@ class Neo4jGraphRepository:
         props_str = ", ".join([f"{k}: ${k}" for k in serialized_props.keys()])
         rel_props = f"{{{props_str}}}"
 
+        # Optional provenance properties (collected_at, source,
+        # information_classification, ...): primitives only.
+        extra_props: Dict[str, Any] = {}
+        if properties:
+            for key, value in properties.items():
+                if value is None or key in ("sketch_id", "uuid"):
+                    continue
+                if isinstance(value, (str, int, float, bool)):
+                    extra_props[key] = value
+                elif isinstance(value, (list, tuple)) and all(
+                    isinstance(v, (str, int, float, bool)) for v in value
+                ):
+                    extra_props[key] = list(value)
+
         query = f"""
         MATCH (a) WHERE elementId(a) = $from_id AND a.deleted_at IS NULL
         MATCH (b) WHERE elementId(b) = $to_id AND b.deleted_at IS NULL
         MERGE (a)-[r:`{rel_label}` {rel_props}]->(b)
+        SET r += $extra_props
         SET r.deleted_at = null
         SET r.uuid = coalesce(r.uuid, randomUUID())
         RETURN properties(r) as rel
@@ -653,6 +669,7 @@ class Neo4jGraphRepository:
             "from_id": from_element_id,
             "to_id": to_element_id,
             "sketch_id": sketch_id,
+            "extra_props": extra_props,
         }
 
         result = self._connection.query(query, params)

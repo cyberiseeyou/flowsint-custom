@@ -416,12 +416,57 @@ class Enricher(ABC):
     ) -> List[Dict[str, Any]]:
         return results
 
+    @staticmethod
+    def _enrichment_blocked(item: Any) -> bool:
+        """True when a node's enrichment_allowed property is explicitly False.
+
+        Investigation-role enforcement: related people (relatives,
+        associates, reverse-lookup discoveries) carry
+        enrichment_allowed=False and must never become enrichment
+        targets. Only an explicit False blocks; unset means a legacy
+        node the investigator may enrich.
+        """
+        if isinstance(item, dict):
+            value = item.get("enrichment_allowed")
+            if value is None:
+                props = item.get("nodeProperties") or {}
+                value = props.get("enrichment_allowed")
+        else:
+            value = getattr(item, "enrichment_allowed", None)
+        if value is False:
+            return True
+        return isinstance(value, str) and value.strip().lower() == "false"
+
     async def execute(self, values: List[Any]) -> List[Dict[str, Any]]:
         if self.name() != "enricher_orchestrator":
             Logger.info(self.sketch_id, {"message": f"Enricher {self.name()} started."})
         try:
             await self.async_init()
             preprocessed = self.preprocess(values)
+            # Investigation-role gate: drop inputs whose
+            # enrichment_allowed is False (related people are graph
+            # evidence, not enrichment targets). Enforced here so it
+            # covers every enricher, custom and upstream alike.
+            allowed = []
+            for item in preprocessed:
+                if self._enrichment_blocked(item):
+                    label = (
+                        getattr(item, "label", None)
+                        or getattr(item, "full_name", None)
+                        or type(item).__name__
+                    )
+                    Logger.warn(
+                        self.sketch_id,
+                        {"message": (
+                            f"Enricher {self.name()} skipped '{label}': "
+                            "enrichment_allowed is false (related person, "
+                            "not an investigation subject). Promote the "
+                            "node to primary_subject to enrich it."
+                        )},
+                    )
+                else:
+                    allowed.append(item)
+            preprocessed = allowed
             results = await self.scan(preprocessed)
             processed = self.postprocess(results, preprocessed)
 
@@ -469,6 +514,7 @@ class Enricher(ABC):
         from_obj,
         to_obj,
         rel_label="IS_RELATED_TO",
+        properties=None,
     ) -> None:
         """
         Create a relationship between two nodes.
@@ -485,7 +531,8 @@ class Enricher(ABC):
             rel_label: Either relationship type (Pydantic) or source node key value
         """
         self._graph_service.create_relationship(
-            from_obj=from_obj, to_obj=to_obj, rel_label=rel_label
+            from_obj=from_obj, to_obj=to_obj, rel_label=rel_label,
+            properties=properties,
         )
 
     def log_graph_message(self, message: str) -> None:

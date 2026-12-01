@@ -162,6 +162,7 @@ class GraphService:
         from_obj: BaseModel,
         to_obj: BaseModel,
         rel_label: str = "IS_RELATED_TO",
+        properties: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Create a relationship between two nodes.
@@ -177,7 +178,7 @@ class GraphService:
         """
 
         neo4j_rel_dict: GraphDict = GraphSerializer.graph_edge_to_neo4j_dict(
-            from_obj, to_obj, rel_label
+            from_obj, to_obj, rel_label, properties=properties
         )
 
         if self._enable_batching:
@@ -197,12 +198,14 @@ class GraphService:
         from_element_id: str,
         to_element_id: str,
         rel_label: str = "IS_RELATED_TO",
+        properties: Optional[Dict[str, Any]] = None,
     ):
         return self._repository.create_relationship_by_element_id(
             from_element_id=from_element_id,
             to_element_id=to_element_id,
             rel_label=rel_label,
             sketch_id=self._sketch_id,
+            properties=properties,
         )
 
     def get_neighbors(self, node_id: str) -> GraphData:

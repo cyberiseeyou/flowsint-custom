@@ -59,6 +59,10 @@ class GraphEdge(BaseModel):
     type: Optional[str] = None
     weight: Optional[float] = None
     confidence_level: Optional[Union[float, str]] = None
+    # Relationship properties stored on the Neo4j edge (provenance:
+    # collected_at, source, information_classification, ...). Internal
+    # keys (uuid, sketch_id, match descriptors) are filtered out on read.
+    properties: Dict[str, Any] = Field(default_factory=dict)
 
 
 class GraphData(BaseModel):
