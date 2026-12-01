@@ -1115,12 +1115,17 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "name": "run_enricher",
             "description": (
                 "Run a named enricher on a node immediately (no "
-                "confirmation needed). The target Individual must be "
+                "confirmation needed). Individual targets must be "
                 "marked investigation_role=primary_subject or "
                 "family_member with enrichment_allowed=true; if the "
                 "gate blocks you and the user's task implies "
                 "investigating that person, promote them with "
-                "set_investigation_role and retry. Check "
+                "set_investigation_role and retry. Identifier "
+                "targets (Phone, Email, Username, Location) are "
+                "authorized through their owner: a subject's or "
+                "family member's phone/email can be enriched "
+                "directly, as can an orphan identifier with no "
+                "owner in the graph yet. Check "
                 "list_enrichers first for the exact name and accepted "
                 "node type. Runs may take minutes; a 'running' result "
                 "means the task is still going — continue with other "
@@ -2419,6 +2424,99 @@ class ChatToolExecutor:
             raise ValueError(f"merge failed: {result.get('error')}")
         return result
 
+    def _individual_neighbors(
+        self, node_id: str
+    ) -> List[Tuple[str, bool]]:
+        """(label, authorized) for each Individual adjacent to a node."""
+        graph = self._get_graph_raw()
+        by_id = {n.get("id"): n for n in graph.get("nds", [])}
+        neighbors: List[Tuple[str, bool]] = []
+        seen = set()
+        for edge in graph.get("rls", []):
+            other_id = None
+            if edge.get("source") == node_id:
+                other_id = edge.get("target")
+            elif edge.get("target") == node_id:
+                other_id = edge.get("source")
+            if not other_id or other_id in seen:
+                continue
+            seen.add(other_id)
+            other = by_id.get(other_id)
+            if not other or not _is_individual(other):
+                continue
+            props = _props_of(other)
+            role = str(props.get("investigation_role") or "").strip().lower()
+            authorized = (
+                role in _AUTHORIZED_ROLES
+                and _enrichment_allowed(props.get("enrichment_allowed"))
+            )
+            neighbors.append((_node_label(other), authorized))
+        return neighbors
+
+    def _enrichment_gate_error(
+        self, node: Dict[str, Any]
+    ) -> Optional[str]:
+        """Gate verdict for an enrichment target; None means allowed.
+
+        Individuals: fail-closed — primary_subject or family_member
+        with enrichment_allowed=true only (relatives unrestricted,
+        associates restricted).
+
+        Identifiers and other non-Individual nodes (Phone, Email,
+        Username, Location, ...): authorized through their owner.
+        Allowed when enrichment_allowed is not explicitly false and
+        either an adjacent Individual is authorized, or no Individual
+        is adjacent at all (an orphan identifier — enriching it is
+        how its owner is found). Blocked when every adjacent
+        Individual is restricted: deepening a restricted person's
+        identifiers would enrich them through the back door.
+        """
+        properties = _props_of(node)
+        label = (
+            properties.get("full_name") or node.get("nodeLabel") or node.get("id")
+        )
+        if _is_individual(node):
+            role = str(
+                properties.get("investigation_role") or ""
+            ).strip().lower()
+            if (
+                _enrichment_allowed(properties.get("enrichment_allowed"))
+                and role in _AUTHORIZED_ROLES
+            ):
+                return None
+            return (
+                f"enrichment is blocked for '{label}': investigation_role "
+                f"is '{role or 'unspecified'}' and enrichment_allowed is "
+                f"{properties.get('enrichment_allowed')!r}. Only "
+                "primary_subject and family_member with "
+                "enrichment_allowed=true can be enriched. If the user's "
+                "task implies investigating this person, or the data "
+                "identifies them as family of a subject, call "
+                "set_investigation_role to promote them, then retry "
+                "this enrichment."
+            )
+        allowed_value = properties.get("enrichment_allowed")
+        if allowed_value is False or (
+            isinstance(allowed_value, str)
+            and allowed_value.strip().lower() == "false"
+        ):
+            return (
+                f"enrichment is blocked for '{label}': enrichment_allowed "
+                "is explicitly false on this node."
+            )
+        owners = self._individual_neighbors(str(node.get("id")))
+        if owners and not any(authorized for _name, authorized in owners):
+            names = ", ".join(name for name, _a in owners)
+            return (
+                f"enrichment is blocked for '{label}': it belongs to "
+                f"restricted person(s) ({names}) who are not authorized "
+                "for enrichment. If the user's task implies "
+                "investigating the owner, or the data identifies them "
+                "as family of a subject, promote the owner with "
+                "set_investigation_role, then retry."
+            )
+        return None
+
     def run_enricher(
         self, enricher_name: str, node_id: str, approved: bool = False
     ) -> Dict[str, Any]:
@@ -2448,26 +2546,13 @@ class ChatToolExecutor:
         node = self._find_node(node_id)
         if not node:
             raise ValueError(f"node {node_id} not found in the active sketch")
-        properties = node.get("nodeProperties") or {}
-        role = str(properties.get("investigation_role") or "").strip().lower()
+        properties = _props_of(node)
         label = (
             properties.get("full_name") or node.get("nodeLabel") or node_id
         )
-        if (
-            not _enrichment_allowed(properties.get("enrichment_allowed"))
-            or role not in _AUTHORIZED_ROLES
-        ):
-            raise ValueError(
-                f"enrichment is blocked for '{label}': investigation_role "
-                f"is '{role or 'unspecified'}' and enrichment_allowed is "
-                f"{properties.get('enrichment_allowed')!r}. Only "
-                "primary_subject and family_member with "
-                "enrichment_allowed=true can be enriched. If the user's "
-                "task implies investigating this person, or the data "
-                "identifies them as family of a subject, call "
-                "set_investigation_role to promote them, then retry "
-                "this enrichment."
-            )
+        gate_error = self._enrichment_gate_error(node)
+        if gate_error:
+            raise ValueError(gate_error)
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
