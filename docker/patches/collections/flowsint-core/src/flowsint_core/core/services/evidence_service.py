@@ -83,6 +83,50 @@ class EvidenceService(SketchScopedService):
         self._refresh(record)
         return record
 
+    def create_retrieval_record(
+        self,
+        sketch_id: UUID,
+        job_id: UUID,
+        enricher_name: str,
+        target_labels: List[str],
+        target_node_uuids: List[str],
+        records_returned: Optional[int] = None,
+        created_by: Optional[UUID] = None,
+    ) -> EvidenceRecord:
+        """Auto-create the evidence record for one enrichment retrieval.
+
+        System-created (no investigator permission check): the job's
+        launch already passed authorization. The record is linked to
+        every target node so the retrieval is traceable from the graph.
+        """
+        targets = ", ".join([t for t in target_labels if t]) or "graph"
+        record = EvidenceRecord(
+            sketch_id=sketch_id,
+            title=f"{enricher_name} retrieval — {targets}",
+            source_type="enrichment",
+            description=(
+                f"Automatic evidence record for enrichment job {job_id} "
+                f"({enricher_name}); records returned: "
+                f"{records_returned if records_returned is not None else 'unknown'}."
+            ),
+            created_by=created_by,
+            enrichment_job_id=job_id,
+        )
+        self._evidence_repo.add(record)
+        self._flush()
+        for node_uuid in target_node_uuids or []:
+            self._evidence_repo.add_link(
+                EvidenceLink(
+                    evidence_id=record.id,
+                    target_type=EvidenceTargetType.NODE,
+                    target_uuid=node_uuid,
+                    link_type="retrieval_target",
+                )
+            )
+        self._commit()
+        self._refresh(record)
+        return record
+
     def get_record(
         self, sketch_id: UUID, user_id: UUID, evidence_id: UUID
     ) -> EvidenceRecord:

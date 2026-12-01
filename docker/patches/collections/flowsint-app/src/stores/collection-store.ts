@@ -104,6 +104,8 @@ interface CollectionState {
     confidenceSource?: string | null
     confidenceCredibility?: number | null
     notes?: string | null
+    validFrom?: string | null
+    validUntil?: string | null
   }) => Promise<RelationshipClassification>
 
   loadEvidenceForTarget: (
@@ -388,7 +390,9 @@ export const useCollectionStore = create<CollectionState>()((set, get) => ({
         verification_status: input.verificationStatus ?? null,
         confidence_source: input.confidenceSource ?? null,
         confidence_credibility: input.confidenceCredibility ?? null,
-        notes: input.notes ?? null
+        notes: input.notes ?? null,
+        valid_from: input.validFrom ?? null,
+        valid_until: input.validUntil ?? null
       })
       // Re-read the row: the upsert response is the pre-refresh row, and
       // the panel must display exactly what persisted (the backend

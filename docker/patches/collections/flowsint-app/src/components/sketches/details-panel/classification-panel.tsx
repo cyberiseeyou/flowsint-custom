@@ -45,6 +45,8 @@ export const ClassificationPanel = memo(function ClassificationPanel({
   const [confidenceSource, setConfidenceSource] = useState('')
   const [confidenceCredibility, setConfidenceCredibility] = useState('')
   const [notes, setNotes] = useState('')
+  const [validFrom, setValidFrom] = useState('')
+  const [validUntil, setValidUntil] = useState('')
   const [loading, setLoading] = useState(false)
   const [loadedUuid, setLoadedUuid] = useState<string | null>(null)
 
@@ -69,6 +71,8 @@ export const ClassificationPanel = memo(function ClassificationPanel({
     confidence_source?: string | null
     confidence_credibility?: number | null
     notes?: string | null
+    valid_from?: string | null
+    valid_until?: string | null
   }) => {
     setClassification(row.classification)
     setCustomType(row.custom_type ?? '')
@@ -79,6 +83,8 @@ export const ClassificationPanel = memo(function ClassificationPanel({
       row.confidence_credibility != null ? String(row.confidence_credibility) : ''
     )
     setNotes(row.notes ?? '')
+    setValidFrom(row.valid_from ?? '')
+    setValidUntil(row.valid_until ?? '')
   }
 
   useEffect(() => {
@@ -100,7 +106,9 @@ export const ClassificationPanel = memo(function ClassificationPanel({
         verificationStatus,
         confidenceSource: confidenceSource || null,
         confidenceCredibility: confidenceCredibility ? Number(confidenceCredibility) : null,
-        notes: notes.trim() || null
+        notes: notes.trim() || null,
+        validFrom: validFrom || null,
+        validUntil: validUntil || null
       })
       // Refresh the form from the saved row (the store re-reads the row
       // after the upsert): the displayed values must match what persisted,
@@ -248,6 +256,29 @@ export const ClassificationPanel = memo(function ClassificationPanel({
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">Valid from</label>
+              <Input
+                type="date"
+                value={validFrom}
+                onChange={(e) => setValidFrom(e.target.value)}
+                className="h-8 text-xs"
+                disabled={!canEdit}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">Valid until</label>
+              <Input
+                type="date"
+                value={validUntil}
+                onChange={(e) => setValidUntil(e.target.value)}
+                className="h-8 text-xs"
+                disabled={!canEdit}
+              />
             </div>
           </div>
 

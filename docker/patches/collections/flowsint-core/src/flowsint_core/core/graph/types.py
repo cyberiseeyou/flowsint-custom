@@ -47,6 +47,23 @@ class GraphNode(BaseModel):
     y: Optional[float] = 100.0
 
 
+def node_props_dict(node: "GraphNode") -> Dict[str, Any]:
+    """Return a node's properties as a plain dict.
+
+    ``nodeProperties`` holds the deserialized FlowsintType entity
+    (a pydantic object), not a dict — callers must not call
+    ``.get()`` or ``dict()`` on it directly.
+    """
+    props = getattr(node, "nodeProperties", None)
+    if props is None:
+        return {}
+    if isinstance(props, dict):
+        return dict(props)
+    if hasattr(props, "model_dump"):
+        return props.model_dump(mode="json", serialize_as_any=True)
+    return dict(vars(props))
+
+
 class GraphEdge(BaseModel):
     id: str
     # Durable UUID stored as a Neo4j property (uuid). See GraphNode.uuid.

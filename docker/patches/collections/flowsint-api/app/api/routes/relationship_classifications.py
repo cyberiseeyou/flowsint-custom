@@ -68,6 +68,8 @@ def classify(
             confidence_source=data.confidence_source,
             confidence_credibility=data.confidence_credibility,
             notes=data.notes,
+            valid_from=data.valid_from,
+            valid_until=data.valid_until,
         )
     except (NotFoundError, PermissionDeniedError, ValidationError, DatabaseError) as e:
         _handle_errors(e)
@@ -135,6 +137,8 @@ def update_classification(
             if data.confidence_credibility is not None
             else existing.confidence_credibility,
             notes=data.notes if data.notes is not None else existing.notes,
+            valid_from=data.valid_from if data.valid_from is not None else existing.valid_from,
+            valid_until=data.valid_until if data.valid_until is not None else existing.valid_until,
         )
     except (NotFoundError, PermissionDeniedError, ValidationError, DatabaseError) as e:
         _handle_errors(e)

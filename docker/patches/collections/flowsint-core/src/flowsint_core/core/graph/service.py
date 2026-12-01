@@ -5,6 +5,7 @@ This module provides a service layer for graph operations,
 integrating repository and logging functionality.
 """
 
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Protocol
 
 from flowsint_types import FlowsintType
@@ -14,6 +15,13 @@ from .repository import Neo4jGraphRepository
 from .repository_protocol import GraphRepositoryProtocol
 from .serializer import GraphSerializer, TypeResolver
 from .types import GraphData, GraphDict, GraphNode
+
+# Observation source for graph writes in the current execution
+# context. The chat executor sets this to "ai_assistant" so AI-made
+# writes are attributed to the assistant, not the investigator.
+observation_source_context: ContextVar[str] = ContextVar(
+    "observation_source_context", default="investigator"
+)
 
 
 class LoggerProtocol(Protocol):
@@ -66,6 +74,98 @@ class GraphService:
         self._logger = logger
         self._enable_batching = enable_batching
         self._type_resolver = type_resolver
+        # Source label recorded on observations for writes through this
+        # service instance ("investigator" for UI/API, "ai_assistant"
+        # for chat). Enricher runs record via the Celery task diff.
+        self.observation_source = "investigator"
+        self.record_observations = True
+
+    def _effective_observation_source(self) -> str:
+        if self.observation_source != "investigator":
+            return self.observation_source
+        return observation_source_context.get()
+
+    def _after_node_write(self, element_id: Optional[str]) -> None:
+        """Best-effort provenance recording after a non-batched write.
+
+        Records observations for the node's data properties and syncs
+        the primary-subject record when role properties are present.
+        Never raises into the graph write path.
+        """
+        if not self.record_observations or not element_id:
+            return
+        try:
+            rows = self._repository.get_nodes_by_ids([element_id], self._sketch_id)
+            if not rows:
+                return
+            props = rows[0].get("data") or rows[0]
+            node_uuid = props.get("uuid")
+            if not node_uuid:
+                return
+            # Repository rows carry flattened storage keys
+            # (nodeProperties.<name>); normalize to bare names.
+            props = {
+                (k[len("nodeProperties."):] if k.startswith("nodeProperties.") else k): v
+                for k, v in props.items()
+                if not k.startswith("nodeMetadata.")
+            }
+            from flowsint_core.core.services.observation_service import (
+                record_node_write_observations,
+            )
+
+            record_node_write_observations(
+                self._sketch_id, str(node_uuid), props,
+                default_source=self._effective_observation_source(),
+            )
+            if "investigation_role" in props:
+                self._sync_subject_record(str(node_uuid), props)
+        except Exception:
+            # Provenance recording must never fail a graph write.
+            pass
+
+    def _sync_subject_record(self, node_uuid: str, props: Dict[str, Any]) -> None:
+        """Mirror role properties into the primary_subjects record."""
+        from uuid import UUID as _UUID
+
+        from flowsint_core.core.enums import InvestigationRole
+        from flowsint_core.core.models import PrimarySubject
+        from flowsint_core.core.postgre_db import SessionLocal
+        from flowsint_core.core.repositories import (
+            PrimarySubjectRepository,
+            SketchRepository,
+        )
+
+        role_raw = str(props.get("investigation_role") or "").lower()
+        try:
+            role = InvestigationRole(role_raw)
+        except ValueError:
+            return
+        allowed_raw = props.get("enrichment_allowed")
+        allowed = allowed_raw is True or (
+            isinstance(allowed_raw, str)
+            and allowed_raw.strip().lower() in {"true", "1", "yes"}
+        ) or allowed_raw == 1
+        allowed = allowed and role == InvestigationRole.PRIMARY_SUBJECT
+        session = SessionLocal()
+        try:
+            sketch_id = _UUID(str(self._sketch_id))
+            repo = PrimarySubjectRepository(session)
+            record = repo.get_by_node(sketch_id, node_uuid)
+            if record is None:
+                sketch = SketchRepository(session).get_by_id(sketch_id)
+                record = PrimarySubject(
+                    investigation_id=sketch.investigation_id if sketch else None,
+                    sketch_id=sketch_id,
+                    node_uuid=node_uuid,
+                    designated_via="graph_write",
+                )
+                repo.add(record)
+            record.node_label = props.get("nodeLabel") or record.node_label
+            record.role = role
+            record.enrichment_allowed = allowed
+            session.commit()
+        finally:
+            session.close()
 
     @property
     def sketch_id(self) -> str:
@@ -102,10 +202,12 @@ class GraphService:
                 sketch_id=self._sketch_id,
             )
         else:
-            return self._repository.create_node(
+            element_id = self._repository.create_node(
                 node_obj=neo4j_node_dict,
                 sketch_id=self._sketch_id,
             )
+            self._after_node_write(element_id)
+            return element_id
 
     def create_node_from_flowsint_type(self, node_obj: FlowsintType) -> str | None:
         """
@@ -134,10 +236,12 @@ class GraphService:
                 sketch_id=self._sketch_id,
             )
         else:
-            return self._repository.create_node(
+            element_id = self._repository.create_node(
                 node_obj=neo4j_node_dict,
                 sketch_id=self._sketch_id,
             )
+            self._after_node_write(element_id)
+            return element_id
 
     def get_sketch_graph(self) -> GraphData:
         graph_data = self.repository.get_sketch_graph(self.sketch_id)
@@ -222,11 +326,13 @@ class GraphService:
     def update_node(self, element_id: str, updates: Dict[str, Any]) -> str | None:
         flatten_updates = GraphSerializer.flatten(updates)
         """Update a node by its element ID."""
-        return self._repository.update_node(
+        result = self._repository.update_node(
             element_id=element_id,
             updates=flatten_updates,
             sketch_id=self._sketch_id,
         )
+        self._after_node_write(element_id)
+        return result
 
     def update_nodes_positions(self, positions: List[Dict[str, Any]]) -> int:
         """Update positions (x, y) for multiple nodes in batch."""

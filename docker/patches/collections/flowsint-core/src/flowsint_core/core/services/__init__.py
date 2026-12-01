@@ -16,6 +16,18 @@ from .collection_suggestion_service import (
     create_collection_suggestion_service,
 )
 from .evidence_service import EvidenceService, create_evidence_service
+from .audit_service import AuditService, create_audit_service
+from .enrichment_job_service import (
+    EnrichmentJobService,
+    create_enrichment_job_service,
+)
+from .merge_candidate_service import (
+    MergeCandidateService,
+    create_merge_candidate_service,
+)
+from .observation_service import ObservationService, create_observation_service
+from .review_service import ReviewService, create_review_service
+from .subject_service import SubjectService, create_subject_service
 from .relationship_classification_service import (
     RelationshipClassificationService,
     create_relationship_classification_service,
@@ -106,6 +118,19 @@ __all__ = [
     "create_evidence_service",
     "RelationshipClassificationService",
     "create_relationship_classification_service",
+    # Investigation records (review Phase 2/4)
+    "AuditService",
+    "create_audit_service",
+    "EnrichmentJobService",
+    "create_enrichment_job_service",
+    "MergeCandidateService",
+    "create_merge_candidate_service",
+    "ObservationService",
+    "create_observation_service",
+    "ReviewService",
+    "create_review_service",
+    "SubjectService",
+    "create_subject_service",
     # Vault
     "VaultService",
     "create_vault_service",

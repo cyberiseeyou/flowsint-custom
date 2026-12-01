@@ -37,6 +37,7 @@ import IconPicker from '@/components/shared/icon-picker'
 import Relationships from './relationships'
 import NeighborsGraph from './neighbors'
 import { EvidencePanel } from './evidence-panel'
+import { InvestigationPanel } from './investigation-panel'
 import { Circle, Square, Triangle, Hexagon } from 'lucide-react'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Slider } from '@/components/ui/slider'
@@ -573,6 +574,9 @@ const DetailsPanel = memo(() => {
 
         {/* Properties tab */}
         <TabsContent value="properties" className="flex-1 min-h-0 overflow-y-auto mt-0 pb-6">
+          {(node.nodeType ?? '').toLowerCase() === 'individual' && (
+            <InvestigationPanel node={node} />
+          )}
           <CollapsibleSection label="Properties" defaultOpen noBorderTop>
             {propertiesFields.length > 0 ? (
               propertiesFields.map(([key, value]) => (

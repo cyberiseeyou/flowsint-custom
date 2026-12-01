@@ -405,6 +405,18 @@ else
             note "restart the api/celery containers to pick them up:"
             note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d"
         fi
+        # Warn when the Flowsint checkout is not at the pinned upstream
+        # commit: patch files are full-file copies from that revision.
+        if [ -f "$REPO_DIR/UPSTREAM_PIN" ] && [ -d "$FLOWSINT_DIR/.git" ]; then
+            PIN_COMMIT="$(sed -n 's/^UPSTREAM_COMMIT=//p' "$REPO_DIR/UPSTREAM_PIN" | tail -n1)"
+            if [ -n "$PIN_COMMIT" ]; then
+                if (cd "$FLOWSINT_DIR" && git merge-base --is-ancestor "$PIN_COMMIT" HEAD 2>/dev/null); then
+                    ok "Flowsint checkout contains pinned upstream $PIN_COMMIT"
+                else
+                    warn "Flowsint checkout does not contain pinned upstream commit $PIN_COMMIT — patches may not apply cleanly"
+                fi
+            fi
+        fi
         # Apply the Advanced Collections patches. The files under
         # docker/patches/collections/ mirror upstream paths, so each
         # one is copied straight over the matching file in the
@@ -439,29 +451,48 @@ fi
 # ---------------------------------------------------------------------------
 step "6/7 — Installing runtime files"
 mkdir -p "$INSTALL_DIR/tps_project"
-# Install every scraper module used by the host API, including shared helpers.
-for f in tps.py ftn.py beacon.py chrome_cdp.py mycase_docs.py mlpl.py warmup_tps.py beacon_tool.py name_variants.py entity_resolution.py; do
-    if [ -f "$REPO_DIR/scrapers/$f" ]; then
-        cp "$REPO_DIR/scrapers/$f" "$INSTALL_DIR/tps_project/$f" && ok "scrapers/$f"
+# Single installation manifest: every runtime file the host API, scrapers,
+# and Maltego server need, as "repo-relative:install-relative" pairs. The
+# copy loop and the final verification both read this list, so a file can
+# never be installed without being verified (or vice versa).
+RUNTIME_MANIFEST="
+scrapers/tps.py:tps.py
+scrapers/ftn.py:ftn.py
+scrapers/beacon.py:beacon.py
+scrapers/chrome_cdp.py:chrome_cdp.py
+scrapers/mycase_docs.py:mycase_docs.py
+scrapers/mlpl.py:mlpl.py
+scrapers/warmup_tps.py:warmup_tps.py
+scrapers/beacon_tool.py:beacon_tool.py
+scrapers/name_variants.py:name_variants.py
+scrapers/entity_resolution.py:entity_resolution.py
+scrapers/tools/inject_tps_cookies.py:tools/inject_tps_cookies.py
+scrapers/tools/inject_beacon_cookies.py:tools/inject_beacon_cookies.py
+scrapers/tools/refresh_beacon_cookies_from_har.py:tools/refresh_beacon_cookies_from_har.py
+host-api/tps_host_api.py:tps_host_api.py
+maltego/sdk_transforms.py:sdk_transforms.py
+maltego/llm.py:llm.py
+maltego/project.py:project.py
+maltego/settings.py:settings.py
+maltego/extensions.py:extensions.py
+maltego/flowsint_entities.py:flowsint_entities.py
+maltego/sdk_server.py:sdk_server.py
+"
+MANIFEST_MISSING=0
+for entry in $RUNTIME_MANIFEST; do
+    src="${entry%%:*}"
+    dest="${entry##*:}"
+    if [ -f "$REPO_DIR/$src" ]; then
+        mkdir -p "$INSTALL_DIR/tps_project/$(dirname "$dest")"
+        cp "$REPO_DIR/$src" "$INSTALL_DIR/tps_project/$dest" && ok "$src"
     else
-        warn "required scraper module missing: scrapers/$f"
+        warn "required runtime file missing from repo: $src"
+        MANIFEST_MISSING=1
     fi
 done
-mkdir -p "$INSTALL_DIR/tps_project/tools"
-for f in inject_tps_cookies.py inject_beacon_cookies.py refresh_beacon_cookies_from_har.py; do
-    if [ -f "$REPO_DIR/scrapers/tools/$f" ]; then
-        cp "$REPO_DIR/scrapers/tools/$f" "$INSTALL_DIR/tps_project/tools/$f"
-    fi
-done
-if [ -f "$REPO_DIR/host-api/tps_host_api.py" ]; then
-    cp "$REPO_DIR/host-api/tps_host_api.py" "$INSTALL_DIR/tps_project/tps_host_api.py" \
-        && ok "host-api/tps_host_api.py"
+if [ "$MANIFEST_MISSING" -ne 0 ]; then
+    warn "installation is incomplete — fix the missing files above and re-run"
 fi
-for f in sdk_transforms.py llm.py project.py settings.py extensions.py flowsint_entities.py sdk_server.py; do
-    if [ -f "$REPO_DIR/maltego/$f" ]; then
-        cp "$REPO_DIR/maltego/$f" "$INSTALL_DIR/tps_project/$f"
-    fi
-done
 ok "runtime files installed to $INSTALL_DIR/tps_project"
 note "the host API listens on :8000, the Maltego server on :3000 (loopback HTTPS)"
 
@@ -584,9 +615,11 @@ else
     warn "enricher package directory not found — helpers not verified"
     MISSING=1
 fi
-for f in tps.py ftn.py beacon.py chrome_cdp.py mycase_docs.py mlpl.py warmup_tps.py beacon_tool.py name_variants.py entity_resolution.py tps_host_api.py; do
-    if [ ! -f "$INSTALL_DIR/tps_project/$f" ]; then
-        warn "missing runtime file: $INSTALL_DIR/tps_project/$f"
+# Verification reads the same manifest as the copy loop.
+for entry in $RUNTIME_MANIFEST; do
+    dest="${entry##*:}"
+    if [ ! -f "$INSTALL_DIR/tps_project/$dest" ]; then
+        warn "missing runtime file: $INSTALL_DIR/tps_project/$dest"
         MISSING=1
     fi
 done

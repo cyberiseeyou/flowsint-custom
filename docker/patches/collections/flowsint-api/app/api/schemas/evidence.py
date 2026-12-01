@@ -32,6 +32,7 @@ class EvidenceRead(ORMBase):
     description: Optional[str]
     collected_at: datetime
     created_by: Optional[UUID4]
+    enrichment_job_id: Optional[UUID4] = None
 
 
 class EvidenceLinkCreate(BaseModel):

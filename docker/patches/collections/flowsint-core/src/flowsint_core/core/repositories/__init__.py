@@ -20,6 +20,13 @@ from .relationship_classification_repository import (
     RelationshipClassificationRepository,
 )
 from .collection_suggestion_repository import CollectionSuggestionRepository
+from .investigation_records_repository import (
+    AuditEventRepository,
+    EnrichmentJobRepository,
+    MergeCandidateRepository,
+    ObservationRepository,
+    PrimarySubjectRepository,
+)
 
 __all__ = [
     "BaseRepository",
@@ -39,4 +46,9 @@ __all__ = [
     "EvidenceRepository",
     "RelationshipClassificationRepository",
     "CollectionSuggestionRepository",
+    "AuditEventRepository",
+    "EnrichmentJobRepository",
+    "MergeCandidateRepository",
+    "ObservationRepository",
+    "PrimarySubjectRepository",
 ]

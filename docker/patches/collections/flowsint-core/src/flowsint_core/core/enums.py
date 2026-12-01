@@ -71,3 +71,63 @@ class SuggestionStatus(str, Enum):
     PENDING = "pending"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
+
+
+class InvestigationRole(str, Enum):
+    """Role an entity plays in an investigation.
+
+    Only PRIMARY_SUBJECT may be enriched; every other role is graph-only
+    unless an investigator explicitly promotes the entity.
+    """
+
+    PRIMARY_SUBJECT = "primary_subject"
+    RELATED_PERSON = "related_person"
+    ASSOCIATE = "associate"
+    WITNESS = "witness"
+    ORGANIZATION_CONTACT = "organization_contact"
+    CANDIDATE_SUBJECT = "candidate_subject"
+    FAMILY_MEMBER = "family_member"
+    SECONDARY_SUBJECT = "secondary_subject"
+
+
+class InformationClassification(str, Enum):
+    """How a collected value is supported.
+
+    OBSERVED: directly returned by one source. CORROBORATED: supported
+    by independent sources. INFERRED: derived by analysis or a model.
+    VERIFIED: reviewed and accepted by an investigator.
+    """
+
+    OBSERVED = "observed"
+    CORROBORATED = "corroborated"
+    INFERRED = "inferred"
+    VERIFIED = "verified"
+
+
+class EnrichmentJobStatus(str, Enum):
+    """Lifecycle of one enrichment job."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class MergeCandidateStatus(str, Enum):
+    """Review lifecycle of a proposed identity merge."""
+
+    PROPOSED = "proposed"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXECUTED = "executed"
+    FAILED = "failed"
+    PARTIAL_FAILURE = "partial_failure"
+
+
+class AuditActorType(str, Enum):
+    """Who performed an audited action."""
+
+    INVESTIGATOR = "investigator"
+    AI_ASSISTANT = "ai_assistant"
+    SYSTEM = "system"
+    SERVICE = "service"

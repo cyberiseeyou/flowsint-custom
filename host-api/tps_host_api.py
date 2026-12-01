@@ -65,7 +65,7 @@ import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import contextmanager, nullcontext
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock as _ThreadLock
 import hmac
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -93,6 +93,54 @@ _BROWSER_ENDPOINTS = {
     "/trigger-beacon-address", "/trigger-mycase", "/trigger-mycase-case",
     "/trigger-mycase-docs", "/trigger-imll", "/trigger-blackbird",
 }
+
+# Source-network restriction: only loopback, Docker bridge networks, and
+# the tailnet (CGNAT range) may reach the API by default, even though the
+# socket binds 0.0.0.0 so Docker containers can connect via the host
+# gateway. Override with TPS_HOST_API_ALLOW (comma-separated CIDRs).
+import ipaddress as _ipaddress
+
+_ALLOW_NETWORKS = []
+for _cidr in os.environ.get(
+    "TPS_HOST_API_ALLOW", "127.0.0.0/8,172.16.0.0/12,100.64.0.0/10"
+).split(","):
+    _cidr = _cidr.strip()
+    if _cidr:
+        try:
+            _ALLOW_NETWORKS.append(_ipaddress.ip_network(_cidr, strict=False))
+        except ValueError:
+            logger.warning("ignoring invalid TPS_HOST_API_ALLOW entry: %s", _cidr)
+
+
+def _source_allowed(address: str) -> bool:
+    """Return True when the client address is inside an allowed network."""
+    try:
+        ip = _ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return any(ip in network for network in _ALLOW_NETWORKS)
+
+
+# Per-source token-bucket rate limit. Browser work is already serialized;
+# this bounds request floods from any single client.
+_RATE_PER_MINUTE = max(1, int(os.environ.get("TPS_HOST_API_RATE_PER_MINUTE", "120")))
+_RATE_BURST = max(1, int(os.environ.get("TPS_HOST_API_RATE_BURST", "30")))
+_RATE_LOCK = _ThreadLock()
+_RATE_BUCKETS: Dict[str, Any] = {}
+
+
+def _rate_limited(address: str) -> bool:
+    """Consume one token for ``address``; True when the bucket is empty."""
+    now = time.monotonic()
+    refill_per_second = _RATE_PER_MINUTE / 60.0
+    with _RATE_LOCK:
+        tokens, updated = _RATE_BUCKETS.get(address, (float(_RATE_BURST), now))
+        tokens = min(float(_RATE_BURST), tokens + (now - updated) * refill_per_second)
+        if tokens < 1.0:
+            _RATE_BUCKETS[address] = (tokens, now)
+            return True
+        _RATE_BUCKETS[address] = (tokens - 1.0, now)
+        return False
 
 
 @contextmanager
@@ -702,11 +750,86 @@ FLOWSINT_ENV = Path(os.environ.get(
 ))
 
 
+_TOKEN_CACHE: Dict[str, Any] = {"token": "", "expires_at": 0.0}
+_TOKEN_LOCK = _ThreadLock()
+
+
+def _jwt_expiry(token: str) -> float:
+    """Return the exp claim of a JWT without verifying it (0 if unreadable)."""
+    import base64
+
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return float(claims.get("exp") or 0)
+    except Exception:
+        return 0.0
+
+
+def _login_token() -> str:
+    """Obtain a Flowsint token through the supported login endpoint.
+
+    Uses FLOWSINT_SERVICE_SUBJECT + FLOWSINT_SERVICE_PASSWORD against
+    POST /auth/token and caches the result until shortly before expiry.
+    Returns an empty string when no password is configured or login fails.
+    """
+    subject = os.environ.get("FLOWSINT_SERVICE_SUBJECT", "").strip()
+    password = os.environ.get("FLOWSINT_SERVICE_PASSWORD", "")
+    if not subject or not password:
+        return ""
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE["token"]
+        if cached and _TOKEN_CACHE["expires_at"] - time.time() > 60:
+            return cached
+    try:
+        import urllib.parse
+        import urllib.request
+
+        body = urllib.parse.urlencode(
+            {"username": subject, "password": password}
+        ).encode()
+        request = urllib.request.Request(
+            f"{FLOWSINT_API_BASE}/auth/token",
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        token = str(payload.get("access_token") or "")
+        if not token:
+            logger.warning("Flowsint login returned no access_token")
+            return ""
+        with _TOKEN_LOCK:
+            _TOKEN_CACHE["token"] = token
+            _TOKEN_CACHE["expires_at"] = _jwt_expiry(token) or (time.time() + 600)
+        return token
+    except Exception as exc:
+        logger.warning("Flowsint service login failed: %s", exc)
+        return ""
+
+
 def _flowsint_token() -> str:
-    """Mint a short-lived Flowsint API JWT for a dedicated service account.
+    """Return a Flowsint API token for the dedicated service account.
+
+    Prefers the supported login flow (FLOWSINT_SERVICE_PASSWORD); falls
+    back to a short-lived JWT minted from AUTH_SECRET only when login is
+    unavailable, so a Flowsint auth outage cannot silently widen access
+    beyond the same dedicated subject.
+    """
+    token = _login_token()
+    if token:
+        return token
+    return _minted_token()
+
+
+def _minted_token() -> str:
+    """Mint a short-lived Flowsint API JWT for the service account.
 
     Reads AUTH_SECRET from the configured Flowsint .env and uses the
     FLOWSINT_SERVICE_SUBJECT environment variable as the token subject.
+    Fallback only; see _flowsint_token.
     """
     import base64
     import hashlib
@@ -792,12 +915,21 @@ class _Handler(BaseHTTPRequestHandler):
         return payload
 
     def do_GET(self) -> None:
+        if not _source_allowed(self.client_address[0]):
+            self._send_json(403, {"error": "source network not allowed"})
+            return
         if self.path in ("/health", "/"):
             self._send_json(200, {"status": "ok"})
         else:
             self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        if not _source_allowed(self.client_address[0]):
+            self._send_json(403, {"error": "source network not allowed"})
+            return
+        if _rate_limited(self.client_address[0]):
+            self._send_json(429, {"error": "rate limit exceeded"})
+            return
         if not HOST_API_TOKEN:
             logger.error("TPS_HOST_API_TOKEN is unset; rejecting host API requests")
             self._send_json(503, {"error": "host API authentication is not configured"})
@@ -862,6 +994,8 @@ class _Handler(BaseHTTPRequestHandler):
                     result = self._handle_beacon_address(body)
                 elif path == "/trigger-merge":
                     result = self._handle_merge(body)
+                elif path == "/execute-merge-candidate":
+                    result = self._handle_execute_merge_candidate(body)
                 else:
                     self._send_json(404, {"error": "not found"})
                     return
@@ -1068,6 +1202,40 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 - return the failure, never crash
             logger.exception("Merge resolution failed")
             return {"status": "error", "error": str(exc)}
+
+    def _handle_execute_merge_candidate(
+        self, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Execute one investigator-approved merge candidate.
+
+        POST {"candidate_id", "sketch_id", "node_a_uuid", "node_b_uuid"}.
+        The Flowsint API calls this after an investigator approves the
+        candidate; execution merges the pair and reconciles the graph,
+        returning success / partial_failure / failed with warnings.
+        """
+        sketch_id = str(body.get("sketch_id") or "").strip()
+        node_a_uuid = str(body.get("node_a_uuid") or "").strip()
+        node_b_uuid = str(body.get("node_b_uuid") or "").strip()
+        if not sketch_id or not node_a_uuid or not node_b_uuid:
+            return {"status": "failed",
+                    "warnings": ["sketch_id, node_a_uuid, node_b_uuid required"]}
+        try:
+            import entity_resolution
+        except ImportError as exc:
+            return {"status": "failed",
+                    "warnings": [f"entity_resolution unavailable: {exc}"]}
+        try:
+            token = _flowsint_token()
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "failed",
+                    "warnings": [f"Flowsint token unavailable: {exc}"]}
+        try:
+            return entity_resolution.execute_merge_candidate(
+                sketch_id, node_a_uuid, node_b_uuid, FLOWSINT_API_BASE, token
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Merge candidate execution failed")
+            return {"status": "failed", "warnings": [str(exc)]}
 
     def _handle_ftn(self, body: Dict[str, Any]) -> Dict[str, Any]:
         first = str(body.get("first") or "").strip()

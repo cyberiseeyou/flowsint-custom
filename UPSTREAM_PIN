@@ -1,0 +1,6 @@
+# Upstream Flowsint pin for flowsint-custom patches.
+# The patch files under docker/patches/ are full-file copies taken from
+# this upstream commit. Applying them to a different upstream revision
+# may silently revert upstream fixes; setup.sh warns on a mismatch.
+UPSTREAM_REPO=https://github.com/reconurge/flowsint.git
+UPSTREAM_COMMIT=bd96c1a6d6dd4a26abfddb3abcacf93b47574067

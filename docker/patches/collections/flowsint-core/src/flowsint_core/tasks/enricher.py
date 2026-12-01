@@ -1,0 +1,283 @@
+import asyncio
+import uuid
+from typing import List, Optional
+
+from celery import states
+from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
+from sqlalchemy.orm import Session
+
+from flowsint_core.utils import to_json_serializable
+
+from ..core.celery import celery
+from ..core.enums import EventLevel
+from ..core.graph.types import node_props_dict
+from ..core.logger import Logger
+from ..core.models import Scan
+from ..core.postgre_db import SessionLocal, get_db
+from ..core.services import (
+    create_enrichment_job_service,
+    create_enricher_template_service,
+    create_evidence_service,
+    create_observation_service,
+    create_vault_service,
+)
+from ..core.template_enricher import TemplateEnricher
+from ..templates.types import Template
+
+# Auto-discover and register all enrichers
+load_all_enrichers()
+
+db: Session = next(get_db())
+
+
+def _graph_snapshot(sketch_id: str | None):
+    """Snapshot node properties by uuid plus node/edge counts.
+
+    Returns ({uuid: props}, node_count, edge_count). Best-effort: a
+    snapshot failure must never fail the enrichment itself.
+    """
+    if not sketch_id:
+        return {}, 0, 0
+    try:
+        from ..core.graph import create_graph_service
+
+        graph = create_graph_service(
+            sketch_id=sketch_id, enable_batching=False
+        ).get_sketch_graph()
+        snapshot = {}
+        for node in graph.nodes:
+            if node.uuid:
+                snapshot[node.uuid] = node_props_dict(node)
+        return snapshot, len(graph.nodes), len(graph.edges)
+    except Exception as exc:
+        Logger.error(sketch_id, {"message": f"Graph snapshot failed: {exc}"})
+        return {}, 0, 0
+
+
+def _finalize_job(session, task_id: str, sketch_id, owner_id,
+                  enricher_name: str, results, before, counts_before):
+    """Record job outcome, observations, and retrieval evidence."""
+    job_service = create_enrichment_job_service(session)
+    after, nodes_after, edges_after = _graph_snapshot(sketch_id)
+    records_returned = len(results) if isinstance(results, list) else None
+    job = job_service.mark_succeeded(
+        task_id,
+        records_returned=records_returned,
+        nodes_after=nodes_after,
+        edges_after=edges_after,
+    )
+    if job is None or not sketch_id:
+        return
+    sketch_uuid = uuid.UUID(sketch_id)
+    evidence = None
+    graph_changed = after != before
+    if graph_changed:
+        evidence = create_evidence_service(session).create_retrieval_record(
+            sketch_uuid,
+            job.id,
+            enricher_name,
+            list(job.target_labels or []),
+            list(job.target_node_uuids or []),
+            records_returned=records_returned,
+            created_by=uuid.UUID(owner_id) if owner_id else None,
+        )
+    create_observation_service(session).record_graph_diff(
+        sketch_uuid,
+        before,
+        after,
+        enrichment_job_id=job.id,
+        evidence_id=evidence.id if evidence else None,
+    )
+
+
+@celery.task(name="run_enricher", bind=True)
+def run_enricher(
+    self,
+    enricher_name: str,
+    serialized_objects: List[dict],
+    sketch_id: str | None,
+    owner_id: Optional[str] = None,
+):
+    session = SessionLocal()
+
+    try:
+        scan_id = uuid.UUID(self.request.id)
+
+        scan = Scan(
+            id=scan_id,
+            status=EventLevel.PENDING,
+            sketch_id=uuid.UUID(sketch_id) if sketch_id else None,
+        )
+        session.add(scan)
+        session.commit()
+
+        before, nodes_before, edges_before = _graph_snapshot(sketch_id)
+        create_enrichment_job_service(session).mark_running(
+            self.request.id, nodes_before=nodes_before, edges_before=edges_before
+        )
+
+        # Create vault instance if owner_id is provided
+        vault = None
+        if owner_id:
+            try:
+                vault = create_vault_service(session).for_user(uuid.UUID(owner_id))
+            except Exception as e:
+                Logger.error(
+                    sketch_id, {"message": f"Failed to create vault: {str(e)}"}
+                )
+
+        if not ENRICHER_REGISTRY.enricher_exists(enricher_name):
+            raise ValueError(f"Enricher '{enricher_name}' not found in registry")
+
+        enricher = ENRICHER_REGISTRY.get_enricher(
+            name=enricher_name,
+            sketch_id=sketch_id,
+            scan_id=scan_id,
+            vault=vault,
+        )
+
+        # Deserialize objects back into Pydantic models
+        # The preprocess method in Enricher will handle these already-parsed objects
+        results = asyncio.run(enricher.execute(values=serialized_objects))
+
+        scan.status = EventLevel.COMPLETED
+        scan.details = to_json_serializable(results)
+        session.commit()
+
+        try:
+            _finalize_job(
+                session, self.request.id, sketch_id, owner_id,
+                enricher_name, results, before, (nodes_before, edges_before),
+            )
+        except Exception as exc:
+            Logger.error(
+                sketch_id, {"message": f"Job finalization failed: {exc}"}
+            )
+
+        return {"result": scan.details}
+
+    except Exception as ex:
+        session.rollback()
+        error_logs = f"An error occurred: {str(ex)}"
+        print(f"Error in task: {error_logs}")
+
+        scan = session.query(Scan).filter(Scan.id == uuid.UUID(self.request.id)).first()
+        if scan:
+            scan.status = EventLevel.FAILED
+            scan.error = error_logs
+            session.commit()
+
+        try:
+            create_enrichment_job_service(session).mark_failed(
+                self.request.id, error_logs
+            )
+        except Exception:
+            pass
+
+        self.update_state(state=states.FAILURE)
+        raise ex
+
+    finally:
+        session.close()
+
+
+@celery.task(name="run_template_enricher", bind=True)
+def run_template_enricher(
+    self,
+    template_name: str,
+    serialized_objects: List[dict],
+    sketch_id: str | None,
+    owner_id: str,
+):
+    """Run an enricher defined by a YAML template stored in the database."""
+    session = SessionLocal()
+
+    try:
+        scan_id = uuid.UUID(self.request.id)
+
+        scan = Scan(
+            id=scan_id,
+            status=EventLevel.PENDING,
+            sketch_id=uuid.UUID(sketch_id) if sketch_id else None,
+        )
+        session.add(scan)
+        session.commit()
+
+        before, nodes_before, edges_before = _graph_snapshot(sketch_id)
+        create_enrichment_job_service(session).mark_running(
+            self.request.id, nodes_before=nodes_before, edges_before=edges_before
+        )
+
+        # Resolve vault for secrets
+        vault = None
+        try:
+            vault = create_vault_service(session).for_user(uuid.UUID(owner_id))
+        except Exception as e:
+            Logger.error(
+                sketch_id, {"message": f"Failed to create vault: {str(e)}"}
+            )
+
+        # Load template from database
+        template_service = create_enricher_template_service(session)
+        db_template = template_service.find_by_name(
+            template_name, uuid.UUID(owner_id)
+        )
+        if not db_template:
+            raise ValueError(
+                f"Template '{template_name}' not found for user {owner_id}"
+            )
+
+        template = Template(**db_template.content)
+
+        enricher = TemplateEnricher(
+            template=template,
+            sketch_id=sketch_id,
+            scan_id=str(scan_id),
+            vault=vault,
+        )
+
+        results = asyncio.run(enricher.execute(values=serialized_objects))
+
+        scan.status = EventLevel.COMPLETED
+        scan.details = to_json_serializable(results)
+        session.commit()
+
+        try:
+            _finalize_job(
+                session, self.request.id, sketch_id, owner_id,
+                template_name, results, before, (nodes_before, edges_before),
+            )
+        except Exception as exc:
+            Logger.error(
+                sketch_id, {"message": f"Job finalization failed: {exc}"}
+            )
+
+        return {"result": scan.details}
+
+    except Exception as ex:
+        session.rollback()
+        error_logs = f"An error occurred: {str(ex)}"
+        print(f"Error in template task: {error_logs}")
+
+        scan = (
+            session.query(Scan)
+            .filter(Scan.id == uuid.UUID(self.request.id))
+            .first()
+        )
+        if scan:
+            scan.status = EventLevel.FAILED
+            scan.error = error_logs
+            session.commit()
+
+        try:
+            create_enrichment_job_service(session).mark_failed(
+                self.request.id, error_logs
+            )
+        except Exception:
+            pass
+
+        self.update_state(state=states.FAILURE)
+        raise ex
+
+    finally:
+        session.close()

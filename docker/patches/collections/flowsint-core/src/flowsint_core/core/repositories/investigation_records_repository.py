@@ -1,0 +1,166 @@
+"""Repositories for investigation records: audit events, primary
+subjects, enrichment jobs, observations, and merge candidates."""
+from typing import List, Optional
+from uuid import UUID
+
+from ..enums import EnrichmentJobStatus, MergeCandidateStatus
+from ..models import (
+    AuditEvent,
+    EnrichmentJob,
+    MergeCandidate,
+    Observation,
+    PrimarySubject,
+)
+from .base import BaseRepository
+
+
+class AuditEventRepository(BaseRepository[AuditEvent]):
+    model = AuditEvent
+
+    def get_by_sketch(self, sketch_id: UUID, limit: int = 200) -> List[AuditEvent]:
+        return (
+            self._db.query(AuditEvent)
+            .filter(AuditEvent.sketch_id == sketch_id)
+            .order_by(AuditEvent.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+
+
+class PrimarySubjectRepository(BaseRepository[PrimarySubject]):
+    model = PrimarySubject
+
+    def get_by_sketch(self, sketch_id: UUID) -> List[PrimarySubject]:
+        return (
+            self._db.query(PrimarySubject)
+            .filter(PrimarySubject.sketch_id == sketch_id)
+            .order_by(PrimarySubject.created_at.asc())
+            .all()
+        )
+
+    def get_by_node(self, sketch_id: UUID, node_uuid: str) -> Optional[PrimarySubject]:
+        return (
+            self._db.query(PrimarySubject)
+            .filter(
+                PrimarySubject.sketch_id == sketch_id,
+                PrimarySubject.node_uuid == node_uuid,
+            )
+            .first()
+        )
+
+
+class EnrichmentJobRepository(BaseRepository[EnrichmentJob]):
+    model = EnrichmentJob
+
+    def get_by_sketch(self, sketch_id: UUID, limit: int = 100) -> List[EnrichmentJob]:
+        return (
+            self._db.query(EnrichmentJob)
+            .filter(EnrichmentJob.sketch_id == sketch_id)
+            .order_by(EnrichmentJob.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+
+    def get_by_celery_task(self, celery_task_id: str) -> Optional[EnrichmentJob]:
+        return (
+            self._db.query(EnrichmentJob)
+            .filter(EnrichmentJob.celery_task_id == celery_task_id)
+            .first()
+        )
+
+    def find_active_duplicate(
+        self, sketch_id: UUID, enricher_name: str, target_node_uuids: List[str]
+    ) -> Optional[EnrichmentJob]:
+        """An identical launch that is still queued or running, if any."""
+        active = (
+            self._db.query(EnrichmentJob)
+            .filter(
+                EnrichmentJob.sketch_id == sketch_id,
+                EnrichmentJob.enricher_name == enricher_name,
+                EnrichmentJob.status.in_(
+                    [EnrichmentJobStatus.QUEUED, EnrichmentJobStatus.RUNNING]
+                ),
+            )
+            .all()
+        )
+        wanted = set(target_node_uuids or [])
+        for job in active:
+            if set(job.target_node_uuids or []) == wanted:
+                return job
+        return None
+
+
+class ObservationRepository(BaseRepository[Observation]):
+    model = Observation
+
+    def get_by_node(self, sketch_id: UUID, node_uuid: str) -> List[Observation]:
+        return (
+            self._db.query(Observation)
+            .filter(
+                Observation.sketch_id == sketch_id,
+                Observation.node_uuid == node_uuid,
+            )
+            .order_by(Observation.collected_at.desc())
+            .all()
+        )
+
+    def get_by_sketch(self, sketch_id: UUID, limit: int = 1000) -> List[Observation]:
+        return (
+            self._db.query(Observation)
+            .filter(Observation.sketch_id == sketch_id)
+            .order_by(Observation.collected_at.desc())
+            .limit(limit)
+            .all()
+        )
+
+    def find_existing(
+        self, sketch_id: UUID, node_uuid: str, property_name: str,
+        value_text: Optional[str], source: str,
+    ) -> Optional[Observation]:
+        """Same node/property/value/source already recorded (dedupe)."""
+        return (
+            self._db.query(Observation)
+            .filter(
+                Observation.sketch_id == sketch_id,
+                Observation.node_uuid == node_uuid,
+                Observation.property_name == property_name,
+                Observation.value_text == value_text,
+                Observation.source == source,
+            )
+            .first()
+        )
+
+
+class MergeCandidateRepository(BaseRepository[MergeCandidate]):
+    model = MergeCandidate
+
+    def get_by_sketch(
+        self, sketch_id: UUID, status: Optional[MergeCandidateStatus] = None
+    ) -> List[MergeCandidate]:
+        query = self._db.query(MergeCandidate).filter(
+            MergeCandidate.sketch_id == sketch_id
+        )
+        if status is not None:
+            query = query.filter(MergeCandidate.status == status)
+        return query.order_by(MergeCandidate.created_at.desc()).all()
+
+    def find_open_pair(
+        self, sketch_id: UUID, a_uuid: str, b_uuid: str
+    ) -> Optional[MergeCandidate]:
+        """An undecided candidate for the same unordered pair, if any."""
+        return (
+            self._db.query(MergeCandidate)
+            .filter(
+                MergeCandidate.sketch_id == sketch_id,
+                MergeCandidate.status == MergeCandidateStatus.PROPOSED,
+                (
+                    (MergeCandidate.node_a_uuid == a_uuid)
+                    & (MergeCandidate.node_b_uuid == b_uuid)
+                )
+                | (
+                    (MergeCandidate.node_a_uuid == b_uuid)
+                    & (MergeCandidate.node_b_uuid == a_uuid)
+                ),
+            )
+            .first()
+        )

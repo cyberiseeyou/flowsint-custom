@@ -19,6 +19,7 @@ from app.api.routes import custom_types
 from app.api.routes import collections
 from app.api.routes import enricher_templates
 from app.api.routes import evidence
+from app.api.routes import investigation_records
 from app.api.routes import relationship_classifications
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
@@ -76,4 +77,9 @@ app.include_router(
     relationship_classifications.router,
     prefix="/api/sketches/{sketch_id}/relationship-classifications",
     tags=["relationship-classifications"],
+)
+app.include_router(
+    investigation_records.router,
+    prefix="/api/sketches/{sketch_id}",
+    tags=["investigation-records"],
 )

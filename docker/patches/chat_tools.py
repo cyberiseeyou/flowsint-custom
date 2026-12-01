@@ -233,7 +233,10 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "marked investigation_role=primary_subject and "
                 "enrichment_allowed=true. Related, candidate and unclassified "
                 "people are rejected. Check list_enrichers first for the exact "
-                "name and accepted node type."
+                "name and accepted node type. TWO-STEP: always call first "
+                "with approved=false to get a proposal, show it to the user, "
+                "and only call again with approved=true after the user "
+                "explicitly confirms in this conversation."
             ),
             "parameters": {
                 "type": "object",
@@ -246,8 +249,87 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                         "type": "string",
                         "description": "Graph element id of the node to enrich",
                     },
+                    "approved": {
+                        "type": "boolean",
+                        "description": (
+                            "true only after the user explicitly confirmed "
+                            "this exact enrichment in this conversation"
+                        ),
+                    },
                 },
                 "required": ["enricher_name", "node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_contradictions",
+            "description": (
+                "Find conflicting information in the sketch: properties "
+                "with different values from different sources, and people "
+                "who share identifiers but look like different individuals. "
+                "Read-only."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "suggest_next_steps",
+            "description": (
+                "Get evidence-backed investigative next steps for this "
+                "sketch: unenriched subjects, failed jobs, pending merge "
+                "candidates, contradictions, promotable leads, and missing "
+                "identifiers. Read-only."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "suggest_relationships",
+            "description": (
+                "Find proposed relationships: pairs of people who share a "
+                "phone, email, address, or other identifier node but have "
+                "no direct relationship edge yet. Each suggestion cites "
+                "the shared identifier as evidence. Read-only."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "accept_relationship_suggestion",
+            "description": (
+                "Accept a shared-identifier relationship suggestion: "
+                "creates an ASSOCIATED_WITH edge classified as reported "
+                "(unverified). TWO-STEP: call first with approved=false, "
+                "show the proposal, and only call with approved=true "
+                "after the user explicitly confirms."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_a_uuid": {
+                        "type": "string",
+                        "description": "Durable uuid of the first person",
+                    },
+                    "node_b_uuid": {
+                        "type": "string",
+                        "description": "Durable uuid of the second person",
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": (
+                            "true only after the user explicitly confirmed"
+                        ),
+                    },
+                },
+                "required": ["node_a_uuid", "node_b_uuid"],
             },
         },
     },
@@ -626,7 +708,10 @@ class ChatToolExecutor:
             raise ValueError(f"merge failed: {result.get('error')}")
         return result
 
-    def run_enricher(self, enricher_name: str, node_id: str) -> Dict[str, Any]:
+    def run_enricher(
+        self, enricher_name: str, node_id: str, approved: bool = False
+    ) -> Dict[str, Any]:
+        """Two-step enrichment: proposal first, run only on approval."""
         names = {e.get("name") for e in self._enricher_catalog}
         if names and enricher_name not in names:
             raise ValueError(
@@ -651,6 +736,23 @@ class ChatToolExecutor:
                 "enrichment is disabled for this related entity; explicitly promote "
                 "the entity through the investigation workflow before enriching it"
             )
+        label = (
+            properties.get("full_name") or node.get("nodeLabel") or node_id
+        )
+        if not approved:
+            return {
+                "status": "approval_required",
+                "proposal": {
+                    "enricher": enricher_name,
+                    "node_id": node_id,
+                    "node": label,
+                },
+                "instruction": (
+                    "Show this proposal to the user and ask for explicit "
+                    "confirmation. Only then call run_enricher again with "
+                    "approved=true."
+                ),
+            }
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
@@ -672,10 +774,32 @@ class ChatToolExecutor:
         ]
         if not entities:
             raise ValueError(f"node {node_id} could not be loaded for enrichment")
+        # Record the enrichment job (duplicate active launches reuse it).
+        from flowsint_core.core.services import create_enrichment_job_service
+
+        job_service = create_enrichment_job_service(self._db)
+        node_uuid = node.get("uuid") or properties.get("uuid") or ""
+        job = job_service.create_job(
+            UUID(sketch_id),
+            enricher_name,
+            [node_uuid] if node_uuid else [],
+            target_labels=[label],
+            created_by=self._user_id,
+        )
+        if job.celery_task_id:
+            return {
+                "status": "running",
+                "enricher": enricher_name,
+                "task_id": job.celery_task_id,
+                "job_id": str(job.id),
+                "duplicate": True,
+                "note": "an identical enrichment is already running",
+            }
         task = celery.send_task(
             "run_enricher",
             args=[enricher_name, entities, sketch_id, str(self._user_id)],
         )
+        job_service.attach_task(job.id, task.id)
 
         # Poll the actual Celery task state. Graph counts are not a task
         # lifecycle signal: an enricher may update existing nodes, or add a
@@ -690,6 +814,7 @@ class ChatToolExecutor:
                         "status": "completed",
                         "enricher": enricher_name,
                         "task_id": task.id,
+                        "job_id": str(job.id),
                         "nodes_before": before_counts[0],
                         "nodes_after": after_counts[0],
                         "edges_before": before_counts[1],
@@ -702,6 +827,7 @@ class ChatToolExecutor:
                     "status": "failed",
                     "enricher": enricher_name,
                     "task_id": task.id,
+                    "job_id": str(job.id),
                     "error": _truncate(task_error, 1000),
                 }
             time.sleep(ENRICHER_POLL_INTERVAL)
@@ -709,6 +835,7 @@ class ChatToolExecutor:
             "status": "running",
             "enricher": enricher_name,
             "task_id": task.id,
+            "job_id": str(job.id),
             "nodes_before": before_counts[0],
             "edges_before": before_counts[1],
             "note": (
@@ -718,6 +845,97 @@ class ChatToolExecutor:
         }
 
     # -- dispatch --------------------------------------------------------------
+
+    # -- review tools ------------------------------------------------------
+
+    def _review_service(self):
+        from flowsint_core.core.services import create_review_service
+
+        return create_review_service(self._db)
+
+    def find_contradictions(self) -> Dict[str, Any]:
+        sketch_id = self._require_sketch()
+        contradictions = self._review_service().find_contradictions(
+            UUID(sketch_id), self._user_id
+        )
+        return {"contradictions": contradictions, "count": len(contradictions)}
+
+    def suggest_next_steps(self) -> Dict[str, Any]:
+        sketch_id = self._require_sketch()
+        steps = self._review_service().suggest_next_steps(
+            UUID(sketch_id), self._user_id
+        )
+        return {"next_steps": steps, "count": len(steps)}
+
+    def suggest_relationships(self) -> Dict[str, Any]:
+        sketch_id = self._require_sketch()
+        suggestions = self._review_service().suggest_relationships(
+            UUID(sketch_id), self._user_id
+        )
+        return {"suggestions": suggestions, "count": len(suggestions)}
+
+    def accept_relationship_suggestion(
+        self, node_a_uuid: str, node_b_uuid: str, approved: bool = False
+    ) -> Dict[str, Any]:
+        """Two-step accept: proposal first, apply only on approval."""
+        sketch_id = self._require_sketch()
+        service = self._review_service()
+        suggestions = service.suggest_relationships(UUID(sketch_id), self._user_id)
+        match = next(
+            (s for s in suggestions
+             if {s["node_a_uuid"], s["node_b_uuid"]} == {node_a_uuid, node_b_uuid}),
+            None,
+        )
+        if match is None:
+            raise ValueError(
+                "no shared-identifier suggestion exists for this pair; "
+                "call suggest_relationships first"
+            )
+        if not approved:
+            return {
+                "status": "approval_required",
+                "proposal": match,
+                "instruction": (
+                    "Show this proposal and its evidence to the user. Only "
+                    "call accept_relationship_suggestion with approved=true "
+                    "after explicit confirmation."
+                ),
+            }
+        from flowsint_core.core.enums import AuditActorType
+
+        return service.accept_relationship_suggestion(
+            UUID(sketch_id), self._user_id, node_a_uuid, node_b_uuid,
+            actor_type=AuditActorType.AI_ASSISTANT,
+        )
+
+    def _audit_tool(self, name: str, result: Dict[str, Any]) -> None:
+        """Write an audit event for a graph-changing tool call."""
+        graph_changing = {
+            "update_node_properties", "add_note", "merge_nodes",
+            "run_enricher", "set_investigation_role",
+            "accept_relationship_suggestion",
+        }
+        if name not in graph_changing or result.get("error"):
+            return
+        if result.get("status") == "approval_required":
+            return
+        try:
+            from flowsint_core.core.enums import AuditActorType
+            from flowsint_core.core.services import create_audit_service
+
+            sketch_id = self.resolve_sketch()
+            create_audit_service(self._db).record(
+                action=f"chat.{name}",
+                actor_type=AuditActorType.AI_ASSISTANT,
+                actor_id=self._user_id,
+                sketch_id=UUID(sketch_id) if sketch_id else None,
+                investigation_id=self._investigation_id,
+                target_type="chat_tool",
+                target_id=name,
+                details={"result_status": result.get("status")},
+            )
+        except Exception:
+            pass  # auditing must never break the tool result
 
     _VALID_ROLES = {
         "primary_subject",
@@ -785,6 +1003,23 @@ class ChatToolExecutor:
         )
         observations = observations[-100:]
         sketch_id = self._require_sketch()
+        # PostgreSQL is the authority for designations: write through
+        # the subject service (PG record + Neo4j mirror + audit event)
+        # when the node's durable uuid is available.
+        node_uuid = node.get("uuid") or props.get("uuid")
+        if node_uuid:
+            from flowsint_core.core.enums import AuditActorType, InvestigationRole
+            from flowsint_core.core.services import create_subject_service
+
+            try:
+                role_enum = InvestigationRole(normalized)
+            except ValueError:
+                role_enum = None
+            if role_enum is not None:
+                create_subject_service(self._db).designate(
+                    UUID(sketch_id), str(node_uuid), role_enum, self._user_id,
+                    via="chat", actor_type=AuditActorType.AI_ASSISTANT,
+                )
         self._sketch_service().update_node(
             UUID(sketch_id),
             self._user_id,
@@ -819,6 +1054,16 @@ class ChatToolExecutor:
             result: Dict[str, Any] = {"error": "tool arguments were not valid JSON"}
             self._log_call(name, arguments, result, ok=False)
             return _truncate(json.dumps(result), MAX_TOOL_RESULT_CHARS)
+        # Attribute graph writes made by tools to the AI assistant in
+        # the observation record.
+        try:
+            from flowsint_core.core.graph.service import (
+                observation_source_context,
+            )
+
+            observation_source_context.set("ai_assistant")
+        except Exception:
+            pass
         try:
             if name == "get_graph":
                 result = self.get_graph()
@@ -845,7 +1090,21 @@ class ChatToolExecutor:
                 )
             elif name == "run_enricher":
                 result = self.run_enricher(
-                    str(args["enricher_name"]), str(args["node_id"])
+                    str(args["enricher_name"]),
+                    str(args["node_id"]),
+                    bool(args.get("approved", False)),
+                )
+            elif name == "find_contradictions":
+                result = self.find_contradictions()
+            elif name == "suggest_next_steps":
+                result = self.suggest_next_steps()
+            elif name == "suggest_relationships":
+                result = self.suggest_relationships()
+            elif name == "accept_relationship_suggestion":
+                result = self.accept_relationship_suggestion(
+                    str(args["node_a_uuid"]),
+                    str(args["node_b_uuid"]),
+                    bool(args.get("approved", False)),
                 )
             else:
                 result = {"error": f"unknown tool '{name}'"}
@@ -858,6 +1117,8 @@ class ChatToolExecutor:
         except Exception as exc:  # noqa: BLE001 - surface as a tool error
             result = {"error": f"tool failed: {exc}"}
             ok = False
+        if ok:
+            self._audit_tool(name, result)
         self._log_call(name, arguments, result, ok=ok)
         return _truncate(
             json.dumps(result, default=str), MAX_TOOL_RESULT_CHARS

@@ -197,6 +197,72 @@ NICKNAMES: Dict[str, str] = {
     "willard": "willard",
     "xavier": "xavier",
     "yvonne": "yvonne",
+    "mat": "mathew", "mathew": "matthew",
+    # Female names and their common short forms.
+    "kate": "katherine", "katie": "katherine", "kathy": "katherine",
+    "kat": "katherine", "cathy": "catherine", "cat": "catherine",
+    "liz": "elizabeth", "beth": "elizabeth", "betty": "elizabeth",
+    "eliza": "elizabeth", "lizzie": "elizabeth",
+    "sue": "susan", "susie": "susan", "suzy": "susan",
+    "peggy": "margaret", "maggie": "margaret", "meg": "margaret",
+    "marge": "margaret", "margie": "margaret",
+    "patty": "patricia", "tricia": "patricia", "patsy": "patricia",
+    "jenny": "jennifer", "jen": "jennifer", "jenn": "jennifer",
+    "jess": "jessica", "jessie": "jessica",
+    "becky": "rebecca", "becca": "rebecca",
+    "debbie": "deborah", "deb": "deborah", "debra": "deborah",
+    "kim": "kimberly", "kimmie": "kimberly",
+    "angie": "angela", "angel": "angela",
+    "cindy": "cynthia", "cyn": "cynthia",
+    "vicki": "victoria", "vicky": "victoria", "tori": "victoria",
+    "steph": "stephanie",
+    "mandy": "amanda",
+    "missy": "melissa", "mel": "melissa",
+    "tammy": "tamara", "tam": "tamara",
+    "sandy": "sandra",
+    "barb": "barbara", "barbie": "barbara",
+    "pam": "pamela",
+    "diane": "diana", "di": "diana",
+    "carol": "caroline", "carolyn": "caroline",
+    "christine": "christina", "christy": "christina", "tina": "christina",
+    "laurie": "laura",
+    "sharon": "sharon", "shari": "sharon",
+    "donna": "donna",
+    "michelle": "michelle", "shelly": "michelle",
+    "nicole": "nicole", "nikki": "nicole",
+    "rachel": "rachel", "racheal": "rachel",
+    "sarah": "sarah", "sara": "sarah", "sadie": "sarah",
+    "hannah": "hannah", "anna": "hannah",
+    "emma": "emma", "emily": "emily",
+    "abby": "abigail", "gail": "abigail",
+    "bethany": "bethany",
+    "veronica": "veronica", "ronnie": "veronica",
+    "vanessa": "vanessa", "nessa": "vanessa",
+    "nat": "natalie", "natalia": "natalie",
+    "val": "valerie",
+    "gabby": "gabrielle",
+    "fran": "frances",
+    "jo": "joanne", "joan": "joanne",
+    "teresa": "theresa", "terri": "theresa", "tess": "theresa",
+    "kristen": "kristin", "kristy": "kristin", "krista": "kristin",
+    "andrea": "andrea", "andi": "andrea",
+    "julie": "julia", "juli": "julia",
+    "megan": "megan", "meghan": "megan",
+    "heather": "heather",
+    "amber": "amber",
+    "danielle": "danielle", "dani": "danielle",
+    "brittany": "brittany", "britt": "brittany",
+    "courtney": "courtney",
+    "ashley": "ashley", "ash": "ashley",
+    "kelly": "kelly",
+    "erin": "erin",
+    "stacy": "stacy", "stacey": "stacy",
+    "tracy": "tracy", "tracey": "tracy",
+    "kelli": "kelli",
+    "rhonda": "rhonda",
+    "deanna": "deanna",
+    "denise": "denise",
+    "tiffany": "tiffany", "tiff": "tiffany",
 }
 
 # Reverse map: formal name -> set of nicknames (for expansion).
@@ -429,7 +495,62 @@ def _is_nickname_variant(name_a: str, name_b: str) -> bool:
 # Deterministic scoring (Part A)
 # ---------------------------------------------------------------------------
 
+def _structured_identifiers(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Matching/conflicting identifier lists for a merge proposal.
+
+    Matching: fields where both sides carry the same value.
+    Conflicting: fields where both sides carry different values —
+    the evidence an investigator weighs against a merge.
+    """
+    name_a = normalize_name(props_a.get("full_name") or "") or normalize_name(
+        f"{props_a.get('first_name') or ''} {props_a.get('last_name') or ''}"
+    )
+    name_b = normalize_name(props_b.get("full_name") or "") or normalize_name(
+        f"{props_b.get('first_name') or ''} {props_b.get('last_name') or ''}"
+    )
+    birth_a, birth_b = birth_key(props_a), birth_key(props_b)
+    age_a, age_b = _get_age(props_a), _get_age(props_b)
+    matching: List[Dict[str, Any]] = []
+    conflicting: List[Dict[str, Any]] = []
+
+    if name_a and name_b:
+        entry = {"field": "full_name", "a": name_a, "b": name_b}
+        (matching if name_a == name_b or _is_nickname_variant(name_a, name_b)
+         else conflicting).append(entry)
+    if birth_a and birth_b:
+        entry = {"field": "birth_date", "a": birth_a, "b": birth_b}
+        (matching if birth_a == birth_b else conflicting).append(entry)
+    if age_a is not None and age_b is not None and age_a != age_b:
+        conflicting.append({"field": "age", "a": age_a, "b": age_b})
+    for field, values_a, values_b in (
+        ("phone", set(_get_phones(props_a)), set(_get_phones(props_b))),
+        ("email", set(_get_emails(props_a)), set(_get_emails(props_b))),
+        ("address", set(_get_addresses(props_a)), set(_get_addresses(props_b))),
+    ):
+        shared = sorted(values_a & values_b)
+        if shared:
+            matching.append({"field": field, "shared": shared})
+    return {"matching_identifiers": matching,
+            "conflicting_identifiers": conflicting}
+
+
 def score_pair(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Score a pair and attach structured identifier evidence.
+
+    Wraps _score_pair_verdict: the result carries the verdict,
+    confidence, reasons, matched_fields, plus matching_identifiers
+    and conflicting_identifiers for the investigator review record.
+    """
+    result = _score_pair_verdict(props_a, props_b)
+    result.update(_structured_identifiers(props_a, props_b))
+    return result
+
+
+def _score_pair_verdict(
     props_a: Dict[str, Any], props_b: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Score whether two Individual property dicts are the same person.
@@ -509,6 +630,32 @@ def score_pair(
     reasons: List[str] = []
     matched: List[str] = []
 
+    # --- BIRTH CONFLICT GATE: two different birth month/years can
+    # never auto-merge, no matter how strong the name/identifier
+    # agreement (same-name relatives sharing a household phone are
+    # the classic false positive). Strong agreement plus a birth
+    # conflict goes to review — a one-month source typo is possible,
+    # and the investigator decides. Without strong agreement it is
+    # distinct outright. ---
+    if birth_a and birth_b and birth_a != birth_b:
+        if (same_name or name_agree) and (shared_phones or shared_emails):
+            reasons.append(
+                f"name and identifier agree ({name_a}) but birth "
+                f"month/year conflicts ({birth_a} vs {birth_b}) — "
+                "possible same-name relative or source typo; review"
+            )
+            matched += ["full_name"]
+            matched += ["phone"] if shared_phones else ["email"]
+            return {"verdict": "review", "confidence": 0.55, "reasons": reasons,
+                    "matched_fields": sorted(set(matched))}
+        reasons.append(
+            f"different birth month/year ({birth_a} vs {birth_b}) — "
+            "different people despite name/city similarity"
+        )
+        matched += ["birth_date"]
+        return {"verdict": "distinct", "confidence": 0.9, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+
     # --- STRONG: auto-merge ---
     if same_name and same_birth:
         reasons.append(f"same name ({name_a}) and same birth month/year ({birth_a})")
@@ -569,18 +716,8 @@ def score_pair(
         return {"verdict": "review", "confidence": 0.8, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
 
-    # --- HARD DISTINCT: conflicting birth month/year overrides any
-    # MEDIUM signal. Two different DOBs = two different people, even
-    # if the name and city match (this is the most common false
-    # positive in real data: same-name relatives). ---
-    if birth_a and birth_b and birth_a != birth_b:
-        reasons.append(
-            f"different birth month/year ({birth_a} vs {birth_b}) — "
-            "different people despite name/city similarity"
-        )
-        matched += ["birth_date"]
-        return {"verdict": "distinct", "confidence": 0.9, "reasons": reasons,
-                "matched_fields": sorted(set(matched))}
+    # (The birth-conflict HARD DISTINCT gate runs before STRONG above;
+    # reaching MEDIUM means births agree or one side has none.)
 
     # --- MEDIUM: LLM review ---
     if nickname_variant and same_birth:
@@ -896,6 +1033,11 @@ def _now_iso() -> str:
     """Current UTC time as an ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat()
 
+def _edge_type(edge: Dict[str, Any]) -> Optional[str]:
+    """Relationship type from a graph edge dict (label carries it)."""
+    return edge.get("type") or edge.get("label")
+
+
 
 def _node_props(node: Dict[str, Any]) -> Dict[str, Any]:
     """Extract flat properties from a Flowsint graph node dict.
@@ -910,6 +1052,8 @@ def _node_props(node: Dict[str, Any]) -> Dict[str, Any]:
         short = key.split(".", 1)[-1] if "." in key else key
         props[short] = val
     props["element_id"] = node.get("id", "")
+    props["node_uuid"] = node.get("uuid") or props.get("uuid") or ""
+    props["node_label"] = node.get("nodeLabel") or props.get("full_name") or ""
     props["node_type"] = node.get("nodeType") or node.get("node_type") or ""
     return props
 
@@ -1009,8 +1153,14 @@ def resolve_individuals(
                 flagged.append({
                     "a_id": a_id,
                     "b_id": b_id,
+                    "a_uuid": a.get("node_uuid") or "",
+                    "b_uuid": b.get("node_uuid") or "",
+                    "a_label": a.get("node_label") or a.get("full_name") or "",
+                    "b_label": b.get("node_label") or b.get("full_name") or "",
                     "reasons": result["reasons"],
                     "confidence": result["confidence"],
+                    "matching_identifiers": result.get("matching_identifiers") or [],
+                    "conflicting_identifiers": result.get("conflicting_identifiers") or [],
                     "recommended_action": "review_merge_candidate",
                     "decision_source": "deterministic",
                 })
@@ -1048,8 +1198,14 @@ def resolve_individuals(
                         flagged.append({
                             "a_id": a_id,
                             "b_id": b_id,
+                            "a_uuid": a.get("node_uuid") or "",
+                            "b_uuid": b.get("node_uuid") or "",
+                            "a_label": a.get("node_label") or a.get("full_name") or "",
+                            "b_label": b.get("node_label") or b.get("full_name") or "",
                             "reasons": llm["reasons"] or result["reasons"],
                             "confidence": conf,
+                            "matching_identifiers": result.get("matching_identifiers") or [],
+                            "conflicting_identifiers": result.get("conflicting_identifiers") or [],
                             "recommended_action": "review_merge_candidate",
                             "decision_source": "local_llm",
                         })
@@ -1083,14 +1239,30 @@ def resolve_individuals(
                     else:
                         flagged.append({
                             "a_id": a_id, "b_id": b_id,
+                            "a_uuid": a.get("node_uuid") or "",
+                            "b_uuid": b.get("node_uuid") or "",
+                            "a_label": a.get("node_label") or a.get("full_name") or "",
+                            "b_label": b.get("node_label") or b.get("full_name") or "",
                             "reasons": llm["reasons"] or result["reasons"],
                             "confidence": conf,
+                            "matching_identifiers": result.get("matching_identifiers") or [],
+                            "conflicting_identifiers": result.get("conflicting_identifiers") or [],
+                            "recommended_action": "review_merge_candidate",
+                            "decision_source": "local_llm",
                         })
                 else:
                     flagged.append({
                         "a_id": a_id, "b_id": b_id,
+                        "a_uuid": a.get("node_uuid") or "",
+                        "b_uuid": b.get("node_uuid") or "",
+                        "a_label": a.get("node_label") or a.get("full_name") or "",
+                        "b_label": b.get("node_label") or b.get("full_name") or "",
                         "reasons": result["reasons"],
                         "confidence": result["confidence"],
+                        "matching_identifiers": result.get("matching_identifiers") or [],
+                        "conflicting_identifiers": result.get("conflicting_identifiers") or [],
+                        "recommended_action": "review_merge_candidate",
+                        "decision_source": "deterministic",
                     })
             else:
                 distinct.append({
@@ -1180,7 +1352,7 @@ def resolve_sketch(
     operation_warnings: List[Dict[str, str]] = []
     merge_operation_id = f"merge-{uuid.uuid4().hex[:12]}"
     existing_edges = {
-        (e.get("source"), e.get("target"), e.get("type"))
+        (e.get("source"), e.get("target"), _edge_type(e))
         for e in edges
     }
     # Fields that must never be sent as node updates (identity / internal).
@@ -1231,7 +1403,7 @@ def resolve_sketch(
             for e in edges:
                 src = e.get("source")
                 tgt = e.get("target")
-                etype = e.get("type")
+                etype = _edge_type(e)
                 if src == dup_id and tgt != canon_id:
                     key = (canon_id, tgt, etype)
                     if key not in existing_edges:
@@ -1273,6 +1445,28 @@ def resolve_sketch(
 
     # --- Apply flags (needs human review) ---
     for f in outcome["flagged"]:
+        # Persist the reviewable candidate (structured identifiers,
+        # approve/reject lifecycle) before annotating the graph.
+        if f.get("a_uuid") and f.get("b_uuid"):
+            try:
+                candidate = _req("POST", f"/sketches/{sketch_id}/merge-candidates", {
+                    "node_a_uuid": f["a_uuid"],
+                    "node_b_uuid": f["b_uuid"],
+                    "node_a_label": f.get("a_label") or None,
+                    "node_b_label": f.get("b_label") or None,
+                    "confidence": f.get("confidence"),
+                    "matching_identifiers": f.get("matching_identifiers") or [],
+                    "conflicting_identifiers": f.get("conflicting_identifiers") or [],
+                    "reasons": f.get("reasons") or [],
+                    "decision_source": f.get("decision_source") or "deterministic",
+                })
+                f["candidate_id"] = candidate.get("id")
+            except Exception as cand_exc:  # noqa: BLE001
+                operation_warnings.append({
+                    "operation": "persist_merge_candidate",
+                    "node_id": str(f.get("a_id") or ""),
+                    "error": str(cand_exc),
+                })
         try:
             _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
                 "nodeId": f["a_id"], "updates": {"nodeProperties": {
@@ -1345,4 +1539,216 @@ def resolve_sketch(
         "reviewed": outcome["reviewed"],
         "warnings": operation_warnings,
         "error": None,
+    }
+
+
+_STRIP_UPDATE_FIELDS = {
+    "element_id", "id", "node_type", "nodeType", "nodeLabel",
+    "node_label", "sketch_id", "node_uuid",
+}
+
+
+def _apply_merge_pair(
+    req,
+    sketch_id: str,
+    canon: Dict[str, Any],
+    dup: Dict[str, Any],
+    edges: List[Dict[str, Any]],
+    existing_edges: set,
+    merge_operation_id: str,
+) -> List[Dict[str, str]]:
+    """Apply one merge: canonical props, duplicate annotation, edges.
+
+    Returns operation warnings (empty on full success). Each step is
+    attempted independently so a failed edge copy reports
+    partial_failure instead of hiding behind a success status.
+    """
+    warnings: List[Dict[str, str]] = []
+    canon_id = canon["element_id"]
+    dup_id = dup["element_id"]
+    merged_props, _changed = merge_properties(canon, dup)
+    clean_props = {
+        k: v for k, v in merged_props.items()
+        if k not in _STRIP_UPDATE_FIELDS and v is not None
+    }
+    req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+        "nodeId": canon_id, "updates": {"nodeProperties": clean_props},
+    })
+    req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
+        "nodeId": dup_id, "updates": {"nodeProperties": {
+            "merged_into": canon_id,
+            "status": "merged",
+            "merge_operation_id": merge_operation_id,
+            "collected_at": _now_iso(),
+        }},
+    })
+    try:
+        req("POST", f"/sketches/{sketch_id}/relations/add", {
+            "source": dup_id, "target": canon_id,
+            "type": "one-way", "label": "MERGED_INTO",
+        })
+        existing_edges.add((dup_id, canon_id, "MERGED_INTO"))
+    except Exception as edge_exc:  # noqa: BLE001
+        warnings.append({
+            "operation": "create_merged_into_edge",
+            "node_id": dup_id, "error": str(edge_exc),
+        })
+    for e in edges:
+        src, tgt, etype = e.get("source"), e.get("target"), _edge_type(e)
+        if src == dup_id and tgt != canon_id:
+            key = (canon_id, tgt, etype)
+            if key not in existing_edges:
+                try:
+                    req("POST", f"/sketches/{sketch_id}/relations/add", {
+                        "source": canon_id, "target": tgt,
+                        "type": "one-way", "label": etype,
+                    })
+                except Exception as edge_exc:  # noqa: BLE001
+                    warnings.append({
+                        "operation": "copy_relationship",
+                        "node_id": canon_id, "error": str(edge_exc),
+                    })
+                existing_edges.add(key)
+        elif tgt == dup_id and src != canon_id:
+            key = (src, canon_id, etype)
+            if key not in existing_edges:
+                try:
+                    req("POST", f"/sketches/{sketch_id}/relations/add", {
+                        "source": src, "target": canon_id,
+                        "type": "one-way", "label": etype,
+                    })
+                except Exception as edge_exc:  # noqa: BLE001
+                    warnings.append({
+                        "operation": "copy_relationship",
+                        "node_id": canon_id, "error": str(edge_exc),
+                    })
+                existing_edges.add(key)
+    return warnings
+
+
+def _identifying_score(props: Dict[str, Any]) -> int:
+    return sum(
+        1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
+        if props.get(k)
+    )
+
+
+def execute_merge_candidate(
+    sketch_id: str,
+    node_a_uuid: str,
+    node_b_uuid: str,
+    api_base: str,
+    auth_token: str,
+) -> Dict[str, Any]:
+    """Execute one investigator-approved merge candidate.
+
+    Fetches the graph, picks the canonical node (more identifying
+    data wins), applies the merge, then reconciles: re-reads the
+    graph and verifies the duplicate is marked merged, the
+    MERGED_INTO edge exists, and the canonical inherited the
+    duplicate's relationships. Returns a report whose status is
+    "success", "partial_failure", or "failed".
+    """
+    import urllib.error
+    import urllib.request
+
+    headers = {"Authorization": f"Bearer {auth_token}",
+               "Content-Type": "application/json"}
+
+    def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(
+            api_base + path, data=data, method=method, headers=headers
+        )
+        with urllib.request.urlopen(request, timeout=60) as resp:
+            return json.load(resp)
+
+    merge_operation_id = f"merge-{uuid.uuid4().hex[:12]}"
+    try:
+        graph = _req("GET", f"/sketches/{sketch_id}/graph")
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed", "merge_operation_id": merge_operation_id,
+                "warnings": [f"failed to fetch graph: {exc}"]}
+    nodes = graph.get("nds", []) or []
+    edges = graph.get("rls", []) or []
+    by_uuid: Dict[str, Dict[str, Any]] = {}
+    for node in nodes:
+        props = _node_props(node)
+        if props.get("node_uuid"):
+            by_uuid[props["node_uuid"]] = props
+    a = by_uuid.get(node_a_uuid)
+    b = by_uuid.get(node_b_uuid)
+    if a is None or b is None:
+        return {"status": "failed", "merge_operation_id": merge_operation_id,
+                "warnings": ["candidate node no longer exists in sketch"]}
+    if _already_merged(a) or _already_merged(b):
+        return {"status": "failed", "merge_operation_id": merge_operation_id,
+                "warnings": ["one candidate node is already merged"]}
+
+    canon, dup = (a, b) if _identifying_score(a) >= _identifying_score(b) else (b, a)
+    existing_edges = {
+        (e.get("source"), e.get("target"), _edge_type(e)) for e in edges
+    }
+    try:
+        warnings = _apply_merge_pair(
+            _req, sketch_id, canon, dup, edges, existing_edges, merge_operation_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed", "merge_operation_id": merge_operation_id,
+                "warnings": [f"merge application failed: {exc}"]}
+
+    # --- Reconciliation: verify the graph now reflects the merge ---
+    reconciliation: Dict[str, Any] = {}
+    try:
+        after = _req("GET", f"/sketches/{sketch_id}/graph")
+        after_nodes = {
+            _node_props(n).get("node_uuid"): _node_props(n)
+            for n in after.get("nds", []) or []
+        }
+        after_edges = after.get("rls", []) or []
+        dup_after = after_nodes.get(dup.get("node_uuid")) or {}
+        reconciliation["duplicate_marked_merged"] = (
+            dup_after.get("status") == "merged"
+            and dup_after.get("merged_into") == canon["element_id"]
+        )
+        reconciliation["merged_into_edge"] = any(
+            e.get("source") == dup["element_id"]
+            and e.get("target") == canon["element_id"]
+            and _edge_type(e) == "MERGED_INTO"
+            for e in after_edges
+        )
+        canon_edge_keys = {
+            (e.get("source"), e.get("target"), _edge_type(e)) for e in after_edges
+        }
+        missing = []
+        for e in edges:
+            src, tgt, etype = e.get("source"), e.get("target"), _edge_type(e)
+            if src == dup["element_id"] and tgt != canon["element_id"]:
+                if (canon["element_id"], tgt, etype) not in canon_edge_keys:
+                    missing.append(etype)
+            elif tgt == dup["element_id"] and src != canon["element_id"]:
+                if (src, canon["element_id"], etype) not in canon_edge_keys:
+                    missing.append(etype)
+        reconciliation["inherited_edges_missing"] = missing
+        if missing or not reconciliation["duplicate_marked_merged"] \
+                or not reconciliation["merged_into_edge"]:
+            warnings.append({
+                "operation": "reconciliation",
+                "node_id": dup["element_id"],
+                "error": f"post-merge verification incomplete: {reconciliation}",
+            })
+    except Exception as exc:  # noqa: BLE001
+        warnings.append({
+            "operation": "reconciliation",
+            "node_id": dup["element_id"],
+            "error": f"reconciliation read failed: {exc}",
+        })
+
+    return {
+        "status": "partial_failure" if warnings else "success",
+        "merge_operation_id": merge_operation_id,
+        "canonical_id": canon["element_id"],
+        "duplicate_id": dup["element_id"],
+        "warnings": warnings,
+        "reconciliation": reconciliation,
     }

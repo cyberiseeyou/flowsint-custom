@@ -221,3 +221,72 @@ Still deliberately deferred: durable enrichment-job records,
 classification validity periods, login-based service credentials
 (replacing short-lived minted JWTs), and automatic evidence-record
 creation per observation.
+
+## Missing-items completion (2026-12-01, third pass)
+
+The four deferred items above — and the rest of the external
+review's recommendations that the reconciliation had not covered —
+were implemented, deployed to Kali, and verified end to end:
+
+- **Host API hardening**: source-network allowlist (loopback +
+  Docker bridge + tailnet CIDRs, 403 outside), per-source token
+  bucket rate limiting (429), and login-based service credentials:
+  the host API now obtains a real token via `POST /auth/token` for
+  the `osint-service` account and caches it until 60s before expiry,
+  falling back to the minted JWT only if login fails. `setup.sh`
+  drives installs from a single `RUNTIME_MANIFEST` and warns when
+  the Flowsint checkout lacks the pinned upstream commit
+  (`UPSTREAM_PIN`, bd96c1a6).
+- **Postgres investigation records** (migration `c7d1e2f3a4b5`):
+  `audit_events`, `primary_subjects` (authoritative role record,
+  mirrored to Neo4j), `enrichment_jobs`, `observations`, and
+  `merge_candidates`, with repositories, services, and REST routes
+  under `/api/sketches/{id}/`. Enricher launches create a job first;
+  an identical active launch returns the existing job
+  (`duplicate: true`). The Celery wrapper snapshots the graph
+  before/after, records terminal status + graph delta, writes
+  per-property observations for changed values, and auto-creates a
+  retrieval evidence record linked to the job and its observations.
+  Non-batched graph writes record observations immediately and sync
+  the subject record when role properties change.
+- **Merge candidate flow**: `score_pair` now reports structured
+  matching/conflicting identifiers; flagged pairs persist as
+  candidates; the Review UI (and API) approve/reject; approval
+  executes on the host (`POST /execute-merge-candidate`) with
+  post-merge reconciliation (duplicate marked merged, MERGED_INTO
+  edge, inherited edges) and retry for failed/partial executions.
+  A birth-conflict gate now runs before STRONG: conflicting birth
+  month/years can never auto-merge (strong agreement + conflict
+  goes to review). The nickname map gained female names
+  (Kate/Katherine, Liz/Elizabeth, …) and Mat/Mathew.
+- **Validity periods**: classifications carry `valid_from` /
+  `valid_until` through model, migration, service validation
+  (until ≥ from), API, and the classification panel date inputs.
+- **Review intelligence**: deterministic contradiction detection
+  (conflicting observed values per property across sources;
+  identity conflicts from shared identifiers), relationship
+  suggestions from shared identifiers (accept creates a *reported*
+  classification, never verified), next-step suggestions, and a
+  unified review-queue endpoint. Chat gained `find_contradictions`,
+  `suggest_next_steps`, `suggest_relationships`,
+  `accept_relationship_suggestion`; `run_enricher` is two-step
+  (proposal, then approved execution creating a job record);
+  graph-changing chat tools write `chat.*` audit events and
+  attribute observations to `ai_assistant`.
+- **Frontend**: Review tab (merge candidates with identifier
+  evidence and approve/reject/retry, relationship suggestions,
+  contradictions, flagged nodes, next steps, enrichment jobs with
+  retry), an Investigation panel on Individual nodes (role badge,
+  designate control, observation history), and classification
+  validity inputs.
+- **Tests**: per-enricher unit tests for all 20 enrichers
+  (authorization gate, host outcomes, provenance, restricted
+  discoveries), an entity-resolution synthetic evaluation
+  (merge-tier precision 1.00, review-tier recall 1.00 over 16
+  labeled pairs), host-API integration tests over real HTTP, and
+  migration-chain integrity tests. Live verification: full E2E
+  (job lifecycle, observations, auto evidence, candidate
+  approve→executed with reconciliation, review endpoints,
+  validity, audit), chat-tools E2E (two-step run_enricher, live
+  contradiction detection), Review tab browser-verified, core
+  198 + API 14 tests pass on Kali.
