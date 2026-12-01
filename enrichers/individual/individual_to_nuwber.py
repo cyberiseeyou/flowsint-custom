@@ -1,14 +1,19 @@
 """Flowsint enricher: Nuwber people search (T85).
 
 Input: an Individual (primary subject or family member). Uses
-Nuwber's direct /name/{slug}/{state} route; on a confident match
-writes full date of birth and age onto the subject, creates Phone
-nodes for full numbers the detail page actually carries (Nuwber
-detail pages are not masked the way That's Them/AnyWho are),
-creates Location nodes with address-history year ranges, fans
-out FAQ/family-section relatives as unrestricted family members
-with their stated relationship labels, and stores property notes
-and FAQ text in a Document.
+Nuwber's direct /name/{slug}/{state} route; only when the
+host-side person-verification gate confirms the candidate is
+the correct person (name agreement + corroboration against
+known subject facts, re-verified against the detail page)
+does it write full date of birth and age onto the subject,
+create Phone nodes for full numbers the detail page actually
+carries (Nuwber detail pages are not masked the way That's
+Them/AnyWho are), create Location nodes with address-history
+year ranges, fan out FAQ/family-section relatives as
+unrestricted family members with their stated relationship
+labels, and store property notes and FAQ text in a Document.
+Unverified or ambiguous candidates write nothing; the
+rejection reasons are logged for review.
 
 When Nuwber's Cloudflare edge blocks the request, the host
 returns an explicit blocked error and this enricher writes
@@ -30,10 +35,14 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     fan_out_family,
+    graph_subject_facts,
     host_api_post,
     mark_subject,
     provenance,
     stamp,
+    unverified_message,
+    verification_ok,
+    verification_summary,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 
@@ -127,6 +136,9 @@ class IndividualToNuwberEnricher(Enricher):
             payload = {
                 "first": first, "last": last,
                 "age": individual.age, "city": city, "state": state,
+                # Full subject facts (graph locations, relatives,
+                # identifiers) drive the person-verification gate.
+                "subject_facts": graph_subject_facts(self, individual),
             }
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
@@ -144,10 +156,13 @@ class IndividualToNuwberEnricher(Enricher):
                 enriched.append(individual)
                 continue
             chosen = result.get("chosen")
-            if not chosen:
+            # Defense in depth: never trust a chosen candidate the
+            # verification gate did not confirm — no subject stamp,
+            # no field writes, nothing for postprocess to fan out.
+            if not chosen or not verification_ok(result):
                 Logger.info(
                     self.sketch_id,
-                    {"message": f"[Nuwber] No confident match for {first} {last} ({len(result.get('candidates') or [])} candidates)"},
+                    {"message": unverified_message("Nuwber", f"{first} {last}", result)},
                 )
                 enriched.append(individual)
                 continue
@@ -163,6 +178,7 @@ class IndividualToNuwberEnricher(Enricher):
                 "chosen": chosen,
                 "candidates": result.get("candidates") or [],
                 "search_url": result.get("search_url"),
+                "verification": result.get("verification"),
             })
             enriched.append(individual)
         return enriched
@@ -178,6 +194,15 @@ class IndividualToNuwberEnricher(Enricher):
             individual = extraction["individual"]
             chosen = extraction["chosen"]
             detail = chosen.get("detail") or {}
+            # Re-check the gate before any graph write: scan()
+            # already filtered, but postprocess must never fan out
+            # an unverified record.
+            if not verification_ok({"verification": extraction.get("verification")}):
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[Nuwber] Skipping unverified record for {individual.full_name}"},
+                )
+                continue
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
 
@@ -244,6 +269,9 @@ class IndividualToNuwberEnricher(Enricher):
             doc = Document(
                 title=f"Nuwber record: {detail.get('name') or chosen.get('name') or individual.full_name}",
                 description=json.dumps({
+                    "identity_verification": verification_summary(
+                        extraction.get("verification")
+                    ),
                     "match_score": chosen.get("score"),
                     "detail_url": chosen.get("detail_url"),
                     "dob": detail.get("dob"),

@@ -2,7 +2,11 @@
 
 Input: an Individual node. Output: the enriched Individual plus the full
 FTN fan-out — current + past addresses (Location), phone numbers (Phone),
-and relatives/associates (Individual).
+and relatives/associates (Individual) — only when the host-side
+person-verification gate confirms the FTN profile is the correct
+person (name agreement + corroboration against known subject
+facts, re-verified against the profile). Unverified or ambiguous
+candidates write nothing; the rejection reasons are logged.
 
 Calls the host API bridge (/trigger-ftn), which wraps ftn.py.
 
@@ -11,6 +15,7 @@ linked SAME_AS) is the primary subject. Relatives and associates are
 related people with enrichment blocked.
 """
 
+import json
 from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
@@ -22,6 +27,7 @@ from flowsint_enrichers.osint_common import (
     ROLE_RELATED_PERSON,
     RelationshipTracker,
     age_from_yyyy_mm,
+    graph_subject_facts,
     host_api_post,
     mark_family,
     mark_related,
@@ -30,6 +36,9 @@ from flowsint_enrichers.osint_common import (
     person_key,
     provenance,
     stamp,
+    unverified_message,
+    verification_ok,
+    verification_summary,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -129,6 +138,9 @@ class IndividualToFtnEnricher(Enricher):
             "middle": parts["middle"],
             "last": parts["last"],
             "citystatezip": (ind.place_of_residence or "").strip(),
+            # Full subject facts (graph locations, relatives,
+            # identifiers) drive the person-verification gate.
+            "subject_facts": graph_subject_facts(self, ind),
         }
         if ind.age is not None:
             body["age"] = ind.age
@@ -196,11 +208,26 @@ class IndividualToFtnEnricher(Enricher):
 
         for ind in data:
             outcome = self.__run_on_host(ind)
-            if not outcome or outcome.get("status") != "success":
+            if not outcome:
                 Logger.info(
                     self.sketch_id,
                     {"message": f"[FTN] No match for {ind.full_name or ind.first_name}"},
                 )
+                continue
+            # Defense in depth: a "success" the verification gate
+            # did not confirm must not fan out (no subject stamp,
+            # no name rewrite, nothing for postprocess).
+            if outcome.get("status") != "success" or not verification_ok(outcome):
+                if outcome.get("status") == "no_verified_match" or outcome.get("verification"):
+                    Logger.info(
+                        self.sketch_id,
+                        {"message": unverified_message("FTN", ind.full_name or ind.first_name or "", outcome)},
+                    )
+                else:
+                    Logger.info(
+                        self.sketch_id,
+                        {"message": f"[FTN] No match for {ind.full_name or ind.first_name}"},
+                    )
                 continue
             person = outcome.get("person", {})
             if not person:
@@ -226,8 +253,21 @@ class IndividualToFtnEnricher(Enricher):
                     ind.first_name = parts[0]
                     ind.last_name = parts[-1]
                     ind.middle_name = " ".join(parts[1:-1])
+            # Audit trail: record how identity was verified on the
+            # enriched profile node.
+            try:
+                enriched_ind.identity_verification = json.dumps(
+                    verification_summary(outcome.get("verification"))
+                )
+            except Exception:
+                pass
             self._extracted_data.append(
-                {"individual": ind, "enriched": enriched_ind, "person": person}
+                {
+                    "individual": ind,
+                    "enriched": enriched_ind,
+                    "person": person,
+                    "verification": outcome.get("verification"),
+                }
             )
             enriched.append(stamp(enriched_ind, source=SOURCE))
 
@@ -251,6 +291,15 @@ class IndividualToFtnEnricher(Enricher):
             ind = extraction["individual"]
             enriched = extraction["enriched"]
             person = extraction["person"]
+            # Re-check the gate before any graph write: scan()
+            # already filtered, but postprocess must never fan out
+            # an unverified profile.
+            if not verification_ok({"verification": extraction.get("verification")}):
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[FTN] Skipping unverified profile for {ind.full_name}"},
+                )
+                continue
 
             self.create_node(stamp(ind, source=SOURCE))
             self.create_node(stamp(enriched, source=SOURCE))

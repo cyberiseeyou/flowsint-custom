@@ -1,10 +1,14 @@
 """FamilyTreeNow scraper for Flowsint / Maltego enrichment.
 
-Searches familytreenow.com by name + city/state, opens the best-matching
-person's detail page, and returns STRUCTURED data (not raw text):
-name, birth month/year, age, aliases, current + past addresses, phone
-numbers (with type/carrier/last-reported), relatives and associates
-(with age/birth).
+Searches familytreenow.com by name + city/state, verifies the
+matching candidate's identity (person_verification.py: name
+agreement + at least one corroborating fact), opens only the
+verified person's detail page, re-verifies the profile, and
+returns STRUCTURED data (not raw text): name, birth month/year,
+age, aliases, current + past addresses, phone numbers (with
+type/carrier/last-reported), relatives and associates (with
+age/birth). Unverified or ambiguous candidates return status
+"no_verified_match" with their verdicts; no profile is fetched.
 
 Browser: Mat's live Chrome via CDP (Chrome DevTools Protocol), launched
 if not already running and closed when done if this code launched it
@@ -29,6 +33,8 @@ from urllib.parse import quote_plus
 
 from lxml import html as lxml_html
 from scrapling.fetchers import StealthyFetcher
+
+import person_verification as pv
 
 BASE = "https://www.familytreenow.com"
 PROFILE_DIR = Path(os.environ.get(
@@ -393,6 +399,94 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
     return out
 
 
+def _facts_from_args(
+    first: str,
+    last: str,
+    citystatezip: str = "",
+    age: Optional[int] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> pv.SubjectFacts:
+    """Subject facts from an explicit dict or the legacy search args."""
+    if subject_facts:
+        facts = pv.SubjectFacts.from_dict(subject_facts)
+        facts.first = facts.first or first
+        facts.last = facts.last or last
+        return facts
+    city = ""
+    state = ""
+    if citystatezip:
+        bits = [b.strip() for b in citystatezip.split(",")]
+        city = bits[0] if bits else ""
+        if len(bits) > 1:
+            m = re.match(r"([A-Za-z]{2})\b", bits[1])
+            state = m.group(1).upper() if m else ""
+    return pv.SubjectFacts.from_dict({
+        "first": first,
+        "last": last,
+        "age": age,
+        "cities": [city] if city else [],
+        "states": [state] if state else [],
+    })
+
+
+def _verification_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
+    """Adapt an FTN search candidate to verifier fields."""
+    return {
+        "name": cand.get("name") or "",
+        "aliases": [],
+        "age": cand.get("age"),
+        "birth_year": cand.get("birth_year"),
+        "cities": [cand["city"]] if cand.get("city") else [],
+        "states": [cand["state"]] if cand.get("state") else [],
+        "streets": [],
+        "phones": [],
+        "emails": [],
+        "partial_phones": [],
+        "partial_emails": [],
+        "relatives": [str(r) for r in cand.get("relatives") or [] if r],
+    }
+
+
+def _verification_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Adapt an FTN detail profile to verifier fields."""
+    cities: List[str] = []
+    states: List[str] = []
+    streets: List[str] = []
+    addresses = []
+    if profile.get("current_address"):
+        addresses.append(profile["current_address"])
+    addresses.extend(profile.get("past_addresses") or [])
+    for addr in addresses:
+        if addr.get("city"):
+            cities.append(str(addr["city"]))
+        if addr.get("state"):
+            states.append(str(addr["state"]))
+        if addr.get("street"):
+            streets.append(str(addr["street"]))
+    relatives = [
+        str(p.get("name")) for p in profile.get("relatives") or [] if p.get("name")
+    ]
+    relatives += [
+        str(p.get("name")) for p in profile.get("associates") or [] if p.get("name")
+    ]
+    return {
+        "name": profile.get("name") or "",
+        "aliases": list(profile.get("aliases") or []),
+        "age": profile.get("age"),
+        "birth_year": profile.get("birth_year"),
+        "cities": cities,
+        "states": states,
+        "streets": streets,
+        "phones": [
+            str(p.get("number")) for p in profile.get("phones") or [] if p.get("number")
+        ],
+        "emails": [],
+        "partial_phones": [],
+        "partial_emails": [],
+        "relatives": relatives,
+    }
+
+
 def _score_candidate(
     cand: Dict[str, Any],
     first: str,
@@ -400,25 +494,28 @@ def _score_candidate(
     age: Optional[int],
     city: str,
 ) -> int:
-    """Score a search candidate against the requested person (higher = better)."""
-    score = 0
-    if cand.get("last", "").lower() == last.lower():
-        score += 40
-    if cand.get("first", "").lower() == first.lower():
-        score += 30
-    if age is not None and cand.get("age") == age:
-        score += 20
-    if city and cand.get("city", "").lower() == city.lower():
-        score += 10
-    return score
+    """Verification ranking score 0..100 for a search candidate.
+
+    Kept for compatibility; selection is rule-based via
+    person_verification, not score-threshold-based.
+    """
+    facts = _facts_from_args(first, last, city, age)
+    verdict = pv.verify_candidate(facts, _verification_candidate(cand))
+    return int(round(verdict["score"] * 100))
 
 
 def _search_person_with(browser: Any, first: str, middle: str = "", last: str = "",
-                        citystatezip: str = "", age: Optional[int] = None) -> Dict[str, Any]:
-    """Search FamilyTreeNow using an existing browser session."""
-    city = ""
-    if citystatezip:
-        city = citystatezip.split(",")[0].strip()
+                        citystatezip: str = "", age: Optional[int] = None,
+                        subject_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Search FamilyTreeNow using an existing browser session.
+
+    Only a candidate that passes the person-verification gate has
+    its profile fetched, and the profile is re-verified before it
+    is returned. Statuses: "success" (verified profile),
+    "no_verified_match" (candidates existed but none verified, or
+    the profile contradicted the card), "no_results", "error",
+    "profile_error".
+    """
     search_url = (
         f"{BASE}/search/genealogy/results"
         f"?first={quote_plus(first)}&last={quote_plus(last)}"
@@ -441,10 +538,23 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
     candidates = parse_search_html(html)
     if not candidates:
         return {"status": "no_results", "search_url": search_url, "candidates": []}
-    best = max(
-        candidates,
-        key=lambda c: _score_candidate(c, first, last, age, city),
+    facts = _facts_from_args(
+        first, last, citystatezip, age, subject_facts=subject_facts
     )
+    adapted = [_verification_candidate(cand) for cand in candidates]
+    selection = pv.select_verified(facts, adapted)
+    for cand, verdict in zip(candidates, selection["verdicts"]):
+        cand["score"] = verdict["score"]
+        cand["verification"] = verdict
+    verification = pv.verification_block(selection)
+    if selection["chosen"] is None:
+        return {
+            "status": "no_verified_match",
+            "search_url": search_url,
+            "candidates": candidates,
+            "verification": verification,
+        }
+    best = candidates[selection["chosen_index"]]
     # Pause before opening the profile (DataDome watches click timing).
     time.sleep(3)
     prof = _fetch_any(browser, best["detail_url"])
@@ -454,16 +564,37 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
             "error": f"profile HTTP {prof['status']}",
             "candidates": candidates,
             "selected": best,
+            "verification": verification,
         }
     profile = parse_profile_html(prof["html"] or "")
     profile["detail_url"] = best["detail_url"]
     profile["perma_link"] = best.get("perma_link", "")
+    # The profile can contradict the card (different age, unrelated
+    # relatives/addresses). Re-verify before trusting it.
+    detail_verdict = pv.verify_candidate(facts, _verification_profile(profile))
+    if not detail_verdict["verified"]:
+        verification = {
+            "verified": False,
+            "ambiguous": False,
+            "chosen_verdict": None,
+            "candidate_verdicts": selection["verdicts"],
+            "detail_verdict": detail_verdict,
+        }
+        return {
+            "status": "no_verified_match",
+            "search_url": search_url,
+            "candidates": candidates,
+            "verification": verification,
+        }
+    verification["chosen_verdict"] = detail_verdict
+    profile["verification"] = detail_verdict
     return {
         "status": "success",
         "search_url": search_url,
         "candidates": candidates,
         "selected": best,
         "person": profile,
+        "verification": verification,
     }
 
 
@@ -473,27 +604,44 @@ def search_person(
     last: str = "",
     citystatezip: str = "",
     age: Optional[int] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Search FamilyTreeNow and return the best candidate's full profile.
+    """Search FamilyTreeNow and return the verified person's profile.
 
-    Returns a dict with status + candidates + the selected person's
-    structured profile (or an error). Rate-limit friendly: one search +
-    one profile fetch per call, with a pause between them.
+    Returns a dict with status + candidates + the verified
+    person's structured profile (or an error). Rate-limit
+    friendly: one search + one profile fetch per call, with a
+    pause between them.
 
     Opens a Chrome session (connects to Mat's running Chrome, or launches
     one and closes it when done) and runs the lookup inside it.
 
-    Nickname fallback: if no candidates and the first name is a known
-    nickname (e.g. Jim), retry with the formal name (James).
+    Nickname fallback: if no candidates (or no verified match)
+    and the first name is a known nickname (e.g. Jim), retry with
+    the formal name (James); the retry is returned only when it
+    verifies.
     """
     try:
         from chrome_cdp import ChromeSession
 
         with ChromeSession() as browser:
-            result = _search_person_with(browser, first, middle, last, citystatezip, age)
+            result = _search_person_with(
+                browser, first, middle, last, citystatezip, age,
+                subject_facts=subject_facts,
+            )
     except Exception:
-        result = _search_person_with(None, first, middle, last, citystatezip, age)
-    if result.get("status") in ("no_results", "error") and not result.get("candidates"):
+        result = _search_person_with(
+            None, first, middle, last, citystatezip, age,
+            subject_facts=subject_facts,
+        )
+    no_match = (
+        result.get("status") == "no_verified_match"
+        or (
+            result.get("status") in ("no_results", "error")
+            and not result.get("candidates")
+        )
+    )
+    if no_match:
         try:
             from name_variants import formal_first_name
 
@@ -503,9 +651,15 @@ def search_person(
                     from chrome_cdp import ChromeSession
 
                     with ChromeSession() as browser:
-                        retry = _search_person_with(browser, formal, middle, last, citystatezip, age)
+                        retry = _search_person_with(
+                            browser, formal, middle, last, citystatezip, age,
+                            subject_facts=subject_facts,
+                        )
                 except Exception:
-                    retry = _search_person_with(None, formal, middle, last, citystatezip, age)
+                    retry = _search_person_with(
+                        None, formal, middle, last, citystatezip, age,
+                        subject_facts=subject_facts,
+                    )
                 if retry.get("status") == "success":
                     retry["name_variant_used"] = True
                     retry["requested_name"] = f"{first} {last}".strip()

@@ -467,6 +467,7 @@ scrapers/beacon_tool.py:beacon_tool.py
 scrapers/name_variants.py:name_variants.py
 scrapers/entity_resolution.py:entity_resolution.py
 scrapers/partial_identifiers.py:partial_identifiers.py
+scrapers/person_verification.py:person_verification.py
 scrapers/findagrave.py:findagrave.py
 scrapers/obituary_parser.py:obituary_parser.py
 scrapers/phone_tools.py:phone_tools.py

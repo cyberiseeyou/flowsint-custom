@@ -1,11 +1,13 @@
 """Repositories for investigation records: audit events, primary
-subjects, enrichment jobs, observations, and merge candidates."""
-from typing import List, Optional
+subjects, enrichment jobs, observations, merge candidates, and
+contradiction reviews."""
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from ..enums import EnrichmentJobStatus, MergeCandidateStatus
 from ..models import (
     AuditEvent,
+    ContradictionReview,
     EnrichmentJob,
     MergeCandidate,
     Observation,
@@ -164,3 +166,137 @@ class MergeCandidateRepository(BaseRepository[MergeCandidate]):
             )
             .first()
         )
+
+
+class ContradictionReviewRepository(BaseRepository[ContradictionReview]):
+    """Persisted AI reviews/resolutions keyed by contradiction key."""
+
+    model = ContradictionReview
+
+    def get_by_sketch(self, sketch_id: UUID) -> List[ContradictionReview]:
+        """All review rows for a sketch, newest first.
+
+        Args:
+            sketch_id: Sketch whose reviews to list.
+
+        Returns:
+            Review rows ordered by creation time descending.
+        """
+        return (
+            self._db.query(ContradictionReview)
+            .filter(ContradictionReview.sketch_id == sketch_id)
+            .order_by(ContradictionReview.created_at.desc())
+            .all()
+        )
+
+    def get_by_key(
+        self, sketch_id: UUID, contradiction_key: str
+    ) -> Optional[ContradictionReview]:
+        """The review row for one contradiction key, if any.
+
+        Args:
+            sketch_id: Sketch the contradiction belongs to.
+            contradiction_key: Stable key from ``contradiction_key``.
+
+        Returns:
+            The matching row, or None.
+        """
+        return (
+            self._db.query(ContradictionReview)
+            .filter(
+                ContradictionReview.sketch_id == sketch_id,
+                ContradictionReview.contradiction_key == contradiction_key,
+            )
+            .first()
+        )
+
+    def upsert(
+        self,
+        sketch_id: UUID,
+        contradiction_key: str,
+        kind: str,
+        verdict: Dict[str, Any],
+        model: Optional[str] = None,
+        created_by: Optional[UUID] = None,
+    ) -> ContradictionReview:
+        """Create or replace the verdict for one contradiction key.
+
+        Resolution fields are preserved across re-reviews: a fresh
+        verdict never silently un-resolves a contradiction.
+
+        Args:
+            sketch_id: Sketch the contradiction belongs to.
+            contradiction_key: Stable contradiction key.
+            kind: Contradiction kind ("conflicting_values" or
+                "identity_conflict").
+            verdict: Sanitized verdict dict (includes facts_hash).
+            model: LLM model name, or None for deterministic reviews.
+            created_by: User who requested the review.
+
+        Returns:
+            The persisted row (committed).
+        """
+        row = self.get_by_key(sketch_id, contradiction_key)
+        if row is None:
+            row = ContradictionReview(
+                sketch_id=sketch_id,
+                contradiction_key=contradiction_key,
+                kind=kind,
+                verdict=verdict,
+                model=model,
+                created_by=created_by,
+            )
+            self._db.add(row)
+        else:
+            row.kind = kind
+            row.verdict = verdict
+            row.model = model
+            if created_by is not None:
+                row.created_by = created_by
+        self._db.commit()
+        self._db.refresh(row)
+        return row
+
+    def record_resolution(
+        self,
+        sketch_id: UUID,
+        contradiction_key: str,
+        kind: str,
+        action: str,
+        value: Optional[str],
+        resolved_by: Optional[UUID],
+        resolved_at: Any,
+    ) -> ContradictionReview:
+        """Stamp a resolution onto a contradiction's review row.
+
+        Creates a verdict-less row when the investigator resolves a
+        contradiction that was never AI-reviewed.
+
+        Args:
+            sketch_id: Sketch the contradiction belongs to.
+            contradiction_key: Stable contradiction key.
+            kind: Contradiction kind.
+            action: Resolution action applied.
+            value: Accepted value, when applicable.
+            resolved_by: Investigator who resolved it.
+            resolved_at: Resolution timestamp (timezone-aware).
+
+        Returns:
+            The persisted row (committed).
+        """
+        row = self.get_by_key(sketch_id, contradiction_key)
+        if row is None:
+            row = ContradictionReview(
+                sketch_id=sketch_id,
+                contradiction_key=contradiction_key,
+                kind=kind,
+                verdict={},
+            )
+            self._db.add(row)
+        row.resolved_action = action
+        row.resolved_value = value
+        row.resolved_by = resolved_by
+        row.resolved_at = resolved_at
+        self._db.commit()
+        self._db.refresh(row)
+        return row

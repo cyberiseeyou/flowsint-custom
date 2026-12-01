@@ -52,9 +52,15 @@ Endpoints:
                                      never deletes nodes)
 
 Request/response shapes match what the Flowsint enrichers read:
-  * /trigger-tps* return {"match_found", "match_status", "person",
-    "detail_url", "error"} where ``person`` is the TPS person dict.
-    The address endpoint returns {"match_found", "match_status",
+  * /trigger-tps returns {"match_found", "match_status", "person",
+    "candidates", "verification", "detail_url", "error"} where
+    ``person`` is the TPS person dict, populated only for a
+    verified selection (person-verification gate: name agreement
+    + corroboration; otherwise match_status is
+    "selection_required" and "verification" carries the verdicts).
+    The phone/email endpoints return {"match_found",
+    "match_status", "person", "detail_url", "error"}. The address
+    endpoint returns {"match_found", "match_status",
     "residents": [...], "property": {...}, "error"} instead.
   * /trigger-mycase returns {"processed": [{"case_number", "status", ...}]}
   * /trigger-imll returns {"records": [{"license_number", "license_id",
@@ -68,7 +74,16 @@ Request/response shapes match what the Flowsint enrichers read:
   * /trigger-blackbird returns {"found": [{"site", "url", "category",
     "metadata"}], "count": int, "error": str|None}
   * /trigger-ftn returns {"status", "search_url", "candidates": [...],
-    "selected": {...}, "person": {...structured profile...}, "error": str|None}
+    "selected": {...}, "person": {...structured profile...},
+    "verification": {...}, "error": str|None}; status
+    "no_verified_match" means candidates existed but none passed
+    the person-verification gate.
+  * People-search endpoints (/trigger-anywho, /trigger-thatsthem,
+    /trigger-idcrawl, /trigger-nuwber) accept an optional
+    "subject_facts" dict (known names/aliases, birth year, age,
+    cities/states/streets, phones/emails/partials, relative
+    names) and return a "verification" block; "chosen" is set
+    only for a verified, unambiguous candidate.
   * /trigger-beacon-name and /trigger-beacon-address return {"status",
     "parcels": [...], "parcel": {...full parcel report...}, "error": str|None}
     where "parcel" carries parcel_id, address, legal_description, acreage,
@@ -215,8 +230,14 @@ def _run_lookup(
     city: str,
     state: str,
     age: Optional[int],
+    subject_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run a TPS person lookup and return the bridge-shaped result dict."""
+    """Run a TPS person lookup and return the bridge-shaped result dict.
+
+    Auto-selection is gated by person verification: the result
+    carries the ``verification`` audit block, and ``person`` is
+    populated only for a verified selection.
+    """
     name = f"{first} {last}".strip()
     location = ", ".join(p for p in (city.strip(), state.strip()) if p) or None
 
@@ -230,12 +251,26 @@ def _run_lookup(
         prompt_for_missing=False,
         display_candidates=False,
         list_only=False,
+        subject_facts=subject_facts,
     )
 
+    candidates = []
+    for cand in outcome.candidates or []:
+        candidates.append({
+            "name": cand.name,
+            "age": cand.age,
+            "current_city": cand.current_city,
+            "current_state": cand.current_state,
+            "prior_locations": list(cand.prior_locations or []),
+            "relatives_preview": list(cand.relatives_preview or []),
+            "detail_url": cand.detail_url,
+        })
     return {
         "match_found": bool(outcome.match_found),
         "match_status": outcome.match_status,
         "person": outcome.person or {},
+        "candidates": candidates,
+        "verification": outcome.verification,
         "detail_url": outcome.detail_url,
         "error": outcome.error,
     }
@@ -932,6 +967,40 @@ def _known_identifiers(body: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _subject_facts(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Subject facts for the person-verification gate.
+
+    Uses the enricher-supplied ``subject_facts`` dict when
+    present; otherwise builds facts from the legacy
+    first/last/age/city/state/birth_year fields plus known
+    identifiers, so older payloads still verify against what
+    they carry.
+    """
+    facts = body.get("subject_facts")
+    if isinstance(facts, dict) and facts:
+        return facts
+
+    def _int_or_none(value: Any) -> Optional[int]:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    known = _known_identifiers(body)
+    return {
+        "first": str(body.get("first") or ""),
+        "last": str(body.get("last") or ""),
+        "age": _int_or_none(body.get("age")),
+        "birth_year": _int_or_none(body.get("birth_year")),
+        "cities": [str(body["city"])] if body.get("city") else [],
+        "states": [str(body["state"])] if body.get("state") else [],
+        "phones": known["known_phones"],
+        "emails": known["known_emails"],
+        "partial_phones": known["known_partial_phones"],
+        "partial_emails": known["known_partial_emails"],
+    }
+
+
 def _run_thatsthem(body: Dict[str, Any]) -> Dict[str, Any]:
     """T83 That's Them people search."""
     import thatsthem
@@ -949,6 +1018,7 @@ def _run_thatsthem(body: Dict[str, Any]) -> Dict[str, Any]:
         age=int(age) if age is not None else None,
         city=str(body.get("city") or "") or None,
         state=str(body.get("state") or "") or None,
+        subject_facts=_subject_facts(body),
         **_known_identifiers(body),
     )
 
@@ -983,7 +1053,9 @@ def _run_anywho(body: Dict[str, Any]) -> Dict[str, Any]:
     args = _person_search_args(body)
     if not (args["first"] and args["last"]):
         return {"candidates": [], "chosen": None, "error": "first and last required"}
-    return anywho.search_person(**args, **_known_identifiers(body))
+    return anywho.search_person(
+        **args, **_known_identifiers(body), subject_facts=_subject_facts(body)
+    )
 
 
 def _run_idcrawl(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -993,7 +1065,7 @@ def _run_idcrawl(body: Dict[str, Any]) -> Dict[str, Any]:
     args = _person_search_args(body)
     if not (args["first"] and args["last"]):
         return {"background_records": [], "chosen": None, "error": "first and last required"}
-    return idcrawl.search_person(**args)
+    return idcrawl.search_person(**args, subject_facts=_subject_facts(body))
 
 
 def _run_nuwber(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1003,7 +1075,7 @@ def _run_nuwber(body: Dict[str, Any]) -> Dict[str, Any]:
     args = _person_search_args(body)
     if not (args["first"] and args["last"]):
         return {"candidates": [], "chosen": None, "error": "first and last required"}
-    return nuwber.search_person(**args)
+    return nuwber.search_person(**args, subject_facts=_subject_facts(body))
 
 
 def _run_deepfind(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1525,6 +1597,7 @@ class _Handler(BaseHTTPRequestHandler):
         return _run_lookup(
             first, last,
             str(body.get("city") or ""), str(body.get("state") or ""), age,
+            subject_facts=_subject_facts(body),
         )
 
     def _handle_tps_phone(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1825,7 +1898,10 @@ class _Handler(BaseHTTPRequestHandler):
         except ImportError as exc:
             return {"status": "error", "error": f"ftn module unavailable: {exc}"}
         try:
-            return ftn.search_person(first, middle, last, citystatezip, age=age)
+            return ftn.search_person(
+                first, middle, last, citystatezip, age=age,
+                subject_facts=_subject_facts(body),
+            )
         except Exception as exc:  # noqa: BLE001 - return the failure, never crash
             logger.exception("FTN lookup failed")
             return {"status": "error", "error": str(exc)}

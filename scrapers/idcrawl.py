@@ -4,8 +4,12 @@ Drives idcrawl.com from Mat's real Chrome via CDP. The name page
 (/{first}-{last}) aggregates: background-check records (name,
 age, city, lived-in places, relatives), masked public records,
 Instagram/Twitter profile candidates, and image sources.
-Background records are scored against known facts and only the
-best is chosen; social profiles are name-matched candidates, not
+Background records must pass the deterministic identity-
+verification gate (person_verification.py): name agreement plus
+at least one corroborating fact (age, known city, relative
+overlap). Only a verified, unambiguous record is chosen;
+unverified or ambiguous records carry their verdicts and are
+never chosen. Social profiles are name-matched candidates, not
 verified identities, and are labeled as such downstream.
 
 Free basic tier only — sponsored "full report" links are ignored.
@@ -16,6 +20,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
+
+import person_verification as pv
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +173,66 @@ def parse_people_html(html: str) -> Dict[str, Any]:
     return out
 
 
+def _facts_from_args(
+    first: str,
+    last: str,
+    age: Optional[int] = None,
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> pv.SubjectFacts:
+    """Subject facts from an explicit dict or the legacy search args."""
+    if subject_facts:
+        facts = pv.SubjectFacts.from_dict(subject_facts)
+        facts.first = facts.first or first
+        facts.last = facts.last or last
+        return facts
+    return pv.SubjectFacts.from_dict({
+        "first": first,
+        "last": last,
+        "age": age,
+        "cities": [city] if city else [],
+        "states": [state] if state else [],
+    })
+
+
+def _verification_candidate(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Adapt an IDCrawl background record to verifier fields."""
+    cities: List[str] = []
+    states: List[str] = []
+    if record.get("city"):
+        cities.append(str(record["city"]))
+    if record.get("state"):
+        states.append(str(record["state"]))
+    for place in record.get("lived_in") or []:
+        text = str(place).strip()
+        if not text:
+            continue
+        if re.fullmatch(r"[A-Z]{2}", text):
+            states.append(text)
+            continue
+        m = re.match(r"^(.+?),\s*([A-Z]{2})$", text)
+        if m:
+            cities.append(m.group(1).strip())
+            states.append(m.group(2))
+        else:
+            cities.append(re.sub(r"\s+[A-Z]{2}$", "", text))
+    return {
+        "name": record.get("name") or "",
+        "aliases": [],
+        "age": record.get("age"),
+        "birth_year": None,
+        "cities": cities,
+        "states": states,
+        "streets": [],
+        "phones": [],
+        "emails": [],
+        "partial_phones": [],
+        "partial_emails": [],
+        "relatives": [str(r) for r in record.get("relatives") or [] if r],
+    }
+
+
 def score_record(
     record: Dict[str, Any],
     first: str,
@@ -175,29 +241,16 @@ def score_record(
     city: Optional[str] = None,
     state: Optional[str] = None,
 ) -> float:
-    """Score an IDCrawl background record 0..1 against known facts."""
-    score = 0.0
-    name = str(record.get("name") or "").lower()
-    target = f"{first} {last}".strip().lower()
-    if name == target:
-        score += 0.45
-    elif last.lower() in name and first.lower() in name:
-        score += 0.4
-    elif last.lower() in name:
-        score += 0.15
-    if age is not None and record.get("age") is not None:
-        if abs(int(record["age"]) - int(age)) <= 1:
-            score += 0.3
-        elif abs(int(record["age"]) - int(age)) > 3:
-            score -= 0.2
-    places = {(record.get("city") or "").lower()}
-    for place in record.get("lived_in") or []:
-        places.add(re.sub(r"\s+[A-Z]{2}$", "", place).lower())
-    if city and city.lower() in places:
-        score += 0.15
-    if state and (record.get("state") or "").upper() == state.upper():
-        score += 0.1
-    return max(0.0, min(1.0, score))
+    """Verification ranking score 0..1 for an IDCrawl record.
+
+    Delegates to person_verification: the score ranks records,
+    but selection is rule-based (name agreement + corroboration),
+    not threshold-based. Sets ``record["verification"]``.
+    """
+    facts = _facts_from_args(first, last, age, city, state)
+    verdict = pv.verify_candidate(facts, _verification_candidate(record))
+    record["verification"] = verdict
+    return verdict["score"]
 
 
 def _fetch_cdp(url: str, wait_ms: int = 7000) -> Optional[str]:
@@ -224,8 +277,17 @@ def search_person(
     age: Optional[int] = None,
     city: Optional[str] = None,
     state: Optional[str] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Search IDCrawl for a person; return records + chosen + profiles."""
+    """Search IDCrawl for a person; return records + verified chosen.
+
+    Background records must pass the person-verification gate
+    (name agreement + at least one corroborating fact) before one
+    is returned as chosen. The result carries a ``verification``
+    block ({verified, ambiguous, chosen_verdict,
+    candidate_verdicts}); social/username candidates stay labeled
+    unverified downstream.
+    """
     first, last = (first or "").strip(), (last or "").strip()
     url = f"{BASE}/{quote(first.lower())}-{quote(last.lower())}"
     result: Dict[str, Any] = {
@@ -233,6 +295,10 @@ def search_person(
         "social_profiles": [], "linkedin_profiles": [], "usernames": [],
         "image_sources": [], "people_found": None,
         "chosen": None, "search_url": url, "error": None,
+        "verification": {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None, "candidate_verdicts": [],
+        },
     }
     if not (first and last):
         result["error"] = "first and last name required"
@@ -247,11 +313,23 @@ def search_person(
         return result
     parsed = parse_people_html(html)
     result.update(parsed)
-    for record in result["background_records"]:
-        record["score"] = round(score_record(record, first, last, age, city, state), 3)
-    result["background_records"].sort(key=lambda r: r["score"], reverse=True)
-    if result["background_records"] and result["background_records"][0]["score"] >= 0.5:
-        result["chosen"] = result["background_records"][0]
+    facts = _facts_from_args(
+        first, last, age, city, state, subject_facts=subject_facts
+    )
+    records = result["background_records"]
+    adapted = [_verification_candidate(record) for record in records]
+    selection = pv.select_verified(facts, adapted)
+    for record, verdict in zip(records, selection["verdicts"]):
+        record["score"] = verdict["score"]
+        record["verification"] = verdict
+    chosen = (
+        records[selection["chosen_index"]]
+        if selection["chosen"] is not None
+        else None
+    )
+    records.sort(key=lambda r: r["score"], reverse=True)
+    result["chosen"] = chosen
+    result["verification"] = pv.verification_block(selection)
     return result
 
 

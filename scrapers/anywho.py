@@ -6,11 +6,16 @@ cards; each card's View Details link opens a profile page with
 phone prefixes + carriers, masked emails, address history with
 year ranges, relatives with ages, and online-presence data.
 
-Candidates are scored (name/alias, age, city/state) and only the
-best card's detail page is parsed (selected-only rule). Free-tier
-masking is recorded as partial data: phone prefixes with carrier
-and city, emails as first-letter + domain, addresses without
-house numbers — completions are never fabricated.
+Candidates pass a deterministic identity-verification gate
+(person_verification.py): name agreement plus at least one
+corroborating fact (age/birth year, known city, identifier
+corroboration, relative or street overlap) is required before any
+detail page is fetched, and the detail data is re-verified before
+the candidate is returned as chosen. Unverified or ambiguous
+candidates are reported with their verdicts, never chosen.
+Free-tier masking is recorded as partial data: phone prefixes with
+carrier and city, emails as first-letter + domain, addresses
+without house numbers — completions are never fabricated.
 """
 from __future__ import annotations
 
@@ -20,6 +25,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 import partial_identifiers as pi
+import person_verification as pv
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +314,84 @@ def parse_detail_html(html: str) -> Dict[str, Any]:
     return out
 
 
+def _facts_from_args(
+    first: str,
+    last: str,
+    age: Optional[int] = None,
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> pv.SubjectFacts:
+    """Subject facts from an explicit dict or the legacy search args."""
+    if subject_facts:
+        facts = pv.SubjectFacts.from_dict(subject_facts)
+        facts.first = facts.first or first
+        facts.last = facts.last or last
+        return facts
+    return pv.SubjectFacts.from_dict({
+        "first": first,
+        "last": last,
+        "age": age,
+        "cities": [city] if city else [],
+        "states": [state] if state else [],
+        "phones": known_phones or [],
+        "emails": known_emails or [],
+        "partial_phones": known_partial_phones or [],
+        "partial_emails": known_partial_emails or [],
+    })
+
+
+def _verification_candidate(
+    cand: Dict[str, Any], detail: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Adapt an AnyWho card (+ optional detail) to verifier fields."""
+    detail = detail or {}
+    cities: List[str] = []
+    states: List[str] = []
+    streets: List[str] = []
+
+    def _add_address(addr: Optional[Dict[str, Any]]) -> None:
+        if not addr:
+            return
+        if addr.get("city"):
+            cities.append(str(addr["city"]))
+        if addr.get("state"):
+            states.append(str(addr["state"]))
+        if addr.get("street"):
+            streets.append(str(addr["street"]))
+
+    _add_address(cand.get("lives_in"))
+    for addr in cand.get("previous") or []:
+        _add_address(addr)
+    for addr in detail.get("addresses") or []:
+        _add_address(addr)
+    relatives = [str(r) for r in cand.get("related") or [] if r]
+    for rel in detail.get("relatives") or []:
+        if rel.get("name"):
+            relatives.append(str(rel["name"]))
+    return {
+        "name": detail.get("name") or cand.get("name") or "",
+        "aliases": list(cand.get("aliases") or [])
+        + list(detail.get("aliases") or []),
+        "age": detail.get("age") if detail.get("age") is not None else cand.get("age"),
+        "birth_year": None,
+        "cities": cities,
+        "states": states,
+        "streets": streets,
+        "phones": [],
+        "emails": [],
+        "partial_phones": list(cand.get("partial_phones") or [])
+        + list(detail.get("partial_phones") or []),
+        "partial_emails": list(cand.get("partial_emails") or [])
+        + list(detail.get("partial_emails") or []),
+        "relatives": relatives,
+    }
+
+
 def score_candidate(
     cand: Dict[str, Any],
     first: str,
@@ -320,46 +404,25 @@ def score_candidate(
     known_partial_phones: Optional[List[Dict[str, Any]]] = None,
     known_partial_emails: Optional[List[Dict[str, Any]]] = None,
 ) -> float:
-    """Score an AnyWho candidate 0..1 against known facts.
+    """Verification ranking score 0..1 for an AnyWho candidate.
 
-    Masked identifiers partially verify a candidate: a phone prefix
-    consistent with a known full value (or a stored partial) adds
-    corroboration — strong +0.2, weak +0.1. Conflicts never
-    subtract: a person holds multiple lines.
+    Delegates to person_verification: the score ranks candidates,
+    but selection is rule-based (name agreement + corroboration),
+    not threshold-based. Sets ``cand["partial_corroboration"]``
+    and ``cand["verification"]`` for downstream reporting.
     """
-    score = 0.0
-    target = f"{first} {last}".strip().lower()
-    names = [str(cand.get("name") or "").lower()] + [
-        a.lower() for a in cand.get("aliases") or []
-    ]
-    if target in names:
-        score += 0.45
-    elif any(last.lower() in n for n in names):
-        score += 0.2
-    if age is not None and cand.get("age") is not None:
-        if abs(int(cand["age"]) - int(age)) <= 1:
-            score += 0.3
-        elif abs(int(cand["age"]) - int(age)) > 3:
-            score -= 0.2
-    places = set()
-    if cand.get("lives_in"):
-        places.add((cand["lives_in"].get("city") or "").lower())
-    for addr in cand.get("previous") or []:
-        places.add((addr.get("city") or "").lower())
-    if city and city.lower() in places:
-        score += 0.15
-    if state and cand.get("lives_in") and (cand["lives_in"].get("state") or "").upper() == state.upper():
-        score += 0.1
-    corroboration = partial_corroboration(
+    facts = _facts_from_args(
+        first, last, age, city, state,
+        known_phones, known_emails,
+        known_partial_phones, known_partial_emails,
+    )
+    verdict = pv.verify_candidate(facts, _verification_candidate(cand))
+    cand["verification"] = verdict
+    cand["partial_corroboration"] = partial_corroboration(
         cand, known_phones, known_emails,
         known_partial_phones, known_partial_emails,
     )
-    cand["partial_corroboration"] = corroboration
-    if corroboration["tier"] == "strong":
-        score += 0.2
-    elif corroboration["tier"] == "weak":
-        score += 0.1
-    return max(0.0, min(1.0, score))
+    return verdict["score"]
 
 
 def partial_corroboration(
@@ -381,24 +444,13 @@ def partial_corroboration(
     cand_emails = list(cand.get("partial_emails") or []) + list(
         detail.get("partial_emails") or []
     )
-    result = pi.corroborate(
-        cand_phones, cand_emails, known_phones or [], known_emails or []
-    )
-    tiers = [result["tier"]]
-    for cp in cand_phones:
-        for kp in known_partial_phones or []:
-            check = pi.phone_partials_check(cp, kp)
-            if check["verdict"] == "consistent":
-                tiers.append(check["strength"])
-                result["evidence"].append(
-                    f"phone partial {cp.get('raw')} agrees with stored "
-                    f"partial {kp.get('raw')} on overlapping digits"
-                )
-    if "strong" in tiers or tiers.count("weak") >= 2:
-        result["tier"] = "strong"
-    elif "weak" in tiers:
-        result["tier"] = "weak"
-    return result
+    facts = pv.SubjectFacts.from_dict({
+        "phones": known_phones or [],
+        "emails": known_emails or [],
+        "partial_phones": known_partial_phones or [],
+        "partial_emails": known_partial_emails or [],
+    })
+    return pv.partial_corroboration(cand_phones, cand_emails, facts)
 
 
 def _is_interstitial(html: str) -> bool:
@@ -471,15 +523,22 @@ def search_person(
     known_emails: Optional[List[str]] = None,
     known_partial_phones: Optional[List[Dict[str, Any]]] = None,
     known_partial_emails: Optional[List[Dict[str, Any]]] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Search AnyWho for a person; parse the best candidate's detail.
+    """Search AnyWho for a person; return only a verified match.
 
-    Known full/partial identifiers partially verify candidates via
-    their masked phone prefixes and emails.
+    Candidates must pass the person-verification gate (name
+    agreement + at least one corroborating fact) before any detail
+    page is fetched, and the fetched detail is re-verified before
+    the candidate is returned as chosen. Known full/partial
+    identifiers partially verify candidates via their masked phone
+    prefixes and emails.
 
     Returns:
-        Dict with candidates (scored), chosen (card + detail merged),
-        search_url, error. Never raises.
+        Dict with candidates (each scored + carrying its verdict),
+        chosen (verified card + detail merged, else None),
+        verification ({verified, ambiguous, chosen_verdict,
+        candidate_verdicts}), search_url, error. Never raises.
     """
     first, last = (first or "").strip(), (last or "").strip()
     slug = f"{quote(first.lower())}+{quote(last.lower())}"
@@ -490,6 +549,10 @@ def search_person(
             url += f"/{quote(city.lower().replace(' ', '+'), safe='+')}"
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "verification": {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None, "candidate_verdicts": [],
+        },
     }
     if not (first and last):
         result["error"] = "first and last name required"
@@ -508,32 +571,73 @@ def search_person(
             "in the real browser within the wait window"
         )
         return result
+    facts = _facts_from_args(
+        first, last, age, city, state,
+        known_phones, known_emails,
+        known_partial_phones, known_partial_emails,
+        subject_facts=subject_facts,
+    )
     candidates = parse_search_html(html)
-    for cand in candidates:
-        cand["score"] = round(score_candidate(
-            cand, first, last, age, city, state,
-            known_phones=known_phones, known_emails=known_emails,
-            known_partial_phones=known_partial_phones,
-            known_partial_emails=known_partial_emails,
-        ), 3)
+    adapted = [_verification_candidate(cand) for cand in candidates]
+    selection = pv.select_verified(facts, adapted)
+    for cand, verdict in zip(candidates, selection["verdicts"]):
+        cand["score"] = verdict["score"]
+        cand["verification"] = verdict
+        cand["partial_corroboration"] = pv.partial_corroboration(
+            cand.get("partial_phones") or [],
+            cand.get("partial_emails") or [],
+            facts,
+        )
+    chosen_ref = (
+        candidates[selection["chosen_index"]]
+        if selection["chosen"] is not None
+        else None
+    )
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
-    if not candidates or candidates[0]["score"] < 0.5:
+    result["verification"] = pv.verification_block(selection)
+    if chosen_ref is None:
         return result
-    chosen = dict(candidates[0])
+    chosen = dict(chosen_ref)
     detail_url = chosen.get("detail_url") or ""
     if detail_url.startswith("/"):
         detail_url = BASE + detail_url
     try:
         detail_html = _fetch_cdp(detail_url)
         if detail_html:
-            chosen["detail"] = parse_detail_html(detail_html)
+            detail = parse_detail_html(detail_html)
+            # Detail data can corroborate further — or contradict
+            # the card (different age, no overlap). Re-verify with
+            # the merged record before trusting it.
+            detail_verdict = pv.verify_candidate(
+                facts, _verification_candidate(chosen, detail)
+            )
+            chosen["detail_verification"] = detail_verdict
+            if not detail_verdict["verified"]:
+                result["verification"] = {
+                    "verified": False,
+                    "ambiguous": False,
+                    "chosen_verdict": None,
+                    "candidate_verdicts": selection["verdicts"],
+                    "detail_verdict": detail_verdict,
+                }
+                logger.info(
+                    "anywho detail re-verification failed for %s %s: %s",
+                    first, last, detail_verdict["reasons"],
+                )
+                return result
+            chosen["detail"] = detail
+            chosen["verification"] = detail_verdict
+            chosen["score"] = detail_verdict["score"]
             # Detail-level masks (carriers, masked emails) can
             # corroborate beyond the card-level prefixes.
-            chosen["partial_corroboration"] = partial_corroboration(
-                chosen, known_phones, known_emails,
-                known_partial_phones, known_partial_emails,
+            chosen["partial_corroboration"] = pv.partial_corroboration(
+                list(chosen.get("partial_phones") or [])
+                + list(detail.get("partial_phones") or []),
+                list(detail.get("partial_emails") or []),
+                facts,
             )
+            result["verification"]["chosen_verdict"] = detail_verdict
     except Exception as exc:  # noqa: BLE001
         logger.warning("anywho detail fetch failed: %s", exc)
     result["chosen"] = chosen

@@ -50,6 +50,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote_plus, urljoin
 
+import person_verification as pv
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -183,6 +185,9 @@ class LookupOutcome:
         detail_http_status: HTTP status code for the detail page.
         detail_url: URL of the fetched detail page.
         error: Error message if the lookup failed.
+        verification: Person-verification audit block ({verified,
+            ambiguous, chosen_verdict, candidate_verdicts}) from
+            person_verification, or None when not computed.
     """
 
     tool_name: str
@@ -207,6 +212,7 @@ class LookupOutcome:
     detail_http_status: int | None = None
     detail_url: str | None = None
     error: str | None = None
+    verification: dict | None = None
 
     def to_dict(self) -> dict:
         """Convert the lookup outcome into a JSON-serializable dictionary.
@@ -2944,26 +2950,217 @@ def score_candidates(
     return scored
 
 
+def _tps_facts(
+    query_name: str,
+    query_location: str | None = None,
+    query_age: int | None = None,
+    subject_facts: dict | None = None,
+) -> pv.SubjectFacts:
+    """Subject facts for TPS verification from query args or a facts dict."""
+    if subject_facts:
+        facts = pv.SubjectFacts.from_dict(subject_facts)
+        if not (facts.first and facts.last):
+            parts = _name_parts(query_name)
+            facts.first = facts.first or (parts[0] if parts else "")
+            facts.last = facts.last or (parts[-1] if len(parts) >= 2 else "")
+        return facts
+    parts = _name_parts(query_name)
+    city, state = _location_parts(query_location)
+    return pv.SubjectFacts.from_dict({
+        "first": parts[0] if parts else "",
+        "last": parts[-1] if len(parts) >= 2 else "",
+        "age": query_age,
+        "cities": [city] if city else [],
+        "states": [state] if state else [],
+    })
+
+
+def _verification_candidate(candidate: Candidate) -> dict:
+    """Adapt a TPS search Candidate to verifier fields."""
+    cities: list[str] = []
+    states: list[str] = []
+    if candidate.current_city:
+        cities.append(candidate.current_city)
+    if candidate.current_state:
+        states.append(candidate.current_state)
+    for prior in candidate.prior_locations or []:
+        city, state = _location_parts(prior)
+        if city:
+            cities.append(city)
+        if state:
+            states.append(state)
+    return {
+        "name": candidate.name or "",
+        "aliases": [],
+        "age": candidate.age,
+        "birth_year": None,
+        "cities": cities,
+        "states": states,
+        "streets": [],
+        "phones": [],
+        "emails": [],
+        "partial_phones": [],
+        "partial_emails": [],
+        "relatives": list(candidate.relatives_preview or []),
+    }
+
+
+def _verification_person(person: dict) -> dict:
+    """Adapt a TPS detail person dict to verifier fields."""
+    cities: list[str] = []
+    states: list[str] = []
+    streets: list[str] = []
+    addresses = []
+    if person.get("current_address"):
+        addresses.append(person["current_address"])
+    addresses.extend(person.get("previous_addresses") or [])
+    for addr in addresses:
+        if isinstance(addr, dict):
+            if addr.get("city"):
+                cities.append(str(addr["city"]))
+            if addr.get("state"):
+                states.append(str(addr["state"]))
+            if addr.get("street"):
+                streets.append(str(addr["street"]))
+        elif addr:
+            city, state = _location_parts(str(addr))
+            if city:
+                cities.append(city)
+            if state:
+                states.append(state)
+
+    def _values(items: object, key: str) -> list[str]:
+        out: list[str] = []
+        for item in items or []:
+            if isinstance(item, dict):
+                value = item.get(key) or item.get("value") or ""
+            else:
+                value = item
+            if value:
+                out.append(str(value))
+        return out
+
+    birth_year = None
+    born = person.get("born")
+    if born:
+        m = re.search(r"(\d{4})", str(born))
+        if m:
+            birth_year = int(m.group(1))
+    relatives = _values(person.get("possible_relatives"), "name")
+    relatives += _values(person.get("possible_associates"), "name")
+    return {
+        "name": person.get("name") or person.get("canonical_name") or "",
+        "aliases": list(person.get("aliases") or []),
+        "age": person.get("age"),
+        "birth_year": birth_year,
+        "cities": cities,
+        "states": states,
+        "streets": streets,
+        "phones": _values(person.get("phones"), "number"),
+        "emails": _values(person.get("emails"), "email"),
+        "partial_phones": [],
+        "partial_emails": [],
+        "relatives": relatives,
+    }
+
+
+def verify_tps_candidates(
+    candidates: list[Candidate],
+    *,
+    query_name: str,
+    query_location: str | None = None,
+    query_age: int | None = None,
+    subject_facts: dict | None = None,
+) -> dict:
+    """Verify TPS candidates under the TPS auto-selection rule.
+
+    A candidate is selectable only with name agreement (exact
+    first+last, or nickname-formal equivalence) AND at least one
+    corroborator: age/birth-year match, location match, partial
+    or full identifier corroboration, relative/street overlap —
+    or being the ONLY name-agreeing candidate without a hard
+    reject (TPS search is name+location filtered, so a sole
+    exact-name result is itself evidence; the basis is recorded
+    in the verdict). Hard rejects (name mismatch, age/birth-year
+    conflict) always block selection. When two selectable
+    candidates score within 0.15, selection is ambiguous and no
+    candidate is chosen.
+
+    Returns:
+        Dict with chosen_index (0-based or None), ambiguous,
+        verdicts (per candidate), and the SubjectFacts used.
+    """
+    facts = _tps_facts(query_name, query_location, query_age, subject_facts)
+    verdicts = [
+        pv.verify_candidate(facts, _verification_candidate(candidate))
+        for candidate in candidates
+    ]
+    agreeing = [
+        i for i, v in enumerate(verdicts)
+        if v["name_agreement"] != "none" and not v["rejects"]
+    ]
+    selectable: list[int] = []
+    for i, verdict in enumerate(verdicts):
+        if verdict["verified"]:
+            selectable.append(i)
+        elif i in agreeing and len(agreeing) == 1:
+            verdict["verified"] = True
+            verdict["corroborators"].append("only_exact_name_candidate")
+            verdict["reasons"].append(
+                "only exact-name candidate in the TPS results"
+            )
+            selectable.append(i)
+    chosen_index: int | None = None
+    ambiguous = False
+    if len(selectable) == 1:
+        chosen_index = selectable[0]
+    elif len(selectable) > 1:
+        ranked = sorted(
+            selectable, key=lambda i: verdicts[i]["score"], reverse=True
+        )
+        if verdicts[ranked[0]]["score"] - verdicts[ranked[1]]["score"] >= pv.AMBIGUITY_MARGIN:
+            chosen_index = ranked[0]
+        else:
+            ambiguous = True
+    return {
+        "chosen_index": chosen_index,
+        "ambiguous": ambiguous,
+        "verdicts": verdicts,
+        "facts": facts,
+    }
+
+
 def select_best_candidate(
     candidates: list[Candidate],
     *,
     query_name: str,
     query_location: str | None = None,
     query_age: int | None = None,
+    subject_facts: dict | None = None,
 ) -> tuple[Candidate | None, int | None, list[CandidateScore]]:
-    """Select the candidate with the highest relevance score from a candidate list.
+    """Select the verified candidate, if exactly one is selectable.
 
-    Ties are broken by preserving the earlier search result order (lower index).
+    Selection is gated by verify_tps_candidates: name agreement
+    plus corroboration (or sole exact-name candidate) is required,
+    hard rejects block selection, and two selectable candidates
+    within the ambiguity margin yield no selection. The legacy
+    relevance scores are still returned for candidate-card
+    emission; when the verified candidate was excluded from them
+    by the exact-age filter, its score entry is appended so
+    emission stays aligned.
 
     Args:
         candidates: Candidates to evaluate.
         query_name: Search query name.
         query_location: Query location string, if provided. Defaults to None.
         query_age: Target age filter, if provided. Defaults to None.
+        subject_facts: Richer known subject facts (SubjectFacts
+            fields) for corroboration. Defaults to None.
 
     Returns:
-        Tuple of (best_candidate, best_index, all_scores). If candidates is empty
-        or none match, returns (None, None, scored_list).
+        Tuple of (best_candidate, best_index, all_scores). If no
+        candidate is verified (or selection is ambiguous), returns
+        (None, None, scored_list).
     """
     scored = score_candidates(
         candidates,
@@ -2972,11 +3169,32 @@ def select_best_candidate(
         query_age=query_age,
     )
 
-    if not scored:
+    if not candidates:
         return None, None, scored
 
-    best = max(scored, key=lambda item: (item.score, -item.index))
-    return best.candidate, best.index, scored
+    selection = verify_tps_candidates(
+        candidates,
+        query_name=query_name,
+        query_location=query_location,
+        query_age=query_age,
+        subject_facts=subject_facts,
+    )
+    chosen_index = selection["chosen_index"]
+    if chosen_index is None:
+        return None, None, scored
+
+    best = candidates[chosen_index]
+    best_index = chosen_index + 1
+    if all(item.index != best_index for item in scored):
+        item = score_candidate(
+            best,
+            query_name=query_name,
+            query_location=query_location,
+            query_age=query_age,
+        )
+        item.index = best_index
+        scored.append(item)
+    return best, best_index, scored
 
 
 def prompt_search_inputs(
@@ -4515,19 +4733,32 @@ class TruePeopleSearch:
         prompt_for_missing: bool = False,
         display_candidates: bool = False,
         list_only: bool = False,
+        subject_facts: dict | None = None,
     ) -> LookupOutcome:
         """Execute end-to-end person lookup including search, scoring, selection, and detail retrieval.
+
+        Auto-selection is gated by person verification (name
+        agreement + corroboration; see verify_tps_candidates):
+        unverified or ambiguous results end in
+        ``selection_required`` with no candidate chosen, and an
+        auto-selected candidate's detail page is re-verified
+        before the match is trusted. Explicit picks and
+        interactive selection are the investigator's choice and
+        are not gated, but their verdicts are still recorded.
 
         Args:
             subject_name: Name to search. Defaults to None.
             citystatezip: Location filter. Defaults to None.
             query_age: Target age filter. Defaults to None.
             pick: Explicit 1-based candidate index (0 for none). Defaults to None.
-            auto_select_best: Automatically score and pick top candidate. Defaults to False.
+            auto_select_best: Automatically verify and pick the selectable candidate. Defaults to False.
             interactive: Prompt user in terminal to select candidate. Defaults to False.
             prompt_for_missing: Prompt via stdin if name is not provided. Defaults to False.
             display_candidates: Print candidate summary cards to terminal. Defaults to False.
             list_only: Return candidates without fetching detail page. Defaults to False.
+            subject_facts: Known subject facts (SubjectFacts
+                fields) used to corroborate candidates. Defaults
+                to None (query name/location/age only).
 
         Returns:
             Comprehensive LookupOutcome containing candidates, scores, and person details.
@@ -4604,9 +4835,10 @@ class TruePeopleSearch:
                 query_name=subject_name,
                 query_location=citystatezip,
                 query_age=query_age,
+                subject_facts=subject_facts,
             )
             outcome.candidate_scores = scores
-            status_name = "selected" if selected is not None else "no_candidates"
+            status_name = "selected" if selected is not None else "selection_required"
             selection_method = "auto_best"
 
         elif interactive:
@@ -4626,6 +4858,23 @@ class TruePeopleSearch:
         outcome.selected_index = selected_index
         outcome.selected_candidate = selected
 
+        verification = verify_tps_candidates(
+            search.candidates,
+            query_name=subject_name,
+            query_location=citystatezip,
+            query_age=query_age,
+            subject_facts=subject_facts,
+        )
+        chosen_verdict = None
+        if selected is not None and selected_index is not None:
+            chosen_verdict = verification["verdicts"][selected_index - 1]
+        outcome.verification = {
+            "verified": bool(chosen_verdict and chosen_verdict["verified"]),
+            "ambiguous": verification["ambiguous"],
+            "chosen_verdict": chosen_verdict,
+            "candidate_verdicts": verification["verdicts"],
+        }
+
         if selected is None:
             outcome.match_found = False
             return outcome
@@ -4638,6 +4887,33 @@ class TruePeopleSearch:
         )
         if outcome.match_status != "selected":
             return outcome
+
+        if selection_method == "auto_best" and outcome.person:
+            # The detail page is the same record's page, but it can
+            # contradict the card (different person behind the
+            # link, conflicting age/birth year). Re-verify before
+            # trusting the match; on failure, drop the person so
+            # nothing fans out downstream.
+            detail_verdict = pv.verify_candidate(
+                verification["facts"], _verification_person(outcome.person)
+            )
+            outcome.verification["detail_verdict"] = detail_verdict
+            if outcome.structured_document is not None:
+                outcome.structured_document["verification"] = {
+                    "card_verdict": chosen_verdict,
+                    "detail_verdict": detail_verdict,
+                }
+            if detail_verdict["name_agreement"] == "none" or detail_verdict["rejects"]:
+                outcome.match_status = "no_match"
+                outcome.error = (
+                    "Detail page failed person re-verification: "
+                    + "; ".join(detail_verdict["reasons"])
+                )
+                outcome.match_found = False
+                outcome.person = None
+                outcome.verification["verified"] = False
+                return outcome
+            outcome.verification["chosen_verdict"] = detail_verdict
 
         if query_age is not None and outcome.person:
             q_norm = " ".join(_name_parts(subject_name))
@@ -5382,6 +5658,8 @@ def lookup_person(
     timeout_ms: int = 60000,
     manual_wait_seconds: int = 120,
     save_html: bool = True,
+    query_age: int | None = None,
+    subject_facts: dict | None = None,
 ) -> LookupOutcome:
     """One-call public API for person lookups.
 
@@ -5389,7 +5667,7 @@ def lookup_person(
         name: Full name of the subject to search for.
         location: Optional location filter (City, State or ZIP). Defaults to None.
         pick: 1-based index to select candidate directly (0 for none). Defaults to None.
-        auto_select_best: Automatically pick the highest-scoring candidate. Defaults to False.
+        auto_select_best: Automatically verify and pick the selectable candidate. Defaults to False.
         interactive: Prompt interactively in terminal for candidate selection. Defaults to False.
         prompt_for_missing: Prompt for name/location if omitted. Defaults to False.
         headless: Run browser headlessly. Defaults to False.
@@ -5399,6 +5677,9 @@ def lookup_person(
         timeout_ms: Navigation and selector timeout in milliseconds. Defaults to 60000.
         manual_wait_seconds: Wait time allowed for manual CAPTCHA completion. Defaults to 120.
         save_html: Dump raw HTML pages to capture directory. Defaults to True.
+        query_age: Target age used to corroborate candidates. Defaults to None.
+        subject_facts: Known subject facts (SubjectFacts fields)
+            used to corroborate candidates. Defaults to None.
 
     Returns:
         LookupOutcome populated with candidates, candidate scores, and person details.
@@ -5416,17 +5697,21 @@ def lookup_person(
         return c.lookup(
             search_name,
             citystatezip=location,
+            query_age=query_age,
             pick=pick,
             auto_select_best=auto_select_best,
             interactive=interactive,
             prompt_for_missing=prompt_for_missing,
             display_candidates=interactive,
+            subject_facts=subject_facts,
         )
 
     outcome = _run_with_chrome(client, lambda c: _do_lookup(c, name))
-    # Nickname fallback: if no candidates and the first name is a known
-    # nickname (e.g. Jim), retry with the formal name (James).
-    if not outcome.candidates and name:
+    # Nickname fallback: if no candidates (or none verified) and the
+    # first name is a known nickname (e.g. Jim), retry with the
+    # formal name (James); adopt the retry only when it improves
+    # the outcome (candidates found, or a verified selection).
+    if (not outcome.candidates or outcome.match_status == "selection_required") and name:
         try:
             from name_variants import split_name, name_variants
 
@@ -5434,8 +5719,12 @@ def lookup_person(
             variants = name_variants(parts["first"], parts["last"])
             if len(variants) > 1:
                 formal = variants[0]
-                outcome = _run_with_chrome(client, lambda c: _do_lookup(c, formal))
-                if outcome.candidates:
+                retry = _run_with_chrome(client, lambda c: _do_lookup(c, formal))
+                adopt = bool(retry.candidates) and (
+                    not outcome.candidates or retry.match_status == "selected"
+                )
+                if adopt:
+                    outcome = retry
                     outcome.query_name = formal
                     outcome.name_variant_used = True
                     outcome.requested_name = name

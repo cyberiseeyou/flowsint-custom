@@ -107,12 +107,21 @@ class InformationClassification(str, Enum):
 
 
 class EnrichmentJobStatus(str, Enum):
-    """Lifecycle of one enrichment job."""
+    """Lifecycle of one enrichment job.
+
+    INCOMPLETE is a terminal state for runs that executed without
+    error but could not check every applicable source because
+    prerequisite data (and the enrichers that produce it) is still
+    missing — e.g. photo collection before any email exists to
+    check Gravatar against. It is not a success: next-step
+    suggestions stay open and surface the prerequisites.
+    """
 
     QUEUED = "queued"
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    INCOMPLETE = "incomplete"
 
 
 class MergeCandidateStatus(str, Enum):

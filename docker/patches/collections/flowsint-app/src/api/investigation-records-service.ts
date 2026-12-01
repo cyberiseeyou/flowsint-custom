@@ -1,6 +1,14 @@
 import { fetchWithAuth } from './api'
 
-export type EnrichmentJobStatus = 'queued' | 'running' | 'succeeded' | 'failed'
+export type EnrichmentJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'incomplete'
+
+export interface JobOutcome {
+  status: string
+  reason: string
+  suggested_prerequisites: string[]
+  sources_checked: string[]
+  sources_unchecked: string[]
+}
 export type MergeCandidateStatus =
   | 'proposed'
   | 'approved'
@@ -23,6 +31,7 @@ export interface EnrichmentJob {
   edges_before: number | null
   edges_after: number | null
   error: string | null
+  outcome?: JobOutcome | null
   created_by: string | null
   started_at: string | null
   completed_at: string | null
@@ -67,8 +76,59 @@ export interface RelationshipSuggestion {
   proposed_label: string
 }
 
+export type ContradictionVerdict =
+  | 'accept_value'
+  | 'ambiguous'
+  | 'same_person'
+  | 'different_people'
+
+export type ContradictionRecommendedAction =
+  | 'accept_value'
+  | 'propose_merge'
+  | 'mark_distinct'
+  | 'run_enricher'
+  | 'investigator_decision'
+
+export interface ContradictionAiReview {
+  key: string
+  verdict: ContradictionVerdict
+  recommended_value: string | null
+  confidence: number
+  reasoning: string
+  recommended_action: ContradictionRecommendedAction
+  suggested_enricher: string | null
+  model: string | null
+  reviewed_at: string
+  note?: string
+}
+
+export interface ContradictionResolution {
+  action: string
+  value?: string
+  resolved_at: string
+}
+
+export interface ContradictionResolveResult {
+  key?: string
+  action: string
+  value?: string | null
+  resolved_at?: string
+  status?: string
+}
+
+export interface ReviewAllContradictionsResult {
+  reviewed: ContradictionAiReview[]
+  skipped: number
+  total: number
+}
+
 export interface Contradiction {
   kind: 'conflicting_values' | 'identity_conflict'
+  key?: string
+  ai_review?: ContradictionAiReview | null
+  /** Backend sends the resolution object plus a resolved boolean. */
+  resolution?: ContradictionResolution | null
+  resolved?: boolean
   node_uuid?: string
   property?: string
   values?: { value: string; sources: string[] }[]
@@ -205,6 +265,33 @@ export const investigationRecordsService = {
   },
   getReviewQueue: async (sketchId: string): Promise<ReviewQueue> => {
     return fetchWithAuth(`${base(sketchId)}/review-queue`, { method: 'GET' })
+  },
+  reviewContradiction: async (
+    sketchId: string,
+    key: string
+  ): Promise<ContradictionAiReview> => {
+    return fetchWithAuth(`${base(sketchId)}/contradictions/review`, {
+      method: 'POST',
+      body: JSON.stringify({ key })
+    })
+  },
+  reviewAllContradictions: async (
+    sketchId: string
+  ): Promise<ReviewAllContradictionsResult> => {
+    return fetchWithAuth(`${base(sketchId)}/contradictions/review-all`, {
+      method: 'POST'
+    })
+  },
+  resolveContradiction: async (
+    sketchId: string,
+    key: string,
+    action: 'accept_value' | 'propose_merge' | 'mark_distinct',
+    value?: string
+  ): Promise<ContradictionResolveResult> => {
+    return fetchWithAuth(`${base(sketchId)}/contradictions/resolve`, {
+      method: 'POST',
+      body: JSON.stringify(value !== undefined ? { key, action, value } : { key, action })
+    })
   },
   acceptRelationshipSuggestion: async (
     sketchId: string,

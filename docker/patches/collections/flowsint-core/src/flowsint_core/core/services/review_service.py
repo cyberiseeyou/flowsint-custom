@@ -29,6 +29,7 @@ from ..enums import (
 from ..graph.types import node_props_dict
 from ..repositories import (
     CollectionSuggestionRepository,
+    ContradictionReviewRepository,
     EnrichmentJobRepository,
     MergeCandidateRepository,
     ObservationRepository,
@@ -57,6 +58,18 @@ _MAX_NEXT_STEPS = 40
 _MAX_FAILED_JOB_STEPS = 5
 _OLDER_BIRTH_YEAR = 1975
 
+# Human titles for prerequisite enrichers named by incomplete jobs.
+_PREREQUISITE_TITLES = {
+    "individual_to_tps": "Find contact details for {label}",
+    "individual_to_thatsthem": "Search That's Them for {label}",
+    "individual_to_email_permutations": (
+        "Generate likely email addresses for {label}"
+    ),
+    "individual_to_idcrawl": "Find usernames for {label}",
+    "individual_to_findagrave": "Search Find a Grave for {label}",
+    "individual_to_legacy": "Search obituaries for {label}",
+}
+
 
 def _step_id(kind: str, key: str, enricher: Optional[str]) -> str:
     """Return the stable 12-character id for a next step.
@@ -72,6 +85,386 @@ def _step_id(kind: str, key: str, enricher: Optional[str]) -> str:
     """
     material = f"{kind}|{key}|{enricher or ''}"
     return hashlib.sha1(material.encode("utf-8")).hexdigest()[:12]
+
+
+def contradiction_key(contradiction: Dict[str, Any]) -> str:
+    """Return the stable key identifying one contradiction.
+
+    The key survives recomputation: it depends only on the node(s)
+    and property involved, never on the conflicting values, so a
+    persisted review stays attached as evidence accumulates.
+
+    Args:
+        contradiction: A contradiction dict from
+            ``find_contradictions``.
+
+    Returns:
+        First 16 hex characters of sha1 over the canonical string
+        (``cv:{node_uuid}:{property}`` for conflicting values,
+        ``ic:{min_uuid}:{max_uuid}`` for identity conflicts).
+    """
+    if contradiction.get("kind") == "identity_conflict":
+        pair = sorted([
+            str(contradiction.get("node_a_uuid") or ""),
+            str(contradiction.get("node_b_uuid") or ""),
+        ])
+        material = f"ic:{pair[0]}:{pair[1]}"
+    else:
+        material = (
+            f"cv:{contradiction.get('node_uuid') or ''}"
+            f":{contradiction.get('property') or ''}"
+        )
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
+
+
+# --- Contradiction AI review -------------------------------------------
+
+_VERDICTS = ("accept_value", "ambiguous", "same_person", "different_people")
+_RECOMMENDED_ACTIONS = (
+    "accept_value",
+    "propose_merge",
+    "mark_distinct",
+    "run_enricher",
+    "investigator_decision",
+)
+_RESOLVE_ACTIONS = ("accept_value", "propose_merge", "mark_distinct")
+_MAX_FACT_OBSERVATIONS = 12
+_MAX_FACT_SAMPLES = 5
+_MAX_LLM_FACT_CHARS = 12000
+_AI_UNAVAILABLE_NOTE = "AI narrative unavailable; deterministic review shown."
+
+_REVIEW_SYSTEM_PROMPT = (
+    "You review contradictions in an OSINT investigation graph. Use ONLY "
+    "the facts provided; never invent values, names, dates, or sources. "
+    "Respond with a single JSON object and nothing else, with keys: "
+    "verdict (one of accept_value, ambiguous, same_person, "
+    "different_people), recommended_value (string or null; for "
+    "accept_value it MUST be copied verbatim from the conflicting "
+    "values), confidence (number 0..1), reasoning (string citing the "
+    "specific facts that decide it), recommended_action (one of "
+    "accept_value, propose_merge, mark_distinct, run_enricher, "
+    "investigator_decision), suggested_enricher (enricher name or "
+    "null). For conflicting_values contradictions, verdict is "
+    "accept_value only when the evidence clearly favors one value; "
+    "otherwise ambiguous. For identity_conflict contradictions, "
+    "verdict is same_person or different_people only when the "
+    "evidence is strong; otherwise ambiguous. Shared phones, emails, "
+    "or addresses can be household sharing — they do not by "
+    "themselves prove two people are the same person."
+)
+
+
+def _value_text(value: Any) -> str:
+    """Return the observation-style text form of a property value.
+
+    Args:
+        value: Raw graph property value.
+
+    Returns:
+        "" for None, the string itself for strings, JSON for
+        collections, and ``str(value)`` for other scalars — matching
+        how observation ``value_text`` is compared.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, sort_keys=True, default=str)
+    return str(value)
+
+
+def _iso_or_none(value: Any) -> Optional[str]:
+    """Return an ISO timestamp string, or None.
+
+    Args:
+        value: Datetime-like value or anything else.
+
+    Returns:
+        ``value.isoformat()`` when available, the string itself
+        for strings, else None.
+    """
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _same_name_part(name_a: Any, name_b: Any, index: int) -> bool:
+    """Whether two full names share the indexed name part.
+
+    Args:
+        name_a: First full name (may be None).
+        name_b: Second full name (may be None).
+        index: Token index (0 = first name, -1 = last name).
+
+    Returns:
+        True when both names have that token and they match
+        case-insensitively.
+    """
+    parts_a = str(name_a or "").lower().split()
+    parts_b = str(name_b or "").lower().split()
+    if not parts_a or not parts_b:
+        return False
+    try:
+        return parts_a[index] == parts_b[index]
+    except IndexError:
+        return False
+
+
+def _llm_model_name() -> Optional[str]:
+    """Return the configured LLM model name, when discoverable.
+
+    Returns:
+        The ``LLM_MODEL`` env value, else the provider default
+        recorded by analysis generation's provider factory path;
+        None when unknown.
+    """
+    import os
+
+    return os.environ.get("LLM_MODEL") or None
+
+
+def _facts_hash(facts: Dict[str, Any]) -> str:
+    """Return a stable hash of a contradiction facts dict.
+
+    Args:
+        facts: Bounded facts assembled for one contradiction.
+
+    Returns:
+        First 16 hex characters of sha1 over canonical JSON.
+    """
+    material = json.dumps(facts, sort_keys=True, default=str)
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_llm_json(text: Any) -> Optional[Dict[str, Any]]:
+    """Extract a JSON object from LLM output text.
+
+    Args:
+        text: Raw model output (may include code fences or prose).
+
+    Returns:
+        The parsed dict, or None when no JSON object parses.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        cleaned = cleaned[start:end + 1]
+    try:
+        parsed = json.loads(cleaned)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _sanitize_verdict(
+    raw: Any, contradiction: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Validate and normalize a raw LLM verdict dict.
+
+    Any structural problem downgrades the verdict to ``ambiguous``
+    with an investigator decision rather than failing the review:
+    unknown enums, a recommended value that is not one of the
+    conflicting values, or a verdict that does not fit the
+    contradiction kind.
+
+    Args:
+        raw: Parsed LLM JSON (or anything else).
+        contradiction: The contradiction under review.
+
+    Returns:
+        A verdict dict with verdict, recommended_value, confidence,
+        reasoning, recommended_action, and suggested_enricher; or
+        None when ``raw`` is not a dict at all.
+    """
+    if not isinstance(raw, dict):
+        return None
+    kind = contradiction.get("kind")
+    verdict = str(raw.get("verdict") or "").strip().lower()
+    action = str(raw.get("recommended_action") or "").strip().lower()
+    recommended_value = raw.get("recommended_value")
+    if recommended_value is not None:
+        recommended_value = str(recommended_value)
+    try:
+        confidence = float(raw.get("confidence"))
+    except (TypeError, ValueError):
+        confidence = 0.5
+    confidence = max(0.0, min(1.0, confidence))
+    reasoning = str(raw.get("reasoning") or "").strip()[:2000]
+    suggested = raw.get("suggested_enricher")
+    if suggested is not None:
+        suggested = str(suggested).strip()
+        if not re.fullmatch(r"[a-z][a-z0-9_]{2,60}", suggested) or "_to_" not in suggested:
+            suggested = None
+
+    def _ambiguous(reason: str) -> Dict[str, Any]:
+        return {
+            "verdict": "ambiguous",
+            "recommended_value": None,
+            "confidence": min(confidence, 0.5),
+            "reasoning": (reasoning + " " + reason).strip()[:2000],
+            "recommended_action": "investigator_decision",
+            "suggested_enricher": None,
+        }
+
+    if verdict not in _VERDICTS:
+        return _ambiguous(f"Model returned unknown verdict {verdict!r}.")
+    if action not in _RECOMMENDED_ACTIONS:
+        action = "investigator_decision"
+
+    if kind == "conflicting_values":
+        values = [
+            str(v.get("value") or "")
+            for v in contradiction.get("values") or []
+        ]
+        if verdict in ("same_person", "different_people"):
+            return _ambiguous(
+                "Identity verdict does not apply to a value conflict."
+            )
+        if verdict == "accept_value":
+            if recommended_value not in values:
+                return _ambiguous(
+                    "Recommended value is not one of the conflicting "
+                    "values, so no value can be accepted on this review."
+                )
+            action = "accept_value"
+        else:
+            recommended_value = None
+            if action == "accept_value":
+                action = "investigator_decision"
+    else:  # identity_conflict
+        if verdict == "accept_value":
+            return _ambiguous(
+                "Value acceptance does not apply to an identity conflict."
+            )
+        recommended_value = None
+        if verdict == "same_person" and action not in (
+            "propose_merge", "run_enricher", "investigator_decision",
+        ):
+            action = "propose_merge"
+        if verdict == "different_people" and action not in (
+            "mark_distinct", "run_enricher", "investigator_decision",
+        ):
+            action = "mark_distinct"
+        if verdict == "ambiguous" and action in (
+            "propose_merge", "mark_distinct", "accept_value",
+        ):
+            action = "investigator_decision"
+
+    if action != "run_enricher":
+        suggested = None
+    return {
+        "verdict": verdict,
+        "recommended_value": recommended_value,
+        "confidence": confidence,
+        "reasoning": reasoning or "No reasoning returned by the model.",
+        "recommended_action": action,
+        "suggested_enricher": suggested,
+    }
+
+
+def _deterministic_verdict(
+    contradiction: Dict[str, Any], facts: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Build a verdict without the LLM, from facts alone.
+
+    Conflicting values: the value backed by the most distinct
+    sources wins, with latest collection time breaking ties; a full
+    tie stays ambiguous. Identity conflicts stay ambiguous, with
+    reasoning citing the conflict flags.
+
+    Args:
+        contradiction: The contradiction under review.
+        facts: Facts assembled by ``_contradiction_facts``.
+
+    Returns:
+        A verdict dict in the sanitized shape, plus a ``note``
+        marking it as the deterministic fallback.
+    """
+    if contradiction.get("kind") == "conflicting_values":
+        ranked = []
+        for entry in facts.get("values") or []:
+            observations = entry.get("observations") or []
+            sources = {
+                str(o.get("source") or "") for o in observations
+                if o.get("source")
+            }
+            latest = max(
+                (str(o.get("collected_at") or "") for o in observations),
+                default="",
+            )
+            ranked.append((len(sources), latest, str(entry.get("value") or "")))
+        ranked.sort(reverse=True)
+        if len(ranked) >= 2 and ranked[0][:2] == ranked[1][:2]:
+            return {
+                "verdict": "ambiguous",
+                "recommended_value": None,
+                "confidence": 0.4,
+                "reasoning": (
+                    "Values are tied on source count and recency; the "
+                    "evidence does not favor one value."
+                ),
+                "recommended_action": "investigator_decision",
+                "suggested_enricher": None,
+                "note": _AI_UNAVAILABLE_NOTE,
+            }
+        if ranked:
+            top_sources, _latest, top_value = ranked[0]
+            return {
+                "verdict": "accept_value",
+                "recommended_value": top_value,
+                "confidence": 0.6,
+                "reasoning": (
+                    f"'{top_value}' is backed by {top_sources} distinct "
+                    "source(s), more than any competing value."
+                ),
+                "recommended_action": "accept_value",
+                "suggested_enricher": None,
+                "note": _AI_UNAVAILABLE_NOTE,
+            }
+        return {
+            "verdict": "ambiguous",
+            "recommended_value": None,
+            "confidence": 0.3,
+            "reasoning": "No observation evidence is available to rank values.",
+            "recommended_action": "investigator_decision",
+            "suggested_enricher": None,
+            "note": _AI_UNAVAILABLE_NOTE,
+        }
+
+    flags = []
+    if contradiction.get("birth_conflict"):
+        flags.append("conflicting birth dates")
+    if contradiction.get("name_conflict"):
+        flags.append("different first and last names")
+    shared = facts.get("shared_identifiers") or []
+    shared_text = ", ".join(
+        f"{s.get('type')} {s.get('label')}" for s in shared
+    ) or "a shared identifier"
+    return {
+        "verdict": "ambiguous",
+        "recommended_value": None,
+        "confidence": 0.4,
+        "reasoning": (
+            f"The pair shares {shared_text} but shows "
+            f"{' and '.join(flags) if flags else 'identity differences'}. "
+            "Shared identifiers can reflect household sharing, so the "
+            "evidence does not settle same-vs-different person."
+        ),
+        "recommended_action": "investigator_decision",
+        "suggested_enricher": None,
+        "note": _AI_UNAVAILABLE_NOTE,
+    }
 
 
 def _enum_value(value: Any) -> str:
@@ -312,6 +705,9 @@ class ReviewService(SketchScopedService):
         suggestion_repo: CollectionSuggestionRepository,
         audit_service: Optional[AuditService] = None,
         graph_service_factory=None,
+        contradiction_review_repo: Optional[
+            ContradictionReviewRepository
+        ] = None,
         **kwargs,
     ):
         super().__init__(
@@ -324,13 +720,29 @@ class ReviewService(SketchScopedService):
         self._subject_repo = subject_repo
         self._suggestion_repo = suggestion_repo
         self._audit = audit_service
+        self._contradiction_review_repo = contradiction_review_repo
 
     # --- Contradictions -------------------------------------------------
 
     def find_contradictions(
         self, sketch_id: UUID, user_id: UUID
     ) -> List[Dict[str, Any]]:
-        """Conflicting values and identity conflicts needing review."""
+        """Conflicting values and identity conflicts needing review.
+
+        Each contradiction carries a stable ``key`` (see
+        ``contradiction_key``) plus, when a review repository is
+        wired, ``ai_review`` (the persisted AI verdict or None),
+        ``resolution`` (the applied resolution or None), and
+        ``resolved`` (whether the resolution still matches the
+        graph state).
+
+        Args:
+            sketch_id: Sketch to scan.
+            user_id: Requesting user (permission-checked for read).
+
+        Returns:
+            Contradiction dicts, conflicting values first.
+        """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         contradictions: List[Dict[str, Any]] = []
 
@@ -388,7 +800,799 @@ class ReviewService(SketchScopedService):
                     "birth_conflict": birth_conflict,
                     "name_conflict": name_conflict,
                 })
+        for contradiction in contradictions:
+            contradiction["key"] = contradiction_key(contradiction)
+        self._annotate_contradictions(sketch_id, contradictions, graph)
         return contradictions
+
+    # --- Contradiction AI review -----------------------------------------
+
+    def _review_rows_by_key(
+        self, sketch_id: UUID
+    ) -> Dict[str, Any]:
+        """Persisted contradiction reviews indexed by key.
+
+        Args:
+            sketch_id: Sketch whose reviews to load.
+
+        Returns:
+            Mapping of contradiction key to review row; empty when
+            no review repository is wired (unit-test construction).
+        """
+        if self._contradiction_review_repo is None:
+            return {}
+        try:
+            rows = self._contradiction_review_repo.get_by_sketch(sketch_id)
+        except Exception:  # noqa: BLE001 - annotation must not break reads
+            return {}
+        return {row.contradiction_key: row for row in rows}
+
+    @staticmethod
+    def _resolution_dict(row: Any) -> Optional[Dict[str, Any]]:
+        """Serialize a review row's resolution, when one was applied.
+
+        Args:
+            row: ContradictionReview row (or None).
+
+        Returns:
+            Resolution dict with action/value/resolved_by/
+            resolved_at, or None.
+        """
+        if row is None or not getattr(row, "resolved_action", None):
+            return None
+        resolved_at = getattr(row, "resolved_at", None)
+        return {
+            "action": row.resolved_action,
+            "value": row.resolved_value,
+            "resolved_by": (
+                str(row.resolved_by) if row.resolved_by else None
+            ),
+            "resolved_at": (
+                resolved_at.isoformat()
+                if hasattr(resolved_at, "isoformat")
+                else resolved_at
+            ),
+        }
+
+    @staticmethod
+    def _ai_review_dict(row: Any) -> Optional[Dict[str, Any]]:
+        """Serialize a review row's AI verdict for API consumers.
+
+        Args:
+            row: ContradictionReview row (or None).
+
+        Returns:
+            The verdict dict plus model/reviewed_at, or None when
+            the row carries no verdict.
+        """
+        if row is None or not getattr(row, "verdict", None):
+            return None
+        reviewed_at = getattr(row, "updated_at", None)
+        return {
+            **dict(row.verdict),
+            "model": row.model,
+            "reviewed_at": (
+                reviewed_at.isoformat()
+                if hasattr(reviewed_at, "isoformat")
+                else reviewed_at
+            ),
+        }
+
+    def _is_resolved(
+        self,
+        contradiction: Dict[str, Any],
+        row: Any,
+        node_by_uuid: Dict[str, Any],
+    ) -> bool:
+        """Whether a resolution still matches the graph state.
+
+        A conflicting-values resolution counts only while the
+        node's current graph value equals the accepted value (a
+        later enrichment overwriting it reopens the contradiction).
+        Identity resolutions (merge proposed, marked distinct) are
+        investigator decisions and stay resolved.
+
+        Args:
+            contradiction: The contradiction dict.
+            row: Its review row, or None.
+            node_by_uuid: Graph nodes indexed by durable uuid.
+
+        Returns:
+            True when the contradiction is resolved.
+        """
+        if row is None or not getattr(row, "resolved_action", None):
+            return False
+        if contradiction.get("kind") == "identity_conflict":
+            return row.resolved_action in ("propose_merge", "mark_distinct")
+        if row.resolved_action != "accept_value":
+            return False
+        node = node_by_uuid.get(str(contradiction.get("node_uuid") or ""))
+        if node is None:
+            return False
+        current = _node_props(node).get(contradiction.get("property") or "")
+        return _value_text(current) == str(row.resolved_value or "")
+
+    def _annotate_contradictions(
+        self,
+        sketch_id: UUID,
+        contradictions: List[Dict[str, Any]],
+        graph: Any,
+    ) -> None:
+        """Attach ai_review/resolution/resolved to contradictions.
+
+        Args:
+            sketch_id: Sketch the contradictions belong to.
+            contradictions: Contradiction dicts (mutated in place).
+            graph: Graph data for current-value checks.
+        """
+        rows = self._review_rows_by_key(sketch_id)
+        node_by_uuid = {
+            n.uuid: n for n in getattr(graph, "nodes", []) if n.uuid
+        }
+        for contradiction in contradictions:
+            row = rows.get(contradiction["key"])
+            contradiction["ai_review"] = self._ai_review_dict(row)
+            contradiction["resolution"] = self._resolution_dict(row)
+            contradiction["resolved"] = self._is_resolved(
+                contradiction, row, node_by_uuid
+            )
+
+    @staticmethod
+    def _linked_context(
+        node: Any, adjacency: Dict[str, List[Tuple[str, Any]]]
+    ) -> Dict[str, Any]:
+        """Bounded identifier context for one graph node.
+
+        Args:
+            node: Graph node to describe.
+            adjacency: Edge adjacency by node element id.
+
+        Returns:
+            Counts and label samples for linked phones, emails,
+            locations, and usernames.
+        """
+        context: Dict[str, Any] = {}
+        for type_name, key in (
+            ("phone", "phones"),
+            ("email", "emails"),
+            ("location", "locations"),
+            ("username", "usernames"),
+        ):
+            labels = [
+                str(other.nodeLabel or "")
+                for _label, other in adjacency.get(node.id, [])
+                if _node_type(other) == type_name and other.nodeLabel
+            ]
+            context[key] = {
+                "count": len(labels),
+                "samples": labels[:_MAX_FACT_SAMPLES],
+            }
+        return context
+
+    def _contradiction_facts(
+        self,
+        sketch_id: UUID,
+        contradiction: Dict[str, Any],
+        graph: Any = None,
+        observations: Optional[List[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Assemble bounded, deterministic facts for one contradiction.
+
+        Args:
+            sketch_id: Sketch the contradiction belongs to.
+            contradiction: The contradiction dict.
+            graph: Preloaded graph data (loaded when omitted).
+            observations: Preloaded observation rows (loaded when
+                omitted).
+
+        Returns:
+            Facts dict: for conflicting values, the node, property,
+            current graph value, and per-value observation evidence;
+            for identity conflicts, both persons' identity facts,
+            shared identifiers, and linked-identifier context.
+        """
+        if graph is None:
+            _, _, graph = self._graph_uuid_sets(sketch_id)
+        node_by_id = {n.id: n for n in graph.nodes if n.id}
+        node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
+        adjacency: Dict[str, List[Tuple[str, Any]]] = defaultdict(list)
+        for edge in graph.edges:
+            src = node_by_id.get(edge.source)
+            tgt = node_by_id.get(edge.target)
+            if src is None or tgt is None:
+                continue
+            adjacency[edge.source].append(((edge.label or "").upper(), tgt))
+            adjacency[edge.target].append(((edge.label or "").upper(), src))
+
+        if contradiction.get("kind") == "conflicting_values":
+            node_uuid = str(contradiction.get("node_uuid") or "")
+            prop = str(contradiction.get("property") or "")
+            node = node_by_uuid.get(node_uuid)
+            props = _node_props(node) if node is not None else {}
+            if observations is None:
+                observations = self._observation_repo.get_by_sketch(
+                    sketch_id, limit=5000
+                )
+            rows = [
+                obs for obs in observations
+                if obs.node_uuid == node_uuid and obs.property_name == prop
+            ]
+            by_value: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            for obs in rows:
+                by_value[obs.value_text or ""].append({
+                    "source": obs.source,
+                    "collected_at": _iso_or_none(
+                        getattr(obs, "collected_at", None)
+                    ),
+                    "source_reported_at": _iso_or_none(
+                        getattr(obs, "source_reported_at", None)
+                    ),
+                    "classification": _enum_value(
+                        getattr(obs, "classification", None)
+                    ) or None,
+                })
+            values = []
+            for value, obs_rows in sorted(by_value.items()):
+                obs_rows.sort(
+                    key=lambda o: o.get("collected_at") or "", reverse=True
+                )
+                values.append({
+                    "value": value,
+                    "sources": sorted({
+                        str(o["source"]) for o in obs_rows if o.get("source")
+                    }),
+                    "observations": obs_rows[:_MAX_FACT_OBSERVATIONS],
+                })
+            return {
+                "kind": "conflicting_values",
+                "node": {
+                    "uuid": node_uuid,
+                    "label": node.nodeLabel if node is not None else None,
+                    "type": _node_type(node) if node is not None else None,
+                    "role": props.get("investigation_role"),
+                    "birth_date": props.get("birth_date"),
+                    "age": props.get("age"),
+                },
+                "property": prop,
+                "current_value": _value_text(props.get(prop)),
+                "values": values,
+                "linked": (
+                    self._linked_context(node, adjacency)
+                    if node is not None else {}
+                ),
+            }
+
+        def _person_facts(uuid_value: str) -> Dict[str, Any]:
+            node = node_by_uuid.get(uuid_value)
+            if node is None:
+                return {"uuid": uuid_value, "label": None}
+            props = _node_props(node)
+            return {
+                "uuid": uuid_value,
+                "label": node.nodeLabel,
+                "full_name": props.get("full_name"),
+                "role": props.get("investigation_role"),
+                "birth_date": props.get("birth_date"),
+                "age": props.get("age"),
+                "aliases": _prop_list(props.get("aliases"))[:_MAX_FACT_SAMPLES],
+                "linked": self._linked_context(node, adjacency),
+            }
+
+        person_a = _person_facts(str(contradiction.get("node_a_uuid") or ""))
+        person_b = _person_facts(str(contradiction.get("node_b_uuid") or ""))
+        return {
+            "kind": "identity_conflict",
+            "person_a": person_a,
+            "person_b": person_b,
+            "shared_identifiers": contradiction.get("shared_identifiers") or [],
+            "birth_conflict": bool(contradiction.get("birth_conflict")),
+            "name_conflict": bool(contradiction.get("name_conflict")),
+            "name_similarity": {
+                "same_last_name": _same_name_part(
+                    person_a.get("full_name"), person_b.get("full_name"), -1
+                ),
+                "same_first_name": _same_name_part(
+                    person_a.get("full_name"), person_b.get("full_name"), 0
+                ),
+            },
+        }
+
+    def _llm_verdict(
+        self, contradiction: Dict[str, Any], facts: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Ask the local LLM for a verdict; None when unavailable.
+
+        Mirrors analysis_generation: provider via
+        ``create_llm_provider`` (temperature pinned 0.1 in the
+        provider), facts JSON capped, any failure returns None so
+        the deterministic fallback takes over. Never raises.
+
+        Args:
+            contradiction: The contradiction under review.
+            facts: Bounded facts dict.
+
+        Returns:
+            Sanitized verdict dict, or None.
+        """
+        try:
+            from ..llm import ChatMessage as LLMChatMessage
+            from ..llm import MessageRole
+            from .analysis_generation import _llm_provider, _run_coro
+
+            facts_json = json.dumps(facts, default=str)
+            if len(facts_json) > _MAX_LLM_FACT_CHARS:
+                facts_json = facts_json[:_MAX_LLM_FACT_CHARS] + "…(truncated)"
+            messages = [
+                LLMChatMessage(
+                    role=MessageRole.SYSTEM, content=_REVIEW_SYSTEM_PROMPT
+                ),
+                LLMChatMessage(
+                    role=MessageRole.USER,
+                    content=(
+                        "Review this contradiction from these facts "
+                        f"only:\n\n{facts_json}"
+                    ),
+                ),
+            ]
+            provider = _llm_provider()
+            text = _run_coro(provider.complete(messages))
+            parsed = _parse_llm_json(text)
+            return _sanitize_verdict(parsed, contradiction)
+        except Exception as exc:  # noqa: BLE001 - review must not fail on LLM
+            print(f"[contradiction-review] LLM verdict unavailable: {exc}")
+            return None
+
+    def _find_contradiction(
+        self, sketch_id: UUID, user_id: UUID, key: str
+    ) -> Dict[str, Any]:
+        """Recompute contradictions and return the one matching key.
+
+        Args:
+            sketch_id: Sketch to scan.
+            user_id: Requesting user.
+            key: Stable contradiction key.
+
+        Returns:
+            The contradiction dict.
+
+        Raises:
+            NotFoundError: When no current contradiction has the
+                key (it may have resolved itself).
+        """
+        for contradiction in self.find_contradictions(sketch_id, user_id):
+            if contradiction["key"] == key:
+                return contradiction
+        raise NotFoundError(
+            "Contradiction not found; it may have resolved itself"
+        )
+
+    def _review_dict(
+        self,
+        contradiction: Dict[str, Any],
+        row: Any,
+        facts: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Shape a persisted review row into the API review dict.
+
+        Args:
+            contradiction: The contradiction dict.
+            row: Persisted review row.
+            facts: Facts the verdict was computed from.
+
+        Returns:
+            Review dict with key, kind, verdict, model,
+            reviewed_at, facts, and the contradiction itself.
+        """
+        ai_review = self._ai_review_dict(row) or {}
+        return {
+            "key": contradiction["key"],
+            "kind": contradiction.get("kind"),
+            "verdict": {
+                k: v for k, v in ai_review.items()
+                if k not in ("model", "reviewed_at")
+            },
+            "model": ai_review.get("model"),
+            "reviewed_at": ai_review.get("reviewed_at"),
+            "facts": facts,
+            "contradiction": contradiction,
+        }
+
+    def review_contradiction(
+        self, sketch_id: UUID, user_id: UUID, key: str
+    ) -> Dict[str, Any]:
+        """AI-review one contradiction and persist the verdict.
+
+        Facts are assembled deterministically; the LLM only writes
+        the verdict, which is sanitized before persistence. When
+        the LLM is unavailable a deterministic verdict is stored
+        with an explicit note. The review never changes graph
+        data — resolutions are separate investigator actions.
+
+        Args:
+            sketch_id: Sketch the contradiction belongs to.
+            user_id: Requesting user (permission-checked for update).
+            key: Stable contradiction key.
+
+        Returns:
+            Review dict (see ``_review_dict``).
+
+        Raises:
+            NotFoundError: When the contradiction no longer exists.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        if self._contradiction_review_repo is None:
+            raise ValidationError(
+                "contradiction review storage is not configured"
+            )
+        contradiction = self._find_contradiction(sketch_id, user_id, key)
+        facts = self._contradiction_facts(sketch_id, contradiction)
+        verdict = self._llm_verdict(contradiction, facts)
+        model: Optional[str] = None
+        if verdict is None:
+            verdict = _deterministic_verdict(contradiction, facts)
+        else:
+            model = _llm_model_name()
+        verdict = {**verdict, "facts_hash": _facts_hash(facts), "facts": facts}
+        row = self._contradiction_review_repo.upsert(
+            sketch_id,
+            key,
+            str(contradiction.get("kind") or ""),
+            verdict,
+            model=model,
+            created_by=user_id,
+        )
+        if self._audit:
+            self._audit.record(
+                action="contradiction.reviewed",
+                actor_type=AuditActorType.AI_ASSISTANT,
+                actor_id=user_id,
+                sketch_id=sketch_id,
+                target_type="contradiction",
+                target_id=key,
+                details={
+                    "kind": contradiction.get("kind"),
+                    "verdict": verdict.get("verdict"),
+                    "recommended_action": verdict.get("recommended_action"),
+                    "deterministic": model is None,
+                },
+            )
+        refreshed = self._find_contradiction(sketch_id, user_id, key)
+        return self._review_dict(refreshed, row, facts)
+
+    def review_all_contradictions(
+        self, sketch_id: UUID, user_id: UUID, limit: int = 20
+    ) -> Dict[str, Any]:
+        """AI-review every contradiction whose facts changed.
+
+        Contradictions with a persisted review computed from
+        identical facts (same facts_hash) are skipped, so repeat
+        runs only review new or changed contradictions.
+
+        Args:
+            sketch_id: Sketch to review.
+            user_id: Requesting user (permission-checked for update).
+            limit: Maximum contradictions to review in this call.
+
+        Returns:
+            Dict with reviewed (review dicts), skipped count, and
+            total contradiction count.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        contradictions = self.find_contradictions(sketch_id, user_id)
+        _, _, graph = self._graph_uuid_sets(sketch_id)
+        observations = self._observation_repo.get_by_sketch(
+            sketch_id, limit=5000
+        )
+        rows = self._review_rows_by_key(sketch_id)
+        reviewed: List[Dict[str, Any]] = []
+        skipped = 0
+        for contradiction in contradictions:
+            if len(reviewed) >= limit:
+                skipped += 1
+                continue
+            facts = self._contradiction_facts(
+                sketch_id, contradiction,
+                graph=graph, observations=observations,
+            )
+            row = rows.get(contradiction["key"])
+            existing_hash = (
+                (row.verdict or {}).get("facts_hash") if row else None
+            )
+            if existing_hash == _facts_hash(facts):
+                skipped += 1
+                continue
+            reviewed.append(
+                self.review_contradiction(
+                    sketch_id, user_id, contradiction["key"]
+                )
+            )
+        return {
+            "reviewed": reviewed,
+            "skipped": skipped,
+            "total": len(contradictions),
+        }
+
+    def resolve_contradiction(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        key: str,
+        action: str,
+        value: Optional[str] = None,
+        actor_type: AuditActorType = AuditActorType.INVESTIGATOR,
+    ) -> Dict[str, Any]:
+        """Apply an investigator resolution to one contradiction.
+
+        Actions: ``accept_value`` (conflicting values only; sets
+        the node property to the accepted value — losing values
+        remain in observations), ``propose_merge`` (identity only;
+        creates a merge candidate for the usual approve flow), and
+        ``mark_distinct`` (identity only; annotates both nodes as
+        distinct persons). Every resolution is audit-logged and
+        stamped on the review row; nothing is deleted.
+
+        Args:
+            sketch_id: Sketch the contradiction belongs to.
+            user_id: Resolving investigator (update permission).
+            key: Stable contradiction key.
+            action: One of ``_RESOLVE_ACTIONS``.
+            value: Accepted value for ``accept_value``.
+            actor_type: Audit actor (chat passes AI_ASSISTANT).
+
+        Returns:
+            Dict with key, action, status, and action-specific
+            detail plus the refreshed contradiction.
+
+        Raises:
+            ValidationError: For unknown/mismatched actions or a
+                value that is not among the conflicting values.
+            NotFoundError: When the contradiction no longer exists.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        if self._contradiction_review_repo is None:
+            raise ValidationError(
+                "contradiction review storage is not configured"
+            )
+        action = str(action or "").strip().lower()
+        if action not in _RESOLVE_ACTIONS:
+            raise ValidationError(
+                f"unknown resolution action {action!r}; valid: "
+                + ", ".join(_RESOLVE_ACTIONS)
+            )
+        contradiction = self._find_contradiction(sketch_id, user_id, key)
+        kind = contradiction.get("kind")
+        detail: Dict[str, Any] = {}
+
+        if action == "accept_value":
+            if kind != "conflicting_values":
+                raise ValidationError(
+                    "accept_value applies to conflicting-values "
+                    "contradictions only"
+                )
+            values = [
+                str(v.get("value") or "")
+                for v in contradiction.get("values") or []
+            ]
+            if value is None or str(value) not in values:
+                raise ValidationError(
+                    "value must be one of the conflicting values: "
+                    + ", ".join(repr(v) for v in values)
+                )
+            value = str(value)
+            detail = self._apply_accepted_value(
+                sketch_id, user_id, contradiction, value
+            )
+        elif action == "propose_merge":
+            if kind != "identity_conflict":
+                raise ValidationError(
+                    "propose_merge applies to identity conflicts only"
+                )
+            detail = self._apply_propose_merge(
+                sketch_id, contradiction
+            )
+        else:  # mark_distinct
+            if kind != "identity_conflict":
+                raise ValidationError(
+                    "mark_distinct applies to identity conflicts only"
+                )
+            detail = self._apply_mark_distinct(
+                sketch_id, user_id, contradiction, key
+            )
+
+        row = self._contradiction_review_repo.record_resolution(
+            sketch_id,
+            key,
+            str(kind or ""),
+            action,
+            value if action == "accept_value" else None,
+            user_id,
+            datetime.now(timezone.utc),
+        )
+        if self._audit:
+            self._audit.record(
+                action="contradiction.resolved",
+                actor_type=actor_type,
+                actor_id=user_id,
+                sketch_id=sketch_id,
+                target_type="contradiction",
+                target_id=key,
+                details={
+                    "kind": kind,
+                    "resolution_action": action,
+                    "value": value if action == "accept_value" else None,
+                    **detail,
+                },
+            )
+        refreshed = self._find_contradiction(sketch_id, user_id, key)
+        return {
+            "key": key,
+            "kind": kind,
+            "action": action,
+            "status": "resolved",
+            "detail": detail,
+            "resolution": self._resolution_dict(row),
+            "contradiction": refreshed,
+        }
+
+    def _apply_accepted_value(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        contradiction: Dict[str, Any],
+        value: str,
+    ) -> Dict[str, Any]:
+        """Write the accepted value onto the node property.
+
+        Args:
+            sketch_id: Sketch being updated.
+            user_id: Resolving investigator.
+            contradiction: The conflicting-values contradiction.
+            value: The accepted value (validated by the caller).
+
+        Returns:
+            Detail dict with node uuid, property, and value.
+
+        Raises:
+            NotFoundError: When the node is no longer in the graph.
+        """
+        _, _, graph = self._graph_uuid_sets(sketch_id)
+        node = next(
+            (n for n in graph.nodes
+             if n.uuid == contradiction.get("node_uuid")),
+            None,
+        )
+        if node is None:
+            raise NotFoundError("Contradiction node no longer exists")
+        prop = str(contradiction.get("property") or "")
+        try:
+            from ..graph.service import observation_source_context
+
+            observation_source_context.set("contradiction-resolution")
+        except Exception:  # noqa: BLE001 - attribution is best-effort
+            pass
+        from . import create_sketch_service
+
+        create_sketch_service(self._db).update_node(
+            sketch_id,
+            user_id,
+            node.id,
+            {
+                "nodeProperties": {
+                    prop: value,
+                    "collected_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+        return {
+            "node_uuid": contradiction.get("node_uuid"),
+            "property": prop,
+            "value": value,
+        }
+
+    def _apply_propose_merge(
+        self, sketch_id: UUID, contradiction: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Create (or reuse) a merge candidate for the pair.
+
+        Args:
+            sketch_id: Sketch the pair belongs to.
+            contradiction: The identity-conflict contradiction.
+
+        Returns:
+            Detail dict with the candidate id and status.
+        """
+        from . import create_merge_candidate_service
+
+        shared = contradiction.get("shared_identifiers") or []
+        matching = [
+            f"{s.get('type')} {s.get('label')}" for s in shared
+        ]
+        conflicting = []
+        if contradiction.get("birth_conflict"):
+            conflicting.append("birth_date")
+        if contradiction.get("name_conflict"):
+            conflicting.append("full_name")
+        ai_review = contradiction.get("ai_review") or {}
+        reasons = ["Proposed from contradiction review"]
+        if ai_review.get("reasoning"):
+            reasons.append(str(ai_review["reasoning"])[:500])
+        confidence = None
+        if ai_review.get("verdict") == "same_person":
+            try:
+                confidence = float(ai_review.get("confidence"))
+            except (TypeError, ValueError):
+                confidence = None
+        candidate = create_merge_candidate_service(self._db).propose(
+            sketch_id,
+            str(contradiction.get("node_a_uuid") or ""),
+            str(contradiction.get("node_b_uuid") or ""),
+            node_a_label=contradiction.get("node_a_label"),
+            node_b_label=contradiction.get("node_b_label"),
+            confidence=confidence,
+            matching_identifiers=matching,
+            conflicting_identifiers=conflicting,
+            reasons=reasons,
+            decision_source="contradiction-review",
+        )
+        return {
+            "merge_candidate_id": str(candidate.id),
+            "merge_candidate_status": _enum_value(candidate.status),
+        }
+
+    def _apply_mark_distinct(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        contradiction: Dict[str, Any],
+        key: str,
+    ) -> Dict[str, Any]:
+        """Annotate both nodes as reviewed-distinct persons.
+
+        Args:
+            sketch_id: Sketch being updated.
+            user_id: Resolving investigator.
+            contradiction: The identity-conflict contradiction.
+            key: Stable contradiction key (cited in the note).
+
+        Returns:
+            Detail dict with the annotated node uuids.
+        """
+        _, _, graph = self._graph_uuid_sets(sketch_id)
+        node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        note = (
+            f"Reviewed {today}: distinct persons (shared identifier "
+            f"is household/shared) — contradiction {key}"
+        )
+        from . import create_sketch_service
+
+        sketch_service = create_sketch_service(self._db)
+        annotated: List[str] = []
+        for uuid_key in ("node_a_uuid", "node_b_uuid"):
+            node = node_by_uuid.get(str(contradiction.get(uuid_key) or ""))
+            if node is None:
+                continue
+            existing = _node_props(node).get("investigator_notes")
+            if isinstance(existing, list):
+                notes = "\n".join(str(n) for n in existing)
+            else:
+                notes = str(existing or "")
+            merged = f"{notes}\n{note}".strip() if notes else note
+            sketch_service.update_node(
+                sketch_id,
+                user_id,
+                node.id,
+                {
+                    "nodeProperties": {
+                        "investigator_notes": merged[-4000:],
+                        "collected_at": datetime.now(
+                            timezone.utc
+                        ).isoformat(),
+                    }
+                },
+            )
+            annotated.append(node.uuid)
+        return {"annotated_node_uuids": annotated, "note": note}
 
     # --- Relationship suggestions ---------------------------------------
 
@@ -543,7 +1747,9 @@ class ReviewService(SketchScopedService):
         dossier/timeline documents; Phone, Email, Username, and
         Location nodes are checked for enrichers that have not yet
         run on them. An enricher that already succeeded (or is
-        queued/running) on a node is not re-suggested. Failed jobs,
+        queued/running) on a node is not re-suggested; incomplete
+        jobs stay open and contribute their suggested prerequisite
+        enrichers as steps. Failed jobs,
         pending merge candidates, contradictions, and promotable
         related people are included as review steps.
 
@@ -615,6 +1821,15 @@ class ReviewService(SketchScopedService):
         for node in graph.nodes:
             for enricher, priority, title, detail in self._identifier_reasons(node):
                 add_reason(enricher, node, priority, title, detail)
+
+        # Incomplete jobs: their suggested prerequisites become
+        # steps (deduped against gap reasons by add_reason), so a
+        # photo run that could not check Gravatar yet surfaces the
+        # email-discovery work that unlocks it.
+        for enricher, node, priority, title, detail in (
+            self._incomplete_prerequisites(jobs, node_by_uuid)
+        ):
+            add_reason(enricher, node, priority, title, detail)
 
         steps: List[Dict[str, Any]] = []
         for (enricher, _key), entry in pending.items():
@@ -696,6 +1911,14 @@ class ReviewService(SketchScopedService):
             _has_text(props.get("photo_url"))
             or _has_text(props.get("photo_urls"))
             or _has_text(getattr(node, "nodeImage", None))
+            or "image" in neighbor_types
+            or "HAS_IMAGE" in edge_labels
+        )
+        has_usernames = (
+            "username" in neighbor_types
+            or "socialaccount" in neighbor_types
+            or _has_text(props.get("usernames"))
+            or _has_text(props.get("username"))
         )
         birth_year = _birth_year(props)
         birth_missing = birth_year is None and not _has_text(
@@ -786,11 +2009,23 @@ class ReviewService(SketchScopedService):
             ))
 
         if not has_photo:
-            reasons.append((
-                "individual_to_photos", 2,
-                f"Find a photo of {label}",
-                f"No photo is on file for {label}.",
-            ))
+            if not has_emails and not has_usernames:
+                # Photo sources cannot be checked yet: Gravatar
+                # needs an email and social photos need accounts.
+                # Keep the step visible but behind discovery work.
+                reasons.append((
+                    "individual_to_photos", 3,
+                    f"Find a photo of {label}",
+                    f"No photo is on file for {label}. Run after "
+                    "email/username discovery so Gravatar and "
+                    "social photos can be checked.",
+                ))
+            else:
+                reasons.append((
+                    "individual_to_photos", 2,
+                    f"Find a photo of {label}",
+                    f"No photo is on file for {label}.",
+                ))
 
         if not has_emails:
             reasons.append((
@@ -907,6 +2142,65 @@ class ReviewService(SketchScopedService):
             ]
         return []
 
+    def _incomplete_prerequisites(
+        self,
+        jobs: List[Any],
+        node_by_uuid: Dict[str, Any],
+    ) -> List[Tuple[str, Any, int, str, str]]:
+        """Prerequisite steps recorded by incomplete jobs.
+
+        An incomplete job ran cleanly but could not check every
+        applicable source; its outcome names the enrichers that
+        would unlock those sources. Each becomes a step on the
+        job's target node (the caller's add_reason dedupes against
+        gap reasons and settled enrichers).
+
+        Args:
+            jobs: Enrichment jobs for the sketch (newest first).
+            node_by_uuid: Graph nodes indexed by durable uuid.
+
+        Returns:
+            (enricher, node, priority, title, detail) tuples.
+        """
+        reasons: List[Tuple[str, Any, int, str, str]] = []
+        seen: Set[Tuple[str, str]] = set()
+        for job in jobs:
+            if _enum_value(job.status) != "incomplete":
+                continue
+            outcome = getattr(job, "outcome", None) or {}
+            if not isinstance(outcome, dict):
+                continue
+            prerequisites = outcome.get("suggested_prerequisites") or []
+            if not prerequisites:
+                continue
+            goal = (
+                "photo collection"
+                if job.enricher_name == "individual_to_photos"
+                else job.enricher_name
+            )
+            outcome_reason = str(outcome.get("reason") or "").strip()
+            for target in job.target_node_uuids or []:
+                node = node_by_uuid.get(target)
+                if node is None:
+                    continue
+                props = _node_props(node)
+                label = str(
+                    props.get("full_name") or node.nodeLabel or "this person"
+                )
+                for enricher in prerequisites:
+                    key = (str(enricher), target)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    title = _PREREQUISITE_TITLES.get(
+                        str(enricher), "Run {enricher} for {label}"
+                    ).format(enricher=enricher, label=label)
+                    detail = f"Prerequisite for {goal}."
+                    if outcome_reason:
+                        detail = f"{detail} {outcome_reason}"
+                    reasons.append((str(enricher), node, 2, title, detail[:300]))
+        return reasons
+
     def _document_markers(
         self,
         label: str,
@@ -1013,7 +2307,10 @@ class ReviewService(SketchScopedService):
                 "action": {"type": "open_review", "section": "merges"},
             })
 
-        contradictions = self.find_contradictions(sketch_id, user_id)
+        contradictions = [
+            c for c in self.find_contradictions(sketch_id, user_id)
+            if not c.get("resolved")
+        ]
         if contradictions:
             count = len(contradictions)
             steps.append({
@@ -1153,4 +2450,5 @@ def create_review_service(db: Session) -> ReviewService:
         PrimarySubjectRepository(db),
         CollectionSuggestionRepository(db),
         audit_service=create_audit_service(db),
+        contradiction_review_repo=ContradictionReviewRepository(db),
     )

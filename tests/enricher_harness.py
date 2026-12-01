@@ -16,7 +16,7 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,6 +33,7 @@ class StubType:
 
     _REQUIRED_FIELDS = {
         "Location": ("address", "city", "state", "zip", "country"),
+        "Image": ("url",),
     }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -84,6 +85,7 @@ def _make_type(name: str) -> type:
 TYPE_NAMES = [
     "Individual", "Phone", "Email", "Location", "Username", "Website",
     "CourtCase", "Document", "SocialAccount", "License", "Organization",
+    "Image",
 ]
 
 
@@ -105,6 +107,9 @@ class StubEnricher:
 
     InputType = StubType
     OutputType = StubType
+    # Mirrors the real base: enrichers set this to an incomplete
+    # outcome dict; None means a normal succeeded close.
+    _job_outcome = None
 
     def __init__(
         self,
@@ -171,8 +176,24 @@ def _load_module(name: str, path: Path):
     return module
 
 
+_INSTALLED_HANDLES: Optional[Dict[str, Any]] = None
+
+
 def install_stubs() -> Dict[str, Any]:
-    """Install stub packages; returns handles for test patching."""
+    """Install stub packages; returns handles for test patching.
+
+    Idempotent: the stub type classes are created once so class
+    identity stays stable across test modules (enrichers isinstance
+    -check against them). Repeat calls only re-point sys.modules
+    at the harness modules, undoing replacements by other test
+    files that install their own stubs.
+    """
+    global _INSTALLED_HANDLES
+    if _INSTALLED_HANDLES is not None:
+        for name, module in _INSTALLED_HANDLES["_modules"].items():
+            sys.modules[name] = module
+        return _INSTALLED_HANDLES
+
     # flowsint_types
     types_mod = types.ModuleType("flowsint_types")
     type_classes = {}
@@ -220,18 +241,34 @@ def install_stubs() -> Dict[str, Any]:
         "flowsint_enrichers.report_builder",
         ROOT / "enrichers" / "report_builder.py",
     )
-    return {
+    _INSTALLED_HANDLES = {
         "types": type_classes,
         "osint_common": osint_common,
         "osint_policy": osint_policy,
         "host_api_client": host_api_client,
         "report_builder": report_builder,
         "partial_identifiers": partial_identifiers,
+        "_modules": {
+            "flowsint_types": types_mod,
+            "flowsint_core": core,
+            "flowsint_core.core": core_pkg,
+            "flowsint_core.core.enricher_base": base_mod,
+            "flowsint_core.core.logger": logger_mod,
+            "flowsint_enrichers": pkg,
+            "flowsint_enrichers.registry": registry,
+            "flowsint_enrichers.osint_policy": osint_policy,
+            "flowsint_enrichers.host_api_client": host_api_client,
+            "flowsint_enrichers.partial_identifiers": partial_identifiers,
+            "flowsint_enrichers.osint_common": osint_common,
+            "flowsint_enrichers.report_builder": report_builder,
+        },
     }
+    return _INSTALLED_HANDLES
 
 
 def load_enricher(relative_path: str):
     """Load one enricher module by repo-relative path; return its class."""
+    install_stubs()  # restore harness modules if another test file replaced them
     # location_to_beacon imports helpers from the deployed package path
     # flowsint_enrichers.individual.to_beacon; alias the repo module.
     if "flowsint_enrichers.individual.to_beacon" not in sys.modules:

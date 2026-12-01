@@ -57,6 +57,7 @@ def _install_stubs() -> types.ModuleType:
     repos = types.ModuleType("flowsint_core.core.repositories")
     for repo_name in (
         "CollectionSuggestionRepository",
+        "ContradictionReviewRepository",
         "EnrichmentJobRepository",
         "MergeCandidateRepository",
         "ObservationRepository",
@@ -159,6 +160,7 @@ def make_job(
     targets: List[str],
     status: str = "succeeded",
     error: Optional[str] = None,
+    outcome: Optional[Dict[str, Any]] = None,
 ) -> SimpleNamespace:
     """Build a fake EnrichmentJob row."""
     return SimpleNamespace(
@@ -168,6 +170,7 @@ def make_job(
         target_labels=[],
         status=status,
         error=error,
+        outcome=outcome,
     )
 
 
@@ -636,6 +639,102 @@ class NextStepsTests(unittest.TestCase):
         perms = by_enricher(steps, "individual_to_email_permutations")
         self.assertEqual(len(perms), 1)
         self.assertEqual(perms[0]["priority"], 3)
+
+
+class PhotoPrerequisiteTests(unittest.TestCase):
+    """Photo steps defer to discovery; incomplete jobs add prerequisites."""
+
+    def test_photos_deferred_without_emails_or_usernames(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        service = build_service([person], [], [make_subject(person)])
+        steps = steps_for(service)
+        photos = by_enricher(steps, "individual_to_photos")
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0]["priority"], 3)
+        self.assertIn(
+            "Run after email/username discovery", photos[0]["detail"]
+        )
+
+    def test_photos_priority2_when_email_known(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        email = make_node("Email", "jane@example.com")
+        service = build_service(
+            [person, email],
+            [make_edge(person, email, "HAS_EMAIL")],
+            [make_subject(person)],
+        )
+        steps = steps_for(service)
+        photos = by_enricher(steps, "individual_to_photos")
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0]["priority"], 2)
+        self.assertNotIn("Run after", photos[0]["detail"])
+
+    def test_has_image_edge_counts_as_photo(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        image = make_node("Image", "Photo of Jane Doe [a1b2c3d4]")
+        service = build_service(
+            [person, image],
+            [make_edge(person, image, "HAS_IMAGE")],
+            [make_subject(person)],
+        )
+        steps = steps_for(service)
+        self.assertEqual(by_enricher(steps, "individual_to_photos"), [])
+
+    def test_incomplete_photos_job_surfaces_prerequisites(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        outcome = {
+            "status": "incomplete",
+            "reason": "photo sources not yet checkable: gravatar "
+                      "(no email addresses known yet)",
+            "suggested_prerequisites": [
+                "individual_to_tps",
+                "individual_to_email_permutations",
+            ],
+        }
+        jobs = [make_job(
+            "individual_to_photos", [person.uuid],
+            status="incomplete", outcome=outcome,
+        )]
+        service = build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        )
+        steps = steps_for(service)
+
+        # The photos step itself stays open (incomplete != succeeded).
+        photos = by_enricher(steps, "individual_to_photos")
+        self.assertEqual(len(photos), 1)
+
+        # Prerequisites appear once each, ahead of the photos step,
+        # with the prerequisite reason in the detail.
+        for enricher in ("individual_to_tps", "individual_to_email_permutations"):
+            found = by_enricher(steps, enricher)
+            self.assertEqual(len(found), 1, f"{enricher} must dedupe to one step")
+            self.assertIn("Prerequisite for photo collection", found[0]["detail"])
+            self.assertLess(found[0]["priority"], photos[0]["priority"])
+
+        # An incomplete job is not a failed job: no retry step.
+        retries = [s for s in steps if s["kind"] == "retry_failed_job"]
+        self.assertEqual(retries, [])
+
+    def test_incomplete_prerequisite_respects_settled(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        outcome = {
+            "status": "incomplete",
+            "reason": "photo sources not yet checkable",
+            "suggested_prerequisites": ["individual_to_tps"],
+        }
+        jobs = [
+            make_job(
+                "individual_to_photos", [person.uuid],
+                status="incomplete", outcome=outcome,
+            ),
+            make_job("individual_to_tps", [person.uuid], status="succeeded"),
+        ]
+        service = build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        )
+        steps = steps_for(service)
+        self.assertEqual(by_enricher(steps, "individual_to_tps"), [])
 
 
 if __name__ == "__main__":

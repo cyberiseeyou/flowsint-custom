@@ -130,6 +130,65 @@ class EnrichmentJobService(BaseService):
             )
         return job
 
+    def mark_incomplete(
+        self,
+        celery_task_id: str,
+        outcome: Dict[str, Any],
+        records_returned: Optional[int] = None,
+        nodes_after: Optional[int] = None,
+        edges_after: Optional[int] = None,
+    ) -> Optional[EnrichmentJob]:
+        """Close a job as incomplete: ran cleanly, sources unchecked.
+
+        The enricher executed without error but could not check
+        every applicable source because prerequisite data is still
+        missing. The structured ``outcome`` (reason, sources
+        checked/unchecked, suggested prerequisite enrichers) is
+        stored on the job; ``error`` stays null because nothing
+        failed. Partial graph writes from the run still count —
+        the caller records observations/evidence exactly as for a
+        succeeded job.
+
+        Args:
+            celery_task_id: Celery task id of the run.
+            outcome: Structured outcome dict from the enricher.
+            records_returned: Records the enricher returned.
+            nodes_after: Graph node count after the run.
+            edges_after: Graph edge count after the run.
+
+        Returns:
+            The updated job, or None when no job matches the task.
+        """
+        job = self._job_repo.get_by_celery_task(celery_task_id)
+        if job is None:
+            return None
+        job.status = EnrichmentJobStatus.INCOMPLETE
+        job.outcome = dict(outcome or {})
+        job.records_returned = records_returned
+        job.nodes_after = nodes_after
+        job.edges_after = edges_after
+        job.completed_at = datetime.now(timezone.utc)
+        self._commit()
+        self._refresh(job)
+        if self._audit:
+            self._audit.record(
+                action="enrichment.job_incomplete",
+                actor_type=AuditActorType.SYSTEM,
+                sketch_id=job.sketch_id,
+                target_type="enrichment_job",
+                target_id=str(job.id),
+                details={
+                    "enricher": job.enricher_name,
+                    "reason": (outcome or {}).get("reason"),
+                    "suggested_prerequisites": list(
+                        (outcome or {}).get("suggested_prerequisites") or []
+                    ),
+                    "records_returned": records_returned,
+                    "nodes_after": nodes_after, "edges_after": edges_after,
+                },
+            )
+        return job
+
     def mark_failed(self, celery_task_id: str, error: str) -> Optional[EnrichmentJob]:
         job = self._job_repo.get_by_celery_task(celery_task_id)
         if job is None:

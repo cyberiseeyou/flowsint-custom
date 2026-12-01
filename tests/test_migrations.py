@@ -4,9 +4,11 @@ Static cross-checks (the live `alembic upgrade head` runs against
 Kali Postgres during deployment verification):
 
 - revision chain is linear: e7a16f3a6aa0 -> b41d2a6c9f10 ->
-  c7d1e2f3a4b5, single head;
+  c7d1e2f3a4b5 -> d4e5f6a7b8c9 -> e5f6a7b8c9d0, single head;
 - c7d1e2f3a4b5 upgrade creates the five investigation tables, the
   classification validity columns, and the evidence->job FK;
+- e5f6a7b8c9d0 adds the INCOMPLETE job status and the outcome
+  column, and its downgrade removes both;
 - downgrade drops everything upgrade created;
 - core/models.py declares the same tables/columns, so the ORM and
   the migration cannot drift apart silently.
@@ -61,7 +63,7 @@ def _down_revision_of(path: Path) -> str | None:
 class MigrationChainTests(unittest.TestCase):
     def test_chain_is_linear_single_head(self) -> None:
         files = sorted(VERSIONS.glob("*.py"))
-        self.assertEqual(len(files), 3, f"unexpected migration set: {files}")
+        self.assertEqual(len(files), 5, f"unexpected migration set: {files}")
         revisions = {_revision_of(f): _down_revision_of(f) for f in files}
         self.assertEqual(
             revisions,
@@ -70,10 +72,23 @@ class MigrationChainTests(unittest.TestCase):
                 "e7a16f3a6aa0": "f4d42260273d",
                 "b41d2a6c9f10": "e7a16f3a6aa0",
                 "c7d1e2f3a4b5": "b41d2a6c9f10",
+                "d4e5f6a7b8c9": "c7d1e2f3a4b5",
+                "e5f6a7b8c9d0": "d4e5f6a7b8c9",
             },
         )
         heads = set(revisions) - {d for d in revisions.values() if d}
-        self.assertEqual(heads, {"c7d1e2f3a4b5"})
+        self.assertEqual(heads, {"e5f6a7b8c9d0"})
+
+    def test_contradiction_reviews_migration(self) -> None:
+        text = _read(VERSIONS / "d4e5f6a7b8c9_contradiction_reviews.py")
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        self.assertIn('create_table(\n        "contradiction_reviews"', upgrade)
+        self.assertIn("uq_contradiction_reviews_sketch_key", upgrade)
+        downgrade = text.split("def downgrade")[1]
+        self.assertIn('drop_table("contradiction_reviews")', downgrade)
+        models = _read(CORE / "models.py")
+        self.assertIn('__tablename__ = "contradiction_reviews"', models)
+        self.assertIn("class ContradictionReview", models)
 
     def test_upgrade_creates_tables_and_columns(self) -> None:
         text = _read(VERSIONS / "c7d1e2f3a4b5_investigation_records.py")
@@ -111,6 +126,19 @@ class MigrationChainTests(unittest.TestCase):
             "Observation", "MergeCandidate",
         ):
             self.assertIn(f"class {model}", models, f"models.py missing {model}")
+
+    def test_job_incomplete_outcome_migration(self) -> None:
+        text = _read(VERSIONS / "e5f6a7b8c9d0_job_incomplete_outcome.py")
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        self.assertIn("ALTER TYPE enrichmentjobstatus", upgrade)
+        self.assertIn("ADD VALUE IF NOT EXISTS 'INCOMPLETE'", upgrade)
+        self.assertIn('"outcome"', upgrade)
+        downgrade = text.split("def downgrade")[1]
+        self.assertIn('drop_column("enrichment_jobs", "outcome")', downgrade)
+        models = _read(CORE / "models.py")
+        self.assertIn("outcome", models, "models.py missing outcome column")
+        enums = _read(CORE / "enums.py")
+        self.assertIn('INCOMPLETE = "incomplete"', enums)
 
     def test_enums_present(self) -> None:
         enums = _read(CORE / "enums.py")

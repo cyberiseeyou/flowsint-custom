@@ -102,8 +102,9 @@ Env vars (all optional):
   TPS_MIN_SCORE     drop candidates below this (default: 0 = keep all)
   TPS_EMIT_ALL_CANDIDATES
                   "1" → emit every candidate to the graph (default: off —
-                  only the selected, best-scoring candidate is emitted,
-                  plus its detail fan-out)
+                  only the verified, selected candidate is emitted,
+                  plus its detail fan-out; candidate cards still emit
+                  unselected when no candidate verifies)
   MYCASE_MAX_CASES  max cases per MyCase run, paging (default: 50)
   MYCASE_DATA_DIR   where full case JSON is saved (default:
                     .../tps_project/data/mycase)
@@ -113,10 +114,14 @@ Env vars (all optional):
   LLM_MODEL         LLM model alias (default: qwen3.5:9b)
   LLM_TIMEOUT       LLM HTTP timeout in seconds (default: 300)
 
-By default the search transforms emit only the selected (best-scoring)
-candidate and its detail fan-out. The other candidates are scored but
-not returned to the graph. Set TPS_EMIT_ALL_CANDIDATES=1 to restore
-the old behaviour of emitting every candidate above TPS_MIN_SCORE.
+By default the search transforms emit only the selected candidate
+and its detail fan-out. Selection is gated by person verification
+(name agreement + corroboration): when no candidate verifies, or
+two verify within the ambiguity margin, nothing is auto-selected
+and no detail fans out. The other candidates are scored but not
+returned to the graph. Set TPS_EMIT_ALL_CANDIDATES=1 to restore
+the old behaviour of emitting every candidate above TPS_MIN_SCORE
+(candidate cards emit unselected even when none verifies).
 """
 
 from __future__ import annotations
@@ -1618,8 +1623,26 @@ async def tps_person_search(
         f"({len(outcome.candidates)} candidate(s) from results page)"
     )
 
+    # Person verification gates auto-selection: without a verified
+    # candidate there is no match and no detail fan-out. In
+    # emit-all mode the candidate cards still emit (unselected)
+    # so the operator can pick manually.
+    emit_all = os.environ.get("TPS_EMIT_ALL_CANDIDATES", "0") == "1"
     if not outcome.match_found:
-        return []
+        verification = outcome.verification or {}
+        if verification.get("ambiguous"):
+            context.log.partial(
+                "Multiple TPS candidates verified within the ambiguity "
+                "margin — none auto-selected. Review the candidates "
+                "and pick manually."
+            )
+        elif outcome.candidates:
+            context.log.partial(
+                "No TPS candidate passed person verification (name "
+                "agreement + corroboration) — none auto-selected."
+            )
+        if not emit_all:
+            return []
 
     results, n_cand, n_addr, n_phone, n_email, n_people = _emit_fanout(
         outcome,
@@ -1631,7 +1654,7 @@ async def tps_person_search(
         age_prop="person.age",
         city_prop="location.city",
         state_prop="location.state",
-        emit_all_candidates=os.environ.get("TPS_EMIT_ALL_CANDIDATES", "0") == "1",
+        emit_all_candidates=emit_all,
         identity_props=PERSON_IDENTITY_PROPS,
     )
     context.log.inform(
@@ -1704,8 +1727,26 @@ async def tps_individual_search(
         f"({len(outcome.candidates)} candidate(s) from results page)"
     )
 
+    # Person verification gates auto-selection: without a verified
+    # candidate there is no match and no detail fan-out. In
+    # emit-all mode the candidate cards still emit (unselected)
+    # so the operator can pick manually.
+    emit_all = os.environ.get("TPS_EMIT_ALL_CANDIDATES", "0") == "1"
     if not outcome.match_found:
-        return []
+        verification = outcome.verification or {}
+        if verification.get("ambiguous"):
+            context.log.partial(
+                "Multiple TPS candidates verified within the ambiguity "
+                "margin — none auto-selected. Review the candidates "
+                "and pick manually."
+            )
+        elif outcome.candidates:
+            context.log.partial(
+                "No TPS candidate passed person verification (name "
+                "agreement + corroboration) — none auto-selected."
+            )
+        if not emit_all:
+            return []
 
     results, n_cand, n_addr, n_phone, n_email, n_people = _emit_fanout(
         outcome,
@@ -1718,7 +1759,7 @@ async def tps_individual_search(
         city_prop="individual.city",
         state_prop="individual.state",
         source_name="TruePeopleSearch",
-        emit_all_candidates=os.environ.get("TPS_EMIT_ALL_CANDIDATES", "0") == "1",
+        emit_all_candidates=emit_all,
         identity_props=INDIVIDUAL_IDENTITY_PROPS,
     )
     context.log.inform(

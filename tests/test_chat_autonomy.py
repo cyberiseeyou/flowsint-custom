@@ -726,6 +726,7 @@ def test_tool_schemas_cover_autonomy_tools() -> None:
         "get_graph", "list_sketches", "list_enrichers", "get_node",
         "update_node_properties", "add_note", "merge_nodes",
         "run_enricher", "run_enrichers", "find_contradictions",
+        "review_contradictions", "resolve_contradiction",
         "get_next_steps", "suggest_next_steps", "suggest_relationships",
         "accept_relationship_suggestion", "set_investigation_role",
         "organize_graph", "style_nodes", "create_collection",

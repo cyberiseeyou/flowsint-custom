@@ -55,17 +55,36 @@ def _graph_snapshot(sketch_id: str | None):
 
 
 def _finalize_job(session, task_id: str, sketch_id, owner_id,
-                  enricher_name: str, results, before, counts_before):
-    """Record job outcome, observations, and retrieval evidence."""
+                  enricher_name: str, results, before, counts_before,
+                  outcome=None):
+    """Record job outcome, observations, and retrieval evidence.
+
+    An enricher may set ``_job_outcome`` to a dict with
+    ``status == "incomplete"`` when it ran cleanly but could not
+    check every applicable source (prerequisite enrichers still
+    needed). Incomplete jobs close via ``mark_incomplete`` instead
+    of ``mark_succeeded``; graph-diff observations and retrieval
+    evidence are recorded identically either way, because partial
+    writes still count.
+    """
     job_service = create_enrichment_job_service(session)
     after, nodes_after, edges_after = _graph_snapshot(sketch_id)
     records_returned = len(results) if isinstance(results, list) else None
-    job = job_service.mark_succeeded(
-        task_id,
-        records_returned=records_returned,
-        nodes_after=nodes_after,
-        edges_after=edges_after,
-    )
+    if isinstance(outcome, dict) and outcome.get("status") == "incomplete":
+        job = job_service.mark_incomplete(
+            task_id,
+            outcome,
+            records_returned=records_returned,
+            nodes_after=nodes_after,
+            edges_after=edges_after,
+        )
+    else:
+        job = job_service.mark_succeeded(
+            task_id,
+            records_returned=records_returned,
+            nodes_after=nodes_after,
+            edges_after=edges_after,
+        )
     if job is None or not sketch_id:
         return
     sketch_uuid = uuid.UUID(sketch_id)
@@ -148,6 +167,7 @@ def run_enricher(
             _finalize_job(
                 session, self.request.id, sketch_id, owner_id,
                 enricher_name, results, before, (nodes_before, edges_before),
+                outcome=getattr(enricher, "_job_outcome", None),
             )
         except Exception as exc:
             Logger.error(
@@ -246,6 +266,7 @@ def run_template_enricher(
             _finalize_job(
                 session, self.request.id, sketch_id, owner_id,
                 template_name, results, before, (nodes_before, edges_before),
+                outcome=getattr(enricher, "_job_outcome", None),
             )
         except Exception as exc:
             Logger.error(

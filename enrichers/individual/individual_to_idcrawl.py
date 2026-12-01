@@ -1,15 +1,19 @@
 """Flowsint enricher: IDCrawl people/username search (T84).
 
-Input: an Individual (primary subject or family member). Scores
-IDCrawl background records; on a confident match writes age and
-name variants onto the subject, creates city-level Location nodes
-for lived-in places, fans out listed relatives as unrestricted
-family members, and records name-matched social/LinkedIn profile
+Input: an Individual (primary subject or family member). Only
+when the host-side person-verification gate confirms an IDCrawl
+background record is the correct person (name agreement +
+corroboration against known subject facts) does anything fan
+out: age and name variants onto the subject, city-level Location
+nodes for lived-in places, listed relatives as unrestricted
+family members, and name-matched social/LinkedIn profile
 candidates as SocialAccounts flagged candidate + needs_review
 (IDCrawl matches by name, not identity). Harvested username
 candidates become Username nodes flagged as candidates. Masked
 public records (email/phone/street prefixes) stay in a Document
-as partial evidence.
+as partial evidence. Unverified or ambiguous records write
+nothing — including the candidate accounts — and the rejection
+reasons are logged for review.
 
 Calls the Kali-local OSINT host API (/trigger-idcrawl), which
 drives Mat's real Chrome via CDP.
@@ -29,10 +33,14 @@ from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
     RelationshipTracker,
     fan_out_family,
+    graph_subject_facts,
     host_api_post,
     mark_subject,
     provenance,
     stamp,
+    unverified_message,
+    verification_ok,
+    verification_summary,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 
@@ -126,6 +134,9 @@ class IndividualToIdcrawlEnricher(Enricher):
             payload = {
                 "first": first, "last": last,
                 "age": individual.age, "city": city, "state": state,
+                # Full subject facts (graph locations, relatives,
+                # identifiers) drive the person-verification gate.
+                "subject_facts": graph_subject_facts(self, individual),
             }
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
@@ -136,10 +147,14 @@ class IndividualToIdcrawlEnricher(Enricher):
                 enriched.append(individual)
                 continue
             chosen = result.get("chosen")
-            if not chosen:
+            # Defense in depth: never trust a chosen record the
+            # verification gate did not confirm — no subject stamp,
+            # no field writes, nothing for postprocess to fan out
+            # (candidate accounts included).
+            if not chosen or not verification_ok(result):
                 Logger.info(
                     self.sketch_id,
-                    {"message": f"[IDCrawl] No confident match for {first} {last} ({len(result.get('background_records') or [])} records)"},
+                    {"message": unverified_message("IDCrawl", f"{first} {last}", result)},
                 )
                 enriched.append(individual)
                 continue
@@ -164,6 +179,15 @@ class IndividualToIdcrawlEnricher(Enricher):
             individual = extraction["individual"]
             result = extraction["result"]
             chosen = result.get("chosen") or {}
+            # Re-check the gate before any graph write: scan()
+            # already filtered, but postprocess must never fan out
+            # an unverified record.
+            if not verification_ok(result):
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[IDCrawl] Skipping unverified record for {individual.full_name}"},
+                )
+                continue
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
 
@@ -256,6 +280,9 @@ class IndividualToIdcrawlEnricher(Enricher):
             doc = Document(
                 title=f"IDCrawl record: {chosen.get('name') or individual.full_name}",
                 description=json.dumps({
+                    "identity_verification": verification_summary(
+                        result.get("verification")
+                    ),
                     "match_score": chosen.get("score"),
                     "people_found": result.get("people_found"),
                     "background_records": len(result.get("background_records") or []),

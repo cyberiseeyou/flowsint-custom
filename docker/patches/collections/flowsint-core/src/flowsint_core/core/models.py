@@ -840,6 +840,10 @@ class EnrichmentJob(Base):
     edges_before: Mapped[int] = mapped_column(Integer, nullable=True)
     edges_after: Mapped[int] = mapped_column(Integer, nullable=True)
     error: Mapped[str] = mapped_column(Text, nullable=True)
+    # Structured terminal outcome for INCOMPLETE jobs: reason,
+    # sources checked/unchecked, suggested prerequisite enrichers,
+    # and per-subject detail. Null for other statuses.
+    outcome: Mapped[dict] = mapped_column(JSON, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
         ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
@@ -954,4 +958,55 @@ class MergeCandidate(Base):
     __table_args__ = (
         Index("idx_merge_candidates_sketch_id", "sketch_id"),
         Index("idx_merge_candidates_status", "status"),
+    )
+
+
+class ContradictionReview(Base):
+    """Persisted AI review (and resolution) for one contradiction.
+
+    Contradictions themselves are recomputed from observations and
+    graph structure; this row stores the stable contradiction key,
+    the latest AI verdict (with the facts hash it was computed
+    from, so unchanged contradictions are not re-reviewed), and the
+    investigator's resolution when one is applied. Resolving never
+    deletes observations — losing values stay in the provenance
+    record.
+    """
+
+    __tablename__ = "contradiction_reviews"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    contradiction_key: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    verdict: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    model: Mapped[str] = mapped_column(String, nullable=True)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    resolved_action: Mapped[str] = mapped_column(String, nullable=True)
+    resolved_value: Mapped[str] = mapped_column(Text, nullable=True)
+    resolved_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    resolved_at = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "sketch_id", "contradiction_key",
+            name="uq_contradiction_reviews_sketch_key",
+        ),
+        Index("idx_contradiction_reviews_sketch_id", "sketch_id"),
     )

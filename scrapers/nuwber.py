@@ -14,6 +14,15 @@ FAQ naming spouse/family/friends. The parser is heading-anchored
 and accepts th/td label cells; fields are recorded only when the
 page actually carries them. When Cloudflare blocks, the result is
 an explicit blocked error — never empty data dressed as a result.
+
+Candidates must pass the deterministic identity-verification gate
+(person_verification.py): name agreement plus at least one
+corroborating fact (age/birth year, known city, identifier
+corroboration, relative or street overlap) before any detail page
+is fetched, and the detail data (DOB, phones, addresses,
+relatives) is re-verified before the candidate is returned as
+chosen. Unverified or ambiguous candidates carry their verdicts
+and are never chosen.
 """
 from __future__ import annotations
 
@@ -21,6 +30,9 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
+
+import partial_identifiers as pi
+import person_verification as pv
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +273,79 @@ def parse_search_html(html: str) -> List[Dict[str, Any]]:
     return parse_list_html(html)
 
 
+def _facts_from_args(
+    first: str,
+    last: str,
+    age: Optional[int] = None,
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> pv.SubjectFacts:
+    """Subject facts from an explicit dict or the legacy search args."""
+    if subject_facts:
+        facts = pv.SubjectFacts.from_dict(subject_facts)
+        facts.first = facts.first or first
+        facts.last = facts.last or last
+        return facts
+    return pv.SubjectFacts.from_dict({
+        "first": first,
+        "last": last,
+        "age": age,
+        "cities": [city] if city else [],
+        "states": [state] if state else [],
+    })
+
+
+def _verification_candidate(
+    cand: Dict[str, Any], detail: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Adapt a Nuwber card (+ optional detail) to verifier fields."""
+    detail = detail or {}
+    cities: List[str] = []
+    states: List[str] = []
+    streets: List[str] = []
+
+    def _add_address(addr: Optional[Dict[str, Any]]) -> None:
+        if not addr:
+            return
+        if addr.get("city"):
+            cities.append(str(addr["city"]))
+        if addr.get("state"):
+            states.append(str(addr["state"]))
+        if addr.get("street"):
+            streets.append(str(addr["street"]))
+
+    if cand.get("city"):
+        cities.append(str(cand["city"]))
+    if cand.get("state"):
+        states.append(str(cand["state"]))
+    _add_address(detail.get("current_address"))
+    for addr in detail.get("address_history") or []:
+        _add_address(addr)
+    birth_year = None
+    dob = detail.get("dob")
+    if dob:
+        m = re.match(r"(\d{4})", str(dob))
+        if m:
+            birth_year = int(m.group(1))
+    return {
+        "name": detail.get("name") or cand.get("name") or "",
+        "aliases": [],
+        "age": detail.get("age") if detail.get("age") is not None else cand.get("age"),
+        "birth_year": birth_year,
+        "cities": cities,
+        "states": states,
+        "streets": streets,
+        "phones": list(detail.get("phones") or []),
+        "emails": [],
+        "partial_phones": [],
+        "partial_emails": [],
+        "relatives": [
+            str(r.get("name")) for r in detail.get("relatives") or [] if r.get("name")
+        ],
+    }
+
+
 def score_candidate(
     cand: Dict[str, Any],
     first: str,
@@ -269,26 +354,16 @@ def score_candidate(
     city: Optional[str] = None,
     state: Optional[str] = None,
 ) -> float:
-    """Score a Nuwber candidate 0..1 against known facts."""
-    score = 0.0
-    name = str(cand.get("name") or "").lower()
-    target = f"{first} {last}".strip().lower()
-    if name == target:
-        score += 0.45
-    elif last.lower() in name and first.lower() in name:
-        score += 0.4
-    elif last.lower() in name:
-        score += 0.15
-    if age is not None and cand.get("age") is not None:
-        if abs(int(cand["age"]) - int(age)) <= 1:
-            score += 0.3
-        elif abs(int(cand["age"]) - int(age)) > 3:
-            score -= 0.2
-    if city and (cand.get("city") or "").lower() == city.lower():
-        score += 0.15
-    if state and (cand.get("state") or "").upper() == state.upper():
-        score += 0.1
-    return max(0.0, min(1.0, score))
+    """Verification ranking score 0..1 for a Nuwber candidate.
+
+    Delegates to person_verification: the score ranks candidates,
+    but selection is rule-based (name agreement + corroboration),
+    not threshold-based. Sets ``cand["verification"]``.
+    """
+    facts = _facts_from_args(first, last, age, city, state)
+    verdict = pv.verify_candidate(facts, _verification_candidate(cand))
+    cand["verification"] = verdict
+    return verdict["score"]
 
 
 def _fetch_cdp(url: str, wait_ms: int = 6000) -> Optional[str]:
@@ -315,8 +390,16 @@ def search_person(
     age: Optional[int] = None,
     city: Optional[str] = None,
     state: Optional[str] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Search Nuwber via the direct /name/... route; parse best detail."""
+    """Search Nuwber via the direct /name/... route; verify, then detail.
+
+    Only a candidate that passes the person-verification gate has
+    its detail page fetched, and the detail data is re-verified
+    before the candidate is returned as chosen. The result
+    carries a ``verification`` block ({verified, ambiguous,
+    chosen_verdict, candidate_verdicts}).
+    """
     first, last = (first or "").strip(), (last or "").strip()
     slug = f"{quote(first.lower())}-{quote(last.lower())}"
     url = f"{BASE}/name/{slug}"
@@ -324,6 +407,10 @@ def search_person(
         url += f"/{state.lower()}"
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "verification": {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None, "candidate_verdicts": [],
+        },
     }
     if not (first and last):
         result["error"] = "first and last name required"
@@ -342,18 +429,51 @@ def search_person(
             "(direct /name route also returns the block page)"
         )
         return result
+    facts = _facts_from_args(
+        first, last, age, city, state, subject_facts=subject_facts
+    )
     candidates = parse_list_html(html)
-    for cand in candidates:
-        cand["score"] = round(score_candidate(cand, first, last, age, city, state), 3)
+    adapted = [_verification_candidate(cand) for cand in candidates]
+    selection = pv.select_verified(facts, adapted)
+    for cand, verdict in zip(candidates, selection["verdicts"]):
+        cand["score"] = verdict["score"]
+        cand["verification"] = verdict
+    chosen_ref = (
+        candidates[selection["chosen_index"]]
+        if selection["chosen"] is not None
+        else None
+    )
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
-    if not candidates or candidates[0]["score"] < 0.5:
+    result["verification"] = pv.verification_block(selection)
+    if chosen_ref is None:
         return result
-    chosen = dict(candidates[0])
+    chosen = dict(chosen_ref)
     try:
         detail_html = _fetch_cdp(chosen["detail_url"])
         if detail_html and not is_blocked(detail_html):
-            chosen["detail"] = parse_detail_html(detail_html)
+            detail = parse_detail_html(detail_html)
+            detail_verdict = pv.verify_candidate(
+                facts, _verification_candidate(chosen, detail)
+            )
+            chosen["detail_verification"] = detail_verdict
+            if not detail_verdict["verified"]:
+                result["verification"] = {
+                    "verified": False,
+                    "ambiguous": False,
+                    "chosen_verdict": None,
+                    "candidate_verdicts": selection["verdicts"],
+                    "detail_verdict": detail_verdict,
+                }
+                logger.info(
+                    "nuwber detail re-verification failed for %s %s: %s",
+                    first, last, detail_verdict["reasons"],
+                )
+                return result
+            chosen["detail"] = detail
+            chosen["verification"] = detail_verdict
+            chosen["score"] = detail_verdict["score"]
+            result["verification"]["chosen_verdict"] = detail_verdict
         elif detail_html:
             result["error"] = "detail page blocked by Nuwber Cloudflare edge"
     except Exception as exc:  # noqa: BLE001
@@ -363,12 +483,23 @@ def search_person(
 
 
 def search_phone(phone: str) -> Dict[str, Any]:
-    """Reverse phone lookup via /search/phone?phone={10digits}."""
+    """Reverse phone lookup via /search/phone?phone={10digits}.
+
+    Nuwber cards carry no numbers, so a record is chosen only
+    when it is the sole candidate AND its detail page lists the
+    queried number. Multiple candidates are ambiguous; a detail
+    page that does not carry the number (or cannot be fetched)
+    leaves the record unverified.
+    """
     digits = re.sub(r"\D", "", phone or "")
     if len(digits) == 11 and digits.startswith("1"):
         digits = digits[1:]
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "error": None, "search_url": None,
+        "verification": {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None, "candidate_verdicts": [],
+        },
     }
     if len(digits) != 10:
         result["error"] = "10-digit US number required"
@@ -386,7 +517,47 @@ def search_phone(phone: str) -> Dict[str, Any]:
     if is_blocked(html):
         result["error"] = "blocked by Nuwber Cloudflare edge for this IP"
         return result
-    result["candidates"] = parse_list_html(html)
-    if result["candidates"]:
-        result["chosen"] = result["candidates"][0]
+    candidates = parse_list_html(html)
+    result["candidates"] = candidates
+    if len(candidates) > 1:
+        result["verification"]["ambiguous"] = True
+        result["verification"]["candidate_verdicts"] = [
+            {
+                "verified": False, "score": 0.0, "name_agreement": "none",
+                "corroborators": [], "rejects": ["ambiguous"],
+                "reasons": ["multiple records for this number; none verified"],
+            }
+            for _ in candidates
+        ]
+        return result
+    if not candidates:
+        return result
+    cand = dict(candidates[0])
+    verdict: Dict[str, Any] = {
+        "verified": False, "score": 0.0, "name_agreement": "none",
+        "corroborators": [], "rejects": ["number_not_confirmed"],
+        "reasons": ["detail page did not confirm the queried number"],
+    }
+    try:
+        detail_html = _fetch_cdp(cand["detail_url"])
+        if detail_html and not is_blocked(detail_html):
+            detail = parse_detail_html(detail_html)
+            detail_digits = {
+                pi.normalize_phone_digits(p) for p in detail.get("phones") or []
+            }
+            if digits in detail_digits:
+                cand["detail"] = detail
+                verdict = {
+                    "verified": True, "score": 1.0, "name_agreement": "none",
+                    "corroborators": ["identifier"], "rejects": [],
+                    "reasons": ["detail page lists the queried number"],
+                }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("nuwber phone detail fetch failed: %s", exc)
+    cand["verification"] = verdict
+    result["verification"]["candidate_verdicts"] = [verdict]
+    if verdict["verified"]:
+        result["chosen"] = cand
+        result["verification"]["verified"] = True
+        result["verification"]["chosen_verdict"] = verdict
     return result

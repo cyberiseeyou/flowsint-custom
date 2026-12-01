@@ -384,6 +384,64 @@ def list_contradictions(
         _handle_errors(e)
 
 
+class ContradictionReviewRequest(BaseModel):
+    key: str
+
+
+class ContradictionResolveRequest(BaseModel):
+    key: str
+    action: str
+    value: Optional[str] = None
+
+
+@router.post("/contradictions/review")
+def review_contradiction(
+    sketch_id: UUID,
+    payload: ContradictionReviewRequest,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """AI-review one contradiction; returns the persisted verdict."""
+    try:
+        return create_review_service(db).review_contradiction(
+            sketch_id, current_user.id, payload.key
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.post("/contradictions/review-all")
+def review_all_contradictions(
+    sketch_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """AI-review every contradiction whose facts changed."""
+    try:
+        return create_review_service(db).review_all_contradictions(
+            sketch_id, current_user.id
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.post("/contradictions/resolve")
+def resolve_contradiction(
+    sketch_id: UUID,
+    payload: ContradictionResolveRequest,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Apply an investigator resolution (accept/merge/distinct)."""
+    try:
+        return create_review_service(db).resolve_contradiction(
+            sketch_id, current_user.id,
+            payload.key, payload.action, value=payload.value,
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
 @router.get("/next-steps")
 def list_next_steps(
     sketch_id: UUID,

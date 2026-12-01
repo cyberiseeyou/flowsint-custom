@@ -66,8 +66,25 @@ PARCEL: Dict[str, Any] = {
     "media_files": {"photos": [], "sketch": ""},
 }
 
+# Person-verification block the host API returns for a confirmed
+# match (name agreement + corroboration). People-search fixtures
+# below carry it: enrichers must refuse to fan out without it.
+VERIFIED = {
+    "verified": True,
+    "ambiguous": False,
+    "chosen_verdict": {
+        "verified": True, "score": 0.92, "name_agreement": "exact",
+        "corroborators": ["age", "city_state"], "rejects": [],
+        "reasons": ["name matches exactly", "age within 2 years"],
+    },
+    "candidate_verdicts": [],
+}
+
 HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
-    "/trigger-tps": {"match_found": True, "person": TPS_PERSON},
+    "/trigger-tps": {
+        "match_found": True, "match_status": "selected",
+        "person": TPS_PERSON, "verification": VERIFIED,
+    },
     "/trigger-tps-phone": {
         "match_found": True, "person": TPS_PERSON,
         "candidates": [
@@ -91,6 +108,7 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
     },
     "/trigger-ftn": {
         "status": "success",
+        "verification": VERIFIED,
         "person": {
             "name": "Jane Q Public", "age": 41,
             "current_address": {
@@ -269,6 +287,7 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
         ],
     },
     "/trigger-thatsthem": {
+        "verification": VERIFIED,
         "candidates": [{"name": "Jane Q Public", "score": 0.95}],
         "chosen": {
             "name": "Jane Q Public", "score": 0.95,
@@ -309,6 +328,7 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
         "duplicates": [], "failures": [],
     },
     "/trigger-anywho": {
+        "verification": VERIFIED,
         "candidates": [{"name": "Jane Q Public", "score": 1.0}],
         "chosen": {
             "name": "Jane Q Public", "score": 1.0, "age": 41,
@@ -344,6 +364,7 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
         "search_url": "https://www.anywho.com/people/jane+public/indiana",
     },
     "/trigger-idcrawl": {
+        "verification": VERIFIED,
         "people_found": 12,
         "background_records": [{"name": "Jane Q Public", "age": 41, "score": 0.95}],
         "chosen": {
@@ -369,6 +390,7 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
         "search_url": "https://www.idcrawl.com/jane-public",
     },
     "/trigger-nuwber": {
+        "verification": VERIFIED,
         "candidates": [{"name": "Jane Q Public", "score": 0.95}],
         "chosen": {
             "name": "Jane Q Public", "score": 0.95, "age": 41,
@@ -1264,10 +1286,13 @@ class Wave1EnricherTests(unittest.TestCase):
             [authorized_individual()], mock,
         )
         self.assertIn("/trigger-photo-collect", mock.calls)
+        # Photos are first-class Image nodes now, not a Document.
         docs = [n for n in enr.created_nodes if type(n).__name__ == "Document"]
-        self.assertEqual(len(docs), 1)
+        self.assertEqual(docs, [])
+        images = [n for n in enr.created_nodes if type(n).__name__ == "Image"]
+        self.assertTrue(images)
         labels = {r["label"] for r in enr.created_relationships}
-        self.assertIn("HAS_PHOTOS", labels)
+        self.assertIn("HAS_IMAGE", labels)
         subjects = [
             n for n in enr.created_nodes
             if type(n).__name__ == "Individual" and n.full_name == "Jane Q Public"
@@ -1276,6 +1301,8 @@ class Wave1EnricherTests(unittest.TestCase):
         self.assertEqual(
             subjects[0].photo_url, "https://images.findagrave.com/photos/jane.jpg"
         )
+        self.assertEqual(subjects[0].nodeImage, subjects[0].photo_url)
+        self.assertIsNone(enr._job_outcome)
 
     def test_wave1_host_failure_no_crash(self) -> None:
         mock = HostMock()
@@ -1420,6 +1447,122 @@ class Wave2EnricherTests(unittest.TestCase):
         )
         self.assertEqual(mock.calls, [])
         self.assertEqual(enr.created_nodes, [])
+
+    # --- person-verification gate (wrong-person regression) ---
+
+    def test_anywho_unverified_writes_nothing(self) -> None:
+        original = HOST_RESPONSES["/trigger-anywho"]
+        HOST_RESPONSES["/trigger-anywho"] = {
+            "candidates": [{"name": "Jane Q Public", "score": 0.45}],
+            "chosen": None,
+            "verification": {
+                "verified": False, "ambiguous": False,
+                "chosen_verdict": None,
+                "candidate_verdicts": [{
+                    "verified": False, "score": 0.45,
+                    "name_agreement": "exact", "corroborators": [],
+                    "rejects": [],
+                    "reasons": ["name agrees but no corroborating fact — not verified"],
+                }],
+            },
+            "search_url": "https://www.anywho.com/people/jane+public",
+        }
+        try:
+            mock = HostMock()
+            subject = authorized_individual()
+            enr = run_enricher(
+                "enrichers/individual/individual_to_anywho.py",
+                [subject], mock,
+            )
+        finally:
+            HOST_RESPONSES["/trigger-anywho"] = original
+        self.assertIn("/trigger-anywho", mock.calls)
+        self.assertEqual(enr.created_nodes, [])
+        self.assertEqual(enr.created_relationships, [])
+        self.assertIsNone(subject.age)
+        # The host payload carried subject facts for the gate.
+        self.assertIn("subject_facts", mock.payloads["/trigger-anywho"])
+
+    def test_anywho_chosen_without_verification_writes_nothing(self) -> None:
+        # Fail-closed: a chosen candidate with no verification
+        # block (older host build) must not fan out.
+        original = HOST_RESPONSES["/trigger-anywho"]
+        unverified = dict(original)
+        unverified.pop("verification", None)
+        HOST_RESPONSES["/trigger-anywho"] = unverified
+        try:
+            mock = HostMock()
+            enr = run_enricher(
+                "enrichers/individual/individual_to_anywho.py",
+                [authorized_individual()], mock,
+            )
+        finally:
+            HOST_RESPONSES["/trigger-anywho"] = original
+        self.assertEqual(enr.created_nodes, [])
+        self.assertEqual(enr.created_relationships, [])
+
+    def test_anywho_verified_document_records_verification(self) -> None:
+        mock = HostMock()
+        enr = run_enricher(
+            "enrichers/individual/individual_to_anywho.py",
+            [authorized_individual()], mock,
+        )
+        docs = [n for n in enr.created_nodes if type(n).__name__ == "Document"]
+        self.assertIn("identity_verification", docs[0].description)
+        self.assertIn("city_state", docs[0].description)
+
+    def test_tps_selection_required_writes_nothing(self) -> None:
+        original = HOST_RESPONSES["/trigger-tps"]
+        HOST_RESPONSES["/trigger-tps"] = {
+            "match_found": False,
+            "match_status": "selection_required",
+            "person": {},
+            "verification": {
+                "verified": False, "ambiguous": True,
+                "chosen_verdict": None, "candidate_verdicts": [],
+            },
+        }
+        try:
+            mock = HostMock()
+            subject = authorized_individual()
+            enr = run_enricher(
+                "enrichers/individual/individual_to_tps.py",
+                [subject], mock,
+            )
+        finally:
+            HOST_RESPONSES["/trigger-tps"] = original
+        self.assertIn("/trigger-tps", mock.calls)
+        self.assertEqual(enr.created_nodes, [])
+        self.assertEqual(enr.created_relationships, [])
+        self.assertIsNone(subject.birth_date)
+
+    def test_ftn_no_verified_match_writes_nothing(self) -> None:
+        original = HOST_RESPONSES["/trigger-ftn"]
+        HOST_RESPONSES["/trigger-ftn"] = {
+            "status": "no_verified_match",
+            "candidates": [{"name": "Jane Q Public", "age": 60}],
+            "verification": {
+                "verified": False, "ambiguous": False,
+                "chosen_verdict": None,
+                "candidate_verdicts": [{
+                    "verified": False, "score": 0.45,
+                    "name_agreement": "exact", "corroborators": [],
+                    "rejects": ["age_conflict"],
+                    "reasons": ["age conflict: subject 41 vs candidate 60"],
+                }],
+            },
+        }
+        try:
+            mock = HostMock()
+            enr = run_enricher(
+                "enrichers/individual/individual_to_ftn.py",
+                [authorized_individual()], mock,
+            )
+        finally:
+            HOST_RESPONSES["/trigger-ftn"] = original
+        self.assertIn("/trigger-ftn", mock.calls)
+        self.assertEqual(enr.created_nodes, [])
+        self.assertEqual(enr.created_relationships, [])
 
     def test_idcrawl_family_candidates_usernames(self) -> None:
         mock = HostMock()
