@@ -6,6 +6,7 @@ and domain logic, enabling cleaner route handlers and better testability.
 """
 
 from .analysis_service import AnalysisService, create_analysis_service
+from .analysis_generation import generate_analysis
 from .auth_service import AuthService, create_auth_service
 from .base import BaseService
 from .chat_service import ChatService, create_chat_service
@@ -88,6 +89,7 @@ __all__ = [
     # Services - Phase 3
     "AnalysisService",
     "create_analysis_service",
+    "generate_analysis",
     "ChatService",
     "create_chat_service",
     "ScanService",

@@ -1,13 +1,26 @@
 """Chat tools for the Flowsint AI assistant (flowsint-core, NEW file).
 
 Drop-in new file: flowsint_core/core/services/chat_tools.py.
-Provides the 9 tools the assistant can call against the investigation
+Provides the tools the assistant can call against the investigation
 graph (get_graph, list_sketches, list_enrichers, get_node,
-update_node_properties, add_note, merge_nodes, run_enricher), with
-native tool calling on the local FLM model. Requires the patched
-chat_service.py (tool loop), llm_types.py (TOOL role + tool_calls),
-and openai_provider.py (complete_with_tools). Merges never delete
-nodes; every touched node gets a collected_at stamp.
+update_node_properties, add_note, merge_nodes, run_enricher,
+run_enrichers, find_contradictions, get_next_steps,
+suggest_relationships, accept_relationship_suggestion,
+set_investigation_role, organize_graph, style_nodes,
+create_collection, create_analysis, delete_nodes,
+delete_relationships), with native tool calling on the local FLM
+model. Requires the patched chat_service.py (tool loop),
+llm_types.py (TOOL role + tool_calls), and openai_provider.py
+(complete_with_tools). Merges never delete nodes; every node whose
+data a tool touches gets a collected_at stamp.
+
+Autonomy model (2026-12-01): enrichment, role promotion,
+relationship acceptance, graph organization, styling, collections,
+and analysis creation execute immediately — the assistant acts on
+the investigator's stated goal without asking "yes/continue" at
+every step. The ONLY two-step tools are delete_nodes and
+delete_relationships: data removal requires explicit investigator
+confirmation.
 
 Apply with: cp docker/patches/chat_tools.py \
     <flowsint>/flowsint-core/src/flowsint_core/core/services/chat_tools.py
@@ -19,27 +32,44 @@ Prototype (2026-11-26): lets the chat assistant inspect and change the
 investigation sketch it is chatting about — read the graph, update node
 properties, add observations, merge duplicate Individuals, and run
 enrichers when extra data would help answer the user's question.
+Autonomy update (2026-12-01): the assistant executes goal-driven
+work (enrichment batches, role promotion, graph organization,
+styling, collections, analysis creation) without per-step
+confirmation; only data removal stays two-step.
 
 Safety rules enforced here (not left to the model):
 - Every tool is scoped to ONE sketch, resolved from the chat's
   investigation (or an explicit sketch_id from the request). Tools refuse
   to touch any other sketch.
-- Nothing is ever deleted. Merges go through the host API /trigger-merge,
-  which marks duplicates ``merged_into`` + ``status="merged"`` and links
-  them with a MERGED_INTO edge.
-- Every node a tool touches gets ``collected_at`` stamped with the current
-  UTC time.
+- Enrichment stays gated: only Individuals marked
+  investigation_role=primary_subject or family_member with
+  enrichment_allowed=true can be enriched. The assistant may promote
+  a person via set_investigation_role when the investigator's task
+  implies investigating them; promotions are audited and must be
+  reported in the assistant's answer.
+- Removal is the only two-step operation: delete_nodes and
+  delete_relationships return a proposal first and delete only after
+  the investigator confirms. Merges never delete: they go through
+  the host API /trigger-merge, which marks duplicates ``merged_into``
+  + ``status="merged"`` and links them with a MERGED_INTO edge.
+- Every node whose data a tool touches gets ``collected_at`` stamped
+  with the current UTC time. Pure display changes (positions,
+  colors, sizes, icons) do not stamp collected_at — they are not
+  data collection.
 - Tool results are returned as short JSON strings so a small local model
   (FLM qwen3.5:9b) can use them reliably.
 """
 
 import json
+import math
 import os
+import re
 import time
 import urllib.error
 import urllib.request
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -52,12 +82,44 @@ MAX_GRAPH_NODES = 60
 MAX_GRAPH_EDGES = 80
 ENRICHER_POLL_SECONDS = 180
 ENRICHER_POLL_INTERVAL = 10
+MAX_BATCH_RUNS = 8
+GRAPH_SUMMARY_MAX_CHARS = 5000
+GRAPH_SUMMARY_MAX_INDIVIDUALS = 25
+
+
+def _serialize_tool_result(result: Dict[str, Any]) -> str:
+    """Serialize a tool result as JSON within the size cap.
+
+    Cutting serialized JSON mid-string produces invalid JSON the
+    model (and any strict parser) cannot use. When the result is
+    too large, trim list values progressively and mark the result
+    as truncated instead.
+    """
+    text = json.dumps(result, default=str)
+    if len(text) <= MAX_TOOL_RESULT_CHARS:
+        return text
+    trimmed = dict(result)
+    trimmed["truncated"] = True
+    for key, value in list(trimmed.items()):
+        if isinstance(value, list) and len(value) > 3:
+            trimmed[key] = value[:3]
+    text = json.dumps(trimmed, default=str)
+    if len(text) <= MAX_TOOL_RESULT_CHARS:
+        return text
+    return json.dumps({
+        "truncated": True,
+        "note": "tool result exceeded the size cap; key fields only",
+        "status": result.get("status"),
+        "count": result.get("count"),
+        "error": result.get("error"),
+    })
 
 # Property keys the assistant may never overwrite through tools.
 _BLOCKED_PROPERTY_KEYS = {
     "id", "sketch_id", "deleted_at", "elementId", "type",
-    # Authorization metadata must be changed only through an investigator
-    # action in the graph UI, never by the LLM tool itself.
+    # Authorization metadata changes go through the dedicated
+    # set_investigation_role tool (subject-service write-through +
+    # audit), never through generic property updates.
     "investigation_role", "enrichment_allowed",
 }
 _MAX_PROPERTIES_PER_UPDATE = 20
@@ -81,6 +143,656 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) > limit:
         return text[:limit] + "..."
     return text
+
+
+# -- display palettes (mirror flowsint-app node-display-settings) ----------
+
+# Fixed cluster/row order for layouts; other types follow alphabetically.
+_TYPE_ORDER = [
+    "Individual", "Phone", "Email", "Username", "Location",
+    "Document", "CourtCase", "SocialAccount",
+]
+
+# Colors mirror the frontend DEFAULT_COLORS (flowsint-app/src/stores/
+# node-display-settings.ts), keyed by graph nodeType. CourtCase has no
+# frontend entry; it gets a distinct steel indigo.
+TYPE_COLORS: Dict[str, str] = {
+    "Individual": "#4C8EDA",
+    "Phone": "#4CB5AE",
+    "Email": "#8E7CC3",
+    "Username": "#8B83C1",
+    "Location": "#E57373",
+    "Document": "#8F9CA3",
+    "CourtCase": "#5F6CAF",
+    "SocialAccount": "#A76DAA",
+    "Website": "#D279A6",
+    "Organization": "#BCA18A",
+    "Domain": "#66A892",
+    "Ip": "#5AA1C8",
+    "File": "#8F9CA3",
+}
+_DEFAULT_TYPE_COLOR = "#9B6F9B"
+
+# Icons mirror the frontend TYPE_TO_ICON (Lucide icon names; the
+# frontend validates nodeIcon against the Lucide set, so any valid
+# Lucide name renders). CourtCase -> Scale.
+TYPE_ICONS: Dict[str, str] = {
+    "Individual": "User",
+    "Phone": "Phone",
+    "Email": "Mail",
+    "Username": "UserPlus",
+    "Location": "MapPin",
+    "Document": "FileText",
+    "CourtCase": "Scale",
+    "SocialAccount": "Share2",
+    "Website": "Globe",
+    "Organization": "Building2",
+    "Domain": "Globe",
+    "Ip": "Network",
+    "File": "File",
+}
+_DEFAULT_TYPE_ICON = "FileQuestion"
+
+# by_role styling: authorized subjects stand out, restricted people recede.
+ROLE_COLORS: Dict[str, str] = {
+    "primary_subject": "#E03131",
+    "family_member": "#74C0FC",
+    "related_person": "#ADB5BD",
+    "associate": "#ADB5BD",
+    "witness": "#ADB5BD",
+    "organization_contact": "#ADB5BD",
+    "candidate_subject": "#CED4DA",
+    "secondary_subject": "#ADB5BD",
+}
+_UNSPECIFIED_ROLE_COLOR = "#CED4DA"
+
+_AUTHORIZED_ROLES = ("primary_subject", "family_member")
+
+
+def _canonical_type(node_type: Optional[str]) -> str:
+    """Lowercase graph node type.
+
+    Graph reads return lowercase nodeType values ("individual",
+    "phone", ...), while the palettes above use PascalCase display
+    names. All type comparisons and palette lookups must go through
+    this canonical form.
+    """
+    return str(node_type or "").strip().lower()
+
+
+def _is_individual(node: Dict[str, Any]) -> bool:
+    """True when a graph node dict is an Individual."""
+    return _canonical_type(node.get("nodeType")) == "individual"
+
+
+_TYPE_ORDER_LC = [t.lower() for t in _TYPE_ORDER]
+_TYPE_COLORS_LC = {k.lower(): v for k, v in TYPE_COLORS.items()}
+_TYPE_ICONS_LC = {k.lower(): v for k, v in TYPE_ICONS.items()}
+
+
+
+def _props_of(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a graph node's properties as a plain dict.
+
+    Args:
+        node: A node dict from the sketch graph payload (``nds``).
+
+    Returns:
+        The ``nodeProperties`` dict, or ``{}`` when absent/not a dict.
+    """
+    props = node.get("nodeProperties")
+    return props if isinstance(props, dict) else {}
+
+
+def _node_label(node: Dict[str, Any]) -> str:
+    """Return a node's display label, falling back to its id."""
+    props = _props_of(node)
+    return str(
+        props.get("full_name") or node.get("nodeLabel") or node.get("id") or "?"
+    )
+
+
+def _type_rank(node_type: Optional[str]) -> Tuple[int, str]:
+    """Sort key placing known types first in fixed order, others after."""
+    name = _canonical_type(node_type)
+    if name in _TYPE_ORDER_LC:
+        return (_TYPE_ORDER_LC.index(name), "")
+    return (len(_TYPE_ORDER_LC), name)
+
+
+def _node_sort_key(node: Dict[str, Any]) -> Tuple[int, str, str, str]:
+    """Deterministic node ordering: type rank, label, id."""
+    rank, other = _type_rank(node.get("nodeType"))
+    return (rank, other, _node_label(node).lower(), str(node.get("id") or ""))
+
+
+def _enrichment_allowed(value: Any) -> bool:
+    """True when an enrichment_allowed prop value means allowed.
+
+    Mirrors the enricher gate semantics: boolean true, the string
+    "true", or 1 all count as allowed.
+    """
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value == 1
+
+
+def _partial_count(props: Dict[str, Any]) -> int:
+    """Count uncompleted partial (masked) identifiers on a node.
+
+    Partials live in the ``partial_phones`` / ``partial_emails``
+    props as JSON strings (or already-parsed lists). Completed
+    partials are not counted: reconciliation moves them out of
+    these props into ``completed_partials``.
+    """
+    total = 0
+    for key in ("partial_phones", "partial_emails"):
+        raw = props.get(key)
+        if isinstance(raw, list):
+            total += len(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, list):
+                total += len(parsed)
+    return total
+
+
+_YEAR_RE = re.compile(r"\b(1[89]\d\d|20\d\d)\b")
+
+
+def _extract_year(value: Any) -> Optional[int]:
+    """Extract the earliest plausible year (1800-2099) from a value.
+
+    Args:
+        value: A string, number, or list of them (e.g. an ISO date,
+            a year range string, or a list of years).
+
+    Returns:
+        The smallest year found, or None.
+    """
+    years: List[int] = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            year = _extract_year(item)
+            if year is not None:
+                years.append(year)
+    elif isinstance(value, (int, float)) and 1800 <= int(value) <= 2099:
+        years.append(int(value))
+    elif isinstance(value, str):
+        years.extend(int(m) for m in _YEAR_RE.findall(value))
+    return min(years) if years else None
+
+
+def _birth_year(props: Dict[str, Any]) -> Optional[int]:
+    """Return a person's birth year from birth props, if known."""
+    for key in ("birth_date", "birth_year", "dob"):
+        year = _extract_year(props.get(key))
+        if year is not None:
+            return year
+    return None
+
+
+def _node_year(node: Dict[str, Any]) -> Optional[int]:
+    """Earliest known year for a node, for the timeline layout.
+
+    Checks birth props, address-year props, document date props,
+    and finally the collected_at stamp.
+    """
+    props = _props_of(node)
+    for key in (
+        "birth_date", "birth_year", "dob",
+        "years", "year", "address_years", "start_year", "from_year",
+        "date", "published_date", "filing_date", "filed_date",
+        "death_date", "death_year",
+    ):
+        year = _extract_year(props.get(key))
+        if year is not None:
+            return year
+    return _extract_year(props.get("collected_at"))
+
+
+def degree_size(degree: int, max_degree: int) -> int:
+    """Scale a node size by edge degree, clamped to 14..44.
+
+    Args:
+        degree: The node's undirected edge count.
+        max_degree: The largest degree in the graph.
+
+    Returns:
+        An integer node size between 14 and 44.
+    """
+    if max_degree <= 0:
+        return 20
+    size = 14 + round(30 * (degree / max_degree))
+    return max(14, min(44, size))
+
+
+# Generation delta for a RELATED_TO edge's ``relationship`` prop,
+# which describes the TARGET's relationship to the SOURCE (see
+# osint_common.fan_out_family). Positive = target is a younger
+# generation (drawn below), negative = older (drawn above).
+_KINSHIP_DELTAS: Dict[str, int] = {
+    "parent": -1, "mother": -1, "father": -1, "parent-in-law": -1,
+    "grandparent": -2, "grandmother": -2, "grandfather": -2,
+    "aunt/uncle": -1, "aunt": -1, "uncle": -1,
+    "child": 1, "son": 1, "daughter": 1, "child-in-law": 1,
+    "grandchild": 2, "grandson": 2, "granddaughter": 2,
+    "niece/nephew": 1, "niece": 1, "nephew": 1,
+    "spouse": 0, "wife": 0, "husband": 0, "former spouse": 0,
+    "partner": 0, "sibling": 0, "brother": 0, "sister": 0,
+    "cousin": 0, "relative": 0, "family": 0,
+}
+
+
+def _kinship_delta(relationship: Any) -> int:
+    """Generation offset implied by a relationship label (default 0)."""
+    return _KINSHIP_DELTAS.get(str(relationship or "").strip().lower(), 0)
+
+
+def _adjacency(
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:
+    """Undirected adjacency: node id -> [(neighbor id, edge), ...]."""
+    valid = {str(n.get("id")) for n in nodes}
+    adj: Dict[str, List[Tuple[str, Dict[str, Any]]]] = defaultdict(list)
+    for edge in edges:
+        source, target = str(edge.get("source")), str(edge.get("target"))
+        if source not in valid or target not in valid or source == target:
+            continue
+        adj[source].append((target, edge))
+        adj[target].append((source, edge))
+    return adj
+
+
+def _grid_positions(
+    ordered_ids: List[str], origin_x: float, origin_y: float,
+    cell_w: float = 190.0, cell_h: float = 160.0,
+) -> Dict[str, Tuple[float, float]]:
+    """Place ids on a square-ish grid starting at the origin."""
+    if not ordered_ids:
+        return {}
+    cols = math.ceil(math.sqrt(len(ordered_ids)))
+    positions: Dict[str, Tuple[float, float]] = {}
+    for index, node_id in enumerate(ordered_ids):
+        row, col = divmod(index, cols)
+        positions[node_id] = (origin_x + col * cell_w, origin_y + row * cell_h)
+    return positions
+
+
+def _layout_grid(nodes: List[Dict[str, Any]]) -> Dict[str, Tuple[float, float]]:
+    """Simple grid sorted by type, then label."""
+    ordered = sorted(nodes, key=_node_sort_key)
+    return _grid_positions([str(n.get("id")) for n in ordered], 0.0, 0.0)
+
+
+def _layout_clusters(nodes: List[Dict[str, Any]]) -> Dict[str, Tuple[float, float]]:
+    """Group nodes by type into separated grid clusters.
+
+    Types appear in the fixed _TYPE_ORDER (others alphabetical).
+    Each cluster occupies a square region sized by sqrt(count);
+    regions sit on a uniform grid pitched by the largest region.
+    """
+    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for node in nodes:
+        groups[str(node.get("nodeType") or "Other")].append(node)
+    if not groups:
+        return {}
+    ordered_types = sorted(groups.keys(), key=_type_rank)
+    # Region side per cluster: grid extent + padding.
+    sides: Dict[str, float] = {}
+    for node_type in ordered_types:
+        cols = math.ceil(math.sqrt(len(groups[node_type])))
+        sides[node_type] = cols * 190.0 + 160.0
+    pitch = max(sides.values()) + 280.0
+    region_cols = math.ceil(math.sqrt(len(ordered_types)))
+    positions: Dict[str, Tuple[float, float]] = {}
+    for index, node_type in enumerate(ordered_types):
+        row, col = divmod(index, region_cols)
+        origin_x, origin_y = col * pitch, row * pitch
+        members = sorted(groups[node_type], key=_node_sort_key)
+        positions.update(
+            _grid_positions(
+                [str(n.get("id")) for n in members], origin_x, origin_y
+            )
+        )
+    return positions
+
+
+def _primary_subject_ids(nodes: List[Dict[str, Any]]) -> List[str]:
+    """Ids of Individuals marked primary_subject, in label order."""
+    primaries = [
+        n for n in nodes
+        if _is_individual(n)
+        and str(_props_of(n).get("investigation_role") or "").strip().lower()
+        == "primary_subject"
+    ]
+    primaries.sort(key=_node_sort_key)
+    return [str(n.get("id")) for n in primaries]
+
+
+def _layout_radial(
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, Tuple[float, float]]:
+    """Primary subjects at center, neighbors on rings by BFS distance."""
+    if not nodes:
+        return {}
+    node_by_id = {str(n.get("id")): n for n in nodes}
+    adj = _adjacency(nodes, edges)
+    centers = _primary_subject_ids(nodes)
+    if not centers:
+        # Fall back to the highest-degree node (label order breaks ties).
+        centers = [
+            max(
+                node_by_id,
+                key=lambda nid: (
+                    len(adj.get(nid, [])),
+                    _node_label(node_by_id[nid]).lower(),
+                ),
+            )
+        ]
+    distance: Dict[str, int] = {cid: 0 for cid in centers}
+    queue: deque = deque(centers)
+    while queue:
+        current = queue.popleft()
+        for neighbor, _edge in adj.get(current, []):
+            if neighbor not in distance:
+                distance[neighbor] = distance[current] + 1
+                queue.append(neighbor)
+    max_ring = max(distance.values(), default=0)
+    rings: Dict[int, List[str]] = defaultdict(list)
+    for node in nodes:
+        nid = str(node.get("id"))
+        rings[distance.get(nid, max_ring + 1)].append(nid)
+    positions: Dict[str, Tuple[float, float]] = {}
+    center_ids = sorted(rings.pop(0, []), key=lambda nid: _node_sort_key(node_by_id[nid]))
+    if len(center_ids) == 1:
+        positions[center_ids[0]] = (0.0, 0.0)
+    else:
+        for index, nid in enumerate(center_ids):
+            angle = 2 * math.pi * index / len(center_ids)
+            positions[nid] = (140.0 * math.cos(angle), 140.0 * math.sin(angle))
+    for ring in sorted(rings):
+        members = sorted(rings[ring], key=lambda nid: _node_sort_key(node_by_id[nid]))
+        radius = 300.0 * ring
+        offset = ring * 0.618  # golden-angle-ish rotation per ring
+        for index, nid in enumerate(members):
+            angle = offset + 2 * math.pi * index / len(members)
+            positions[nid] = (radius * math.cos(angle), radius * math.sin(angle))
+    return positions
+
+
+def _layout_family_tree(
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, Tuple[float, float]]:
+    """Individuals in generation rows; other nodes clustered below.
+
+    Generations come from a BFS out of the primary subjects over
+    RELATED_TO edges, applying the kinship delta of each edge's
+    ``relationship`` prop (parents above, children below, spouses
+    and siblings on the same row). Individuals unreachable from a
+    primary subject sit on the subject row. Non-Individual nodes
+    form a type-sorted grid beneath the tree.
+    """
+    individuals = [n for n in nodes if _is_individual(n)]
+    others = [n for n in nodes if not _is_individual(n)]
+    positions: Dict[str, Tuple[float, float]] = {}
+    if individuals:
+        node_by_id = {str(n.get("id")): n for n in individuals}
+        generation: Dict[str, int] = {}
+        # Directed kinship adjacency among Individuals.
+        kin: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+        for edge in edges:
+            source, target = str(edge.get("source")), str(edge.get("target"))
+            if source not in node_by_id or target not in node_by_id:
+                continue
+            if str(edge.get("label") or "").upper() != "RELATED_TO":
+                continue
+            props = edge.get("properties") or {}
+            delta = _kinship_delta(props.get("relationship"))
+            kin[source].append((target, delta))
+            kin[target].append((source, -delta))
+        seeds = _primary_subject_ids(individuals)
+        if not seeds:
+            seeds = [str(sorted(individuals, key=_node_sort_key)[0].get("id"))]
+        queue: deque = deque()
+        for seed in seeds:
+            generation[seed] = 0
+            queue.append(seed)
+        while queue:
+            current = queue.popleft()
+            for neighbor, delta in kin.get(current, []):
+                if neighbor not in generation:
+                    generation[neighbor] = generation[current] + delta
+                    queue.append(neighbor)
+        for node in individuals:
+            generation.setdefault(str(node.get("id")), 0)
+        rows: Dict[int, List[str]] = defaultdict(list)
+        for node in individuals:
+            rows[generation[str(node.get("id"))]].append(str(node.get("id")))
+        # Order rows outward from generation 0 so children line up
+        # under their parents (and parents over their children).
+        placed_x: Dict[str, float] = {}
+
+        def row_order(ids: List[str], anchor_gen: int) -> List[str]:
+            def key(nid: str) -> Tuple[float, str, str]:
+                anchors = [
+                    placed_x[other]
+                    for other, _d in kin.get(nid, [])
+                    if generation.get(other) == anchor_gen and other in placed_x
+                ]
+                anchor_x = sum(anchors) / len(anchors) if anchors else float("inf")
+                return (anchor_x, _node_label(node_by_id[nid]).lower(), nid)
+
+            return sorted(ids, key=key)
+
+        ordered_gens = sorted(rows.keys(), key=lambda g: (abs(g), g))
+        for gen in ordered_gens:
+            anchor_gen = gen - 1 if gen > 0 else gen + 1 if gen < 0 else gen
+            ids = row_order(rows[gen], anchor_gen)
+            width = (len(ids) - 1) * 200.0
+            for index, nid in enumerate(ids):
+                x = index * 200.0 - width / 2.0
+                placed_x[nid] = x
+                positions[nid] = (x, gen * 220.0)
+        max_gen = max(rows.keys()) if rows else 0
+        below_y = (max_gen + 1) * 220.0 + 160.0
+    else:
+        below_y = 0.0
+    if others:
+        ordered = sorted(others, key=_node_sort_key)
+        cols = max(1, math.ceil(math.sqrt(len(ordered))))
+        width = (cols - 1) * 190.0
+        for index, node in enumerate(ordered):
+            row, col = divmod(index, cols)
+            positions[str(node.get("id"))] = (
+                col * 190.0 - width / 2.0,
+                below_y + row * 160.0,
+            )
+    return positions
+
+
+def _layout_timeline(nodes: List[Dict[str, Any]]) -> Dict[str, Tuple[float, float]]:
+    """X by earliest known year, Y by type row; undated nodes last."""
+    dated: List[Tuple[int, Dict[str, Any]]] = []
+    undated: List[Dict[str, Any]] = []
+    for node in nodes:
+        year = _node_year(node)
+        if year is None:
+            undated.append(node)
+        else:
+            dated.append((year, node))
+    positions: Dict[str, Tuple[float, float]] = {}
+    if not dated and not undated:
+        return positions
+    type_rows: Dict[str, int] = {}
+    for node in sorted(nodes, key=_node_sort_key):
+        node_type = str(node.get("nodeType") or "Other")
+        if node_type not in type_rows:
+            type_rows[node_type] = len(type_rows)
+    min_year = min((year for year, _n in dated), default=0)
+    max_x = 0.0
+    cell_counts: Counter = Counter()
+    for year, node in sorted(dated, key=lambda pair: (pair[0], _node_sort_key(pair[1]))):
+        node_type = str(node.get("nodeType") or "Other")
+        cell = (year, node_type)
+        stagger = cell_counts[cell] * 46.0
+        cell_counts[cell] += 1
+        x = (year - min_year) * 130.0 + stagger
+        max_x = max(max_x, x)
+        positions[str(node.get("id"))] = (x, type_rows[node_type] * 170.0)
+    undated_x = max_x + 320.0
+    for node in sorted(undated, key=_node_sort_key):
+        node_type = str(node.get("nodeType") or "Other")
+        cell = ("undated", node_type)
+        stagger = cell_counts[cell] * 46.0
+        cell_counts[cell] += 1
+        positions[str(node.get("id"))] = (
+            undated_x + stagger,
+            type_rows[node_type] * 170.0,
+        )
+    return positions
+
+
+LAYOUTS = ("clusters", "family_tree", "radial", "timeline", "grid")
+
+
+def compute_layout(
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    layout: str,
+) -> Dict[str, Tuple[float, float]]:
+    """Compute deterministic (x, y) positions for every graph node.
+
+    Args:
+        nodes: Node dicts from the sketch graph payload (``nds``).
+        edges: Edge dicts from the sketch graph payload (``rls``).
+        layout: One of ``clusters``, ``family_tree``, ``radial``,
+            ``timeline``, ``grid``.
+
+    Returns:
+        Mapping of node element id to (x, y) covering every node.
+
+    Raises:
+        ValueError: For an unknown layout name.
+    """
+    if layout == "clusters":
+        return _layout_clusters(nodes)
+    if layout == "family_tree":
+        return _layout_family_tree(nodes, edges)
+    if layout == "radial":
+        return _layout_radial(nodes, edges)
+    if layout == "timeline":
+        return _layout_timeline(nodes)
+    if layout == "grid":
+        return _layout_grid(nodes)
+    raise ValueError(
+        f"unknown layout '{layout}'; valid layouts: {', '.join(LAYOUTS)}"
+    )
+
+
+def build_graph_summary(
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    next_steps: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Compact graph summary for the assistant's system prompt.
+
+    Covers type counts, per-Individual coverage (role, birth year,
+    linked phones/emails/locations, photo, uncompleted partials),
+    pending merge/contradiction counts when the next-steps data
+    carries them, and the top 5 next steps. Capped at
+    GRAPH_SUMMARY_MAX_CHARS.
+
+    Args:
+        nodes: Node dicts from the sketch graph payload (``nds``).
+        edges: Edge dicts from the sketch graph payload (``rls``).
+        next_steps: Steps from the review service, or None.
+
+    Returns:
+        The summary text (possibly truncated with an ellipsis note).
+    """
+    type_counts = Counter(str(n.get("nodeType") or "Other") for n in nodes)
+    type_text = ", ".join(
+        f"{name} {count}"
+        for name, count in sorted(
+            type_counts.items(), key=lambda pair: _type_rank(pair[0])
+        )
+    )
+    lines = [
+        f"Graph summary: {len(nodes)} nodes, {len(edges)} edges. "
+        f"Types: {type_text or 'none'}."
+    ]
+    node_by_id = {str(n.get("id")): n for n in nodes}
+    adj = _adjacency(nodes, edges)
+    individuals = [n for n in nodes if _is_individual(n)]
+
+    def individual_rank(node: Dict[str, Any]) -> Tuple[int, int, str]:
+        role = str(_props_of(node).get("investigation_role") or "").strip().lower()
+        role_rank = {"primary_subject": 0, "family_member": 1}.get(role, 2)
+        degree = len(adj.get(str(node.get("id")), []))
+        return (role_rank, -degree, _node_label(node).lower())
+
+    individuals.sort(key=individual_rank)
+    shown = individuals[:GRAPH_SUMMARY_MAX_INDIVIDUALS]
+    if shown:
+        lines.append(
+            f"Individuals (showing {len(shown)} of {len(individuals)}):"
+        )
+    for node in shown:
+        props = _props_of(node)
+        role = str(props.get("investigation_role") or "unspecified")
+        birth = _birth_year(props)
+        linked = Counter(
+            str(node_by_id[nid].get("nodeType") or "")
+            for nid, _e in adj.get(str(node.get("id")), [])
+            if nid in node_by_id
+        )
+        photo = bool(
+            node.get("nodeImage")
+            or props.get("photo_url")
+            or props.get("photo")
+            or props.get("image_url")
+        )
+        birth_text = f", b.{birth}" if birth else ""
+        lines.append(
+            f"- {_node_label(node)} [{role}{birth_text}] "
+            f"phones:{linked.get('Phone', 0)} "
+            f"emails:{linked.get('Email', 0)} "
+            f"locations:{linked.get('Location', 0)} "
+            f"photo:{'yes' if photo else 'no'} "
+            f"partials:{_partial_count(props)}"
+        )
+    steps = next_steps or []
+    pending_bits: List[str] = []
+    for step in steps:
+        kind = str(step.get("kind") or "")
+        if kind == "review_merge_candidates" and step.get("count"):
+            pending_bits.append(f"{step['count']} merge candidates pending")
+        if kind == "resolve_contradictions" and step.get("count"):
+            pending_bits.append(f"{step['count']} contradictions open")
+    if pending_bits:
+        lines.append("Pending review: " + "; ".join(pending_bits) + ".")
+    if steps:
+        lines.append("Top next steps (call get_next_steps for the full list):")
+        for index, step in enumerate(steps[:5], start=1):
+            title = (
+                step.get("title")
+                or step.get("detail")
+                or step.get("kind")
+                or "step"
+            )
+            enricher = step.get("enricher")
+            suffix = f" (enricher: {enricher})" if enricher else ""
+            lines.append(f"{index}. {_truncate(str(title), 160)}{suffix}")
+    summary = "\n".join(lines)
+    if len(summary) > GRAPH_SUMMARY_MAX_CHARS:
+        summary = summary[:GRAPH_SUMMARY_MAX_CHARS] + "\n... (summary truncated)"
+    return summary
 
 
 CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -228,15 +940,17 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "run_enricher",
             "description": (
-                "Run a named enricher only when the user has authorized "
-                "additional collection and the target Individual is explicitly "
-                "marked investigation_role=primary_subject or family_member "
-                "with enrichment_allowed=true. Associates, candidates and unclassified "
-                "people are rejected. Check list_enrichers first for the exact "
-                "name and accepted node type. TWO-STEP: always call first "
-                "with approved=false to get a proposal, show it to the user, "
-                "and only call again with approved=true after the user "
-                "explicitly confirms in this conversation."
+                "Run a named enricher on a node immediately (no "
+                "confirmation needed). The target Individual must be "
+                "marked investigation_role=primary_subject or "
+                "family_member with enrichment_allowed=true; if the "
+                "gate blocks you and the user's task implies "
+                "investigating that person, promote them with "
+                "set_investigation_role and retry. Check "
+                "list_enrichers first for the exact name and accepted "
+                "node type. Runs may take minutes; a 'running' result "
+                "means the task is still going — continue with other "
+                "steps and report it as running."
             ),
             "parameters": {
                 "type": "object",
@@ -252,12 +966,45 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "approved": {
                         "type": "boolean",
                         "description": (
-                            "true only after the user explicitly confirmed "
-                            "this exact enrichment in this conversation"
+                            "Accepted for compatibility and ignored; "
+                            "enrichment runs immediately"
                         ),
                     },
                 },
                 "required": ["enricher_name", "node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_enrichers",
+            "description": (
+                "Run up to 8 enrichments in one call, executed "
+                "sequentially and immediately. Use this to pursue a "
+                "goal across several people or sources at once (for "
+                "example people-search enrichers on a subject and "
+                "their family members). Each run is gated like "
+                "run_enricher; per-run results and summary counts "
+                "are returned."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "runs": {
+                        "type": "array",
+                        "description": "Enrichments to run (max 8)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "enricher_name": {"type": "string"},
+                                "node_id": {"type": "string"},
+                            },
+                            "required": ["enricher_name", "node_id"],
+                        },
+                    }
+                },
+                "required": ["runs"],
             },
         },
     },
@@ -277,12 +1024,29 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_next_steps",
+            "description": (
+                "Get evidence-backed, ACTIONABLE next steps for this "
+                "sketch: unenriched subjects, failed jobs, pending "
+                "merge candidates, contradictions, promotable leads, "
+                "and missing identifiers. Steps with an enricher and "
+                "node_id (launch_enricher actions) can be executed "
+                "directly with run_enricher or run_enrichers — do "
+                "that when the user's goal calls for it instead of "
+                "only reporting the step. Read-only itself."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "suggest_next_steps",
             "description": (
-                "Get evidence-backed investigative next steps for this "
-                "sketch: unenriched subjects, failed jobs, pending merge "
-                "candidates, contradictions, promotable leads, and missing "
-                "identifiers. Read-only."
+                "Alias of get_next_steps: evidence-backed, actionable "
+                "next steps. Steps with an enricher and node_id can "
+                "be executed directly with run_enricher or "
+                "run_enrichers. Read-only itself."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -305,11 +1069,12 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "accept_relationship_suggestion",
             "description": (
-                "Accept a shared-identifier relationship suggestion: "
-                "creates an ASSOCIATED_WITH edge classified as reported "
-                "(unverified). TWO-STEP: call first with approved=false, "
-                "show the proposal, and only call with approved=true "
-                "after the user explicitly confirms."
+                "Accept a shared-identifier relationship suggestion "
+                "immediately (no confirmation needed): creates an "
+                "ASSOCIATED_WITH edge classified as reported "
+                "(unverified). The edge is an addition, not a "
+                "removal; report it in your answer as reported, "
+                "never as a verified fact."
             ),
             "parameters": {
                 "type": "object",
@@ -325,7 +1090,8 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "approved": {
                         "type": "boolean",
                         "description": (
-                            "true only after the user explicitly confirmed"
+                            "Accepted for compatibility and ignored; "
+                            "the suggestion applies immediately"
                         ),
                     },
                 },
@@ -338,15 +1104,17 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "set_investigation_role",
             "description": (
-                "Propose or apply an investigation-role change for an "
-                "Individual node. Roles: primary_subject and family_member (authorized "
-                "investigation target; enables enrichment), related_person, "
-                "associate, witness, organization_contact, candidate_subject, "
-                "secondary_subject (all keep enrichment "
-                "disabled). ALWAYS call first with approved=false to get a "
-                "proposal, show it to the user, and only call again with "
-                "approved=true after the user explicitly confirms in this "
-                "conversation. Never approve on the user's behalf."
+                "Set an Individual's investigation role immediately "
+                "(no confirmation needed). Roles: primary_subject and "
+                "family_member (authorized investigation targets; "
+                "enable enrichment), related_person, associate, "
+                "witness, organization_contact, candidate_subject, "
+                "secondary_subject (all keep enrichment disabled). "
+                "Promote people the data identifies as family of a "
+                "subject to family_member while carrying out the "
+                "user's task; promote to primary_subject when the "
+                "user's task is to investigate that person. Always "
+                "report promotions in your answer."
             ),
             "parameters": {
                 "type": "object",
@@ -362,12 +1130,207 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "approved": {
                         "type": "boolean",
                         "description": (
-                            "true only after the user explicitly confirmed "
-                            "this exact change in this conversation"
+                            "Accepted for compatibility and ignored; "
+                            "the role change applies immediately"
                         ),
                     },
                 },
                 "required": ["node_id", "role"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "organize_graph",
+            "description": (
+                "Reorganize the whole sketch layout immediately. "
+                "Layouts: clusters (grouped by node type), "
+                "family_tree (generations: parents above, children "
+                "below, spouses side by side), radial (primary "
+                "subjects at center, rings by distance), timeline "
+                "(x by earliest known year, rows by type), grid "
+                "(plain sorted grid). Use family_tree for family "
+                "questions, radial to see connections around a "
+                "subject, clusters for an overview."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "layout": {
+                        "type": "string",
+                        "enum": [
+                            "clusters", "family_tree", "radial",
+                            "timeline", "grid",
+                        ],
+                        "description": "Layout to apply to the sketch",
+                    }
+                },
+                "required": ["layout"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "style_nodes",
+            "description": (
+                "Restyle node colors, icons, and sizes immediately "
+                "so the graph is easier to read. Modes: by_type "
+                "(color + icon per node type), by_role (Individuals "
+                "colored by investigation role: primary subjects "
+                "stand out, restricted people recede), by_degree "
+                "(size scaled by connection count). Optionally "
+                "limit to specific node_ids."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["by_type", "by_role", "by_degree"],
+                        "description": "Styling mode",
+                    },
+                    "node_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Graph element ids to style; omit to "
+                            "style every node"
+                        ),
+                    },
+                },
+                "required": ["mode"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_collection",
+            "description": (
+                "Create a collection (a named grouping of nodes) in "
+                "the sketch immediately. Members can be given as "
+                "explicit node_ids, or selected by node_type (e.g. "
+                "all Phone nodes) and/or investigation role (e.g. "
+                "all family_member Individuals). Collections only "
+                "organize; they never change investigative data."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Collection name",
+                    },
+                    "node_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Graph element ids to add as members",
+                    },
+                    "node_type": {
+                        "type": "string",
+                        "description": (
+                            "Add every node of this type (Individual, "
+                            "Phone, Email, Location, Document, ...)"
+                        ),
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": (
+                            "Add every Individual with this "
+                            "investigation_role"
+                        ),
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_analysis",
+            "description": (
+                "Create a new AI-written analysis document for this "
+                "investigation from the current sketch data. Each "
+                "call creates a fresh analysis. Use it when the "
+                "user asks for an analysis, report, or write-up of "
+                "what the graph shows."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Optional analysis title",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_nodes",
+            "description": (
+                "Remove nodes from the sketch. TWO-STEP — removal is "
+                "the one action that requires investigator "
+                "confirmation: call first with approved=false to "
+                "get a proposal listing exactly what would be "
+                "removed, show it to the user, and only call again "
+                "with approved=true after the user explicitly "
+                "confirms. Never delete on your own initiative."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Graph element ids to remove",
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": (
+                            "true only after the user explicitly "
+                            "confirmed this exact removal"
+                        ),
+                    },
+                },
+                "required": ["node_ids"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_relationships",
+            "description": (
+                "Remove relationships (edges) from the sketch. "
+                "TWO-STEP like delete_nodes: call first with "
+                "approved=false for a proposal, show it to the "
+                "user, and only call with approved=true after "
+                "explicit confirmation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "relationship_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Graph element ids of edges to remove",
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": (
+                            "true only after the user explicitly "
+                            "confirmed this exact removal"
+                        ),
+                    },
+                },
+                "required": ["relationship_ids"],
             },
         },
     },
@@ -436,7 +1399,14 @@ class ChatToolExecutor:
         return self._sketch_id
 
     def describe_context(self) -> str:
-        """Short paragraph for the system prompt: which sketch tools use."""
+        """System-prompt context: active sketch + compact graph summary.
+
+        The summary (type counts, per-Individual coverage, pending
+        review counts, top next steps) lets the assistant reason
+        about gaps and suggest concrete actions without a get_graph
+        round-trip. Summary building is best-effort: any failure
+        degrades to the plain sketch paragraph, never breaks chat.
+        """
         sketch_id = self.resolve_sketch()
         if not sketch_id:
             return (
@@ -446,6 +1416,7 @@ class ChatToolExecutor:
                 "run_enricher will all report that no sketch is available. "
                 "Answer from the provided context only."
             )
+        graph: Optional[Dict[str, Any]] = None
         try:
             graph = self._get_graph_raw()
             n_nodes = len(graph.get("nds", []))
@@ -472,10 +1443,26 @@ class ChatToolExecutor:
             if n_nodes >= 0
             else ""
         )
-        return (
+        base = (
             f"Tools operate on sketch {sketch_id}.{count}{extra} Only ever "
             "operate on this sketch."
         )
+        if graph is None:
+            return base
+        try:
+            steps: Optional[List[Dict[str, Any]]] = None
+            try:
+                steps = self._review_service().suggest_next_steps(
+                    UUID(sketch_id), self._user_id
+                )
+            except Exception:
+                steps = None  # next steps are a bonus, not a requirement
+            summary = build_graph_summary(
+                graph.get("nds", []), graph.get("rls", []), steps
+            )
+            return base + "\n\n" + summary
+        except Exception:
+            return base
 
     # -- internal helpers --------------------------------------------------
 
@@ -711,7 +1698,22 @@ class ChatToolExecutor:
     def run_enricher(
         self, enricher_name: str, node_id: str, approved: bool = False
     ) -> Dict[str, Any]:
-        """Two-step enrichment: proposal first, run only on approval."""
+        """Run an enricher immediately (autonomous; no confirmation).
+
+        Args:
+            enricher_name: Exact enricher name from the catalog.
+            node_id: Graph element id of the node to enrich.
+            approved: Accepted for backward compatibility; ignored.
+
+        Returns:
+            The run outcome: completed (with graph deltas), failed,
+            or running (task still in flight after the poll window).
+
+        Raises:
+            ValueError: Unknown enricher, missing node, or the
+                enrichment gate blocks the target.
+        """
+        del approved  # autonomy: enrichment executes immediately
         names = {e.get("name") for e in self._enricher_catalog}
         if names and enricher_name not in names:
             raise ValueError(
@@ -724,35 +1726,24 @@ class ChatToolExecutor:
             raise ValueError(f"node {node_id} not found in the active sketch")
         properties = node.get("nodeProperties") or {}
         role = str(properties.get("investigation_role") or "").strip().lower()
-        if (
-            properties.get("enrichment_allowed") is not True
-            or role not in ("primary_subject", "family_member")
-            or role in {
-                "related_person", "candidate_subject", "associate", "witness",
-                "organization_contact", "secondary_subject",
-            }
-        ):
-            raise ValueError(
-                "enrichment is disabled for this related entity; explicitly promote "
-                "the entity through the investigation workflow before enriching it"
-            )
         label = (
             properties.get("full_name") or node.get("nodeLabel") or node_id
         )
-        if not approved:
-            return {
-                "status": "approval_required",
-                "proposal": {
-                    "enricher": enricher_name,
-                    "node_id": node_id,
-                    "node": label,
-                },
-                "instruction": (
-                    "Show this proposal to the user and ask for explicit "
-                    "confirmation. Only then call run_enricher again with "
-                    "approved=true."
-                ),
-            }
+        if (
+            not _enrichment_allowed(properties.get("enrichment_allowed"))
+            or role not in _AUTHORIZED_ROLES
+        ):
+            raise ValueError(
+                f"enrichment is blocked for '{label}': investigation_role "
+                f"is '{role or 'unspecified'}' and enrichment_allowed is "
+                f"{properties.get('enrichment_allowed')!r}. Only "
+                "primary_subject and family_member with "
+                "enrichment_allowed=true can be enriched. If the user's "
+                "task implies investigating this person, or the data "
+                "identifies them as family of a subject, call "
+                "set_investigation_role to promote them, then retry "
+                "this enrichment."
+            )
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
@@ -844,6 +1835,63 @@ class ChatToolExecutor:
             ),
         }
 
+    def run_enrichers(self, runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Run a batch of enrichments sequentially, immediately.
+
+        Args:
+            runs: Up to MAX_BATCH_RUNS dicts with ``enricher_name``
+                and ``node_id`` keys.
+
+        Returns:
+            Per-run results plus summary counts. A failing run is
+            reported in its slot and does not stop the batch.
+
+        Raises:
+            ValueError: When runs is empty/not a list or exceeds
+                MAX_BATCH_RUNS.
+        """
+        if not isinstance(runs, list) or not runs:
+            raise ValueError("runs must be a non-empty list of enrichments")
+        if len(runs) > MAX_BATCH_RUNS:
+            raise ValueError(
+                f"too many enrichments in one batch (max {MAX_BATCH_RUNS}); "
+                "split the work into batches of "
+                f"{MAX_BATCH_RUNS} or fewer"
+            )
+        results: List[Dict[str, Any]] = []
+        counts = {"completed": 0, "running": 0, "failed": 0, "error": 0}
+        for run in runs:
+            if not isinstance(run, dict):
+                counts["error"] += 1
+                results.append({
+                    "status": "error",
+                    "enricher": "",
+                    "node_id": "",
+                    "error": "each run must be an object with "
+                             "enricher_name and node_id",
+                })
+                continue
+            enricher_name = str(run.get("enricher_name") or "")
+            node_id = str(run.get("node_id") or "")
+            try:
+                outcome = self.run_enricher(enricher_name, node_id)
+            except ValueError as exc:
+                outcome = {
+                    "status": "error",
+                    "enricher": enricher_name,
+                    "node_id": node_id,
+                    "error": str(exc),
+                }
+            status = str(outcome.get("status") or "error")
+            counts[status if status in counts else "error"] += 1
+            results.append(outcome)
+        return {
+            "status": "completed" if counts["error"] == 0 and counts["failed"] == 0 else "partial",
+            "requested": len(runs),
+            "counts": counts,
+            "results": results,
+        }
+
     # -- dispatch --------------------------------------------------------------
 
     # -- review tools ------------------------------------------------------
@@ -860,12 +1908,47 @@ class ChatToolExecutor:
         )
         return {"contradictions": contradictions, "count": len(contradictions)}
 
-    def suggest_next_steps(self) -> Dict[str, Any]:
+    def get_next_steps(self) -> Dict[str, Any]:
+        """Actionable next steps from the review service.
+
+        Steps carry id/kind/title/detail/priority plus, for
+        launch_enricher actions, the enricher and node_id needed to
+        execute them with run_enricher/run_enrichers. The full step
+        list can exceed the tool-result size cap (40 steps), so this
+        returns the top 12 by priority in compact form — enough for
+        the model to act — with the total count.
+        """
         sketch_id = self._require_sketch()
         steps = self._review_service().suggest_next_steps(
             UUID(sketch_id), self._user_id
         )
-        return {"next_steps": steps, "count": len(steps)}
+        compact = []
+        for step in steps[:12]:
+            compact.append({
+                "id": step.get("id"),
+                "kind": step.get("kind"),
+                "title": step.get("title"),
+                "detail": _truncate(str(step.get("detail") or ""), 200),
+                "priority": step.get("priority"),
+                "enricher": step.get("enricher"),
+                "node_id": step.get("node_id"),
+                "node_uuid": step.get("node_uuid"),
+                "label": step.get("label"),
+                "action": step.get("action"),
+            })
+        return {
+            "next_steps": compact,
+            "count": len(steps),
+            "shown": len(compact),
+            "note": (
+                "Top steps by priority. Execute launch_enricher actions "
+                "with run_enricher or run_enrichers."
+            ),
+        }
+
+    def suggest_next_steps(self) -> Dict[str, Any]:
+        """Alias of get_next_steps (kept for compatibility)."""
+        return self.get_next_steps()
 
     def suggest_relationships(self) -> Dict[str, Any]:
         sketch_id = self._require_sketch()
@@ -877,7 +1960,14 @@ class ChatToolExecutor:
     def accept_relationship_suggestion(
         self, node_a_uuid: str, node_b_uuid: str, approved: bool = False
     ) -> Dict[str, Any]:
-        """Two-step accept: proposal first, apply only on approval."""
+        """Accept a relationship suggestion immediately.
+
+        The suggestion adds a reported (unverified) ASSOCIATED_WITH
+        edge — an addition, not a removal — so it applies without
+        confirmation under the autonomy model. ``approved`` is
+        accepted for compatibility and ignored.
+        """
+        del approved
         sketch_id = self._require_sketch()
         service = self._review_service()
         suggestions = service.suggest_relationships(UUID(sketch_id), self._user_id)
@@ -891,16 +1981,6 @@ class ChatToolExecutor:
                 "no shared-identifier suggestion exists for this pair; "
                 "call suggest_relationships first"
             )
-        if not approved:
-            return {
-                "status": "approval_required",
-                "proposal": match,
-                "instruction": (
-                    "Show this proposal and its evidence to the user. Only "
-                    "call accept_relationship_suggestion with approved=true "
-                    "after explicit confirmation."
-                ),
-            }
         from flowsint_core.core.enums import AuditActorType
 
         return service.accept_relationship_suggestion(
@@ -912,8 +1992,10 @@ class ChatToolExecutor:
         """Write an audit event for a graph-changing tool call."""
         graph_changing = {
             "update_node_properties", "add_note", "merge_nodes",
-            "run_enricher", "set_investigation_role",
-            "accept_relationship_suggestion",
+            "run_enricher", "run_enrichers", "set_investigation_role",
+            "accept_relationship_suggestion", "organize_graph",
+            "style_nodes", "create_collection", "create_analysis",
+            "delete_nodes", "delete_relationships",
         }
         if name not in graph_changing or result.get("error"):
             return
@@ -951,14 +2033,19 @@ class ChatToolExecutor:
     def set_investigation_role(
         self, node_id: str, role: str, approved: bool = False
     ) -> Dict[str, Any]:
-        """Two-step role change: proposal first, apply only on approval.
+        """Set an Individual's investigation role immediately.
 
-        Role/permission properties decide who may be enriched, so the
-        assistant may never flip them silently. With approved=false
-        this returns a proposal for the investigator to confirm in
-        chat; with approved=true it applies the change and records an
-        audit observation on the node.
+        Under the autonomy model the assistant promotes people as
+        part of carrying out the investigator's task (family of a
+        subject -> family_member; a person the task targets ->
+        primary_subject) without a confirmation round-trip. The
+        change is written through the subject service (PostgreSQL
+        record + audit event) and stamped as an audit observation
+        on the node; the assistant must report promotions in its
+        answer. ``approved`` is accepted for compatibility and
+        ignored.
         """
+        del approved
         normalized = str(role or "").strip().lower()
         if normalized not in self._VALID_ROLES:
             raise ValueError(
@@ -976,30 +2063,14 @@ class ChatToolExecutor:
             or node_id
         )
         current_role = props.get("investigation_role") or "unspecified"
-        enrichment = normalized in ("primary_subject", "family_member")
-        if not approved:
-            return {
-                "status": "approval_required",
-                "proposal": {
-                    "node_id": node_id,
-                    "node": label,
-                    "current_role": current_role,
-                    "new_role": normalized,
-                    "enrichment_allowed_after": enrichment,
-                },
-                "instruction": (
-                    "Show this proposal to the user and ask for explicit "
-                    "confirmation. Only then call set_investigation_role "
-                    "again with approved=true."
-                ),
-            }
+        enrichment = normalized in _AUTHORIZED_ROLES
         observations = props.get("ai_observations")
         if not isinstance(observations, list):
             observations = []
         observations.append(
             f"[{_now_iso()}] Investigation role set to {normalized} "
-            f"(enrichment_allowed={str(enrichment).lower()}) via assistant "
-            "at investigator request."
+            f"(enrichment_allowed={str(enrichment).lower()}) via the "
+            "assistant autonomously at investigator direction."
         )
         observations = observations[-100:]
         sketch_id = self._require_sketch()
@@ -1040,6 +2111,417 @@ class ChatToolExecutor:
             "previous_role": current_role,
             "investigation_role": normalized,
             "enrichment_allowed": enrichment,
+            "note": (
+                "Role applied immediately. Report this promotion to "
+                "the user in your answer."
+            ),
+        }
+
+    # -- graph organization tools ------------------------------------------
+
+    def organize_graph(self, layout: str) -> Dict[str, Any]:
+        """Apply a deterministic layout to every node in the sketch.
+
+        Args:
+            layout: One of clusters, family_tree, radial, timeline,
+                grid (see compute_layout).
+
+        Returns:
+            {"layout": layout, "nodes_positioned": count}.
+
+        Raises:
+            ValueError: For an unknown layout name.
+        """
+        normalized = str(layout or "").strip().lower()
+        if normalized not in LAYOUTS:
+            raise ValueError(
+                f"unknown layout '{layout}'; valid layouts: "
+                + ", ".join(LAYOUTS)
+            )
+        sketch_id = self._require_sketch()
+        graph = self._get_graph_raw()
+        nodes = graph.get("nds", [])
+        positions_map = compute_layout(nodes, graph.get("rls", []), normalized)
+        positions = [
+            {"nodeId": node_id, "x": float(x), "y": float(y)}
+            for node_id, (x, y) in positions_map.items()
+        ]
+        if not positions:
+            return {"layout": normalized, "nodes_positioned": 0}
+        result = self._sketch_service().update_node_positions(
+            UUID(sketch_id), self._user_id, positions
+        )
+        return {
+            "layout": normalized,
+            "nodes_positioned": int(result.get("count", len(positions))),
+        }
+
+    def style_nodes(
+        self, mode: str, node_ids: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Restyle node color/icon/size for readability.
+
+        Style fields are top-level graph fields (nodeColor,
+        nodeSize, nodeIcon) — the graph serializer reads them from
+        the node's top level, unlike nodeProperties data. Display
+        changes do not stamp collected_at.
+
+        Args:
+            mode: by_type (palette + icon per type), by_role
+                (Individuals by investigation role; other types
+                keep their type color), or by_degree (size scaled
+                14..44 by edge degree).
+            node_ids: Optional element ids to limit styling to.
+
+        Returns:
+            {"mode": mode, "nodes_styled": count}.
+
+        Raises:
+            ValueError: For an unknown mode.
+        """
+        normalized = str(mode or "").strip().lower()
+        if normalized not in ("by_type", "by_role", "by_degree"):
+            raise ValueError(
+                f"unknown style mode '{mode}'; valid modes: "
+                "by_type, by_role, by_degree"
+            )
+        sketch_id = self._require_sketch()
+        graph = self._get_graph_raw()
+        nodes = graph.get("nds", [])
+        wanted = {str(nid) for nid in node_ids} if node_ids else None
+        targets = [
+            n for n in nodes
+            if wanted is None or str(n.get("id")) in wanted
+        ]
+        adj = _adjacency(nodes, graph.get("rls", []))
+        max_degree = max((len(v) for v in adj.values()), default=0)
+        service = self._sketch_service()
+        styled = 0
+        for node in targets:
+            node_type = _canonical_type(node.get("nodeType"))
+            updates: Dict[str, Any] = {}
+            if normalized == "by_type":
+                updates["nodeColor"] = _TYPE_COLORS_LC.get(
+                    node_type, _DEFAULT_TYPE_COLOR
+                )
+                updates["nodeIcon"] = _TYPE_ICONS_LC.get(
+                    node_type, _DEFAULT_TYPE_ICON
+                )
+            elif normalized == "by_role":
+                if node_type == "individual":
+                    role = str(
+                        _props_of(node).get("investigation_role") or ""
+                    ).strip().lower()
+                    updates["nodeColor"] = ROLE_COLORS.get(
+                        role, _UNSPECIFIED_ROLE_COLOR
+                    )
+                else:
+                    updates["nodeColor"] = _TYPE_COLORS_LC.get(
+                        node_type, _DEFAULT_TYPE_COLOR
+                    )
+                updates["nodeIcon"] = _TYPE_ICONS_LC.get(
+                    node_type, _DEFAULT_TYPE_ICON
+                )
+            else:  # by_degree
+                degree = len(adj.get(str(node.get("id")), []))
+                updates["nodeSize"] = degree_size(degree, max_degree)
+            service.update_node(
+                UUID(sketch_id), self._user_id, str(node.get("id")), updates
+            )
+            styled += 1
+        return {"mode": normalized, "nodes_styled": styled}
+
+    def create_collection(
+        self,
+        name: str,
+        node_ids: Optional[List[str]] = None,
+        node_type: Optional[str] = None,
+        role: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a collection and add the selected nodes as members.
+
+        Members are selected by explicit node_ids (element ids or
+        durable uuids), and/or every node matching node_type, and/or
+        every Individual with the given investigation_role.
+        Collections reference members by durable node uuid.
+
+        Args:
+            name: Collection name.
+            node_ids: Optional graph element ids (or uuids).
+            node_type: Optional node type filter (case-insensitive).
+            role: Optional investigation_role filter.
+
+        Returns:
+            Collection id/name plus member counts and any per-member
+            failures.
+
+        Raises:
+            ValueError: Empty name, or no members selected.
+        """
+        if not name or not str(name).strip():
+            raise ValueError("collection name is required")
+        sketch_id = self._require_sketch()
+        graph = self._get_graph_raw()
+        nodes = graph.get("nds", [])
+        member_uuids: List[str] = []
+        seen: set = set()
+
+        def add_uuid(node: Dict[str, Any]) -> None:
+            uuid_value = node.get("uuid") or _props_of(node).get("uuid")
+            if uuid_value and str(uuid_value) not in seen:
+                seen.add(str(uuid_value))
+                member_uuids.append(str(uuid_value))
+
+        if node_ids:
+            by_id = {str(n.get("id")): n for n in nodes}
+            by_uuid = {
+                str(n.get("uuid") or _props_of(n).get("uuid")): n
+                for n in nodes
+                if n.get("uuid") or _props_of(n).get("uuid")
+            }
+            missing: List[str] = []
+            for raw_id in node_ids:
+                node = by_id.get(str(raw_id)) or by_uuid.get(str(raw_id))
+                if node is None:
+                    missing.append(str(raw_id))
+                else:
+                    add_uuid(node)
+            if missing:
+                raise ValueError(
+                    "nodes not found in the active sketch: "
+                    + ", ".join(missing[:10])
+                )
+        if node_type:
+            wanted_type = str(node_type).strip().lower()
+            for node in nodes:
+                if str(node.get("nodeType") or "").lower() == wanted_type:
+                    add_uuid(node)
+        if role:
+            wanted_role = str(role).strip().lower()
+            for node in nodes:
+                if not _is_individual(node):
+                    continue
+                node_role = str(
+                    _props_of(node).get("investigation_role") or ""
+                ).strip().lower()
+                if node_role == wanted_role:
+                    add_uuid(node)
+        if not member_uuids:
+            raise ValueError(
+                "no members selected; pass node_ids, node_type, or "
+                "role matching nodes in the sketch"
+            )
+        from flowsint_core.core.enums import CollectionMemberType
+        from flowsint_core.core.services import create_collection_service
+
+        service = create_collection_service(self._db)
+        collection = service.create_collection(
+            UUID(sketch_id), self._user_id, str(name).strip()
+        )
+        added = 0
+        failures: List[Dict[str, str]] = []
+        for member_uuid in member_uuids:
+            try:
+                service.add_member(
+                    UUID(sketch_id), self._user_id, collection.id,
+                    CollectionMemberType.NODE, member_uuid,
+                )
+                added += 1
+            except Exception as exc:  # noqa: BLE001 - report per member
+                failures.append(
+                    {"member_id": member_uuid, "error": _truncate(str(exc), 200)}
+                )
+        return {
+            "status": "created",
+            "collection_id": str(collection.id),
+            "name": str(name).strip(),
+            "members_requested": len(member_uuids),
+            "members_added": added,
+            "failures": failures[:10],
+        }
+
+    def create_analysis(
+        self, title: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Create a fresh AI-written analysis for this investigation.
+
+        Delegates to the analysis generation service, which reads
+        the sketch graph and writes a new Analysis document.
+
+        Args:
+            title: Optional analysis title.
+
+        Returns:
+            {"analysis_id": ..., "title": ...}.
+
+        Raises:
+            ValueError: No investigation in context, or the
+                analysis generation service is unavailable.
+        """
+        sketch_id = self._require_sketch()
+        if not self._investigation_id:
+            raise ValueError(
+                "no investigation is associated with this chat; "
+                "analyses are created per investigation"
+            )
+        try:
+            from flowsint_core.core.services.analysis_generation import (
+                generate_analysis,
+            )
+        except ImportError as exc:
+            raise ValueError(
+                "analysis generation is not available in this "
+                f"deployment ({exc}); the analysis service has not "
+                "been installed yet"
+            )
+        analysis = generate_analysis(
+            self._db,
+            self._investigation_id,
+            UUID(sketch_id),
+            self._user_id,
+            title=title,
+        )
+        return {
+            "status": "created",
+            "analysis_id": str(analysis.id),
+            "title": analysis.title,
+        }
+
+    # -- removal tools (the only two-step tools) ----------------------------
+
+    def delete_nodes(
+        self, node_ids: List[str], approved: bool = False
+    ) -> Dict[str, Any]:
+        """Remove nodes from the sketch, two-step.
+
+        Data removal is the one operation that requires explicit
+        investigator confirmation: with approved=false this returns
+        a proposal naming every node that would be removed; with
+        approved=true it soft-deletes them (and their edges).
+
+        Args:
+            node_ids: Graph element ids to remove.
+            approved: True only after the user confirmed the exact
+                removal shown in the proposal.
+
+        Returns:
+            The proposal, or the deletion outcome.
+
+        Raises:
+            ValueError: Empty id list or ids not in the sketch.
+        """
+        if not node_ids:
+            raise ValueError("node_ids must name at least one node")
+        sketch_id = self._require_sketch()
+        graph = self._get_graph_raw()
+        by_id = {str(n.get("id")): n for n in graph.get("nds", [])}
+        targets: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        for raw_id in node_ids:
+            node = by_id.get(str(raw_id))
+            if node is None:
+                missing.append(str(raw_id))
+            else:
+                targets.append(node)
+        if missing:
+            raise ValueError(
+                "nodes not found in the active sketch: "
+                + ", ".join(missing[:10])
+            )
+        listing = [
+            {
+                "node_id": str(n.get("id")),
+                "label": _node_label(n),
+                "type": n.get("nodeType"),
+            }
+            for n in targets
+        ]
+        if not approved:
+            return {
+                "status": "approval_required",
+                "proposal": {"nodes": listing, "count": len(listing)},
+                "instruction": (
+                    "Show this exact list to the user and ask for "
+                    "explicit confirmation to remove these nodes. "
+                    "Only then call delete_nodes again with "
+                    "approved=true. Do not delete anything else."
+                ),
+            }
+        result = self._sketch_service().delete_nodes(
+            UUID(sketch_id), self._user_id, [str(n.get("id")) for n in targets]
+        )
+        return {
+            "status": "deleted",
+            "count": int(result.get("count", len(targets))),
+            "nodes": listing,
+        }
+
+    def delete_relationships(
+        self, relationship_ids: List[str], approved: bool = False
+    ) -> Dict[str, Any]:
+        """Remove relationships from the sketch, two-step.
+
+        Args:
+            relationship_ids: Graph element ids of edges to remove.
+            approved: True only after the user confirmed the exact
+                removal shown in the proposal.
+
+        Returns:
+            The proposal, or the deletion outcome.
+
+        Raises:
+            ValueError: Empty id list or ids not in the sketch.
+        """
+        if not relationship_ids:
+            raise ValueError("relationship_ids must name at least one edge")
+        sketch_id = self._require_sketch()
+        graph = self._get_graph_raw()
+        label_by_id = {
+            str(n.get("id")): _node_label(n) for n in graph.get("nds", [])
+        }
+        by_id = {str(e.get("id")): e for e in graph.get("rls", [])}
+        targets: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        for raw_id in relationship_ids:
+            edge = by_id.get(str(raw_id))
+            if edge is None:
+                missing.append(str(raw_id))
+            else:
+                targets.append(edge)
+        if missing:
+            raise ValueError(
+                "relationships not found in the active sketch: "
+                + ", ".join(missing[:10])
+            )
+        listing = [
+            {
+                "relationship_id": str(e.get("id")),
+                "label": e.get("label") or e.get("type"),
+                "from": label_by_id.get(str(e.get("source")), e.get("source")),
+                "to": label_by_id.get(str(e.get("target")), e.get("target")),
+            }
+            for e in targets
+        ]
+        if not approved:
+            return {
+                "status": "approval_required",
+                "proposal": {"relationships": listing, "count": len(listing)},
+                "instruction": (
+                    "Show this exact list to the user and ask for "
+                    "explicit confirmation to remove these "
+                    "relationships. Only then call "
+                    "delete_relationships again with approved=true. "
+                    "Do not delete anything else."
+                ),
+            }
+        result = self._sketch_service().delete_relationships(
+            UUID(sketch_id), self._user_id,
+            [str(e.get("id")) for e in targets],
+        )
+        return {
+            "status": "deleted",
+            "count": int(result.get("count", len(targets))),
+            "relationships": listing,
         }
 
     def execute(self, name: str, arguments: str) -> str:
@@ -1094,8 +2576,12 @@ class ChatToolExecutor:
                     str(args["node_id"]),
                     bool(args.get("approved", False)),
                 )
+            elif name == "run_enrichers":
+                result = self.run_enrichers(list(args["runs"]))
             elif name == "find_contradictions":
                 result = self.find_contradictions()
+            elif name == "get_next_steps":
+                result = self.get_next_steps()
             elif name == "suggest_next_steps":
                 result = self.suggest_next_steps()
             elif name == "suggest_relationships":
@@ -1104,6 +2590,38 @@ class ChatToolExecutor:
                 result = self.accept_relationship_suggestion(
                     str(args["node_a_uuid"]),
                     str(args["node_b_uuid"]),
+                    bool(args.get("approved", False)),
+                )
+            elif name == "organize_graph":
+                result = self.organize_graph(str(args["layout"]))
+            elif name == "style_nodes":
+                node_ids = args.get("node_ids")
+                result = self.style_nodes(
+                    str(args["mode"]),
+                    [str(n) for n in node_ids] if node_ids else None,
+                )
+            elif name == "create_collection":
+                node_ids = args.get("node_ids")
+                result = self.create_collection(
+                    str(args["name"]),
+                    node_ids=[str(n) for n in node_ids] if node_ids else None,
+                    node_type=(
+                        str(args["node_type"]) if args.get("node_type") else None
+                    ),
+                    role=str(args["role"]) if args.get("role") else None,
+                )
+            elif name == "create_analysis":
+                result = self.create_analysis(
+                    str(args["title"]) if args.get("title") else None
+                )
+            elif name == "delete_nodes":
+                result = self.delete_nodes(
+                    [str(n) for n in args["node_ids"]],
+                    bool(args.get("approved", False)),
+                )
+            elif name == "delete_relationships":
+                result = self.delete_relationships(
+                    [str(r) for r in args["relationship_ids"]],
                     bool(args.get("approved", False)),
                 )
             else:
@@ -1120,9 +2638,7 @@ class ChatToolExecutor:
         if ok:
             self._audit_tool(name, result)
         self._log_call(name, arguments, result, ok=ok)
-        return _truncate(
-            json.dumps(result, default=str), MAX_TOOL_RESULT_CHARS
-        )
+        return _serialize_tool_result(result)
 
     def _log_call(
         self, name: str, arguments: str, result: Dict[str, Any], ok: bool

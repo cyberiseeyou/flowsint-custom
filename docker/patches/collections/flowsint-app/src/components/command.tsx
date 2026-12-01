@@ -1,0 +1,676 @@
+import * as React from 'react'
+import {
+  CalendarRange,
+  CircleDot,
+  Clock,
+  FileText,
+  Fingerprint,
+  FolderPlus,
+  LayoutGrid,
+  ListChecks,
+  Maximize2,
+  Palette,
+  Play,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Users,
+  Workflow,
+  Waypoints
+} from 'lucide-react'
+
+import {
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator
+} from '@/components/ui/command'
+import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { Button } from './ui/button'
+import { useNavigate, useRouterState } from '@tanstack/react-router'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
+import { investigationService } from '@/api/investigation-service'
+import { analysisService } from '@/api/analysis-service'
+import { sketchService } from '@/api/sketch-service'
+import { enricherService } from '@/api/enricher-service'
+import { collectionService } from '@/api/collection-service'
+import { investigationRecordsService } from '@/api/investigation-records-service'
+import { type Investigation } from '@/types/investigation'
+import { type Analysis } from '@/types'
+import { useGraphControls } from '@/stores/graph-controls-store'
+import { useLayoutStore } from '@/stores/layout-store'
+import { useNodesDisplaySettings, type ItemType } from '@/stores/node-display-settings'
+import {
+  computeLayout,
+  type LayoutEdge,
+  type LayoutKind,
+  type LayoutNode
+} from '@/components/sketches/graph/utils/layouts'
+import { Skeleton } from './ui/skeleton'
+
+// Skeleton component for command palette loading
+function CommandSkeleton() {
+  return (
+    <div className="space-y-2 p-2">
+      {[...Array(6)].map((_, i) => (
+        <div key={i} className="flex items-center gap-2 p-2 rounded-md">
+          <Skeleton className="h-4 w-4" />
+          <Skeleton className="h-4 flex-1" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+interface SketchContext {
+  investigationId: string
+  sketchId: string
+}
+
+const TYPE_PALETTE: Record<string, string> = {
+  individual: '#4C8EDA',
+  phone: '#4CB5AE',
+  email: '#8E7CC3',
+  location: '#E57373',
+  document: '#8F9CA3',
+  organization: '#BCA18A',
+  username: '#8B83C1',
+  socialaccount: '#A76DAA',
+  domain: '#66A892',
+  ip: '#5AA1C8',
+  website: '#D279A6',
+  file: '#8F9CA3',
+  alias: '#A36FA3',
+  affiliation: '#66A892'
+}
+
+const COLLECTION_DEFS: { label: string; name: string; types: string[] }[] = [
+  { label: 'Create Family collection', name: 'Family', types: ['individual'] },
+  { label: 'Create Phones collection', name: 'Phones', types: ['phone'] },
+  { label: 'Create Emails collection', name: 'Emails', types: ['email'] },
+  { label: 'Create Locations collection', name: 'Locations', types: ['location'] },
+  { label: 'Create Documents collection', name: 'Documents', types: ['document', 'file'] }
+]
+
+const endId = (end: unknown): string =>
+  typeof end === 'string' ? end : ((end as { id?: string })?.id ?? '')
+
+const inChunks = async <T,>(items: T[], size: number, fn: (item: T) => Promise<unknown>) => {
+  for (let i = 0; i < items.length; i += size) {
+    await Promise.all(items.slice(i, i + size).map(fn))
+  }
+}
+
+export function Command() {
+  const [open, setOpen] = React.useState(false)
+  const [searchQuery, setSearchQuery] = React.useState('')
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const refetchGraph = useGraphControls((s) => s.refetchGraph)
+  const openPanel = useLayoutStore((s) => s.openPanel)
+  const setActiveTab = useLayoutStore((s) => s.setActiveTab)
+  const setColor = useNodesDisplaySettings((s) => s.setColor)
+
+  const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const sketchCtx: SketchContext | null = React.useMemo(() => {
+    const match = pathname.match(/\/investigations\/([^/]+)\/graph\/([^/]+)/)
+    return match ? { investigationId: match[1], sketchId: match[2] } : null
+  }, [pathname])
+
+  // Fetch investigations when dialog opens
+  const { data: investigations = [], isLoading: isLoadingInvestigations } = useQuery({
+    queryKey: ['command-investigations'],
+    queryFn: investigationService.get,
+    enabled: open // Only fetch when dialog is open
+  })
+
+  // Fetch all analyses when dialog opens
+  const { data: allAnalyses = [], isLoading: isLoadingAnalyses } = useQuery({
+    queryKey: ['command-analyses'],
+    queryFn: analysisService.get,
+    enabled: open // Only fetch when dialog is open
+  })
+
+  useKeyboardShortcut({
+    key: 'j',
+    ctrlOrCmd: true,
+    callback: () => {
+      setOpen((prev) => !prev)
+    }
+  })
+
+  // --- Sketch actions -----------------------------------------------------
+
+  const invalidateGraph = React.useCallback(() => {
+    if (!sketchCtx) return
+    queryClient.invalidateQueries({
+      queryKey: ['investigations', sketchCtx.investigationId, 'graph', sketchCtx.sketchId, 'data']
+    })
+    refetchGraph?.()
+  }, [queryClient, refetchGraph, sketchCtx])
+
+  const fetchGraph = React.useCallback(async (): Promise<{
+    nodes: LayoutNode[]
+    edges: LayoutEdge[]
+  }> => {
+    if (!sketchCtx) throw new Error('No sketch in context.')
+    const data = await sketchService.getGraphDataById(sketchCtx.sketchId)
+    const nodes: LayoutNode[] = data?.nds ?? data?.nodes ?? []
+    const edges: LayoutEdge[] = data?.rls ?? data?.links ?? data?.edges ?? []
+    if (!Array.isArray(nodes)) throw new Error('Graph data unavailable.')
+    return { nodes, edges }
+  }, [sketchCtx])
+
+  const runAction = (fn: () => Promise<unknown>) => () => {
+    setOpen(false)
+    fn().catch((error) =>
+      toast.error(error instanceof Error ? error.message : 'Action failed.')
+    )
+  }
+
+  const reorganize = (kind: LayoutKind, label: string) =>
+    runAction(async () => {
+      if (!sketchCtx) return
+      const { nodes, edges } = await fetchGraph()
+      if (nodes.length === 0) return toast.error('Graph is empty.')
+      const positions = computeLayout(kind, nodes, edges)
+      await sketchService.updateNodePositions(sketchCtx.sketchId, positions)
+      invalidateGraph()
+      toast.success(`Graph reorganized (${label}).`)
+    })
+
+  const colorByType = runAction(async () => {
+    if (!sketchCtx) return
+    const { nodes } = await fetchGraph()
+    if (nodes.length === 0) return toast.error('Graph is empty.')
+    const types = [...new Set(nodes.map((n) => n.nodeType.toLowerCase()))]
+    types.forEach((t) => {
+      if (TYPE_PALETTE[t]) setColor(t as ItemType, TYPE_PALETTE[t])
+    })
+    await inChunks(nodes, 8, (node) => {
+      const color = TYPE_PALETTE[node.nodeType.toLowerCase()]
+      if (!color) return Promise.resolve()
+      return sketchService.updateNode(
+        sketchCtx.sketchId,
+        JSON.stringify({ nodeId: node.id, updates: { nodeColor: color } })
+      )
+    })
+    invalidateGraph()
+    toast.success('Nodes colored by type.')
+  })
+
+  const sizeByConnections = runAction(async () => {
+    if (!sketchCtx) return
+    const { nodes, edges } = await fetchGraph()
+    if (nodes.length === 0) return toast.error('Graph is empty.')
+    const degree = new Map<string, number>()
+    edges.forEach((edge) => {
+      const a = endId(edge.source)
+      const b = endId(edge.target)
+      degree.set(a, (degree.get(a) ?? 0) + 1)
+      degree.set(b, (degree.get(b) ?? 0) + 1)
+    })
+    const maxDegree = Math.max(1, ...degree.values())
+    await inChunks(nodes, 8, (node) => {
+      const size = 14 + Math.round((30 * (degree.get(node.id) ?? 0)) / maxDegree)
+      return sketchService.updateNode(
+        sketchCtx.sketchId,
+        JSON.stringify({ nodeId: node.id, updates: { nodeSize: size } })
+      )
+    })
+    invalidateGraph()
+    toast.success('Nodes sized by connections.')
+  })
+
+  const resetSizes = runAction(async () => {
+    if (!sketchCtx) return
+    const { nodes } = await fetchGraph()
+    // nodeSize 0 falls back to the default size in the graph transformer.
+    await inChunks(nodes, 8, (node) =>
+      sketchService.updateNode(
+        sketchCtx.sketchId,
+        JSON.stringify({ nodeId: node.id, updates: { nodeSize: 0 } })
+      )
+    )
+    invalidateGraph()
+    toast.success('Node sizes reset.')
+  })
+
+  const createCollection = (name: string, types: string[]) =>
+    runAction(async () => {
+      if (!sketchCtx) return
+      const { nodes } = await fetchGraph()
+      const members = nodes.filter((n) => types.includes(n.nodeType.toLowerCase()))
+      if (members.length === 0) return toast.error(`No ${name.toLowerCase()} nodes in this graph.`)
+      const collection = await collectionService.createCollection(sketchCtx.sketchId, { name })
+      await inChunks(members, 8, (node) =>
+        collectionService.addMember(sketchCtx.sketchId, collection.id, {
+          member_type: 'node',
+          member_id: (node as { uuid?: string }).uuid ?? node.id
+        })
+      )
+      queryClient.invalidateQueries({ queryKey: ['collections', sketchCtx.sketchId] })
+      toast.success(`${name} collection created with ${members.length} nodes.`)
+    })
+
+  const createAnalysis = runAction(async () => {
+    if (!sketchCtx) return
+    const toastId = toast.loading('Creating analysis…')
+    try {
+      const analysis = await analysisService.generate(
+        sketchCtx.investigationId,
+        sketchCtx.sketchId
+      )
+      toast.success('Analysis created.', { id: toastId })
+      navigate({
+        to: '/dashboard/investigations/$investigationId/$type/$id',
+        params: {
+          investigationId: sketchCtx.investigationId,
+          type: 'analysis',
+          id: analysis.id
+        }
+      })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to create analysis.', {
+        id: toastId
+      })
+    }
+  })
+
+  const runTopNextSteps = runAction(async () => {
+    if (!sketchCtx) return
+    const queue = await investigationRecordsService.getReviewQueue(sketchCtx.sketchId)
+    const launchable = (queue.next_steps ?? [])
+      .map((step) => ({
+        enricher:
+          step.action?.type === 'launch_enricher' ? step.action.enricher : step.enricher,
+        nodeId: step.action?.type === 'launch_enricher' ? step.action.node_id : step.node_id,
+        priority: step.priority ?? 99
+      }))
+      .filter((s): s is { enricher: string; nodeId: string; priority: number } =>
+        Boolean(s.enricher && s.nodeId)
+      )
+      .sort((a, b) => a.priority - b.priority)
+      .slice(0, 5)
+    if (launchable.length === 0) return toast.info('No launchable next steps right now.')
+    let launched = 0
+    for (const step of launchable) {
+      try {
+        await enricherService.launch(
+          step.enricher,
+          JSON.stringify({ node_ids: [step.nodeId], sketch_id: sketchCtx.sketchId })
+        )
+        launched++
+      } catch {
+        // Keep going; summary reports the count that launched.
+      }
+    }
+    toast.success(
+      launched === launchable.length
+        ? `Launched ${launched} enricher${launched === 1 ? '' : 's'}.`
+        : `Launched ${launched} of ${launchable.length} enrichers.`
+    )
+  })
+
+  const launchOnSubject = (enricher: string, label: string) =>
+    runAction(async () => {
+      if (!sketchCtx) return
+      const { nodes } = await fetchGraph()
+      const subject =
+        nodes.find((n) => n.nodeProperties?.investigation_role === 'primary_subject') ??
+        nodes.find((n) => n.nodeType.toLowerCase() === 'individual')
+      if (!subject) return toast.error('No primary subject found in this graph.')
+      await enricherService.launch(
+        enricher,
+        JSON.stringify({ node_ids: [subject.id], sketch_id: sketchCtx.sketchId })
+      )
+      toast.success(`${label} launched for ${subject.nodeLabel ?? 'the subject'}.`)
+    })
+
+  const openReview = () => {
+    setOpen(false)
+    openPanel()
+    setActiveTab('review')
+  }
+
+  // Filter investigations and analyses based on search query
+  const filteredData = React.useMemo(() => {
+    if (!searchQuery.trim()) {
+      return { investigations, analyses: allAnalyses }
+    }
+
+    const query = searchQuery.toLowerCase().trim()
+
+    const filteredInvestigations = investigations.filter((investigation: Investigation) => {
+      const matchesName = investigation.name.toLowerCase().includes(query)
+      const matchesDescription = investigation.description?.toLowerCase().includes(query)
+      const matchesSketches = investigation.sketches?.some((sketch) =>
+        sketch.title.toLowerCase().includes(query)
+      )
+      // Check if any analyses in this investigation match the query
+      const investigationAnalyses = allAnalyses.filter(
+        (analysis: Analysis) => analysis.investigation_id === investigation.id
+      )
+      const matchesAnalyses = investigationAnalyses.some(
+        (analysis: Analysis) =>
+          analysis.title.toLowerCase().includes(query) ||
+          analysis.description?.toLowerCase().includes(query)
+      )
+      return matchesName || matchesDescription || matchesSketches || matchesAnalyses
+    })
+
+    // Filter analyses to only include those from filtered investigations
+    const filteredAnalyses = allAnalyses.filter((analysis: Analysis) => {
+      const matchesTitle = analysis.title.toLowerCase().includes(query)
+      const matchesDescription = analysis.description?.toLowerCase().includes(query)
+      const belongsToFilteredInvestigation = filteredInvestigations.some(
+        (inv: Investigation) => inv.id === analysis.investigation_id
+      )
+      return (matchesTitle || matchesDescription) && belongsToFilteredInvestigation
+    })
+
+    return { investigations: filteredInvestigations, analyses: filteredAnalyses }
+  }, [investigations, allAnalyses, searchQuery])
+
+  // Group analyses by investigation for display
+  const analysesByInvestigation = React.useMemo(() => {
+    const grouped: Record<string, Analysis[]> = {}
+    filteredData.analyses.forEach((analysis: Analysis) => {
+      if (analysis.investigation_id) {
+        if (!grouped[analysis.investigation_id]) {
+          grouped[analysis.investigation_id] = []
+        }
+        grouped[analysis.investigation_id].push(analysis)
+      }
+    })
+    return grouped
+  }, [filteredData.analyses])
+
+  const isLoading = isLoadingInvestigations || isLoadingAnalyses
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        onClick={() => setOpen(true)}
+        className="text-xs h-8 w-full max-w-3xs border flex rounded-full items-center justify-between hover:border-muted-foreground text-muted-foreground"
+      >
+        <span className="flex items-center gap-2">
+          <Search /> Search Flowsint{' '}
+        </span>
+        <kbd className="pointer-events-none inline-flex h-5 select-none items-center gap-1 rounded bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground opacity-100">
+          <span className="text-xs">⌘</span>J
+        </kbd>
+      </Button>
+      <CommandDialog open={open} onOpenChange={setOpen}>
+        <CommandInput
+          placeholder="Type a command or search..."
+          value={searchQuery}
+          onValueChange={setSearchQuery}
+        />
+        <CommandList>
+          {sketchCtx && (
+            <>
+              <CommandGroup heading="Sketch actions">
+                <CommandItem
+                  value="reorganize clusters by type layout"
+                  keywords={['layout', 'organize', 'arrange', 'graph']}
+                  onSelect={reorganize('clusters', 'clusters by type')}
+                >
+                  <div className="flex items-center gap-2">
+                    <LayoutGrid className="h-4 w-4" />
+                    <span>Reorganize: Clusters by type</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="reorganize family tree layout"
+                  keywords={['layout', 'organize', 'family', 'tree', 'relatives']}
+                  onSelect={reorganize('family_tree', 'family tree')}
+                >
+                  <div className="flex items-center gap-2">
+                    <Users className="h-4 w-4" />
+                    <span>Reorganize: Family tree</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="reorganize radial around subject layout"
+                  keywords={['layout', 'organize', 'radial', 'rings', 'subject']}
+                  onSelect={reorganize('radial', 'radial around subject')}
+                >
+                  <div className="flex items-center gap-2">
+                    <CircleDot className="h-4 w-4" />
+                    <span>Reorganize: Radial around subject</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="reorganize timeline layout"
+                  keywords={['layout', 'organize', 'timeline', 'dates', 'years']}
+                  onSelect={reorganize('timeline', 'timeline')}
+                >
+                  <div className="flex items-center gap-2">
+                    <CalendarRange className="h-4 w-4" />
+                    <span>Reorganize: Timeline</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="reorganize grid layout"
+                  keywords={['layout', 'organize', 'grid']}
+                  onSelect={reorganize('grid', 'grid')}
+                >
+                  <div className="flex items-center gap-2">
+                    <LayoutGrid className="h-4 w-4" />
+                    <span>Reorganize: Grid</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="style color nodes by type"
+                  keywords={['style', 'color', 'colour', 'palette']}
+                  onSelect={colorByType}
+                >
+                  <div className="flex items-center gap-2">
+                    <Palette className="h-4 w-4" />
+                    <span>Style: Color nodes by type</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="style size nodes by connections"
+                  keywords={['style', 'size', 'degree', 'connections']}
+                  onSelect={sizeByConnections}
+                >
+                  <div className="flex items-center gap-2">
+                    <Maximize2 className="h-4 w-4" />
+                    <span>Style: Size nodes by connections</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="style reset node sizes"
+                  keywords={['style', 'size', 'reset', 'default']}
+                  onSelect={resetSizes}
+                >
+                  <div className="flex items-center gap-2">
+                    <RotateCcw className="h-4 w-4" />
+                    <span>Style: Reset node sizes</span>
+                  </div>
+                </CommandItem>
+                {COLLECTION_DEFS.map((def) => (
+                  <CommandItem
+                    key={def.name}
+                    value={`collection ${def.label.toLowerCase()}`}
+                    keywords={['collection', 'group', def.name.toLowerCase()]}
+                    onSelect={createCollection(def.name, def.types)}
+                  >
+                    <div className="flex items-center gap-2">
+                      <FolderPlus className="h-4 w-4" />
+                      <span>Collection: {def.label}</span>
+                    </div>
+                  </CommandItem>
+                ))}
+                <CommandItem
+                  value="create analysis ai"
+                  keywords={['analysis', 'ai', 'report', 'generate']}
+                  onSelect={createAnalysis}
+                >
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4" />
+                    <span>Create Analysis (AI)</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="run top next steps enrichers"
+                  keywords={['next steps', 'enrich', 'launch', 'review']}
+                  onSelect={runTopNextSteps}
+                >
+                  <div className="flex items-center gap-2">
+                    <Play className="h-4 w-4" />
+                    <span>Run top next steps</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="build dossier subject"
+                  keywords={['dossier', 'report', 'subject', 'profile']}
+                  onSelect={launchOnSubject('individual_to_dossier', 'Dossier builder')}
+                >
+                  <div className="flex items-center gap-2">
+                    <FileText className="h-4 w-4" />
+                    <span>Build dossier</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="build timeline subject"
+                  keywords={['timeline', 'chronology', 'subject']}
+                  onSelect={launchOnSubject('individual_to_timeline', 'Timeline builder')}
+                >
+                  <div className="flex items-center gap-2">
+                    <Clock className="h-4 w-4" />
+                    <span>Build timeline</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="open review tab"
+                  keywords={['review', 'merges', 'contradictions', 'next steps']}
+                  onSelect={openReview}
+                >
+                  <div className="flex items-center gap-2">
+                    <ListChecks className="h-4 w-4" />
+                    <span>Open review tab</span>
+                  </div>
+                </CommandItem>
+              </CommandGroup>
+              <CommandSeparator />
+            </>
+          )}
+          {isLoading ? (
+            <CommandSkeleton />
+          ) : (
+            <>
+              {filteredData.investigations.length === 0 && filteredData.analyses.length === 0 ? (
+                <CommandEmpty>No results found.</CommandEmpty>
+              ) : (
+                <>
+                  {filteredData.investigations.length > 0 && (
+                    <CommandGroup heading="Investigations">
+                      {filteredData.investigations.map((investigation: Investigation) => (
+                        <React.Fragment key={investigation.id}>
+                          <CommandItem
+                            onSelect={() => {
+                              navigate({
+                                to: '/dashboard/investigations/$investigationId',
+                                params: { investigationId: investigation.id }
+                              })
+                              setOpen(false)
+                            }}
+                          >
+                            <div className="flex items-center gap-2">
+                              <Fingerprint className="h-4 w-4" />
+                              <span className="flex-1">{investigation.name}</span>
+                            </div>
+                          </CommandItem>
+
+                          {/* Show sketches for this investigation */}
+                          {investigation.sketches?.map((sketch) => (
+                            <CommandItem
+                              key={sketch.id}
+                              onSelect={() => {
+                                navigate({
+                                  to: '/dashboard/investigations/$investigationId/$type/$id',
+                                  params: {
+                                    investigationId: investigation.id,
+                                    type: 'graph',
+                                    id: sketch.id
+                                  }
+                                })
+                                setOpen(false)
+                              }}
+                            >
+                              <div className="flex items-center gap-2 pl-6">
+                                <Waypoints className="h-4 w-4" />
+                                <span className="flex-1">{sketch.title}</span>
+                              </div>
+                            </CommandItem>
+                          ))}
+
+                          {/* Show analyses for this investigation */}
+                          {analysesByInvestigation[investigation.id]?.map((analysis) => (
+                            <CommandItem
+                              key={analysis.id}
+                              onSelect={() => {
+                                navigate({
+                                  to: '/dashboard/investigations/$investigationId/$type/$id',
+                                  params: {
+                                    investigationId: investigation.id,
+                                    type: 'analysis',
+                                    id: analysis.id
+                                  }
+                                })
+                                setOpen(false)
+                              }}
+                            >
+                              <div className="flex items-center gap-2 pl-6">
+                                <FileText className="h-4 w-4" />
+                                <span className="flex-1">{analysis.title}</span>
+                              </div>
+                            </CommandItem>
+                          ))}
+                        </React.Fragment>
+                      ))}
+                    </CommandGroup>
+                  )}
+
+                  <CommandSeparator />
+                  <CommandGroup heading="Quick Actions">
+                    <CommandItem
+                      onSelect={() => {
+                        navigate({ to: '/dashboard/investigations' })
+                        setOpen(false)
+                      }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Fingerprint className="h-4 w-4" />
+                        <span>All Investigations</span>
+                      </div>
+                    </CommandItem>
+                    <CommandItem
+                      onSelect={() => {
+                        navigate({ to: '/dashboard/flows' })
+                        setOpen(false)
+                      }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Workflow className="h-4 w-4" />
+                        <span>Enrichers</span>
+                      </div>
+                    </CommandItem>
+                  </CommandGroup>
+                </>
+              )}
+            </>
+          )}
+        </CommandList>
+      </CommandDialog>
+    </>
+  )
+}
