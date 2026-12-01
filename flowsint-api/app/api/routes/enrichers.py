@@ -6,7 +6,7 @@ from flowsint_core.core.graph import create_graph_service
 from flowsint_core.core.models import Profile
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
-    create_enricher_job_service,
+    create_enrichment_job_service,
     create_enricher_service,
     create_enricher_template_service,
 )
@@ -83,7 +83,7 @@ async def launch_enricher(
         from uuid import UUID as _UUID
 
         graph_nodes = graph_service.get_nodes_by_ids(payload.node_ids)
-        job_service = create_enricher_job_service(db)
+        job_service = create_enrichment_job_service(db)
         job = job_service.create_job(
             _UUID(payload.sketch_id),
             enricher_name,

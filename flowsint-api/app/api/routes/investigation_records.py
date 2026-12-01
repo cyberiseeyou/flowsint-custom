@@ -25,7 +25,7 @@ from flowsint_core.core.services import (
     PermissionDeniedError,
     ValidationError,
     create_audit_service,
-    create_enricher_job_service,
+    create_enrichment_job_service,
     create_merge_candidate_service,
     create_observation_service,
     create_review_service,
@@ -122,7 +122,7 @@ def list_jobs(
     current_user: Profile = Depends(get_current_user),
 ):
     try:
-        return create_enricher_job_service(db).list_for_sketch(
+        return create_enrichment_job_service(db).list_for_sketch(
             sketch_id, current_user.id, limit=limit
         )
     except Exception as e:
@@ -144,7 +144,7 @@ def retry_job(
             create_type_registry_service,
         )
 
-        job_service = create_enricher_job_service(db)
+        job_service = create_enrichment_job_service(db)
         job = job_service.get_job(job_id)
         if job.sketch_id != sketch_id:
             raise NotFoundError("Enrichment job not found in sketch")

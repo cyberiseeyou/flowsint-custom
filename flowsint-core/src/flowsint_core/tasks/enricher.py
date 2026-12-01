@@ -14,7 +14,7 @@ from ..core.logger import Logger
 from ..core.models import Scan
 from ..core.postgre_db import SessionLocal, get_db
 from ..core.services import (
-    create_enricher_job_service,
+    create_enrichment_job_service,
     create_enricher_template_service,
     create_evidence_service,
     create_observation_service,
