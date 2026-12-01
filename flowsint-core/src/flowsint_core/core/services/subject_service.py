@@ -14,6 +14,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ..enums import AuditActorType, InvestigationRole
+from ..graph.types import node_props_dict
 from ..models import PrimarySubject
 from ..repositories import (
     PrimarySubjectRepository,
@@ -138,7 +139,7 @@ class SubjectService(SketchScopedService):
         _, _, graph = self._graph_uuid_sets(sketch_id)
         changed = 0
         for node in graph.nodes:
-            props = node.nodeProperties or {}
+            props = node_props_dict(node)
             role_raw = str(props.get("investigation_role") or "").lower()
             if not role_raw or not node.uuid:
                 continue

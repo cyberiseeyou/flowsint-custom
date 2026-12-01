@@ -10,6 +10,7 @@ from flowsint_core.utils import to_json_serializable
 
 from ..core.celery import celery
 from ..core.enums import EventLevel
+from ..core.graph.types import node_props_dict
 from ..core.logger import Logger
 from ..core.models import Scan
 from ..core.postgre_db import SessionLocal, get_db
@@ -46,7 +47,7 @@ def _graph_snapshot(sketch_id: str | None):
         snapshot = {}
         for node in graph.nodes:
             if node.uuid:
-                snapshot[node.uuid] = dict(node.nodeProperties or {})
+                snapshot[node.uuid] = node_props_dict(node)
         return snapshot, len(graph.nodes), len(graph.edges)
     except Exception as exc:
         Logger.error(sketch_id, {"message": f"Graph snapshot failed: {exc}"})

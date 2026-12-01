@@ -22,6 +22,7 @@ from ..enums import (
     SuggestionStatus,
     VerificationStatus,
 )
+from ..graph.types import node_props_dict
 from ..repositories import (
     CollectionSuggestionRepository,
     EnrichmentJobRepository,
@@ -38,7 +39,7 @@ _IDENTIFIER_TYPES = {"phone", "email", "location", "username", "website"}
 
 
 def _node_props(node) -> Dict[str, Any]:
-    props = dict(node.nodeProperties or {})
+    props = node_props_dict(node)
     props.setdefault("full_name", node.nodeLabel)
     return props
 
@@ -390,10 +391,10 @@ class ReviewService(SketchScopedService):
             {
                 "node_uuid": n.uuid,
                 "label": n.nodeLabel,
-                "reason": (n.nodeProperties or {}).get("review_reason"),
+                "reason": node_props_dict(n).get("review_reason"),
             }
             for n in graph.nodes
-            if (n.nodeProperties or {}).get("needs_review")
+            if node_props_dict(n).get("needs_review")
         ]
         failed_jobs = [
             j for j in self._job_repo.get_by_sketch(sketch_id, limit=50)

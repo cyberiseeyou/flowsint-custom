@@ -30,12 +30,14 @@ class EnrichmentJobService(BaseService):
         db: Session,
         job_repo: EnrichmentJobRepository,
         sketch_repo: SketchRepository,
+        investigation_repo=None,
         audit_service: Optional[AuditService] = None,
         **kwargs,
     ):
         super().__init__(db, **kwargs)
         self._job_repo = job_repo
         self._sketch_repo = sketch_repo
+        self._investigation_repo = investigation_repo
         self._audit = audit_service
 
     def create_job(
@@ -166,9 +168,11 @@ class EnrichmentJobService(BaseService):
 
 
 def create_enrichment_job_service(db: Session) -> EnrichmentJobService:
+    from ..repositories import InvestigationRepository
     from .audit_service import create_audit_service
 
     return EnrichmentJobService(
         db, EnrichmentJobRepository(db), SketchRepository(db),
+        InvestigationRepository(db),
         audit_service=create_audit_service(db),
     )

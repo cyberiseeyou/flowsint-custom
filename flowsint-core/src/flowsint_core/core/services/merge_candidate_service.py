@@ -29,12 +29,14 @@ class MergeCandidateService(BaseService):
         db: Session,
         candidate_repo: MergeCandidateRepository,
         sketch_repo: SketchRepository,
+        investigation_repo=None,
         audit_service: Optional[AuditService] = None,
         **kwargs,
     ):
         super().__init__(db, **kwargs)
         self._candidate_repo = candidate_repo
         self._sketch_repo = sketch_repo
+        self._investigation_repo = investigation_repo
         self._audit = audit_service
 
     def propose(
@@ -168,9 +170,11 @@ class MergeCandidateService(BaseService):
 
 
 def create_merge_candidate_service(db: Session) -> MergeCandidateService:
+    from ..repositories import InvestigationRepository
     from .audit_service import create_audit_service
 
     return MergeCandidateService(
         db, MergeCandidateRepository(db), SketchRepository(db),
+        InvestigationRepository(db),
         audit_service=create_audit_service(db),
     )

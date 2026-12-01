@@ -22,10 +22,11 @@ class AuditService(BaseService):
     """Append-only audit recording and sketch-scoped reads."""
 
     def __init__(self, db: Session, audit_repo: AuditEventRepository,
-                 sketch_repo: SketchRepository, **kwargs):
+                 sketch_repo: SketchRepository, investigation_repo=None, **kwargs):
         super().__init__(db, **kwargs)
         self._audit_repo = audit_repo
         self._sketch_repo = sketch_repo
+        self._investigation_repo = investigation_repo
 
     def record(
         self,
@@ -73,4 +74,9 @@ class AuditService(BaseService):
 
 
 def create_audit_service(db: Session) -> AuditService:
-    return AuditService(db, AuditEventRepository(db), SketchRepository(db))
+    from ..repositories import InvestigationRepository
+
+    return AuditService(
+        db, AuditEventRepository(db), SketchRepository(db),
+        InvestigationRepository(db),
+    )
