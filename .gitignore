@@ -47,3 +47,7 @@ Thumbs.db
 
 # Node (upstream flowsint app, if vendored)
 node_modules/
+
+# Runtime artifacts (photo collector + WMN dataset cache)
+scrapers/photos/
+scrapers/wmn-data.json

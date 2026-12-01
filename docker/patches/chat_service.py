@@ -54,7 +54,7 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "enricher for the node type. Only call run_enricher when the user "
     "explicitly requests additional collection or the request clearly "
     "authorizes it for a node already marked investigation_role="
-    "'primary_subject' and enrichment_allowed=true. run_enricher is "
+    "'primary_subject' or 'family_member' with enrichment_allowed=true. run_enricher is "
     "two-step: first call with approved=false, show the proposal, and "
     "only call with approved=true after the user explicitly confirms. "
     "If the user wants a "

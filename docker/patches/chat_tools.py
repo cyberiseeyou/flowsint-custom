@@ -230,8 +230,8 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "description": (
                 "Run a named enricher only when the user has authorized "
                 "additional collection and the target Individual is explicitly "
-                "marked investigation_role=primary_subject and "
-                "enrichment_allowed=true. Related, candidate and unclassified "
+                "marked investigation_role=primary_subject or family_member "
+                "with enrichment_allowed=true. Associates, candidates and unclassified "
                 "people are rejected. Check list_enrichers first for the exact "
                 "name and accepted node type. TWO-STEP: always call first "
                 "with approved=false to get a proposal, show it to the user, "
@@ -339,10 +339,10 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "name": "set_investigation_role",
             "description": (
                 "Propose or apply an investigation-role change for an "
-                "Individual node. Roles: primary_subject (the authorized "
+                "Individual node. Roles: primary_subject and family_member (authorized "
                 "investigation target; enables enrichment), related_person, "
                 "associate, witness, organization_contact, candidate_subject, "
-                "family_member, secondary_subject (all keep enrichment "
+                "secondary_subject (all keep enrichment "
                 "disabled). ALWAYS call first with approved=false to get a "
                 "proposal, show it to the user, and only call again with "
                 "approved=true after the user explicitly confirms in this "
@@ -726,10 +726,10 @@ class ChatToolExecutor:
         role = str(properties.get("investigation_role") or "").strip().lower()
         if (
             properties.get("enrichment_allowed") is not True
-            or role != "primary_subject"
+            or role not in ("primary_subject", "family_member")
             or role in {
                 "related_person", "candidate_subject", "associate", "witness",
-                "organization_contact", "family_member", "secondary_subject",
+                "organization_contact", "secondary_subject",
             }
         ):
             raise ValueError(
@@ -976,7 +976,7 @@ class ChatToolExecutor:
             or node_id
         )
         current_role = props.get("investigation_role") or "unspecified"
-        enrichment = normalized == "primary_subject"
+        enrichment = normalized in ("primary_subject", "family_member")
         if not approved:
             return {
                 "status": "approval_required",

@@ -18,7 +18,7 @@
 > **Designed by [CyberISeeYou](https://github.com/cyberiseeyou)**
 
 Custom OSINT tooling built on top of [Flowsint](https://github.com/reconurge/flowsint)
-— 20 custom enrichers, three bot-resistant scrapers, a host API bridge, and
+— 54 custom enrichers, bot-resistant scrapers, a host API bridge, and
 a Maltego transform server — all running locally with a local LLM. No data
 leaves the machine except the queries the scrapers themselves make to public
 sources.
@@ -35,7 +35,7 @@ the two.
 - [What this is](#what-this-is)
 - [Architecture](#architecture)
 - [Repository layout](#repository-layout)
-- [The 20 custom enrichers](#the-20-custom-enrichers)
+- [The 54 custom enrichers](#the-54-custom-enrichers)
 - [The scrapers](#the-scrapers)
 - [The CDP bot-avoidance pattern](#the-cdp-bot-avoidance-pattern)
 - [The host API](#the-host-api)
@@ -55,14 +55,19 @@ A self-hosted OSINT workbench for an investigator:
 
 - **Flowsint** (upstream) provides the graph UI, Neo4j storage, and the
   enricher framework.
-- **20 custom enrichers** add sources Flowsint does not ship:
-  TruePeopleSearch, Indiana MyCase court records, Indiana marriage
-  licenses, FamilyTreeNow, Beacon/Schneider property records, and the
-  username/email/phone tools Sherlock, Holehe, Maigret, Tookie,
-  PhoneInfoga, and Blackbird — plus local-LLM intelligence summaries.
-- **Three scrapers** (`tps.py`, `ftn.py`, `beacon.py`) do the actual
-  fetching, driving a real Chrome browser through CDP so Cloudflare and
-  DataDome treat the traffic as a human.
+- **54 custom enrichers** add sources Flowsint does not ship:
+  TruePeopleSearch, FamilyTreeNow, That's Them, AnyWho, IDCrawl,
+  Nuwber, Find a Grave, Legacy obituaries, Indiana MyCase court
+  records, Indiana marriage licenses, Beacon/Schneider property
+  records, TikTok/Instagram/X/Bluesky public profiles, breach
+  sources (XposedOrNot, HIBP), and the username/email/phone tools
+  Sherlock, Holehe, Maigret, Tookie, WhatsMyName, DeepFind,
+  SocialScan, PhoneInfoga, and Blackbird — plus graph-local family
+  inference, dossiers, timelines, and local-LLM summaries.
+- **Scrapers** in `scrapers/` do the actual fetching. Browser sources
+  drive Mat's real Chrome through CDP (`chrome_cdp.py`) so Cloudflare
+  and DataDome treat the traffic as a human; public APIs and
+  server-rendered pages use plain HTTP.
 - **The host API** (`tps_host_api.py`, port 8000) is the bridge: the
   enrichers (running inside Docker) call it, and it runs the scrapers
   and CLI tools on the host.
@@ -217,10 +222,16 @@ flowsint-osint/
                                      #   mirrors upstream paths)
 ```
 
-## The 20 custom enrichers
+## The 54 custom enrichers
 
 Grouped by source. Every enricher calls the host API (or FLM) and adds
-structured nodes/edges to the sketch — never raw text.
+structured nodes/edges to the sketch — never raw text. Individual
+enrichers are gated: only `primary_subject` and `family_member`
+(relatives, unrestricted since 2026-12-01) inputs run; associates and
+other restricted roles are dropped before any host call. Inferred
+relationships always carry `information_classification=inferred` +
+`needs_review`; masked/partial source data stays partial evidence in
+Documents, never full Phone/Email nodes.
 
 ### TruePeopleSearch (TPS) — 4
 
@@ -341,6 +352,55 @@ age on every person, Beacon address searches send the street only
 then verify city/state from the parcel report, every node carries a
 `collected_at` timestamp, and Beacon parcel photos + sketch become
 `Document` nodes (`HAS_PHOTO` / `HAS_SKETCH`).
+
+### Wave 1 — people search, obituaries, photos, reports (11)
+
+| Enricher | Input → Output |
+|---|---|
+| `individual_to_findagrave` | Individual → memorial, burial Location, family fan-out, obituary parse of the bio |
+| `document_to_obituary` | Document (obituary text) → deceased + survivors/predeceased family structure |
+| `individual_to_thatsthem` | Individual → birth month/year, aliases, partial addresses, family, partial-evidence Document |
+| `email_to_behindtheemail` | Email → service Websites + profile Document (names, locations, dates) |
+| `email_to_zehef` | Email → Gravatar/GitHub Websites, Username nodes, breach/paste Document |
+| `phone_to_validator` | Phone → E164/carrier/line-type props + validation Document |
+| `phone_to_variants` | Phone → Website hits per format variant |
+| `username_to_whatsmyname` | Username → SocialAccount nodes (~690 sites, marker-verified) |
+| `individual_to_photos` | Individual → collected/deduped photos + HAS_PHOTOS Document |
+| `individual_to_dossier` | Individual → structured sourced dossier Document (graph-local) |
+| `individual_to_timeline` | Individual → dated event timeline Document (graph-local) |
+
+### Wave 2 — more people search, social, breaches, inference (23)
+
+| Enricher | Input → Output |
+|---|---|
+| `individual_to_anywho` | Individual → address history with year ranges, relatives, partial-evidence Document |
+| `individual_to_idcrawl` | Individual → background record, relatives, candidate profiles/usernames |
+| `individual_to_nuwber` | Individual → full DOB/phones, address history, FAQ family (explicit error while Cloudflare-blocked) |
+| `individual_to_legacy` | Individual → obituary Document + family fan-out |
+| `username_to_deepfind` | Username → candidate SocialAccounts by category |
+| `username_to_tiktok` | Username → TikTok SocialAccount + profile Document |
+| `username_to_instagram` | Username → Instagram SocialAccount + profile Document |
+| `username_to_x` | Username → X SocialAccount + profile Document |
+| `username_to_bluesky` | Username → Bluesky SocialAccount (ATProto) + posts Document |
+| `username_to_github_emails` | Username → published Email nodes + GitHub account |
+| `username_to_socialscan` | Username → taken-platform candidate accounts + availability Document |
+| `email_to_socialscan` | Email → registration-signal Document + exposed Username nodes |
+| `email_to_xposedornot` | Email → breach Document |
+| `email_to_hibp` | Email → HIBP breach/paste Document (fail-loud) |
+| `individual_to_email_permutations` | Individual → validated candidate Email nodes + leads Document |
+| `individual_to_dorks` | Individual → Website evidence from templated searches (DDG/Bing/Google/Yandex) |
+| `individual_to_records` | Individual → official-records routes Document for the jurisdiction |
+| `individual_to_reverse_image` | Individual → Lens/Yandex/TinEye match Websites for graph photos |
+| `document_to_reverse_image` | Document (image URL) → reverse-image match Websites |
+| `document_to_exif` | Document (file) → EXIF metadata Document + GPS Location + serial pivots |
+| `phone_to_prior_holder` | Phone → restricted holder nodes + POSSIBLE_CONNECTION flags vs the POI |
+| `individual_to_family_graph` | Individual → family-tree Document + composed two-hop kinship edges (graph-local) |
+| `individual_to_coresidence` | Individual → possible family-role inferences from shared addresses (graph-local) |
+
+`individual_to_mycase` also carries the T28 children inference: a
+dissolution case with children indicators (DC type code, "with
+children", docket custody/support mentions) yields a
+possible-minor-children Document — child names are never invented.
 
 ## The scrapers
 
@@ -535,7 +595,7 @@ What `setup.sh` does, in order:
 6. Installs Docker if missing, clones upstream Flowsint, generates
    `.env` with random `AUTH_SECRET` / `MASTER_VAULT_KEY_V1` (never
    overwrites an existing `.env`), applies the compose override, copies
-   the 20 enrichers into the tree, and starts the stack.
+   the enrichers into the tree, and starts the stack.
 7. Installs the runtime files (scrapers, host API, Maltego) and the
    systemd user units, and enables linger.
 
@@ -769,7 +829,7 @@ To verify the registry picked up the custom enrichers:
 docker exec flowsint-api-dev python -c \
   "from flowsint_enrichers.registry import load_all_enrichers, ENRICHER_REGISTRY; \
    load_all_enrichers(); print(len(ENRICHER_REGISTRY))"
-# expect 70 (50 upstream + 20 custom)
+# expect 104 (50 upstream + 54 custom)
 ```
 
 A module with a syntax error fails import **silently** and vanishes from

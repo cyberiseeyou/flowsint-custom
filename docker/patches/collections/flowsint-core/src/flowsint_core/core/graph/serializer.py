@@ -74,12 +74,32 @@ class GraphSerializer:
         try:
             return DetectedType(**properties)
         except ValidationError as e:
-            # if fields fail let's still return the object with problematic fields filtered
-            invalid_fields = {err["loc"][0] for err in e.errors()}
-            cleaned_props = {
-                k: v for k, v in properties.items() if k not in invalid_fields
+            # _clean_empty_values strips ""/None, which removes
+            # required string fields that were legitimately empty
+            # (e.g. a city-level Location with no street/ZIP yet).
+            # Dropping those fields cannot fix a missing-required
+            # error, and letting it raise breaks every graph read
+            # for the sketch. Fill missing required string fields
+            # with "" and drop only invalid non-required fields.
+            props = dict(properties)
+            required = {
+                name
+                for name, field in DetectedType.model_fields.items()
+                if field.is_required()
             }
-            return DetectedType(**cleaned_props)
+            for name in required:
+                if name not in props:
+                    props[name] = ""
+            invalid_fields = {err["loc"][0] for err in e.errors()}
+            for name in invalid_fields - required:
+                props.pop(name, None)
+            try:
+                return DetectedType(**props)
+            except ValidationError:
+                # Last resort: coerce invalid required values to str.
+                for name in invalid_fields & required:
+                    props[name] = str(props.get(name) or "")
+                return DetectedType(**props)
 
     @staticmethod
     def graph_node_to_flowsint_type(node: GraphNode) -> FlowsintType:

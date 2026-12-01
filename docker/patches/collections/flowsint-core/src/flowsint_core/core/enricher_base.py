@@ -36,6 +36,13 @@ def build_params_model(params_schema: list) -> BaseModel:
             default = param.get("default", None)
         else:
             default = ... if required else param.get("default")
+        # ParamsModel fields are all str (see above); a numeric or
+        # boolean schema default (0, 3, False) would fail pydantic
+        # validation and kill the enricher before scan() runs
+        # (live failure 2026-12-01: username_to_whatsmyname).
+        # Normalize defaults to str; enrichers int()/bool-parse.
+        if default is not None and default is not ... and not isinstance(default, str):
+            default = str(default)
 
         fields[name] = (
             Optional[type],
@@ -143,6 +150,13 @@ class Enricher(ABC):
         # Always resolve parameters, even if self.params is empty
         # This allows vault secrets to be fetched by name from params_schema
         resolved_params = self.resolve_params()
+        # ParamsModel fields are str; coerce numeric/bool values
+        # arriving from API/UI launches so validation cannot fail
+        # on type alone.
+        resolved_params = {
+            k: (str(v) if v is not None and not isinstance(v, str) else v)
+            for k, v in resolved_params.items()
+        }
 
         # Strict validation after resolution
         try:
@@ -446,13 +460,13 @@ class Enricher(ABC):
     def _enrichment_blocked(cls, item: Any) -> bool:
         """Investigation-role gate, enforced for every enricher.
 
-        Individual inputs are fail-closed: only an explicitly
-        authorized primary subject (investigation_role=
-        "primary_subject" and enrichment_allowed true — bool True,
-        "true", or 1) may be enriched. Related people, candidates,
-        witnesses, and legacy unclassified Individuals are graph
-        evidence, not enrichment targets, until an investigator
-        promotes them.
+        Individual inputs are fail-closed with two authorized roles:
+        an explicitly authorized primary subject or a family member
+        (relatives are unrestricted — Mat, 2026-12-01), each with
+        enrichment_allowed true (bool True, "true", or 1). Associates,
+        candidates, witnesses, and legacy unclassified Individuals
+        are graph evidence, not enrichment targets, until an
+        investigator designates them primary_subject/family_member.
 
         Non-Individual inputs (Phone, Email, Location, ...) pass
         unless enrichment_allowed is explicitly false.
@@ -468,7 +482,7 @@ class Enricher(ABC):
                 )
                 or (allowed == 1 and not isinstance(allowed, bool))
             )
-            return not (allowed_ok and role == "primary_subject")
+            return not (allowed_ok and role in {"primary_subject", "family_member"})
         if allowed is False:
             return True
         return isinstance(allowed, str) and allowed.strip().lower() == "false"
@@ -496,10 +510,11 @@ class Enricher(ABC):
                         self.sketch_id,
                         {"message": (
                             f"Enricher {self.name()} skipped '{label}': "
-                            "not an authorized primary subject "
-                            "(investigation_role/enrichment_allowed). "
-                            "Promote the node to primary_subject with "
-                            "enrichment_allowed=true to enrich it."
+                            "not an authorized primary subject or family "
+                            "member (investigation_role/enrichment_allowed). "
+                            "Designate the node primary_subject or "
+                            "family_member with enrichment_allowed=true "
+                            "to enrich it. Associates stay restricted."
                         )},
                     )
                 else:
