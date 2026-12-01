@@ -76,8 +76,10 @@ class SuggestionStatus(str, Enum):
 class InvestigationRole(str, Enum):
     """Role an entity plays in an investigation.
 
-    Only PRIMARY_SUBJECT may be enriched; every other role is graph-only
-    unless an investigator explicitly promotes the entity.
+    PRIMARY_SUBJECT and FAMILY_MEMBER may be enriched (relatives are
+    unrestricted — Mat, 2026-12-01); every other role, including
+    ASSOCIATE, is graph-only unless an investigator explicitly
+    designates the entity as a subject or family member.
     """
 
     PRIMARY_SUBJECT = "primary_subject"

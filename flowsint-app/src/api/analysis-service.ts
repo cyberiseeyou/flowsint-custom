@@ -22,6 +22,20 @@ export const analysisService = {
       body: body
     })
   },
+  generate: async (
+    investigationId: string,
+    sketchId: string,
+    title?: string
+  ): Promise<any> => {
+    return fetchWithAuth(`/api/analyses/generate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        investigation_id: investigationId,
+        sketch_id: sketchId,
+        ...(title ? { title } : {})
+      })
+    })
+  },
   update: async (analysisId: string, body: BodyInit): Promise<any> => {
     return fetchWithAuth(`/api/analyses/${analysisId}`, {
       method: 'PUT',

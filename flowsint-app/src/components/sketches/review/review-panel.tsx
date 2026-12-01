@@ -6,22 +6,28 @@ import { toast } from 'sonner'
 import {
   AlertTriangle,
   Check,
+  Eye,
   GitMerge,
   Link2,
   ListChecks,
+  Loader2,
   Play,
   RefreshCw,
   RotateCcw,
+  Star,
+  UserPlus,
   X
 } from 'lucide-react'
 import { useCollectionStore } from '@/stores/collection-store'
 import { useGraphControls } from '@/stores/graph-controls-store'
 import { usePermissions } from '@/hooks/use-can'
+import { enricherService } from '@/api/enricher-service'
 import {
   investigationRecordsService,
   type EnrichmentJob,
   type IdentifierEvidence,
   type MergeCandidate,
+  type NextStep,
   type ReviewQueue
 } from '@/api/investigation-records-service'
 
@@ -32,8 +38,18 @@ const identifierText = (entry: IdentifierEvidence): string => {
   return `${entry.field}: ${String(entry.a ?? '?')} vs ${String(entry.b ?? '?')}`
 }
 
-const SectionTitle = ({ icon, title, count }: { icon: React.ReactNode; title: string; count: number }) => (
-  <div className="flex items-center gap-1.5 pt-3 pb-1">
+const SectionTitle = ({
+  icon,
+  title,
+  count,
+  id
+}: {
+  icon: React.ReactNode
+  title: string
+  count: number
+  id?: string
+}) => (
+  <div id={id} className="flex items-center gap-1.5 pt-3 pb-1 scroll-mt-2">
     {icon}
     <span className="text-xs font-medium">{title}</span>
     <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
@@ -184,6 +200,134 @@ const JobRow = memo(
   }
 )
 
+const PRIORITY_STYLES: Record<number, string> = {
+  1: 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30',
+  2: 'bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30',
+  3: 'bg-yellow-500/15 text-yellow-600 dark:text-yellow-400 border-yellow-500/30',
+  4: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30',
+  5: 'bg-muted text-muted-foreground border-border'
+}
+
+const NextStepCard = memo(
+  ({
+    step,
+    busy,
+    canEdit,
+    onLaunch,
+    onPromote,
+    onRetryJob,
+    onOpenReview
+  }: {
+    step: NextStep
+    busy: boolean
+    canEdit: boolean
+    onLaunch: (step: NextStep) => void
+    onPromote: (step: NextStep, role: string) => void
+    onRetryJob: (jobId: string) => void
+    onOpenReview: (section: 'merges' | 'contradictions') => void
+  }) => {
+    const action = step.action
+    const title =
+      step.title ?? step.label ?? step.enricher ?? step.kind.split('_').join(' ')
+    const priority = step.priority != null ? Math.min(5, Math.max(1, step.priority)) : null
+    const launchEnricher =
+      action?.type === 'launch_enricher' ? action.enricher : step.enricher
+    const launchNodeId = action?.type === 'launch_enricher' ? action.node_id : step.node_id
+    const promoteUuid = action?.type === 'promote' ? action.node_uuid : step.node_uuid
+    const retryJobId = action?.type === 'retry_job' ? action.job_id : step.job_id
+    return (
+      <div className="rounded-lg border bg-card p-3 space-y-2">
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-sm font-medium leading-snug">{title}</p>
+          {priority != null && (
+            <Badge
+              variant="outline"
+              className={`text-[10px] px-1.5 py-0 shrink-0 ${PRIORITY_STYLES[priority]}`}
+            >
+              P{priority}
+            </Badge>
+          )}
+        </div>
+        {step.detail && (
+          <p className="text-[11px] text-muted-foreground leading-relaxed">{step.detail}</p>
+        )}
+        {launchEnricher && launchNodeId && (
+          <Button
+            size="sm"
+            className="h-7 text-xs"
+            disabled={!canEdit || busy}
+            onClick={() => onLaunch(step)}
+          >
+            {busy ? (
+              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+            ) : (
+              <Play className="h-3 w-3 mr-1" />
+            )}
+            Run {launchEnricher}
+          </Button>
+        )}
+        {action?.type === 'promote' && promoteUuid && (
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              disabled={!canEdit || busy}
+              onClick={() => onPromote(step, 'family_member')}
+            >
+              {busy ? (
+                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+              ) : (
+                <UserPlus className="h-3 w-3 mr-1" />
+              )}
+              Family member
+            </Button>
+            <Button
+              size="sm"
+              className="h-7 text-xs"
+              disabled={!canEdit || busy}
+              onClick={() => onPromote(step, 'primary_subject')}
+            >
+              {busy ? (
+                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+              ) : (
+                <Star className="h-3 w-3 mr-1" />
+              )}
+              Primary subject
+            </Button>
+          </div>
+        )}
+        {action?.type === 'retry_job' && retryJobId && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            disabled={!canEdit || busy}
+            onClick={() => onRetryJob(retryJobId)}
+          >
+            {busy ? (
+              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3 w-3 mr-1" />
+            )}
+            Retry
+          </Button>
+        )}
+        {action?.type === 'open_review' && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            onClick={() => onOpenReview(action.section)}
+          >
+            <Eye className="h-3 w-3 mr-1" /> Review
+          </Button>
+        )}
+      </div>
+    )
+  }
+)
+
 /**
  * Review tab: everything awaiting an investigator decision — merge
  * candidates (approve/reject/retry), relationship suggestions,
@@ -199,6 +343,18 @@ export const ReviewPanel = memo(function ReviewPanel() {
   const [jobs, setJobs] = useState<EnrichmentJob[]>([])
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [busySteps, setBusySteps] = useState<Record<string, boolean>>({})
+
+  const stepKey = (step: NextStep, index: number): string => step.id ?? `step-${index}`
+
+  const setStepBusy = (key: string, value: boolean) =>
+    setBusySteps((prev) => ({ ...prev, [key]: value }))
+
+  const scrollToSection = (section: 'merges' | 'contradictions') => {
+    document
+      .getElementById(section === 'merges' ? 'review-merges' : 'review-contradictions')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   const load = useCallback(async () => {
     if (!sketchId) return
@@ -222,6 +378,55 @@ export const ReviewPanel = memo(function ReviewPanel() {
   useEffect(() => {
     load()
   }, [load])
+
+  const launchStep = async (step: NextStep, index: number) => {
+    if (!sketchId) return
+    const enricher =
+      step.action?.type === 'launch_enricher' ? step.action.enricher : step.enricher
+    const nodeId = step.action?.type === 'launch_enricher' ? step.action.node_id : step.node_id
+    if (!enricher || !nodeId) return
+    const key = stepKey(step, index)
+    setStepBusy(key, true)
+    try {
+      await enricherService.launch(
+        enricher,
+        JSON.stringify({ node_ids: [nodeId], sketch_id: sketchId })
+      )
+      toast.success(`Enricher ${enricher} launched.`)
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : `Failed to launch ${enricher}.`)
+    } finally {
+      setStepBusy(key, false)
+    }
+  }
+
+  const promoteStep = async (step: NextStep, index: number, role: string) => {
+    if (!sketchId) return
+    const nodeUuid =
+      step.action?.type === 'promote' ? step.action.node_uuid : step.node_uuid
+    if (!nodeUuid) return
+    const key = stepKey(step, index)
+    setStepBusy(key, true)
+    try {
+      await investigationRecordsService.designateSubject(sketchId, {
+        node_uuid: nodeUuid,
+        role,
+        notes: 'Promoted from review next steps'
+      })
+      toast.success(
+        role === 'primary_subject'
+          ? 'Designated as primary subject.'
+          : 'Designated as family member.'
+      )
+      refreshGraph?.()
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Designation failed.')
+    } finally {
+      setStepBusy(key, false)
+    }
+  }
 
   const decide = async (id: string, approve: boolean) => {
     if (!sketchId) return
@@ -305,6 +510,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
       <ScrollArea className="flex-1 min-h-0">
         <div className="px-3 pb-4 space-y-2">
           <SectionTitle
+            id="review-merges"
             icon={<GitMerge className="h-3.5 w-3.5 text-muted-foreground" />}
             title="Merge candidates"
             count={candidates.length}
@@ -354,6 +560,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
           )}
 
           <SectionTitle
+            id="review-contradictions"
             icon={<AlertTriangle className="h-3.5 w-3.5 text-muted-foreground" />}
             title="Contradictions"
             count={queue?.contradictions.length ?? 0}
@@ -411,12 +618,16 @@ export const ReviewPanel = memo(function ReviewPanel() {
             count={queue?.next_steps.length ?? 0}
           />
           {(queue?.next_steps ?? []).map((s, i) => (
-            <div key={i} className="rounded-lg border bg-card p-3 space-y-1">
-              <p className="text-sm font-medium">
-                {s.label ?? s.enricher ?? s.kind.split('_').join(' ')}
-              </p>
-              <p className="text-[11px] text-muted-foreground leading-relaxed">{s.detail}</p>
-            </div>
+            <NextStepCard
+              key={stepKey(s, i)}
+              step={s}
+              busy={busy || !!busySteps[stepKey(s, i)]}
+              canEdit={canEdit}
+              onLaunch={(step) => launchStep(step, i)}
+              onPromote={(step, role) => promoteStep(step, i, role)}
+              onRetryJob={retryJob}
+              onOpenReview={scrollToSection}
+            />
           ))}
           {queue && queue.next_steps.length === 0 && (
             <p className="text-[11px] text-muted-foreground">Nothing outstanding.</p>

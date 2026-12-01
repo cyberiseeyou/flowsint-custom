@@ -1,12 +1,14 @@
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Depends, status
-from typing import List
+from pydantic import BaseModel
+from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.models import Profile
 from flowsint_core.core.services import (
     create_analysis_service,
+    generate_analysis,
     NotFoundError,
     PermissionDeniedError,
 )
@@ -14,6 +16,14 @@ from app.api.deps import get_current_user
 from app.api.schemas.analysis import AnalysisRead, AnalysisCreate, AnalysisUpdate
 
 router = APIRouter()
+
+
+class AnalysisGenerateRequest(BaseModel):
+    """Request body for AI analysis generation."""
+
+    investigation_id: UUID
+    sketch_id: UUID
+    title: Optional[str] = None
 
 
 @router.get("", response_model=List[AnalysisRead])
@@ -42,6 +52,29 @@ def create_analysis(
             investigation_id=payload.investigation_id,
             owner_id=current_user.id,
         )
+    except PermissionDeniedError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+@router.post(
+    "/generate", response_model=AnalysisRead, status_code=status.HTTP_201_CREATED
+)
+def generate_analysis_endpoint(
+    payload: AnalysisGenerateRequest,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Generate a new AI-completed analysis from a sketch's graph."""
+    try:
+        return generate_analysis(
+            db,
+            payload.investigation_id,
+            payload.sketch_id,
+            current_user.id,
+            title=payload.title,
+        )
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="Sketch not found")
     except PermissionDeniedError:
         raise HTTPException(status_code=403, detail="Forbidden")
 

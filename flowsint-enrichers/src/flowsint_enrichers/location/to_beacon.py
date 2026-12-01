@@ -90,7 +90,9 @@ class LocationToBeaconEnricher(Enricher):
             if isinstance(item, str):
                 cleaned.append(Location.from_string(item.strip()))
             elif isinstance(item, dict) and item.get("address"):
-                cleaned.append(Location(**item))
+                cleaned.append(Location(
+                    **{"city": "", "state": "", "zip": "", "country": "US", **item}
+                ))
             elif isinstance(item, Location):
                 cleaned.append(item)
         if not cleaned:

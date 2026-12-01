@@ -12,12 +12,14 @@ Contents:
   ``information_classification`` (observed / corroborated / inferred
   / verified). A second independent source upgrades observed →
   corroborated; verified is never downgraded by stamping.
-- Investigation roles — ``mark_subject`` / ``mark_related`` set
-  ``investigation_role`` and ``enrichment_allowed``. Related people
-  (relatives, associates, co-owners, spouses, reverse-lookup
-  discoveries) are graph entities, NOT enrichment targets:
-  ``enrichment_allowed=False`` is enforced by the enricher framework
-  gate, the chat tools, and the host API merge endpoint.
+- Investigation roles — ``mark_subject`` / ``mark_family`` /
+  ``mark_related`` set ``investigation_role`` and
+  ``enrichment_allowed``. Primary subjects and family members
+  (relatives) are unrestricted enrichment targets (Mat, 2026-12-01).
+  Associates, co-owners, witnesses, and reverse-lookup discoveries
+  stay restricted: ``enrichment_allowed=False`` is enforced by the
+  enricher framework gate, the chat tools, and the host API merge
+  endpoint.
 - ``host_api_post`` — authenticated POST to the host API bridge
   (bearer token from the ``TPS_HOST_API_TOKEN`` environment variable).
 - ``RelationshipTracker`` — separates node deduplication from
@@ -28,18 +30,22 @@ Contents:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
+
+from flowsint_enrichers import partial_identifiers as _pi
 
 logger = logging.getLogger("flowsint_enrichers.osint_common")
 
 # Investigation roles (stored on Individual nodes).
 ROLE_PRIMARY_SUBJECT = "primary_subject"
+ROLE_FAMILY_MEMBER = "family_member"
 ROLE_RELATED_PERSON = "related_person"
 ROLE_ASSOCIATE = "associate"
 ROLE_WITNESS = "witness"
@@ -212,6 +218,181 @@ def provenance(source: str) -> Dict[str, str]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Partial (masked) identifiers
+#
+# People-search sources mask phones/emails server-side. The masks are
+# stored on the Individual as structured partials (JSON props
+# ``partial_phones`` / ``partial_emails``) so they can partially
+# verify later candidates and be completed when a full value from
+# another source satisfies the mask (``completed_partials`` records
+# each completion). Logic lives in partial_identifiers.py, shared
+# with the host-side scrapers and entity resolution.
+# ---------------------------------------------------------------------------
+
+_PARTIAL_PROP_KEYS = (
+    "partial_phones", "partial_emails",
+    "phone_prefixes_partial", "masked_emails_partial",
+    "completed_partials",
+)
+
+
+def _node_props_dict(node: Any) -> Dict[str, Any]:
+    """Collect the partial-identifier props of a node into a dict."""
+    if isinstance(node, dict):
+        props = node.get("nodeProperties") or node
+        return {k: props.get(k) for k in _PARTIAL_PROP_KEYS}
+    return {k: _get_prop(node, k) for k in _PARTIAL_PROP_KEYS}
+
+
+def _identifier_strings(value: Any, attr: str) -> List[str]:
+    """Flatten Phone/Email objects or raw strings to value strings."""
+    out: List[str] = []
+    if value is None:
+        return out
+    items = value if isinstance(value, (list, tuple)) else [value]
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, dict):
+            raw = item.get(attr) or item.get("value") or item.get("email")
+        else:
+            raw = getattr(item, attr, None)
+        text = str(raw if raw is not None else item).strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def known_identifiers(node: Any) -> Dict[str, Any]:
+    """Known full + partial identifiers of a node, for host-API calls.
+
+    Returns the payload fields people-search endpoints accept for
+    partial verification: ``known_phones``, ``known_emails``,
+    ``known_partial_phones``, ``known_partial_emails``.
+    """
+    phones = _identifier_strings(_get_prop(node, "phone_numbers"), "number")
+    phones += _identifier_strings(_get_prop(node, "phones"), "number")
+    phones += _identifier_strings(_get_prop(node, "phone"), "number")
+    emails = _identifier_strings(_get_prop(node, "email_addresses"), "email")
+    emails += _identifier_strings(_get_prop(node, "emails"), "email")
+    emails += _identifier_strings(_get_prop(node, "email"), "email")
+    partial_phones, partial_emails = _pi.partials_from_props(
+        _node_props_dict(node)
+    )
+    return {
+        "known_phones": sorted(set(phones)),
+        "known_emails": sorted(set(e.lower() for e in emails)),
+        "known_partial_phones": partial_phones,
+        "known_partial_emails": partial_emails,
+    }
+
+
+def merge_partial_identifiers(
+    node: Any,
+    partial_phones: List[Dict[str, Any]],
+    partial_emails: List[Dict[str, Any]],
+    source: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Merge new masked identifiers into a node's stored partials.
+
+    Compatible masks accumulate (a prefix mask plus a last-4 mask
+    of the same number merge into a stronger partial); conflicting
+    masks stay separate. Props are stored as JSON strings.
+
+    Returns:
+        The node's full (partial_phones, partial_emails) after merge.
+    """
+    existing_p, existing_e = _pi.partials_from_props(_node_props_dict(node))
+    stamp_time = now_iso()
+    merged_p = _pi.merge_phone_partials(
+        existing_p, partial_phones or [], source, stamp_time
+    )
+    merged_e = _pi.merge_email_partials(
+        existing_e, partial_emails or [], source, stamp_time
+    )
+    try:
+        if merged_p:
+            _set_prop(node, "partial_phones", json.dumps(merged_p))
+        if merged_e:
+            _set_prop(node, "partial_emails", json.dumps(merged_e))
+    except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
+        logger.warning("merge_partial_identifiers failed: %s", exc)
+    return merged_p, merged_e
+
+
+def reconcile_partials(
+    node: Any,
+    full_phones: List[str],
+    full_emails: List[str],
+    source: str,
+) -> List[Dict[str, Any]]:
+    """Complete stored partials that new full values satisfy.
+
+    A partial is completed when a full phone/email matches every
+    visible position of the mask. Completed partials move to the
+    ``completed_partials`` prop with the full value, the completing
+    source, and a timestamp; the partial itself is retained there
+    as evidence (nothing is deleted).
+
+    Returns:
+        The completion records created by this call.
+    """
+    partial_phones, partial_emails = _pi.partials_from_props(
+        _node_props_dict(node)
+    )
+    if not (partial_phones or partial_emails):
+        return []
+    completions: List[Dict[str, Any]] = []
+    remaining_p: List[Dict[str, Any]] = []
+    for partial in partial_phones:
+        record = None
+        for full in full_phones or []:
+            record = _pi.complete_phone_partial(partial, full, source)
+            if record:
+                break
+        if record:
+            record["completed_at"] = now_iso()
+            record["partial_sources"] = partial.get("sources") or []
+            completions.append(record)
+        else:
+            remaining_p.append(partial)
+    remaining_e: List[Dict[str, Any]] = []
+    for partial in partial_emails:
+        record = None
+        for full in full_emails or []:
+            record = _pi.complete_email_partial(partial, full, source)
+            if record:
+                break
+        if record:
+            record["completed_at"] = now_iso()
+            record["partial_sources"] = partial.get("sources") or []
+            completions.append(record)
+        else:
+            remaining_e.append(partial)
+    if not completions:
+        return []
+    try:
+        _set_prop(node, "partial_phones", json.dumps(remaining_p))
+        _set_prop(node, "partial_emails", json.dumps(remaining_e))
+        existing = _pi._coerce_partial_list(
+            _get_prop(node, "completed_partials")
+        )
+        _set_prop(
+            node, "completed_partials", json.dumps(existing + completions)
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reconcile_partials failed: %s", exc)
+        return []
+    for record in completions:
+        logger.info(
+            "partial completed: %s %s -> %s (by %s)",
+            record.get("kind"), record.get("partial_raw"),
+            record.get("full"), source,
+        )
+    return completions
+
+
 def mark_subject(node: Any) -> Any:
     """Mark an Individual as the primary investigation subject.
 
@@ -227,16 +408,40 @@ def mark_subject(node: Any) -> Any:
     return node
 
 
-def mark_related(node: Any, role: str = ROLE_RELATED_PERSON) -> Any:
-    """Mark an Individual as a related (non-target) person.
+def mark_family(node: Any) -> Any:
+    """Mark an Individual as a family member (unrestricted relative).
 
-    Sets investigation_role and enrichment_allowed=False so the
-    framework gate, chat tools, and host API refuse to enrich this
-    person until an investigator promotes them. Never downgrades a
-    node already marked primary_subject.
+    Sets investigation_role=family_member and
+    enrichment_allowed=True: relatives may be enriched like a primary
+    subject (Mat, 2026-12-01). Never downgrades a node already
+    marked primary_subject. Family status wins over an earlier
+    associate marking when a person appears in both categories.
     """
     try:
         if _get_prop(node, "investigation_role") == ROLE_PRIMARY_SUBJECT:
+            return node
+        _set_prop(node, "investigation_role", ROLE_FAMILY_MEMBER)
+        _set_prop(node, "enrichment_allowed", True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mark_family failed: %s", exc)
+    return node
+
+
+def mark_related(node: Any, role: str = ROLE_RELATED_PERSON) -> Any:
+    """Mark an Individual as a restricted related person.
+
+    Sets investigation_role and enrichment_allowed=False so the
+    framework gate, chat tools, and host API refuse to enrich this
+    person until an investigator designates them primary_subject or
+    family_member. Used for associates, co-owners, witnesses, and
+    reverse-lookup discoveries. Never downgrades a node already
+    marked primary_subject or family_member.
+    """
+    try:
+        if _get_prop(node, "investigation_role") in (
+            ROLE_PRIMARY_SUBJECT,
+            ROLE_FAMILY_MEMBER,
+        ):
             return node
         _set_prop(node, "investigation_role", role)
         _set_prop(node, "enrichment_allowed", False)
@@ -246,11 +451,12 @@ def mark_related(node: Any, role: str = ROLE_RELATED_PERSON) -> Any:
 
 
 def enrichment_blocked(node_or_props: Any) -> bool:
-    """True unless the entity is an explicitly authorized primary subject.
+    """True unless the entity is an authorized subject or relative.
 
-    Fail-closed: an Individual must carry
-    investigation_role="primary_subject" and enrichment_allowed=true
+    Fail-closed: an Individual must carry investigation_role
+    "primary_subject" or "family_member" and enrichment_allowed=true
     (bool True, "true", or 1) before enrichment may act on it.
+    Associates stay restricted.
     """
     from flowsint_enrichers.osint_policy import is_enrichment_allowed
 
@@ -388,10 +594,10 @@ def fan_out_tps_person(
     a phone/email/address/relative, the second person's relationship
     was silently dropped. Here nodes dedupe by key and relationships
     dedupe by (source, target, type) via ``tracker``, so shared
-    identifiers keep every edge. Relatives and associates are marked
-    as related people with enrichment blocked — they are relationship
-    evidence, not enrichment targets. Every created node and edge
-    carries provenance (collected_at, source, classification).
+    identifiers keep every edge. Relatives are marked family_member
+    (unrestricted enrichment targets); associates stay restricted.
+    Every created node and edge carries provenance (collected_at,
+    source, classification).
 
     Args:
         enricher: The running enricher (create_node/create_relationship).
@@ -407,11 +613,14 @@ def fan_out_tps_person(
         getattr(individual, "age", None),
     )
     prov = provenance(source)
+    full_phones: List[str] = []
+    full_emails: List[str] = []
 
     for phone_info in tps_data.get("phones", []):
         num = phone_info.get("number")
         if not num:
             continue
+        full_phones.append(str(num))
         key = f"phone:{num}"
         phone_obj = Phone(number=num)
         if not tracker.node_seen(key):
@@ -429,6 +638,7 @@ def fan_out_tps_person(
     for em in tps_data.get("emails", []):
         if not em:
             continue
+        full_emails.append(str(em))
         key = f"email:{em.strip().lower()}"
         email_obj = Email(email=em)
         if not tracker.node_seen(key):
@@ -471,9 +681,9 @@ def fan_out_tps_person(
         if loc not in individual.previous_addresses:
             individual.previous_addresses.append(loc)
 
-    for category, rel_type, role in [
-        ("possible_relatives", "RELATED_TO", ROLE_RELATED_PERSON),
-        ("possible_associates", "ASSOCIATED_WITH", ROLE_ASSOCIATE),
+    for category, rel_type, is_family in [
+        ("possible_relatives", "RELATED_TO", True),
+        ("possible_associates", "ASSOCIATED_WITH", False),
     ]:
         for person_dict in tps_data.get(category, []):
             rel_name = person_dict.get("name")
@@ -484,7 +694,10 @@ def fan_out_tps_person(
             rel_individual = Individual.from_string(rel_name)
             if rel_age:
                 rel_individual.age = rel_age
-            mark_related(rel_individual, role)
+            if is_family:
+                mark_family(rel_individual)
+            else:
+                mark_related(rel_individual, ROLE_ASSOCIATE)
             if not tracker.node_seen(key):
                 tracker.mark_node(key)
                 enricher.create_node(stamp(rel_individual, source=source))
@@ -492,6 +705,39 @@ def fan_out_tps_person(
                 enricher.create_relationship(
                     individual, rel_individual, rel_type, properties=prov
                 )
+
+    # Full values from this source complete any stored masks they
+    # satisfy (e.g. a That's Them prefix completed by a TPS number).
+    if full_phones or full_emails:
+        reconcile_partials(individual, full_phones, full_emails, source)
+
+    # Plain-string identifier props: Phone/Email objects do not
+    # survive graph serialization as node props (they live as nodes
+    # + edges), so entity resolution and partial verification read
+    # these string lists from the Individual itself.
+    try:
+        existing_phones = _identifier_strings(
+            _get_prop(individual, "phones"), "number"
+        )
+        merged_phones = sorted(set(existing_phones) | set(full_phones))
+        if merged_phones:
+            _set_prop(individual, "phones", merged_phones)
+        existing_emails = _identifier_strings(
+            _get_prop(individual, "emails"), "email"
+        )
+        merged_emails = sorted(
+            set(e.lower() for e in existing_emails)
+            | set(e.lower() for e in full_emails)
+        )
+        if merged_emails:
+            _set_prop(individual, "emails", merged_emails)
+    except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
+        logger.warning("identifier string props failed: %s", exc)
+
+    # The subject node was created before this fan-out ran; persist
+    # the props mutated above (phones/emails strings, reconciled
+    # partials, current/previous addresses) with a second upsert.
+    enricher.create_node(stamp(individual, source=source))
 
 
 def formal_first_name(first: str) -> Optional[str]:
@@ -566,3 +812,210 @@ def extract_street_address(address: str) -> str:
     if m:
         return m.group(1).strip()
     return addr
+
+
+def fan_out_family(
+    enricher: Any,
+    anchor: Any,
+    people: List[Dict[str, Any]],
+    source: str,
+    tracker: RelationshipTracker,
+) -> Dict[str, Any]:
+    """Create family-member nodes + RELATED_TO edges from an anchor.
+
+    Relatives are unrestricted (Mat, 2026-12-01): every person here is
+    marked family_member. Stated relationships carry classification
+    observed; inferred ones carry inferred + needs_review so the
+    Review tab can surface them. Survivor cities become Location
+    nodes with LIVES_AT edges.
+
+    Args:
+        enricher: The running enricher (create_node/create_relationship).
+        anchor: The Individual the relationships are stated against
+            (the POI, or a deceased relative).
+        people: Dicts with name, relationship (to anchor), basis
+            ("stated"|"inferred"), and optional city, state,
+            birth_year, death_year, photo_url, maiden_name,
+            cited_text, memorial_id, url.
+        source: Provenance source identifier.
+        tracker: Run-scoped RelationshipTracker.
+
+    Returns:
+        Mapping of person name -> created Individual (for chaining).
+    """
+    from flowsint_types import Individual, Location
+
+    created: Dict[str, Any] = {}
+    anchor_key = person_key(
+        getattr(anchor, "full_name", "") or "", getattr(anchor, "age", None)
+    )
+    for person in people:
+        name = (person.get("name") or "").strip()
+        if not name:
+            continue
+        if names_match(name, getattr(anchor, "full_name", "") or ""):
+            continue
+        birth_year = person.get("birth_year")
+        age = None
+        if birth_year:
+            try:
+                age = max(0, datetime.now(timezone.utc).year - int(birth_year))
+            except (TypeError, ValueError):
+                age = None
+        key = person_key(name, age)
+        ind = Individual.from_string(name)
+        if age is not None:
+            ind.age = age
+        if birth_year:
+            ind.birth_date = str(birth_year)
+        if person.get("death_year"):
+            ind.death_date = str(person["death_year"])
+            ind.is_deceased = True
+        if person.get("maiden_name"):
+            ind.maiden_name = person["maiden_name"]
+        if person.get("photo_url"):
+            _set_prop(ind, "photo_url", person["photo_url"])
+        if person.get("memorial_id"):
+            _set_prop(ind, "findagrave_memorial_id", str(person["memorial_id"]))
+        if person.get("url"):
+            _set_prop(ind, "source_url", person["url"])
+        mark_family(ind)
+        basis = person.get("basis") or "stated"
+        classification = CLASS_OBSERVED if basis == "stated" else CLASS_INFERRED
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            enricher.create_node(stamp(ind, source=source, classification=classification))
+        created[name] = ind
+        props = provenance(source)
+        props["information_classification"] = classification
+        props["relationship"] = person.get("relationship") or "relative"
+        props["relationship_basis"] = basis
+        if person.get("cited_text"):
+            props["cited_text"] = str(person["cited_text"])[:300]
+        if basis != "stated":
+            props["needs_review"] = True
+        if tracker.should_create_relationship(anchor_key, key, "RELATED_TO"):
+            enricher.create_relationship(anchor, ind, "RELATED_TO", properties=props)
+        city = person.get("city")
+        if city:
+            loc = Location(address=city, city=city, state=person.get("state") or "", zip="", country=person.get("country") or "US")
+            loc_key = f"address:_{city}_{person.get('state') or ''}".lower()
+            if not tracker.node_seen(loc_key):
+                tracker.mark_node(loc_key)
+                enricher.create_node(stamp(loc, source=source))
+            if tracker.should_create_relationship(key, loc_key, "LIVES_AT"):
+                enricher.create_relationship(
+                    ind, loc, "LIVES_AT", properties=provenance(source)
+                )
+    return created
+
+
+def fan_out_obituary(
+    enricher: Any,
+    parsed: Dict[str, Any],
+    source: str,
+    tracker: RelationshipTracker,
+    poi: Any = None,
+    poi_relationships: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Fan out a parsed obituary: deceased + survivors + inferred links.
+
+    The deceased becomes a family-member Individual (is_deceased)
+    unless the deceased is the POI node passed in. Survivors link to
+    the deceased with their stated relationships; inferred grandchild
+    parent links and POI-relative labels (sibling/child/nephew)
+    become inferred RELATED_TO edges flagged needs_review.
+
+    Args:
+        enricher: The running enricher.
+        parsed: Output of obituary_parser.parse_obituary.
+        source: Provenance source identifier.
+        tracker: Run-scoped RelationshipTracker.
+        poi: The POI Individual node, when the obituary was run for one.
+        poi_relationships: relate_to_poi output from the host, if any.
+
+    Returns:
+        {"deceased": Individual|None, "people": {name: Individual}}.
+    """
+    from flowsint_types import Individual
+
+    deceased_info = parsed.get("deceased") or {}
+    deceased_name = (deceased_info.get("name") or "").strip()
+    deceased_node = None
+    if deceased_name:
+        if poi is not None and names_match(deceased_name, getattr(poi, "full_name", "") or ""):
+            deceased_node = poi
+        else:
+            deceased_node = Individual.from_string(deceased_name)
+            mark_family(deceased_node)
+        deceased_node.is_deceased = True
+        if deceased_info.get("death_date"):
+            deceased_node.death_date = deceased_info["death_date"]
+        if deceased_info.get("death_place"):
+            deceased_node.death_place = deceased_info["death_place"]
+        if deceased_info.get("age"):
+            deceased_node.age = int(deceased_info["age"])
+        dkey = person_key(deceased_name, getattr(deceased_node, "age", None))
+        if not tracker.node_seen(dkey):
+            tracker.mark_node(dkey)
+            enricher.create_node(stamp(deceased_node, source=source))
+    people: Dict[str, Any] = {}
+    if deceased_node is not None:
+        survivors = []
+        for person in parsed.get("survivors", []):
+            entry = dict(person)
+            entry["relationship"] = person.get("relationship_to_deceased")
+            survivors.append(entry)
+        people = fan_out_family(enricher, deceased_node, survivors, source, tracker)
+        predeceased = []
+        for person in parsed.get("predeceased", []):
+            entry = dict(person)
+            entry["relationship"] = person.get("relationship_to_deceased")
+            entry["death_year"] = entry.get("death_year") or "unknown"
+            predeceased.append(entry)
+        for entry in predeceased:
+            if entry.get("death_year") == "unknown":
+                entry.pop("death_year", None)
+            pre = fan_out_family(enricher, deceased_node, [entry], source, tracker)
+            for nm, node in pre.items():
+                node.is_deceased = True
+                people[nm] = node
+        # Inferred grandchild -> parent links.
+        for link in parsed.get("inferred_links", []):
+            child = people.get(link.get("from") or "")
+            parent = people.get(link.get("to") or "")
+            if child is None or parent is None:
+                continue
+            props = provenance(source)
+            props["information_classification"] = CLASS_INFERRED
+            props["relationship"] = "child"
+            props["relationship_basis"] = "inferred"
+            props["needs_review"] = True
+            if link.get("cited_text"):
+                props["cited_text"] = str(link["cited_text"])[:300]
+            ckey = person_key(link["from"], getattr(child, "age", None))
+            pkey = person_key(link["to"], getattr(parent, "age", None))
+            if tracker.should_create_relationship(ckey, pkey, "RELATED_TO"):
+                enricher.create_relationship(child, parent, "RELATED_TO", properties=props)
+    # POI-relative edges (sibling/child/nephew labels from the host).
+    if poi is not None and poi_relationships:
+        poi_key = person_key(getattr(poi, "full_name", "") or "", getattr(poi, "age", None))
+        for entry in poi_relationships:
+            node = people.get(entry.get("name") or "")
+            rel = entry.get("relationship_to_poi")
+            if node is None or not rel or rel == "self":
+                continue
+            props = provenance(source)
+            props["information_classification"] = (
+                CLASS_OBSERVED if entry.get("poi_basis") == "stated" else CLASS_INFERRED
+            )
+            props["relationship"] = rel
+            props["relationship_basis"] = entry.get("poi_basis") or "inferred"
+            if entry.get("poi_basis") != "stated":
+                props["needs_review"] = True
+            if entry.get("cited_text"):
+                props["cited_text"] = str(entry["cited_text"])[:300]
+            nkey = person_key(entry["name"], getattr(node, "age", None))
+            if tracker.should_create_relationship(poi_key, nkey, "RELATED_TO"):
+                enricher.create_relationship(poi, node, "RELATED_TO", properties=props)
+    return {"deceased": deceased_node, "people": people}

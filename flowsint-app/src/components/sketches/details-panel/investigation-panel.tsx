@@ -88,7 +88,9 @@ export const InvestigationPanel = memo(function InvestigationPanel({
       setSubject(saved)
       toast.success(
         saved.enrichment_allowed
-          ? 'Designated primary subject — enrichment enabled.'
+          ? saved.role === 'family_member'
+            ? 'Designated family member — enrichment enabled (relatives unrestricted).'
+            : 'Designated primary subject — enrichment enabled.'
           : `Role set to ${saved.role} — enrichment disabled.`
       )
       refetchGraph()

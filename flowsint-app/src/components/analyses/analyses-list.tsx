@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Button } from '../ui/button'
-import { PlusIcon, FileText } from 'lucide-react'
+import { PlusIcon, FileText, Sparkles } from 'lucide-react'
 import { Input } from '../ui/input'
 import { useParams, Link, useNavigate } from '@tanstack/react-router'
 import { SkeletonList } from '../shared/skeleton-list'
@@ -14,6 +14,7 @@ import { formatDistanceToNow } from 'date-fns'
 import { queryKeys } from '@/api/query-keys'
 import ErrorState from '../shared/error-state'
 import { usePermissions } from '@/hooks/use-can'
+import { useCollectionStore } from '@/stores/collection-store'
 
 const AnalysisItem = ({ analysis, active }: { analysis: Analysis; active: boolean }) => {
   return (
@@ -102,6 +103,35 @@ const AnalysisList = () => {
     }
   })
 
+  const generateMutation = useMutation({
+    mutationFn: async () => {
+      // Sketch context: the graph route id, or the sketch loaded in the
+      // collection store when browsing from the analysis view.
+      const sketchId = type === 'graph' && id ? id : useCollectionStore.getState().sketchId
+      if (!investigationId || !sketchId) {
+        throw new Error('Open a sketch first — AI analysis is generated from a graph.')
+      }
+      return analysisService.generate(investigationId, sketchId)
+    },
+    onSuccess: async (data) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.analyses.byInvestigation(investigationId || '')
+      })
+      toast.success('AI analysis created')
+      investigationId &&
+        navigate({
+          to: '/dashboard/investigations/$investigationId/$type/$id',
+          params: { investigationId, type: 'analysis', id: data.id }
+        })
+    },
+    onError: (error) => {
+      toast.error(
+        'Failed to generate analysis: ' +
+          (error instanceof Error ? error.message : 'Unknown error')
+      )
+    }
+  })
+
   if (error)
     return (
       <ErrorState
@@ -124,6 +154,18 @@ const AnalysisList = () => {
             title="Create New analysis"
           >
             <PlusIcon className="h-4 w-4" />
+          </Button>
+        )}
+        {canEdit && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={() => generateMutation.mutate()}
+            disabled={generateMutation.isPending}
+            title="Create AI analysis from the current sketch"
+          >
+            <Sparkles className="h-4 w-4" />
           </Button>
         )}
         <Input

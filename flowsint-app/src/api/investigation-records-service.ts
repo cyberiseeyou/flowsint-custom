@@ -81,14 +81,25 @@ export interface Contradiction {
   name_conflict?: boolean
 }
 
+export type NextStepAction =
+  | { type: 'launch_enricher'; enricher: string; node_id: string }
+  | { type: 'promote'; node_uuid: string; roles: string[] }
+  | { type: 'retry_job'; job_id: string }
+  | { type: 'open_review'; section: 'merges' | 'contradictions' }
+
 export interface NextStep {
+  id?: string
   kind: string
+  title?: string
   detail: string
+  priority?: number
   node_uuid?: string
+  node_id?: string
   label?: string | null
   job_id?: string
   enricher?: string
   count?: number
+  action?: NextStepAction
 }
 
 export interface ReviewQueue {

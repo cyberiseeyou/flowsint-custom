@@ -8,14 +8,25 @@ inferred MARRIED_TO edge to the other party (former-spouse inference,
 marked classification=inferred — an inference, not an observed fact).
 
 Calls the host API bridge (/trigger-mycase).
+
+Children inference (T28): a dissolution case whose type code is
+DC (dissolution with children), whose type text says "with
+children", or whose docket mentions minor children / custody /
+child support / parenting time yields a possible-minor-children
+Document (inferred, needs_review) and a possible_children flag on
+the inferred marriage edge. Child names are never invented; only
+a party MyCase itself lists with a child role becomes a
+restricted child node.
 """
 
+import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import CourtCase, Individual
+from flowsint_types import CourtCase, Document, Individual
 
 from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
@@ -23,6 +34,7 @@ from flowsint_enrichers.osint_common import (
     ROLE_RELATED_PERSON,
     RelationshipTracker,
     host_api_post,
+    mark_family,
     mark_related,
     mark_subject,
     person_key,
@@ -34,6 +46,39 @@ from flowsint_enrichers.registry import flowsint_enricher
 
 SOURCE = "indiana_mycase"
 _DISSOLUTION_HINTS = ("dissolution", "divorce", "marriage")
+_CHILDREN_TEXT_HINTS = (
+    "minor child", "minor children", "child support", "custody",
+    "parenting time", "visitation", "dependent child", "children of the marriage",
+)
+
+
+def _children_indicators(case_data: Dict[str, Any]) -> List[str]:
+    """Evidence that a dissolution case involves minor children (T28).
+
+    Indiana case numbers encode the type: DC = dissolution with
+    children, DN = dissolution without children. Docket text and
+    party roles are secondary indicators. Returns the matched
+    indicator strings (empty = no evidence).
+    """
+    indicators: List[str] = []
+    case_number = str(case_data.get("case_number") or "")
+    parts = case_number.split("-")
+    if len(parts) >= 3 and parts[2].upper() == "DC":
+        indicators.append("case type code DC (dissolution with children)")
+    type_text = (
+        f"{case_data.get('case_type') or ''} {case_data.get('subtype') or ''}"
+    ).lower()
+    if "with children" in type_text:
+        indicators.append("case type states 'with children'")
+    docket = str(case_data.get("docket_text") or "").lower()
+    for hint in _CHILDREN_TEXT_HINTS:
+        if hint in docket:
+            indicators.append(f"docket mentions '{hint}'")
+    for party in case_data.get("party_details") or []:
+        role = str(party.get("role") or "").lower()
+        if "child" in role or "minor" in role:
+            indicators.append(f"party listed with role '{party.get('role')}'")
+    return indicators
 
 
 def _normalize_party_name(name: str) -> str:
@@ -266,19 +311,60 @@ class IndividualToMyCaseEnricher(Enricher):
                 f"{case_data.get('case_type') or ''} {case_data.get('subtype') or ''}"
             ).lower()
             is_dissolution = any(h in case_type_text for h in _DISSOLUTION_HINTS)
+            children_indicators = (
+                _children_indicators(case_data) if is_dissolution else []
+            )
+            spouse_key: Optional[str] = None
             for party in case_data.get("party_details") or []:
                 raw_name = party.get("name") or ""
                 if not raw_name or _same_person(raw_name, subject_name):
                     continue
                 party_name = _normalize_party_name(raw_name)
                 party_role = (party.get("role") or "").lower()
+                # A party MyCase itself lists as a child becomes a
+                # restricted child node with inferred parent edges.
+                # Names come only from the record — never invented.
+                if "child" in party_role or "minor" in party_role:
+                    child = Individual.from_string(party_name)
+                    mark_related(child, ROLE_RELATED_PERSON)
+                    try:
+                        child.is_minor = True
+                    except Exception:
+                        pass
+                    ckey = person_key(party_name, None)
+                    if not tracker.node_seen(ckey):
+                        tracker.mark_node(ckey)
+                        self.create_node(stamp(child, source=SOURCE))
+                    if tracker.should_create_relationship(ckey, case_key, "INVOLVED_IN"):
+                        self.create_relationship(
+                            child, case, "INVOLVED_IN", properties=prov
+                        )
+                    if tracker.should_create_relationship(seed_key, ckey, "RELATED_TO"):
+                        child_props = dict(prov)
+                        child_props["information_classification"] = CLASS_INFERRED
+                        child_props["needs_review"] = True
+                        child_props["relationship"] = "child"
+                        child_props["relationship_basis"] = "inferred"
+                        child_props["inference_basis"] = (
+                            f"listed as child party in case {case.case_number}"
+                        )
+                        self.create_relationship(
+                            individual, child, "RELATED_TO", properties=child_props
+                        )
+                    continue
                 role = (
                     ROLE_ORGANIZATION_CONTACT
                     if "attorney" in party_role or "counsel" in party_role
                     else ROLE_RELATED_PERSON
                 )
                 party_ind = Individual.from_string(party_name)
-                mark_related(party_ind, role)
+                # A dissolution counterparty is a former spouse —
+                # family, unrestricted. Other parties stay restricted.
+                if is_dissolution and role == ROLE_RELATED_PERSON:
+                    mark_family(party_ind)
+                    spouse_key = person_key(party_name, None)
+                else:
+                    mark_related(party_ind, role)
                 pkey = person_key(party_name, None)
                 if not tracker.node_seen(pkey):
                     tracker.mark_node(pkey)
@@ -295,6 +381,9 @@ class IndividualToMyCaseEnricher(Enricher):
                     inferred["inference_basis"] = (
                         f"party to dissolution case {case.case_number}"
                     )
+                    if children_indicators:
+                        inferred["possible_children"] = True
+                        inferred["needs_review"] = True
                     if tracker.should_create_relationship(
                         seed_key, pkey, "MARRIED_TO"
                     ):
@@ -304,5 +393,46 @@ class IndividualToMyCaseEnricher(Enricher):
                             "MARRIED_TO",
                             properties=inferred,
                         )
+
+            # T28: possible minor children — flag + Document, no
+            # invented child nodes.
+            if is_dissolution and children_indicators:
+                try:
+                    case.possible_minor_children = True
+                except Exception:
+                    pass
+                doc = Document(
+                    title=f"Possible minor children: case {case.case_number}",
+                    description=json.dumps({
+                        "case_number": case.case_number,
+                        "case_type": case_data.get("case_type"),
+                        "indicators": children_indicators,
+                        "spouse_known": spouse_key is not None,
+                        "note": (
+                            "Inference from case type/docket only. No child "
+                            "names are known or invented; verify via the "
+                            "case file or family sources."
+                        ),
+                    }, indent=1, default=str)[:4000],
+                    doc_type="Children Inference",
+                    created_date=datetime.now(timezone.utc).isoformat(),
+                    author="indiana_mycase",
+                    source_url=case_data.get("detail_url") or "",
+                )
+                doc_key = f"document:children:{case.case_number}"
+                if not tracker.node_seen(doc_key):
+                    tracker.mark_node(doc_key)
+                    self.create_node(stamp(doc, source=SOURCE, classification=CLASS_INFERRED))
+                if tracker.should_create_relationship(seed_key, doc_key, "HAS_CHILDREN_INFERENCE"):
+                    props = dict(prov)
+                    props["information_classification"] = CLASS_INFERRED
+                    props["needs_review"] = True
+                    self.create_relationship(
+                        individual, doc, "HAS_CHILDREN_INFERENCE", properties=props
+                    )
+                if tracker.should_create_relationship(doc_key, case_key, "DOCUMENTS"):
+                    self.create_relationship(
+                        doc, case, "DOCUMENTS", properties=prov
+                    )
 
         return results

@@ -103,12 +103,20 @@ class GraphService:
             if not node_uuid:
                 return
             # Repository rows carry flattened storage keys
-            # (nodeProperties.<name>); normalize to bare names.
-            props = {
-                (k[len("nodeProperties."):] if k.startswith("nodeProperties.") else k): v
-                for k, v in props.items()
-                if not k.startswith("nodeMetadata.")
-            }
+            # (nodeProperties.<name>); normalize to bare names. The
+            # nested entity keys are authoritative: overlay them
+            # after top-level duplicates so a stale top-level mirror
+            # value can never win over the entity value.
+            normalized: Dict[str, Any] = {}
+            for k, v in props.items():
+                if k.startswith("nodeMetadata."):
+                    continue
+                if not k.startswith("nodeProperties."):
+                    normalized[k] = v
+            for k, v in props.items():
+                if k.startswith("nodeProperties."):
+                    normalized[k[len("nodeProperties."):]] = v
+            props = normalized
             from flowsint_core.core.services.observation_service import (
                 record_node_write_observations,
             )
@@ -145,7 +153,10 @@ class GraphService:
             isinstance(allowed_raw, str)
             and allowed_raw.strip().lower() in {"true", "1", "yes"}
         ) or allowed_raw == 1
-        allowed = allowed and role == InvestigationRole.PRIMARY_SUBJECT
+        allowed = allowed and role in (
+            InvestigationRole.PRIMARY_SUBJECT,
+            InvestigationRole.FAMILY_MEMBER,
+        )
         session = SessionLocal()
         try:
             sketch_id = _UUID(str(self._sketch_id))

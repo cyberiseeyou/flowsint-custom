@@ -23,6 +23,7 @@ from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     age_from_yyyy_mm,
     host_api_post,
+    mark_family,
     mark_related,
     mark_subject,
     names_match,
@@ -301,16 +302,19 @@ class IndividualToFtnEnricher(Enricher):
                         enriched, phone_obj, "HAS_PHONE", properties=prov
                     )
 
-            for category, rel_type, role in [
-                ("relatives", "RELATED_TO", ROLE_RELATED_PERSON),
-                ("associates", "ASSOCIATED_WITH", ROLE_ASSOCIATE),
+            for category, rel_type, is_family in [
+                ("relatives", "RELATED_TO", True),
+                ("associates", "ASSOCIATED_WITH", False),
             ]:
                 for rel in person.get(category, []):
                     name = rel.get("name")
                     if not name:
                         continue
                     rel_ind = self._person_to_individual(rel)
-                    mark_related(rel_ind, role)
+                    if is_family:
+                        mark_family(rel_ind)
+                    else:
+                        mark_related(rel_ind, ROLE_ASSOCIATE)
                     key = person_key(name, getattr(rel_ind, "age", None))
                     if not tracker.node_seen(key):
                         tracker.mark_node(key)

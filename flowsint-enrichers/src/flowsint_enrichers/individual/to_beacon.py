@@ -97,6 +97,7 @@ def parcel_to_location(parcel: Dict[str, Any]) -> Optional[Location]:
     return Location(
         address=street,
         city=city,
+        state=addr.get("state", ""),
         country="US",
         zip=zip_code,
         parcel_id=parcel.get("parcel_id", ""),
