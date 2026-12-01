@@ -3,18 +3,22 @@
 Input: an Individual node. Output: the canonical Individual node(s)
 after resolving duplicates in the sketch.
 
-Calls the Kali-local OSINT host API
-(http://host.docker.internal:8000/trigger-merge), which runs the
-entity-resolution pipeline (entity_resolution.py): deterministic scoring
-(name normalization + nickname expansion, birth month/year, phone,
-email, address) auto-merges STRONG matches, sends MEDIUM matches to the
-local FLM model for review, and flags ambiguous pairs for a human.
-Duplicates are NEVER deleted — they are annotated merged_into and
-linked to the canonical node with a MERGED_INTO edge.
+Calls the host API bridge (/trigger-merge), which runs the
+entity-resolution pipeline (entity_resolution.py). Policy (tightened
+2026-12-01 after external review): auto-merge ONLY same full name +
+same birth month/year + an independent corroborating identifier
+(shared phone/email/address), and never when either side is a
+non-subject related person. Everything else becomes a structured
+merge proposal (matching/conflicting identifiers, confidence,
+explanation) flagged for investigator approval. Conflicting birth
+month/year means distinct people. Duplicates are NEVER deleted —
+they are annotated merged_into and linked to the canonical node with
+a MERGED_INTO edge. Merge application is staged: a partial failure
+is reported as partial_failure with the failed operations listed,
+never as success.
 """
 
 import re
-import requests
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
@@ -22,9 +26,9 @@ from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
 from flowsint_types import Individual
 
+from flowsint_enrichers.osint_common import host_api_post
+from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
-
-API_URL = "http://host.docker.internal:8000/trigger-merge"
 
 
 def _norm_name(name: str) -> str:
@@ -102,6 +106,12 @@ class IndividualToMergeEnricher(Enricher):
             raise ValueError(f"Expected list input, got {type(data).__name__}")
         cleaned: List[InputType] = []
         for item in data:
+            try:
+                assert_enrichment_allowed(item)
+            except ValueError as exc:
+                Logger.error(self.sketch_id, {"message": str(exc)})
+                continue
+
             if isinstance(item, str):
                 cleaned.append(Individual.from_string(item.strip()))
             elif isinstance(item, dict) and item.get("full_name"):
@@ -170,31 +180,24 @@ class IndividualToMergeEnricher(Enricher):
             self.sketch_id,
             {"message": f"[Merge] Resolving duplicates in sketch {sketch_id}..."},
         )
-        try:
-            response = requests.post(
-                API_URL,
-                json={"sketch_id": sketch_id, "node_id": node_id, "use_llm": True},
-                timeout=600,
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("status") == "error":
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[Merge] API returned error: {data.get('error')}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[Merge] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[Merge] Exception triggering API: {exc}"}
-            )
-            return None
+        status, data = host_api_post(
+            "/trigger-merge",
+            {"sketch_id": sketch_id, "node_id": node_id, "use_llm": True},
+            timeout=600,
+        )
+        if status == 200:
+            if data.get("status") == "error":
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[Merge] API returned error: {data.get('error')}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[Merge] API request failed with status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Resolve duplicates for the input Individual(s)."""
@@ -237,11 +240,13 @@ class IndividualToMergeEnricher(Enricher):
         for outcome in getattr(self, "_extracted_data", []):
             merges = outcome.get("merges", [])
             flagged = outcome.get("flagged", [])
+            partial = outcome.get("partial_failures", [])
             Logger.info(
                 self.sketch_id,
                 {"message": (
                     f"[Merge] {len(merges)} merge(s), "
-                    f"{len(flagged)} flagged for review, "
+                    f"{len(flagged)} proposal(s) flagged for review, "
+                    f"{len(partial)} partial failure(s), "
                     f"{outcome.get('reviewed', 0)} pair(s) reviewed."
                 )},
             )
@@ -252,6 +257,16 @@ class IndividualToMergeEnricher(Enricher):
                         f"[Merge] {m.get('duplicate_id')} merged into "
                         f"{m.get('canonical_id')} "
                         f"({m.get('verdict')}, conf {m.get('confidence')})."
+                    )},
+                )
+            for p in partial:
+                Logger.error(
+                    self.sketch_id,
+                    {"message": (
+                        f"[Merge] PARTIAL FAILURE merging "
+                        f"{p.get('duplicate_id')} into {p.get('canonical_id')}: "
+                        f"failed ops {p.get('failed_operations')}. "
+                        "Re-run the merge to complete the remaining operations."
                     )},
                 )
         return results

@@ -5,23 +5,36 @@ nodes (with parcel_id, legal description, acreage, class, dwelling
 details and assessed value as extra properties) plus the co-owner
 Individual nodes.
 
-Calls the Kali-local OSINT host API
-(http://host.docker.internal:8000/trigger-beacon-name), which wraps
-beacon.py (curl + session cookies from a real browser session).
+Calls the host API bridge (/trigger-beacon-name), which wraps beacon.py.
+
+Investigation-role rules: the seed Individual is the primary subject.
+Co-owners are related people with enrichment blocked — co-ownership is
+relationship evidence, not a reason to enrich them.
 """
 
 import re
-import requests
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Individual, Location
 
+from flowsint_enrichers.osint_common import (
+    ROLE_RELATED_PERSON,
+    RelationshipTracker,
+    formal_first_name,
+    host_api_post,
+    mark_related,
+    mark_subject,
+    names_match,
+    person_key,
+    provenance,
+    stamp,
+)
+from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import formal_first_name, names_match, stamp
 
-API_URL = "http://host.docker.internal:8000/trigger-beacon-name"
+SOURCE = "beacon_schneider"
 SUFFIXES = {"Jr", "Sr", "II", "III", "IV", "V"}
 
 
@@ -110,9 +123,9 @@ def parcel_media_documents(parcel: Dict[str, Any]) -> List[Tuple[Document, str]]
     """Build a Document node for each parcel photo and for the sketch.
 
     Each photo/sketch gets its own node (linked to the Location with
-    HAS_PHOTO / HAS_SKETCH) so Mat can review the images in the graph.
-    The Document carries the local file path, the source URL, and the
-    parcel ID. Returns [(Document, edge_type), ...].
+    HAS_PHOTO / HAS_SKETCH) so the investigator can review the images
+    in the graph. The Document carries the local file path, the source
+    URL, and the parcel ID. Returns [(Document, edge_type), ...].
     """
     docs: List[Tuple[Document, str]] = []
     media = parcel.get("media") or {}
@@ -131,7 +144,7 @@ def parcel_media_documents(parcel: Dict[str, Any]) -> List[Tuple[Document, str]]
                 file_path=str(path),
                 source_url=url,
                 parcel_id=parcel_id,
-            )),
+            ), source=SOURCE),
             "HAS_PHOTO",
         ))
     sketch_path = media_files.get("sketch") or ""
@@ -143,7 +156,7 @@ def parcel_media_documents(parcel: Dict[str, Any]) -> List[Tuple[Document, str]]
                 file_path=str(sketch_path),
                 source_url=media.get("sketch", ""),
                 parcel_id=parcel_id,
-            )),
+            ), source=SOURCE),
             "HAS_SKETCH",
         ))
     return docs
@@ -224,6 +237,12 @@ class IndividualToBeaconEnricher(Enricher):
             raise ValueError(f"Expected list input, got {type(data).__name__}")
         cleaned: List[InputType] = []
         for item in data:
+            try:
+                assert_enrichment_allowed(item)
+            except ValueError as exc:
+                Logger.error(self.sketch_id, {"message": str(exc)})
+                continue
+
             if isinstance(item, str):
                 cleaned.append(Individual.from_string(item.strip()))
             elif isinstance(item, dict) and item.get("full_name"):
@@ -250,29 +269,22 @@ class IndividualToBeaconEnricher(Enricher):
             self.sketch_id,
             {"message": f"[Beacon] Searching parcels owned by {name}..."},
         )
-        try:
-            response = requests.post(
-                API_URL, json={"name": name}, timeout=300
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("status") == "error":
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[Beacon] API returned error: {data.get('error')}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[Beacon] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[Beacon] Exception triggering API: {exc}"}
-            )
-            return None
+        status, data = host_api_post(
+            "/trigger-beacon-name", {"name": name}, timeout=300
+        )
+        if status == 200:
+            if data.get("status") == "error":
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[Beacon] API returned error: {data.get('error')}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[Beacon] API request failed with status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Search parcels by owner name."""
@@ -296,22 +308,28 @@ class IndividualToBeaconEnricher(Enricher):
             loc = parcel_to_location(parcel)
             if not loc:
                 continue
+            mark_subject(ind)
             self._extracted_data.append(
                 {"individual": ind, "location": loc, "parcel": parcel}
             )
-            enriched.append(stamp(loc))
+            enriched.append(stamp(loc, source=SOURCE))
 
         return enriched
 
     def postprocess(
         self, results: List[OutputType], original_input: List[InputType]
     ) -> List[OutputType]:
-        """Create the parcel node, owner nodes, media nodes, and relationships."""
+        """Create the parcel node, owner nodes, media nodes, and relationships.
+
+        Nodes dedupe by key; relationships dedupe by (source, target,
+        type) — a co-owner on two parcels keeps both OWNS edges.
+        Co-owners are related people (enrichment blocked).
+        """
         if not self._graph_service:
             return results
 
-        seen_people: Set[str] = set()
-
+        tracker = RelationshipTracker()
+        prov = provenance(SOURCE)
         for extraction in self._extracted_data:
             ind = extraction["individual"]
             loc = extraction["location"]
@@ -339,23 +357,33 @@ class IndividualToBeaconEnricher(Enricher):
                         ind.last_name = person["last"]
                     break
 
-            self.create_node(stamp(ind))
-            self.create_node(stamp(loc))
-            self.create_relationship(ind, loc, "OWNS")
+            loc_key = f"parcel:{parcel.get('parcel_id') or loc.address}"
+            seed_key = person_key(ind.full_name or "", getattr(ind, "age", None))
+            if not tracker.node_seen(seed_key):
+                tracker.mark_node(seed_key)
+                self.create_node(stamp(ind, source=SOURCE))
+            if not tracker.node_seen(loc_key):
+                tracker.mark_node(loc_key)
+                self.create_node(stamp(loc, source=SOURCE))
+            if tracker.should_create_relationship(seed_key, loc_key, "OWNS"):
+                self.create_relationship(ind, loc, "OWNS", properties=prov)
 
             # Photo + sketch Document nodes for review.
             for doc, edge in parcel_media_documents(parcel):
-                self.create_node(doc)
-                self.create_relationship(loc, doc, edge)
+                doc_key = f"doc:{getattr(doc, 'file_path', '')}"
+                if not tracker.node_seen(doc_key):
+                    tracker.mark_node(doc_key)
+                    self.create_node(doc)
+                if tracker.should_create_relationship(loc_key, doc_key, edge):
+                    self.create_relationship(loc, doc, edge, properties=prov)
 
             for person in owners:
                 full = person["full"]
-                if not full or full in seen_people:
+                if not full:
                     continue
-                seen_people.add(full)
                 if owner_matches_seed(ind, person):
-                    # Already the seed node (updated above); link it.
                     owner_ind = ind
+                    owner_key = seed_key
                 else:
                     owner_ind = Individual(
                         first_name=person["first"],
@@ -363,12 +391,24 @@ class IndividualToBeaconEnricher(Enricher):
                         last_name=person["last"],
                         full_name=full,
                     )
-                    self.create_node(stamp(owner_ind))
-                self.create_relationship(owner_ind, loc, "OWNS")
+                    mark_related(owner_ind, ROLE_RELATED_PERSON)
+                    owner_key = person_key(full, None)
+                    if not tracker.node_seen(owner_key):
+                        tracker.mark_node(owner_key)
+                        self.create_node(stamp(owner_ind, source=SOURCE))
+                if tracker.should_create_relationship(owner_key, loc_key, "OWNS"):
+                    self.create_relationship(
+                        owner_ind, loc, "OWNS", properties=prov
+                    )
                 # If the owner's mailing address is the parcel, they live there.
                 mailing = (parcel.get("owner") or {}).get("mailing_address", "")
                 addr = parcel.get("address") or {}
                 if mailing and addr.get("street") and addr["street"].lower() in mailing.lower():
-                    self.create_relationship(owner_ind, loc, "LIVES_AT")
+                    if tracker.should_create_relationship(
+                        owner_key, loc_key, "LIVES_AT"
+                    ):
+                        self.create_relationship(
+                            owner_ind, loc, "LIVES_AT", properties=prov
+                        )
 
         return results

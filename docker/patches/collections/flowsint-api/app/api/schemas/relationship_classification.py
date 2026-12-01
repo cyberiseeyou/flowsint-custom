@@ -31,6 +31,7 @@ class ClassificationUpdate(BaseModel):
 
 class ClassificationRead(ORMBase):
     id: UUID4
+    sketch_id: Optional[UUID4] = None
     relationship_uuid: str
     label: str
     classification: ClassificationKind

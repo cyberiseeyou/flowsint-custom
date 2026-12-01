@@ -1,0 +1,568 @@
+"""Shared helpers for Flowsint custom enrichers.
+
+Renamed from ``common.py`` to ``osint_common.py`` (2026-12-01) so the
+custom helpers can never collide with, or be overwritten by, an
+upstream Flowsint module of the same name.
+
+Contents:
+
+- ``stamp(node, source=...)`` — provenance stamping: every node a
+  custom enricher creates carries ``collected_at`` (ISO 8601 UTC),
+  ``source`` / ``sources`` (which source(s) reported it), and an
+  ``information_classification`` (observed / corroborated / inferred
+  / verified). A second independent source upgrades observed →
+  corroborated; verified is never downgraded by stamping.
+- Investigation roles — ``mark_subject`` / ``mark_related`` set
+  ``investigation_role`` and ``enrichment_allowed``. Related people
+  (relatives, associates, co-owners, spouses, reverse-lookup
+  discoveries) are graph entities, NOT enrichment targets:
+  ``enrichment_allowed=False`` is enforced by the enricher framework
+  gate, the chat tools, and the host API merge endpoint.
+- ``host_api_post`` — authenticated POST to the host API bridge
+  (bearer token from the ``TPS_HOST_API_TOKEN`` environment variable).
+- ``RelationshipTracker`` — separates node deduplication from
+  relationship deduplication so two people sharing a phone, email,
+  or address each keep their own relationship to the shared node.
+- Nickname map + name/date helpers (mirrors scrapers/name_variants.py).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
+
+import requests
+
+logger = logging.getLogger("flowsint_enrichers.osint_common")
+
+# Investigation roles (stored on Individual nodes).
+ROLE_PRIMARY_SUBJECT = "primary_subject"
+ROLE_RELATED_PERSON = "related_person"
+ROLE_ASSOCIATE = "associate"
+ROLE_WITNESS = "witness"
+ROLE_ORGANIZATION_CONTACT = "organization_contact"
+
+# Information classifications (stored on nodes and relationships).
+CLASS_OBSERVED = "observed"          # directly returned by a source
+CLASS_CORROBORATED = "corroborated"  # supported by 2+ independent sources
+CLASS_INFERRED = "inferred"          # derived conclusion (e.g. LLM)
+CLASS_VERIFIED = "verified"          # reviewed + accepted by investigator
+
+# Nickname (lowercase) -> formal first name. Mirrors
+# scrapers/name_variants.py — keep the two in sync.
+NICKNAME_TO_FORMAL = {
+    "jim": "James", "jimmy": "James", "jamie": "James",
+    "bob": "Robert", "bobby": "Robert", "rob": "Robert",
+    "robbie": "Robert", "bert": "Robert",
+    "bill": "William", "billy": "William", "will": "William",
+    "willie": "William", "liam": "William",
+    "tom": "Thomas", "tommy": "Thomas",
+    "dick": "Richard", "rick": "Richard", "ricky": "Richard",
+    "rich": "Richard",
+    "mike": "Michael", "mickey": "Michael", "mick": "Michael",
+    "dave": "David", "davey": "David",
+    "joe": "Joseph", "joey": "Joseph",
+    "dan": "Daniel", "danny": "Daniel",
+    "chris": "Christopher", "topher": "Christopher",
+    "matt": "Matthew", "mattie": "Matthew",
+    "nick": "Nicholas", "nicky": "Nicholas",
+    "sam": "Samuel", "sammy": "Samuel",
+    "ben": "Benjamin", "benny": "Benjamin",
+    "alex": "Alexander", "al": "Alexander",
+    "andy": "Andrew", "drew": "Andrew",
+    "josh": "Joshua",
+    "zach": "Zachary", "zack": "Zachary",
+    "steve": "Steven", "stevie": "Steven",
+    "johnny": "John", "jack": "John", "jake": "John",
+    "hank": "Henry", "harry": "Henry",
+    "charlie": "Charles", "chuck": "Charles", "chas": "Charles",
+    "ed": "Edward", "eddie": "Edward", "ted": "Edward",
+    "teddy": "Edward",
+    "fred": "Frederick", "freddie": "Frederick",
+    "frank": "Francis", "frankie": "Francis",
+    "greg": "Gregory",
+    "jerry": "Gerald",
+    "larry": "Lawrence",
+    "ron": "Ronald", "ronnie": "Ronald",
+    "don": "Donald", "donnie": "Donald",
+    "ray": "Raymond",
+    "pete": "Peter",
+    "pat": "Patrick", "patty": "Patrick",
+    "tony": "Anthony",
+    "vince": "Vincent", "vinny": "Vincent",
+    "jeff": "Jeffrey",
+    "ken": "Kenneth", "kenny": "Kenneth",
+    "tim": "Timothy", "timmy": "Timothy",
+    "phil": "Philip",
+    "randy": "Randall",
+    "nathan": "Nathan", "nate": "Nathan",
+    "kate": "Katherine", "kathy": "Katherine", "katie": "Katherine",
+    "liz": "Elizabeth", "lizzie": "Elizabeth", "beth": "Elizabeth",
+    "betsy": "Elizabeth", "betty": "Elizabeth",
+    "becky": "Rebecca",
+    "maggie": "Margaret", "margie": "Margaret", "peggy": "Margaret",
+    "sandy": "Sandra",
+    "sue": "Susan",
+    "sally": "Sarah", "sadie": "Sarah",
+    "jenny": "Jennifer", "jennie": "Jennifer",
+    "jessie": "Jessica",
+    "tina": "Christina",
+    "shelly": "Michelle", "shelley": "Michelle",
+    "debbie": "Deborah", "deb": "Deborah",
+    "cathy": "Catherine",
+    "cindy": "Cynthia",
+    "mandy": "Amanda",
+    "gabby": "Gabrielle",
+    "jackie": "Jacqueline",
+    "vicki": "Victoria", "vickie": "Victoria",
+    "jill": "Jillian",
+    "gail": "Abigail",
+    "molly": "Mary", "mamie": "Mary",
+    "nellie": "Eleanor", "ellie": "Eleanor",
+    "bobbie": "Roberta",
+    "billie": "William",
+}
+
+
+def now_iso() -> str:
+    """Current UTC time as an ISO 8601 string (collected_at)."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _get_prop(node: Any, key: str) -> Any:
+    """Read a property from a FlowsintType object or a dict."""
+    if isinstance(node, dict):
+        props = node.get("nodeProperties") or node
+        return props.get(key)
+    return getattr(node, key, None)
+
+
+def _set_prop(node: Any, key: str, value: Any) -> None:
+    """Set a property on a FlowsintType object (extras allowed)."""
+    setattr(node, key, value)
+
+
+def stamp(
+    node: Any,
+    source: Optional[str] = None,
+    classification: Optional[str] = None,
+    source_reported_at: Optional[str] = None,
+) -> Any:
+    """Stamp provenance on a Flowsint node, in place; returns the node.
+
+    Sets ``collected_at`` (now, UTC), and when ``source`` is given,
+    ``source`` (latest reporter) plus ``sources`` (every distinct
+    reporter seen on this object). ``information_classification``
+    defaults to "observed"; a second independent source upgrades
+    observed → corroborated. "verified" and "inferred" are never
+    downgraded by stamping. Failures are logged, never swallowed:
+    a node without provenance is a data-quality defect the operator
+    must be able to see.
+
+    Args:
+        node: A FlowsintType instance (extras are allowed).
+        source: Source identifier, e.g. "truepeoplesearch".
+        classification: Explicit classification override.
+        source_reported_at: Date the source itself reports for the
+            fact (e.g. a record date), when the source provides one.
+    """
+    try:
+        _set_prop(node, "collected_at", now_iso())
+        sources: Set[str] = set()
+        existing = _get_prop(node, "sources")
+        if isinstance(existing, (list, tuple, set)):
+            sources.update(str(s) for s in existing if s)
+        prev_source = _get_prop(node, "source")
+        if prev_source:
+            sources.add(str(prev_source))
+        if source:
+            sources.add(source)
+            _set_prop(node, "source", source)
+        if sources:
+            _set_prop(node, "sources", sorted(sources))
+        current = _get_prop(node, "information_classification")
+        if classification:
+            _set_prop(node, "information_classification", classification)
+        elif current == CLASS_VERIFIED:
+            pass  # investigator verification outranks source stamping
+        elif len(sources) >= 2 and current in (None, CLASS_OBSERVED):
+            _set_prop(node, "information_classification", CLASS_CORROBORATED)
+        elif not current:
+            _set_prop(node, "information_classification", CLASS_OBSERVED)
+        if source_reported_at:
+            _set_prop(node, "source_reported_at", source_reported_at)
+    except Exception as exc:  # noqa: BLE001 - log, never hide a stamp failure
+        logger.warning(
+            "stamp failed for node %r: %s",
+            getattr(node, "label", type(node).__name__),
+            exc,
+        )
+    return node
+
+
+def provenance(source: str) -> Dict[str, str]:
+    """Provenance property dict for a relationship created by an enricher."""
+    return {
+        "collected_at": now_iso(),
+        "source": source,
+        "information_classification": CLASS_OBSERVED,
+    }
+
+
+def mark_subject(node: Any) -> Any:
+    """Mark an Individual as the primary investigation subject.
+
+    Sets investigation_role=primary_subject and
+    enrichment_allowed=True. Called for the person an Individual
+    enricher was explicitly run on.
+    """
+    try:
+        _set_prop(node, "investigation_role", ROLE_PRIMARY_SUBJECT)
+        _set_prop(node, "enrichment_allowed", True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mark_subject failed: %s", exc)
+    return node
+
+
+def mark_related(node: Any, role: str = ROLE_RELATED_PERSON) -> Any:
+    """Mark an Individual as a related (non-target) person.
+
+    Sets investigation_role and enrichment_allowed=False so the
+    framework gate, chat tools, and host API refuse to enrich this
+    person until an investigator promotes them. Never downgrades a
+    node already marked primary_subject.
+    """
+    try:
+        if _get_prop(node, "investigation_role") == ROLE_PRIMARY_SUBJECT:
+            return node
+        _set_prop(node, "investigation_role", role)
+        _set_prop(node, "enrichment_allowed", False)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mark_related failed: %s", exc)
+    return node
+
+
+def enrichment_blocked(node_or_props: Any) -> bool:
+    """True unless the entity is an explicitly authorized primary subject.
+
+    Fail-closed: an Individual must carry
+    investigation_role="primary_subject" and enrichment_allowed=true
+    (bool True, "true", or 1) before enrichment may act on it.
+    """
+    from flowsint_enrichers.osint_policy import is_enrichment_allowed
+
+    return not is_enrichment_allowed(node_or_props)
+
+
+def host_api_post(
+    path: str,
+    payload: Dict[str, Any],
+    timeout: int = 300,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST to the host API with its bearer token; returns (status, data).
+
+    Delegates to host_api_client.post, which reads TPS_HOST_API_TOKEN
+    and refuses to send unauthenticated requests. ``path`` is the
+    endpoint path (e.g. "/trigger-tps"); the base URL comes from
+    HOST_API_BASE_URL (default http://host.docker.internal:8000).
+    """
+    from flowsint_enrichers.host_api_client import post as _post
+
+    base = os.environ.get(
+        "HOST_API_BASE_URL", "http://host.docker.internal:8000"
+    ).rstrip("/")
+    try:
+        response = _post(f"{base}{path}", json=payload, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - caller logs and continues
+        return 0, {"error": f"host API request failed: {exc}"}
+    try:
+        data = response.json()
+        if not isinstance(data, dict):
+            data = {"result": data}
+    except ValueError:
+        data = {"error": response.text[:500]}
+    return response.status_code, data
+
+
+class RelationshipTracker:
+    """Separates node deduplication from relationship deduplication.
+
+    The old per-batch ``processed_phones`` style sets skipped BOTH
+    the node and the relationship when a second person shared an
+    identifier, silently dropping valid HAS_PHONE / LIVES_AT /
+    RELATED_TO edges. This tracker dedupes nodes by key and
+    relationships by (source_key, target_key, rel_type), so shared
+    identifiers keep every person's relationship.
+    """
+
+    def __init__(self) -> None:
+        self._nodes: Set[str] = set()
+        self._relationships: Set[Tuple[str, str, str]] = set()
+
+    def node_seen(self, node_key: str) -> bool:
+        """True when this node key was already created in this run."""
+        return node_key in self._nodes
+
+    def mark_node(self, node_key: str) -> None:
+        """Record that a node key has been created in this run."""
+        self._nodes.add(node_key)
+
+    def should_create_relationship(
+        self, source_key: str, target_key: str, rel_type: str
+    ) -> bool:
+        """True the first time a (source, target, type) triple is seen."""
+        triple = (source_key, target_key, rel_type)
+        if triple in self._relationships:
+            return False
+        self._relationships.add(triple)
+        return True
+
+
+def person_key(name: str, age: Any = None) -> str:
+    """Stable dedup key for a person mention (normalized name + age)."""
+    norm = re.sub(r"\s+", " ", (name or "").strip().lower())
+    return f"person:{norm}:{age if age is not None else ''}"
+
+
+def tps_person_to_individual(person: Dict[str, Any]) -> Any:
+    """Build an Individual from a TPS person dict (name, birth, age, aliases).
+
+    Shared by the reverse-lookup enrichers (phone/email/address), which
+    each carried a copy of this logic.
+    """
+    from flowsint_types import Individual
+
+    name = (
+        person.get("canonical_name")
+        or person.get("name")
+        or person.get("full_name")
+        or ""
+    )
+    ind = Individual.from_string(name) if name else Individual(full_name=name)
+    born = person.get("born")
+    yyyy_mm = born_to_yyyy_mm(born) if born else None
+    if yyyy_mm:
+        ind.birth_date = yyyy_mm
+    if person.get("age"):
+        try:
+            ind.age = int(person["age"])
+        except (TypeError, ValueError):
+            pass
+    elif yyyy_mm:
+        computed = age_from_yyyy_mm(yyyy_mm)
+        if computed is not None:
+            ind.age = computed
+    aliases = person.get("aliases") or []
+    if aliases:
+        ind.aliases = list(aliases)
+    return ind
+
+
+def _tps_address_to_location(addr: Dict[str, Any]) -> Any:
+    """Convert a TPS address dict to a Location."""
+    from flowsint_types import Location
+
+    return Location(
+        address=addr.get("street", ""),
+        city=addr.get("city", ""),
+        state=addr.get("state", ""),
+        zip=addr.get("zip", ""),
+        country="US",
+    )
+
+
+def fan_out_tps_person(
+    enricher: Any,
+    individual: Any,
+    tps_data: Dict[str, Any],
+    tracker: RelationshipTracker,
+    source: str = "truepeoplesearch",
+) -> None:
+    """Create identifier/relative nodes + relationships for one TPS person.
+
+    Replaces the per-enricher ``processed_*`` set pattern, which
+    deduped nodes AND relationships together: when two people shared
+    a phone/email/address/relative, the second person's relationship
+    was silently dropped. Here nodes dedupe by key and relationships
+    dedupe by (source, target, type) via ``tracker``, so shared
+    identifiers keep every edge. Relatives and associates are marked
+    as related people with enrichment blocked — they are relationship
+    evidence, not enrichment targets. Every created node and edge
+    carries provenance (collected_at, source, classification).
+
+    Args:
+        enricher: The running enricher (create_node/create_relationship).
+        individual: The subject Individual the fan-out belongs to.
+        tps_data: The TPS person dict from the host API.
+        tracker: Run-scoped RelationshipTracker (one per postprocess).
+        source: Provenance source identifier.
+    """
+    from flowsint_types import Email, Individual, Phone
+
+    src_key = person_key(
+        getattr(individual, "full_name", "") or "",
+        getattr(individual, "age", None),
+    )
+    prov = provenance(source)
+
+    for phone_info in tps_data.get("phones", []):
+        num = phone_info.get("number")
+        if not num:
+            continue
+        key = f"phone:{num}"
+        phone_obj = Phone(number=num)
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            enricher.create_node(stamp(phone_obj, source=source))
+        if tracker.should_create_relationship(src_key, key, "HAS_PHONE"):
+            enricher.create_relationship(
+                individual, phone_obj, "HAS_PHONE", properties=prov
+            )
+        if not individual.phone_numbers:
+            individual.phone_numbers = []
+        if phone_obj not in individual.phone_numbers:
+            individual.phone_numbers.append(phone_obj)
+
+    for em in tps_data.get("emails", []):
+        if not em:
+            continue
+        key = f"email:{em.strip().lower()}"
+        email_obj = Email(email=em)
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            enricher.create_node(stamp(email_obj, source=source))
+        if tracker.should_create_relationship(src_key, key, "HAS_EMAIL"):
+            enricher.create_relationship(
+                individual, email_obj, "HAS_EMAIL", properties=prov
+            )
+        if not individual.email_addresses:
+            individual.email_addresses = []
+        if email_obj not in individual.email_addresses:
+            individual.email_addresses.append(email_obj)
+
+    curr_addr = tps_data.get("current_address")
+    if curr_addr:
+        loc = _tps_address_to_location(curr_addr)
+        key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            enricher.create_node(stamp(loc, source=source))
+        if tracker.should_create_relationship(src_key, key, "LIVES_AT"):
+            enricher.create_relationship(
+                individual, loc, "LIVES_AT", properties=prov
+            )
+        individual.current_address = loc
+
+    for prev_addr in tps_data.get("previous_addresses", []):
+        loc = _tps_address_to_location(prev_addr)
+        key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            enricher.create_node(stamp(loc, source=source))
+        if tracker.should_create_relationship(src_key, key, "LIVED_AT"):
+            enricher.create_relationship(
+                individual, loc, "LIVED_AT", properties=prov
+            )
+        if not individual.previous_addresses:
+            individual.previous_addresses = []
+        if loc not in individual.previous_addresses:
+            individual.previous_addresses.append(loc)
+
+    for category, rel_type, role in [
+        ("possible_relatives", "RELATED_TO", ROLE_RELATED_PERSON),
+        ("possible_associates", "ASSOCIATED_WITH", ROLE_ASSOCIATE),
+    ]:
+        for person_dict in tps_data.get(category, []):
+            rel_name = person_dict.get("name")
+            if not rel_name:
+                continue
+            rel_age = person_dict.get("age")
+            key = person_key(rel_name, rel_age)
+            rel_individual = Individual.from_string(rel_name)
+            if rel_age:
+                rel_individual.age = rel_age
+            mark_related(rel_individual, role)
+            if not tracker.node_seen(key):
+                tracker.mark_node(key)
+                enricher.create_node(stamp(rel_individual, source=source))
+            if tracker.should_create_relationship(src_key, key, rel_type):
+                enricher.create_relationship(
+                    individual, rel_individual, rel_type, properties=prov
+                )
+
+
+def formal_first_name(first: str) -> Optional[str]:
+    """Return the formal first name for a nickname, or None."""
+    if not first:
+        return None
+    formal = NICKNAME_TO_FORMAL.get(first.strip().lower())
+    if formal and formal.lower() != first.strip().lower():
+        return formal
+    return None
+
+
+def born_to_yyyy_mm(born: Optional[str]) -> Optional[str]:
+    """Convert a TPS 'born' value ("Month YYYY") to "YYYY-MM"."""
+    if not born:
+        return None
+    months = {
+        "january": "01", "february": "02", "march": "03", "april": "04",
+        "may": "05", "june": "06", "july": "07", "august": "08",
+        "september": "09", "october": "10", "november": "11", "december": "12",
+        "jan": "01", "feb": "02", "mar": "03", "apr": "04",
+        "jun": "06", "jul": "07", "aug": "08", "sep": "09",
+        "oct": "10", "nov": "11", "dec": "12",
+    }
+    m = re.match(r"^\s*([A-Za-z]+)\s+(\d{4})\s*$", born.strip())
+    if not m:
+        return None
+    month = months.get(m.group(1).lower())
+    if not month:
+        return None
+    return f"{m.group(2)}-{month}"
+
+
+def age_from_yyyy_mm(yyyy_mm: Optional[str]) -> Optional[int]:
+    """Compute current age from a "YYYY-MM" birth month/year."""
+    if not yyyy_mm:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})$", yyyy_mm)
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    now = datetime.now(timezone.utc)
+    age = now.year - year
+    if (now.month, now.day) < (month, 1):
+        age -= 1
+    return age
+
+
+def names_match(name_a: str, name_b: str) -> bool:
+    """Case-insensitive name comparison, ignoring extra whitespace."""
+    if not name_a or not name_b:
+        return False
+    norm = lambda s: re.sub(r"\s+", " ", s.strip().lower())  # noqa: E731
+    return norm(name_a) == norm(name_b)
+
+
+def extract_street_address(address: str) -> str:
+    """Extract ONLY the street address from a full address string.
+
+    Beacon address search must send just the street (e.g. "1911 Spang
+    Ave"), never the city/state/zip.
+    """
+    if not address:
+        return ""
+    addr = address.strip()
+    if "," in addr:
+        return addr.split(",", 1)[0].strip()
+    m = re.match(
+        r"^(.*?)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?$",
+        addr,
+    )
+    if m:
+        return m.group(1).strip()
+    return addr

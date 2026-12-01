@@ -160,8 +160,11 @@ if need_cmd apt-get; then
             python3 python3-venv python3-pip 2>/dev/null \
         && ok "base packages installed" \
         || warn "apt install had an issue — check the output above"
+elif need_cmd pacman; then
+    note "pacman detected — installing base packages"
+    run_priv pacman -Sy --needed --noconfirm curl git jq xorg-server-xvfb python python-pip         && ok "base packages installed"         || warn "pacman install had an issue — install the listed packages manually"
 else
-    warn "apt not found — install curl, git, jq, xvfb, python3-venv manually"
+    warn "unsupported package manager — install curl, git, jq, Xvfb, Python and pip manually"
 fi
 
 # ---------------------------------------------------------------------------
@@ -171,9 +174,12 @@ step "2/7 — Google Chrome (CDP browser)"
 if [ "$SKIP_CHROME" -eq 1 ]; then
     note "skipped (--skip-chrome)"
 else
-    if need_cmd google-chrome || need_cmd google-chrome-stable; then
-        ok "Google Chrome already installed: $(google-chrome --version 2>/dev/null || google-chrome-stable --version)"
-    else
+    if need_cmd google-chrome || need_cmd google-chrome-stable || need_cmd chromium; then
+        ok "Chromium-compatible browser already installed"
+    elif need_cmd pacman; then
+        note "installing Chromium from the Arch repositories"
+        run_priv pacman -S --needed --noconfirm chromium             && ok "Chromium installed"             || warn "Chromium install failed — install it manually with pacman"
+    elif need_cmd apt-get; then
         note "Chrome not found — installing from Google's apt repo"
         if run_priv apt-get install -y -qq wget gnupg 2>/dev/null; then
             wget -q -O /tmp/google-chrome-key.pub https://dl.google.com/linux/linux_signing_key.pub \
@@ -187,6 +193,8 @@ else
         else
             warn "could not install Chrome prerequisites — install Chrome manually"
         fi
+    else
+        warn "install Google Chrome or Chromium manually"
     fi
 
     # CDP profile: the scraper connects to Chrome via the DevTools port.
@@ -199,7 +207,8 @@ else
         mkdir -p "$PROFILE_DIR" && ok "profile dir created"
     fi
     note "To use CDP, launch Chrome with:"
-    note "  google-chrome-stable --user-data-dir=$PROFILE_DIR --remote-debugging-port=9222"
+    note "  chromium --user-data-dir=$PROFILE_DIR --remote-debugging-port=9222"
+    note "  (or google-chrome-stable with the same arguments)"
     note "Or set the desktop launcher Exec line to that command."
     note "The scraper launches Chrome itself if it is not already running."
 fi
@@ -341,6 +350,27 @@ else
             chmod 600 "$FLOWSINT_DIR/.env"
             ok ".env generated (600)"
         fi
+        # Compose requires the host API token when it parses the override,
+        # so provision it before any optional "docker compose up" prompt.
+        HOST_API_CONFIG_DIR="$HOME/.config/flowsint-osint"
+        HOST_API_ENV="$HOST_API_CONFIG_DIR/host-api.env"
+        mkdir -p "$HOST_API_CONFIG_DIR"
+        chmod 700 "$HOST_API_CONFIG_DIR"
+        if [ ! -s "$HOST_API_ENV" ] || ! grep -q '^TPS_HOST_API_TOKEN=' "$HOST_API_ENV"; then
+            EARLY_HOST_API_TOKEN="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(48))')"
+            printf 'TPS_HOST_API_TOKEN=%s\n' "$EARLY_HOST_API_TOKEN" > "$HOST_API_ENV"
+            chmod 600 "$HOST_API_ENV"
+        else
+            EARLY_HOST_API_TOKEN="$(sed -n 's/^TPS_HOST_API_TOKEN=//p' "$HOST_API_ENV" | tail -n1)"
+        fi
+        if [ -n "$EARLY_HOST_API_TOKEN" ]; then
+            if grep -q '^TPS_HOST_API_TOKEN=' "$FLOWSINT_DIR/.env"; then
+                sed -i "s|^TPS_HOST_API_TOKEN=.*|TPS_HOST_API_TOKEN=$EARLY_HOST_API_TOKEN|" "$FLOWSINT_DIR/.env"
+            else
+                printf '\n# Shared token for the local OSINT host API\nTPS_HOST_API_TOKEN=%s\n' "$EARLY_HOST_API_TOKEN" >> "$FLOWSINT_DIR/.env"
+            fi
+            chmod 600 "$FLOWSINT_DIR/.env"
+        fi
         # Apply the custom compose override.
         if [ -f "$REPO_DIR/docker/docker-compose.override.yml" ]; then
             cp "$REPO_DIR/docker/docker-compose.override.yml" \
@@ -365,7 +395,13 @@ else
                     cp "$f" "$ENR_BASE/$group/$short"
                 done
             done
-            ok "custom enrichers installed (20)"
+            for helper in host_api_client.py osint_policy.py osint_common.py; do
+                if [ -f "$REPO_DIR/enrichers/$helper" ]; then
+                    cp "$REPO_DIR/enrichers/$helper" "$ENR_BASE/$helper"
+                    ok "enrichers/$helper"
+                fi
+            done
+            ok "custom enrichers installed"
             note "restart the api/celery containers to pick them up:"
             note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d"
         fi
@@ -380,7 +416,8 @@ else
                 mkdir -p "$FLOWSINT_DIR/$(dirname "$f")"
                 cp "$f" "$FLOWSINT_DIR/$f"
             done)
-            ok "Advanced Collections patches applied (58 files)"
+            PATCH_COUNT="$(find "$REPO_DIR/docker/patches/collections" -type f | wc -l | tr -d ' ')"
+            ok "Advanced Collections patches applied ($PATCH_COUNT files)"
             note "Collections needs an api rebuild and the DB migration:"
             note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d --build api celery app"
             note "  docker compose -f docker-compose.dev.yml -f docker-compose.override.yml exec api alembic upgrade head"
@@ -402,9 +439,12 @@ fi
 # ---------------------------------------------------------------------------
 step "6/7 — Installing runtime files"
 mkdir -p "$INSTALL_DIR/tps_project"
-for f in tps.py ftn.py beacon.py chrome_cdp.py mycase_docs.py mlpl.py warmup_tps.py beacon_tool.py; do
+# Install every scraper module used by the host API, including shared helpers.
+for f in tps.py ftn.py beacon.py chrome_cdp.py mycase_docs.py mlpl.py warmup_tps.py beacon_tool.py name_variants.py entity_resolution.py; do
     if [ -f "$REPO_DIR/scrapers/$f" ]; then
         cp "$REPO_DIR/scrapers/$f" "$INSTALL_DIR/tps_project/$f" && ok "scrapers/$f"
+    else
+        warn "required scraper module missing: scrapers/$f"
     fi
 done
 mkdir -p "$INSTALL_DIR/tps_project/tools"
@@ -426,6 +466,57 @@ ok "runtime files installed to $INSTALL_DIR/tps_project"
 note "the host API listens on :8000, the Maltego server on :3000 (loopback HTTPS)"
 
 # ---------------------------------------------------------------------------
+# Host API authentication secret (shared by systemd and Docker Compose)
+# ---------------------------------------------------------------------------
+step "Provisioning host API authentication"
+HOST_API_CONFIG_DIR="$HOME/.config/flowsint-osint"
+HOST_API_ENV="$HOST_API_CONFIG_DIR/host-api.env"
+mkdir -p "$HOST_API_CONFIG_DIR"
+chmod 700 "$HOST_API_CONFIG_DIR"
+if [ ! -s "$HOST_API_ENV" ] || ! grep -q '^TPS_HOST_API_TOKEN=' "$HOST_API_ENV"; then
+    HOST_API_TOKEN="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(48))')"
+    printf 'TPS_HOST_API_TOKEN=%s\n' "$HOST_API_TOKEN" > "$HOST_API_ENV"
+    chmod 600 "$HOST_API_ENV"
+    ok "generated host API bearer token"
+else
+    HOST_API_TOKEN="$(sed -n 's/^TPS_HOST_API_TOKEN=//p' "$HOST_API_ENV" | tail -n1)"
+    note "reusing existing host API token"
+fi
+if [ -n "$HOST_API_TOKEN" ]; then
+    # Keep runtime paths configurable and aligned with installer options.
+    for pair in \
+        "FLOWSINT_ENV=$FLOWSINT_DIR/.env" \
+        "CHROME_MAIN_PROFILE=$PROFILE_DIR" \
+        "FTN_PROFILE_DIR=$DATA_DIR/ftn/_ftn_profile" \
+        "BEACON_PROFILE_DIR=$DATA_DIR/beacon/_beacon_profile" \
+        "BEACON_MEDIA_DIR=$INSTALL_DIR/tps_project/data/beacon"; do
+        key="${pair%%=*}"
+        value="${pair#*=}"
+        if grep -q "^${key}=" "$HOST_API_ENV"; then
+            sed -i "s|^${key}=.*|${key}=${value}|" "$HOST_API_ENV"
+        else
+            printf '%s\n' "$pair" >> "$HOST_API_ENV"
+        fi
+    done
+    if ! grep -q '^FLOWSINT_SERVICE_SUBJECT=' "$HOST_API_ENV"; then
+        printf 'FLOWSINT_SERVICE_SUBJECT=osint-service@cybermc.tech\n' >> "$HOST_API_ENV"
+        note "FLOWSINT_SERVICE_SUBJECT defaulted to osint-service@cybermc.tech — create that account in Flowsint and grant it access to your investigations (merge resolution runs as this account)"
+    fi
+    chmod 600 "$HOST_API_ENV"
+fi
+if [ -n "$HOST_API_TOKEN" ] && [ -d "$FLOWSINT_DIR" ]; then
+    FLOWSINT_ENV_FILE="$FLOWSINT_DIR/.env"
+    touch "$FLOWSINT_ENV_FILE"
+    if grep -q '^TPS_HOST_API_TOKEN=' "$FLOWSINT_ENV_FILE"; then
+        sed -i "s|^TPS_HOST_API_TOKEN=.*|TPS_HOST_API_TOKEN=$HOST_API_TOKEN|" "$FLOWSINT_ENV_FILE"
+    else
+        printf '\n# Shared token for the local OSINT host API\nTPS_HOST_API_TOKEN=%s\n' "$HOST_API_TOKEN" >> "$FLOWSINT_ENV_FILE"
+    fi
+    chmod 600 "$FLOWSINT_ENV_FILE"
+    ok "configured Docker Compose host API token"
+fi
+
+# ---------------------------------------------------------------------------
 # 7. Systemd user services
 # ---------------------------------------------------------------------------
 step "7/7 — Systemd user services"
@@ -435,8 +526,12 @@ install_service() {
     local dest="$HOME/.config/systemd/user/$name"
     mkdir -p "$HOME/.config/systemd/user"
     if [ -f "$src" ]; then
-        # The units use %h (systemd home dir), so they are portable as-is.
         cp "$src" "$dest"
+        # Keep the host API unit aligned with --install-dir rather than
+        # assuming the historical default runtime directory.
+        if [ "$name" = "tps-host-api.service" ]; then
+            sed -i "s|%h/Projects/OSINT_TOOLS/maltego|$INSTALL_DIR|g" "$dest"
+        fi
         ok "installed $name"
     else
         warn "service source not found: $src"
@@ -471,6 +566,34 @@ else
             && ok "linger enabled for $USER" \
             || note "linger not enabled (may already be on, or needs root)"
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# Verification — fail loudly if any runtime file is missing
+# ---------------------------------------------------------------------------
+step "Verifying installed runtime files"
+MISSING=0
+if [ -n "${ENR_BASE:-}" ] && [ -d "$ENR_BASE" ]; then
+    for f in osint_common.py osint_policy.py host_api_client.py; do
+        if [ ! -f "$ENR_BASE/$f" ]; then
+            warn "missing enricher helper: $ENR_BASE/$f"
+            MISSING=1
+        fi
+    done
+else
+    warn "enricher package directory not found — helpers not verified"
+    MISSING=1
+fi
+for f in tps.py ftn.py beacon.py chrome_cdp.py mycase_docs.py mlpl.py warmup_tps.py beacon_tool.py name_variants.py entity_resolution.py tps_host_api.py; do
+    if [ ! -f "$INSTALL_DIR/tps_project/$f" ]; then
+        warn "missing runtime file: $INSTALL_DIR/tps_project/$f"
+        MISSING=1
+    fi
+done
+if [ "$MISSING" -eq 0 ]; then
+    ok "all runtime files present"
+else
+    warn "installation is incomplete — see warnings above"
 fi
 
 # ---------------------------------------------------------------------------

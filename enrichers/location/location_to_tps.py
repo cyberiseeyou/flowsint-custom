@@ -1,23 +1,32 @@
 """Flowsint enricher: reverse TPS address lookup.
 
-Input: a Phone node. Output: the Individual the number belongs to, plus
-the full TPS fan-out (phones, emails, addresses, relatives/associates).
+Input: a Location node. Output: one Individual per resident TPS
+reports at the address, each linked LIVES_AT to the location.
 
-Calls the Kali-local OSINT host API
-(http://host.docker.internal:8000/trigger-tps-address), which wraps tps.py.
+Calls the host API bridge (/trigger-tps-address), which wraps tps.py.
+
+Investigation-role rules: residents discovered at an address are
+related people (enrichment blocked), not investigation subjects.
 """
 
-import requests
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Email, Individual, Location, Phone
+from flowsint_types import Individual, Location
 
+from flowsint_enrichers.osint_common import (
+    ROLE_RELATED_PERSON,
+    RelationshipTracker,
+    host_api_post,
+    mark_related,
+    person_key,
+    provenance,
+    stamp,
+)
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
 
-TPS_API_URL = "http://host.docker.internal:8000/trigger-tps-address"
+SOURCE = "truepeoplesearch"
 
 
 @flowsint_enricher
@@ -88,77 +97,35 @@ class LocationToTpsEnricher(Enricher):
         if not address:
             return None
         citystatezip = ", ".join(
-            p for p in ((location.city or "").strip(), (getattr(location, "state", None) or "").strip()) if p
+            p
+            for p in (
+                (location.city or "").strip(),
+                (getattr(location, "state", None) or "").strip(),
+            )
+            if p
         ) or None
         Logger.info(
             self.sketch_id,
             {"message": f"[TPS] Reverse address lookup for {address}..."},
         )
-        try:
-            response = requests.post(
-                TPS_API_URL,
-                json={"address": address, "citystatezip": citystatezip},
-                timeout=300,
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("error"):
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[TPS] API returned error: {data['error']}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[TPS] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[TPS] Exception triggering API: {exc}"}
-            )
-            return None
-
-    def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
-        """Build an Individual from a TPS person dict."""
-        from flowsint_enrichers.common import age_from_yyyy_mm, born_to_yyyy_mm
-
-        name = (
-            person.get("canonical_name")
-            or person.get("name")
-            or person.get("full_name")
-            or ""
+        status, data = host_api_post(
+            "/trigger-tps-address",
+            {"address": address, "citystatezip": citystatezip},
+            timeout=300,
         )
-        ind = Individual.from_string(name) if name else Individual(full_name=name)
-        # Birth date: TPS gives month + year only ("January 1956");
-        # store as "YYYY-MM" and set age (from TPS, else computed).
-        born = person.get("born")
-        yyyy_mm = born_to_yyyy_mm(born) if born else None
-        if yyyy_mm:
-            ind.birth_date = yyyy_mm
-        if person.get("age"):
-            try:
-                ind.age = int(person["age"])
-            except (TypeError, ValueError):
-                pass
-        elif yyyy_mm:
-            computed = age_from_yyyy_mm(yyyy_mm)
-            if computed is not None:
-                ind.age = computed
-        aliases = person.get("aliases") or []
-        if aliases:
-            ind.aliases = list(aliases)
-        return ind
-
-    def _convert_tps_address_to_location(self, addr: dict) -> Location:
-        return Location(
-            address=addr.get("street", ""),
-            city=addr.get("city", ""),
-            state=addr.get("state", ""),
-            zip=addr.get("zip", ""),
-            country="US",
+        if status == 200:
+            if data.get("error"):
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[TPS] API returned error: {data['error']}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[TPS] API request failed with status {status}: {data.get('error', '')}"},
         )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Enrich addresses via reverse TPS lookup (one Individual per resident)."""
@@ -185,35 +152,52 @@ class LocationToTpsEnricher(Enricher):
                         individual.age = int(resident["age"])
                     except (TypeError, ValueError):
                         pass
-                detail_url = resident.get("detail_url")
+                # Address residents are related people, not subjects.
+                mark_related(individual, ROLE_RELATED_PERSON)
                 self._extracted_data.append(
                     {
                         "location": location,
                         "individual": individual,
-                        "detail_url": detail_url,
+                        "detail_url": resident.get("detail_url"),
                     }
                 )
-                enriched.append(stamp(individual))
+                enriched.append(stamp(individual, source=SOURCE))
 
         return enriched
 
     def postprocess(
         self, results: List[OutputType], original_input: List[InputType]
     ) -> List[OutputType]:
-        """Create one Individual per resident and link each to the address."""
+        """Create one Individual per resident and link each to the address.
+
+        Node dedupe is separate from relationship dedupe: a resident
+        reported at two addresses keeps both LIVES_AT edges.
+        """
         if not self._graph_service:
             return results
 
-        seen: Set[str] = set()
+        tracker = RelationshipTracker()
         for extraction in self._extracted_data:
             location = extraction["location"]
             individual = extraction["individual"]
-            key = (individual.full_name or "") + "|" + str(individual.age or "")
-            if key in seen:
-                continue
-            seen.add(key)
-            self.create_node(stamp(individual))
-            self.create_node(stamp(location))
-            self.create_relationship(individual, location, "LIVES_AT")
+            pkey = person_key(
+                individual.full_name or "", getattr(individual, "age", None)
+            )
+            loc_key = (
+                f"address:{location.address}_{location.city}_{location.zip}"
+            ).lower()
+            if not tracker.node_seen(pkey):
+                tracker.mark_node(pkey)
+                self.create_node(stamp(individual, source=SOURCE))
+            if not tracker.node_seen(loc_key):
+                tracker.mark_node(loc_key)
+                self.create_node(stamp(location, source=SOURCE))
+            if tracker.should_create_relationship(pkey, loc_key, "LIVES_AT"):
+                self.create_relationship(
+                    individual,
+                    location,
+                    "LIVES_AT",
+                    properties=provenance(SOURCE),
+                )
 
         return results

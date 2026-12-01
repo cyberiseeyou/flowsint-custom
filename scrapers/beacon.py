@@ -36,6 +36,7 @@ data/beacon/<parcel_id>/ (the SAS URLs expire ~24h after the page loads).
 """
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -55,8 +56,13 @@ from name_variants import (
 )
 
 BASE = "https://beacon.schneidercorp.com"
-PROFILE_DIR = Path("/home/elliot/.maltego/beacon/_beacon_profile")
-MEDIA_DIR = Path("/home/elliot/Projects/OSINT_TOOLS/maltego/tps_project/data/beacon")
+PROFILE_DIR = Path(os.environ.get(
+    "BEACON_PROFILE_DIR", str(Path.home() / ".maltego" / "beacon" / "_beacon_profile")
+)).expanduser()
+MEDIA_DIR = Path(os.environ.get(
+    "BEACON_MEDIA_DIR",
+    str(Path.home() / "Projects" / "OSINT_TOOLS" / "maltego" / "tps_project" / "data" / "beacon"),
+)).expanduser()
 
 _BROWSER_KWARGS = dict(
     headless=False,

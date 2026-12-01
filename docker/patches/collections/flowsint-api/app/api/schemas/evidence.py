@@ -25,6 +25,7 @@ class EvidenceUpdate(BaseModel):
 
 class EvidenceRead(ORMBase):
     id: UUID4
+    sketch_id: Optional[UUID4] = None
     title: str
     source_type: Optional[str]
     source_url: Optional[str]

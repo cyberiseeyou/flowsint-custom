@@ -8,11 +8,15 @@ edge to the canonical node, per Mat's data-retention rule.
 Two stages (Option D, hybrid):
   1. Deterministic scoring (``score_pair``): normalizes names (nickname
      expansion, case, punctuation), then matches on strong identifiers
-     (birth month/year, phone, email, address). STRONG matches auto-merge;
-     MEDIUM matches go to the LLM; WEAK matches are distinct.
+     (birth month/year, phone, email, address). Strong matches are proposed
+     for review by default; automatic merging requires an explicit opt-in.
+     MEDIUM matches go to the LLM for recommendation only; WEAK matches
+     are distinct.
   2. LLM review (``llm_review_pair``): the local FLM model (qwen3.5:9b)
      reviews ambiguous pairs and returns a strict-JSON verdict. It may
-     use ONLY the fields provided — inventing data is forbidden.
+     use ONLY the fields provided — inventing data is forbidden. LLM
+     recommendations never authorize a merge unless auto-merge is explicitly
+     enabled.
 
 The merge itself (``merge_properties``) prefers non-empty values, breaks
 conflicts by the later ``collected_at`` timestamp, unions aliases, and
@@ -27,6 +31,8 @@ keeps its original edges (nothing is deleted or moved).
 from __future__ import annotations
 
 import json
+import os
+import uuid
 import re
 import time
 from datetime import datetime, timezone
@@ -38,6 +44,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 #: Nickname (lowercase) -> formal first name. Used to expand a search
 #: name and to match "Jim Behnke" against "James Behnke".
+# Identity merges are disabled by default. A reviewer can opt in only after
+# validating the matching policy against a labeled local test corpus.
+AUTO_MERGE_ENABLED = os.environ.get("OSINT_ENTITY_AUTO_MERGE", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+
 NICKNAMES: Dict[str, str] = {
     "jim": "james", "jimmy": "james", "jamie": "james",
     "bob": "robert", "bobby": "robert", "rob": "robert", "robbie": "robert",
@@ -423,17 +435,20 @@ def score_pair(
     """Score whether two Individual property dicts are the same person.
 
     Verdicts:
-      - "merge": strong evidence — auto-merge.
-      - "review": medium evidence — send to the LLM.
-      - "distinct": weak/no evidence — different people.
+      - "merge": deterministic strong-match candidate (execution is still
+        gated by OSINT_ENTITY_AUTO_MERGE).
+      - "review": ambiguous candidate — send to the local LLM for a
+        recommendation, never an automatic identity decision by default.
+      - "distinct": weak/no evidence — do not merge.
 
-    STRONG (auto-merge) rules:
+    STRONG (candidate for merge review; gated from automatic merge):
       - same normalized full name + same birth month/year
       - same normalized name + same phone
       - same normalized name + same email
-      - same phone + same birth month/year
-      - same email + same birth month/year
-    MEDIUM (LLM review) rules:
+      - nickname-variant name + same birth month/year + shared phone/email
+    Shared phone/email + same birth month/year WITHOUT name agreement is
+    MEDIUM (review), never STRONG: households share identifiers.
+    MEDIUM (LLM recommendation / investigator review) rules:
       - same last name + same first initial + same city
       - same normalized name + same age (no DOB on either)
       - same normalized name + same address (no DOB on either)
@@ -487,6 +502,9 @@ def score_pair(
     fb, _mb, lb = _name_parts(name_b)
     same_last = bool(la and la == lb)
     same_first_initial = bool(fa and fb and fa[0] == fb[0])
+    # First+last agreement ignoring middle names/initials:
+    # "Mathew Conder" vs "Mathew Logan Conder" agree on identity name.
+    name_agree = bool(fa and fb and fa == fb and same_last)
 
     reasons: List[str] = []
     matched: List[str] = []
@@ -507,15 +525,48 @@ def score_pair(
         matched += ["full_name", "email"]
         return {"verdict": "merge", "confidence": 0.95, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
-    if shared_phones and same_birth:
-        reasons.append(f"shared phone {sorted(shared_phones)[0]} and same birth month/year ({birth_a})")
-        matched += ["phone", "birth_date"]
+    if name_agree and not same_name and same_birth:
+        reasons.append(
+            f"same first+last name ({name_a} vs {name_b}) and same birth "
+            f"month/year ({birth_a})"
+        )
+        matched += ["full_name", "birth_date"]
         return {"verdict": "merge", "confidence": 0.93, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
-    if shared_emails and same_birth:
-        reasons.append(f"shared email {sorted(shared_emails)[0]} and same birth month/year ({birth_a})")
-        matched += ["email", "birth_date"]
+    if name_agree and not same_name and (shared_phones or shared_emails):
+        reasons.append(
+            f"same first+last name ({name_a} vs {name_b}) and a shared identifier"
+        )
+        matched += ["full_name"]
+        matched += ["phone"] if shared_phones else ["email"]
         return {"verdict": "merge", "confidence": 0.93, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if nickname_variant and same_birth and (shared_phones or shared_emails):
+        reasons.append(
+            f"nickname variant ({name_a} vs {name_b}), same birth month/year "
+            f"({birth_a}) and a shared identifier"
+        )
+        matched += ["full_name", "birth_date"]
+        matched += ["phone"] if shared_phones else ["email"]
+        return {"verdict": "merge", "confidence": 0.9, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if shared_phones and same_birth:
+        # No name agreement: household members share phones, and a shared
+        # phone + birth month/year is not identity proof. Review only.
+        reasons.append(
+            f"shared phone {sorted(shared_phones)[0]} and same birth "
+            f"month/year ({birth_a}) but names differ ({name_a} vs {name_b})"
+        )
+        matched += ["phone", "birth_date"]
+        return {"verdict": "review", "confidence": 0.8, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if shared_emails and same_birth:
+        reasons.append(
+            f"shared email {sorted(shared_emails)[0]} and same birth "
+            f"month/year ({birth_a}) but names differ ({name_a} vs {name_b})"
+        )
+        matched += ["email", "birth_date"]
+        return {"verdict": "review", "confidence": 0.8, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
 
     # --- HARD DISTINCT: conflicting birth month/year overrides any
@@ -548,6 +599,17 @@ def score_pair(
         reasons.append(f"same name ({name_a}) and shared address, no birth date on either")
         matched += ["full_name", "address"]
         return {"verdict": "review", "confidence": 0.65, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if name_agree and not same_name:
+        # Same first+last but no corroborating identifier and no
+        # conflicting birth data: a seed-vs-found duplicate candidate
+        # the investigator (or LLM) should confirm, never auto-merge.
+        reasons.append(
+            f"same first+last name ({name_a} vs {name_b}) but no shared "
+            "identifier (DOB, phone, email, address)"
+        )
+        matched += ["full_name"]
+        return {"verdict": "review", "confidence": 0.6, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
     if same_last and same_first_initial and same_city:
         reasons.append(
@@ -856,7 +918,24 @@ def _is_individual(props: Dict[str, Any]) -> bool:
     """Check whether a node is an Individual (either label case)."""
     label = (props.get("nodeLabel") or props.get("node_type") or "").lower()
     ntype = (props.get("nodeType") or props.get("node_type") or "").lower()
-    return "individual" in label or "individual" in ntype
+    is_individual = "individual" in label or "individual" in ntype
+    role = str(props.get("investigation_role") or "").strip().lower()
+    restricted_roles = {
+        "related_person", "candidate_subject", "associate", "witness", "organization_contact",
+        "family_member", "secondary_subject",
+    }
+    allowed = props.get("enrichment_allowed")
+    allowed_ok = (
+        allowed is True
+        or (isinstance(allowed, str) and allowed.strip().lower() in {"true", "1", "yes"})
+        or (allowed == 1 and not isinstance(allowed, bool))
+    )
+    return (
+        is_individual
+        and role == "primary_subject"
+        and allowed_ok
+        and role not in restricted_roles
+    )
 
 
 def _already_merged(props: Dict[str, Any]) -> bool:
@@ -926,6 +1005,16 @@ def resolve_individuals(
             reviewed += 1
             result = score_pair(a, b)
             verdict = result["verdict"]
+            if verdict == "merge" and not AUTO_MERGE_ENABLED:
+                flagged.append({
+                    "a_id": a_id,
+                    "b_id": b_id,
+                    "reasons": result["reasons"],
+                    "confidence": result["confidence"],
+                    "recommended_action": "review_merge_candidate",
+                    "decision_source": "deterministic",
+                })
+                continue
             if verdict == "merge":
                 # Canonical = the one with more identifying data; tie
                 # goes to the earlier-created node.
@@ -955,7 +1044,16 @@ def resolve_individuals(
                     llm = llm_review_pair(a, b, result["reasons"])
                     same = llm["same_person"]
                     conf = llm["confidence"]
-                    if same is True and conf >= 0.7:
+                    if same is True and conf >= 0.7 and not AUTO_MERGE_ENABLED:
+                        flagged.append({
+                            "a_id": a_id,
+                            "b_id": b_id,
+                            "reasons": llm["reasons"] or result["reasons"],
+                            "confidence": conf,
+                            "recommended_action": "review_merge_candidate",
+                            "decision_source": "local_llm",
+                        })
+                    elif same is True and conf >= 0.7:
                         score_a = sum(1 for k in ("birth_date", "phone", "email",
                                                   "place_of_residence", "age")
                                       if a.get(k))
@@ -1079,6 +1177,8 @@ def resolve_sketch(
 
     # --- Apply the merges ---
     applied: List[Dict[str, Any]] = []
+    operation_warnings: List[Dict[str, str]] = []
+    merge_operation_id = f"merge-{uuid.uuid4().hex[:12]}"
     existing_edges = {
         (e.get("source"), e.get("target"), e.get("type"))
         for e in edges
@@ -1109,6 +1209,7 @@ def resolve_sketch(
                 "nodeId": dup_id, "updates": {"nodeProperties": {
                     "merged_into": canon_id,
                     "status": "merged",
+                    "merge_operation_id": merge_operation_id,
                     "collected_at": _now_iso(),
                 }},
             })
@@ -1120,8 +1221,12 @@ def resolve_sketch(
                     "source": dup_id, "target": canon_id,
                     "type": "one-way", "label": "MERGED_INTO",
                 })
-            except Exception:  # noqa: BLE001 - edge is best-effort
-                pass
+            except Exception as edge_exc:  # noqa: BLE001 - report partial graph mutation
+                operation_warnings.append({
+                    "operation": "create_merged_into_edge",
+                    "node_id": dup_id,
+                    "error": str(edge_exc),
+                })
             # 4. Canonical inherits copies of the duplicate's edges.
             for e in edges:
                 src = e.get("source")
@@ -1135,8 +1240,12 @@ def resolve_sketch(
                                 "source": canon_id, "target": tgt,
                                 "type": "one-way", "label": etype,
                             })
-                        except Exception:  # noqa: BLE001 - best-effort
-                            pass
+                        except Exception as edge_exc:  # noqa: BLE001
+                            operation_warnings.append({
+                                "operation": "copy_relationship",
+                                "node_id": canon_id,
+                                "error": str(edge_exc),
+                            })
                         existing_edges.add(key)
                 elif tgt == dup_id and src != canon_id:
                     key = (src, canon_id, etype)
@@ -1146,12 +1255,21 @@ def resolve_sketch(
                                 "source": src, "target": canon_id,
                                 "type": "one-way", "label": etype,
                             })
-                        except Exception:  # noqa: BLE001 - best-effort
-                            pass
+                        except Exception as edge_exc:  # noqa: BLE001
+                            operation_warnings.append({
+                                "operation": "copy_relationship",
+                                "node_id": canon_id,
+                                "error": str(edge_exc),
+                            })
                         existing_edges.add(key)
             applied.append(m)
         except Exception as exc:  # noqa: BLE001 - log and continue
             m["apply_error"] = str(exc)
+            operation_warnings.append({
+                "operation": "apply_merge",
+                "node_id": str(m.get("duplicate_id") or ""),
+                "error": str(exc),
+            })
 
     # --- Apply flags (needs human review) ---
     for f in outcome["flagged"]:
@@ -1174,8 +1292,12 @@ def resolve_sketch(
                 "source": f["a_id"], "target": f["b_id"],
                 "type": "one-way", "label": "NEEDS_REVIEW",
             })
-        except Exception:  # noqa: BLE001 - flagging is best-effort
-            pass
+        except Exception as flag_exc:  # noqa: BLE001
+            operation_warnings.append({
+                "operation": "mark_needs_review",
+                "node_id": str(f.get("a_id") or ""),
+                "error": str(flag_exc),
+            })
 
     # --- Record distinct pairs (so they are not re-reviewed) ---
     # Accumulate per-node so a node distinct from several people keeps
@@ -1202,12 +1324,25 @@ def resolve_sketch(
                     "collected_at": _now_iso(),
                 }},
             })
-        except Exception:  # noqa: BLE001 - best-effort
-            pass
+        except Exception as distinct_exc:  # noqa: BLE001
+            operation_warnings.append({
+                "operation": "record_distinct_pair",
+                "node_id": node_id,
+                "error": str(distinct_exc),
+            })
 
-    return {"status": "success",
-            "merges": applied,
-            "flagged": outcome["flagged"],
-            "distinct": outcome["distinct"],
-            "reviewed": outcome["reviewed"],
-            "error": None}
+    status = (
+        "partial_failure" if operation_warnings
+        else "review_required" if outcome["flagged"]
+        else "success"
+    )
+    return {
+        "status": status,
+        "merge_operation_id": merge_operation_id,
+        "merges": applied,
+        "flagged": outcome["flagged"],
+        "distinct": outcome["distinct"],
+        "reviewed": outcome["reviewed"],
+        "warnings": operation_warnings,
+        "error": None,
+    }

@@ -20,6 +20,7 @@ The results table (#summaryResults) carries a per-row detail link
 URL. The /record/<id> perma-link is NOT directly fetchable (404).
 """
 
+import os
 import re
 import time
 from pathlib import Path
@@ -30,7 +31,9 @@ from lxml import html as lxml_html
 from scrapling.fetchers import StealthyFetcher
 
 BASE = "https://www.familytreenow.com"
-PROFILE_DIR = Path("/home/elliot/.maltego/ftn/_ftn_profile")
+PROFILE_DIR = Path(os.environ.get(
+    "FTN_PROFILE_DIR", str(Path.home() / ".maltego" / "ftn" / "_ftn_profile")
+)).expanduser()
 
 _BROWSER_KWARGS = dict(
     headless=False,

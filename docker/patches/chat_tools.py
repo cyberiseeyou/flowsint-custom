@@ -1,7 +1,7 @@
 """Chat tools for the Flowsint AI assistant (flowsint-core, NEW file).
 
 Drop-in new file: flowsint_core/core/services/chat_tools.py.
-Provides the 8 tools the assistant can call against the investigation
+Provides the 9 tools the assistant can call against the investigation
 graph (get_graph, list_sketches, list_enrichers, get_node,
 update_node_properties, add_note, merge_nodes, run_enricher), with
 native tool calling on the local FLM model. Requires the patched
@@ -54,9 +54,23 @@ ENRICHER_POLL_SECONDS = 180
 ENRICHER_POLL_INTERVAL = 10
 
 # Property keys the assistant may never overwrite through tools.
-_BLOCKED_PROPERTY_KEYS = {"id", "sketch_id", "deleted_at", "elementId", "type"}
+_BLOCKED_PROPERTY_KEYS = {
+    "id", "sketch_id", "deleted_at", "elementId", "type",
+    # Authorization metadata must be changed only through an investigator
+    # action in the graph UI, never by the LLM tool itself.
+    "investigation_role", "enrichment_allowed",
+}
 _MAX_PROPERTIES_PER_UPDATE = 20
 _MAX_STRING_VALUE = 1000
+_ASSISTANT_EDITABLE_PROPERTIES = {
+    "investigator_notes",
+    "ai_observations",
+    "analyst_summary",
+    "review_reason",
+    "needs_review",
+    "review_status",
+    "tags",
+}
 
 
 def _now_iso() -> str:
@@ -187,12 +201,12 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "merge_nodes",
             "description": (
-                "Merge duplicate Individual nodes in the active sketch. "
-                "Pass a node id to resolve duplicates of that person, or "
-                "omit it to resolve the whole sketch. Duplicates are never "
-                "deleted: they are marked merged and linked to the kept "
-                "node. Ambiguous pairs are flagged for human review, not "
-                "merged."
+                "Find potential duplicate matches among explicitly authorized "
+                "primary-subject Individuals in the active sketch. Pass a node "
+                "id to compare that subject, or omit it to compare all authorized "
+                "primary subjects. Matches are review candidates by default; "
+                "automatic merging is disabled unless explicitly enabled "
+                "server-side. Nodes are never deleted."
             ),
             "parameters": {
                 "type": "object",
@@ -214,12 +228,12 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "run_enricher",
             "description": (
-                "Run a named enricher on a node to gather more data about "
-                "it (for example individual_to_tps on a person, or "
-                "individual_to_beacon on a person to find property they "
-                "own). Check list_enrichers first for the exact name and "
-                "which node type it accepts. This takes a while; the result "
-                "reports how many nodes and edges were added."
+                "Run a named enricher only when the user has authorized "
+                "additional collection and the target Individual is explicitly "
+                "marked investigation_role=primary_subject and "
+                "enrichment_allowed=true. Related, candidate and unclassified "
+                "people are rejected. Check list_enrichers first for the exact "
+                "name and accepted node type."
             ),
             "parameters": {
                 "type": "object",
@@ -234,6 +248,44 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                 },
                 "required": ["enricher_name", "node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_investigation_role",
+            "description": (
+                "Propose or apply an investigation-role change for an "
+                "Individual node. Roles: primary_subject (the authorized "
+                "investigation target; enables enrichment), related_person, "
+                "associate, witness, organization_contact, candidate_subject, "
+                "family_member, secondary_subject (all keep enrichment "
+                "disabled). ALWAYS call first with approved=false to get a "
+                "proposal, show it to the user, and only call again with "
+                "approved=true after the user explicitly confirms in this "
+                "conversation. Never approve on the user's behalf."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the Individual node",
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Investigation role to set",
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": (
+                            "true only after the user explicitly confirmed "
+                            "this exact change in this conversation"
+                        ),
+                    },
+                },
+                "required": ["node_id", "role"],
             },
         },
     },
@@ -381,6 +433,11 @@ class ChatToolExecutor:
         for key, value in properties.items():
             if key in _BLOCKED_PROPERTY_KEYS or key.startswith("_"):
                 raise ValueError(f"property '{key}' may not be set by the assistant")
+            if key not in _ASSISTANT_EDITABLE_PROPERTIES:
+                raise ValueError(
+                    f"property '{key}' is not in the assistant-editable allowlist; "
+                    "factual and authorization properties require investigator action"
+                )
             if isinstance(value, str):
                 value = _truncate(value, _MAX_STRING_VALUE)
             elif isinstance(value, list):
@@ -519,6 +576,7 @@ class ChatToolExecutor:
         # Stored as a list of strings: the flatten step drops lists of dicts
         # ("Neo4j incompatible"), but keeps lists of primitives.
         observations.append(f"[{_now_iso()}] {_truncate(note, 1000)}")
+        observations = observations[-100:]
         sketch_id = self._require_sketch()
         # Nest under nodeProperties (see update_node_properties).
         self._sketch_service().update_node(
@@ -545,10 +603,16 @@ class ChatToolExecutor:
         body = {"sketch_id": sketch_id, "use_llm": True}
         if node_id:
             body["node_id"] = node_id
+        host_token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
+        if not host_token:
+            raise ValueError("TPS_HOST_API_TOKEN is not configured; merge request refused")
         req = urllib.request.Request(
             HOST_API_BASE + "/trigger-merge",
             data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {host_token}",
+            },
             method="POST",
         )
         try:
@@ -573,6 +637,20 @@ class ChatToolExecutor:
         node = self._find_node(node_id)
         if not node:
             raise ValueError(f"node {node_id} not found in the active sketch")
+        properties = node.get("nodeProperties") or {}
+        role = str(properties.get("investigation_role") or "").strip().lower()
+        if (
+            properties.get("enrichment_allowed") is not True
+            or role != "primary_subject"
+            or role in {
+                "related_person", "candidate_subject", "associate", "witness",
+                "organization_contact", "family_member", "secondary_subject",
+            }
+        ):
+            raise ValueError(
+                "enrichment is disabled for this related entity; explicitly promote "
+                "the entity through the investigation workflow before enriching it"
+            )
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
@@ -599,42 +677,135 @@ class ChatToolExecutor:
             args=[enricher_name, entities, sketch_id, str(self._user_id)],
         )
 
-        # Poll the graph until new nodes/edges appear or the wait expires.
-        # Enrichers run async in Celery; graph counts are the ground truth
-        # for what actually landed.
+        # Poll the actual Celery task state. Graph counts are not a task
+        # lifecycle signal: an enricher may update existing nodes, or add a
+        # node long before it has finished processing the rest of its results.
         deadline = time.time() + ENRICHER_POLL_SECONDS
         while time.time() < deadline:
-            time.sleep(ENRICHER_POLL_INTERVAL)
-            try:
+            if task.ready():
                 current = self._get_graph_raw()
-            except Exception:
-                continue
-            after_counts = (len(current.get("nds", [])), len(current.get("rls", [])))
-            if after_counts != before_counts:
+                after_counts = (len(current.get("nds", [])), len(current.get("rls", [])))
+                if task.successful():
+                    return {
+                        "status": "completed",
+                        "enricher": enricher_name,
+                        "task_id": task.id,
+                        "nodes_before": before_counts[0],
+                        "nodes_after": after_counts[0],
+                        "edges_before": before_counts[1],
+                        "edges_after": after_counts[1],
+                        "nodes_added": after_counts[0] - before_counts[0],
+                        "edges_added": after_counts[1] - before_counts[1],
+                    }
+                task_error = str(task.result or "Celery task failed")
                 return {
-                    "status": "completed",
+                    "status": "failed",
                     "enricher": enricher_name,
                     "task_id": task.id,
-                    "nodes_before": before_counts[0],
-                    "nodes_after": after_counts[0],
-                    "edges_before": before_counts[1],
-                    "edges_after": after_counts[1],
-                    "nodes_added": after_counts[0] - before_counts[0],
-                    "edges_added": after_counts[1] - before_counts[1],
+                    "error": _truncate(task_error, 1000),
                 }
+            time.sleep(ENRICHER_POLL_INTERVAL)
         return {
-            "status": "still running",
+            "status": "running",
             "enricher": enricher_name,
             "task_id": task.id,
             "nodes_before": before_counts[0],
             "edges_before": before_counts[1],
             "note": (
-                f"no new nodes after {ENRICHER_POLL_SECONDS}s; the enricher "
-                "may still be running — check the sketch again shortly."
+                f"task has not finished after {ENRICHER_POLL_SECONDS}s; "
+                "poll the task status or inspect the sketch again later."
             ),
         }
 
     # -- dispatch --------------------------------------------------------------
+
+    _VALID_ROLES = {
+        "primary_subject",
+        "related_person",
+        "associate",
+        "witness",
+        "organization_contact",
+        "candidate_subject",
+        "family_member",
+        "secondary_subject",
+    }
+
+    def set_investigation_role(
+        self, node_id: str, role: str, approved: bool = False
+    ) -> Dict[str, Any]:
+        """Two-step role change: proposal first, apply only on approval.
+
+        Role/permission properties decide who may be enriched, so the
+        assistant may never flip them silently. With approved=false
+        this returns a proposal for the investigator to confirm in
+        chat; with approved=true it applies the change and records an
+        audit observation on the node.
+        """
+        normalized = str(role or "").strip().lower()
+        if normalized not in self._VALID_ROLES:
+            raise ValueError(
+                f"invalid investigation role '{role}'; valid roles: "
+                + ", ".join(sorted(self._VALID_ROLES))
+            )
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        props = node.get("nodeProperties") or {}
+        label = (
+            props.get("full_name")
+            or node.get("label")
+            or node.get("nodeLabel")
+            or node_id
+        )
+        current_role = props.get("investigation_role") or "unspecified"
+        enrichment = normalized == "primary_subject"
+        if not approved:
+            return {
+                "status": "approval_required",
+                "proposal": {
+                    "node_id": node_id,
+                    "node": label,
+                    "current_role": current_role,
+                    "new_role": normalized,
+                    "enrichment_allowed_after": enrichment,
+                },
+                "instruction": (
+                    "Show this proposal to the user and ask for explicit "
+                    "confirmation. Only then call set_investigation_role "
+                    "again with approved=true."
+                ),
+            }
+        observations = props.get("ai_observations")
+        if not isinstance(observations, list):
+            observations = []
+        observations.append(
+            f"[{_now_iso()}] Investigation role set to {normalized} "
+            f"(enrichment_allowed={str(enrichment).lower()}) via assistant "
+            "at investigator request."
+        )
+        observations = observations[-100:]
+        sketch_id = self._require_sketch()
+        self._sketch_service().update_node(
+            UUID(sketch_id),
+            self._user_id,
+            node_id,
+            {
+                "nodeProperties": {
+                    "investigation_role": normalized,
+                    "enrichment_allowed": enrichment,
+                    "ai_observations": observations,
+                    "collected_at": _now_iso(),
+                }
+            },
+        )
+        return {
+            "status": "updated",
+            "node_id": node_id,
+            "node": label,
+            "previous_role": current_role,
+            "investigation_role": normalized,
+            "enrichment_allowed": enrichment,
+        }
 
     def execute(self, name: str, arguments: str) -> str:
         """Run one tool call and return its result as a JSON string.
@@ -666,6 +837,12 @@ class ChatToolExecutor:
             elif name == "merge_nodes":
                 node_id = args.get("node_id")
                 result = self.merge_nodes(str(node_id) if node_id else None)
+            elif name == "set_investigation_role":
+                result = self.set_investigation_role(
+                    str(args["node_id"]),
+                    str(args["role"]),
+                    bool(args.get("approved", False)),
+                )
             elif name == "run_enricher":
                 result = self.run_enricher(
                     str(args["enricher_name"]), str(args["node_id"])

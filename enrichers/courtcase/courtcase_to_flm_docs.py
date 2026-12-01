@@ -17,11 +17,15 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import CourtCase, Document
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
+from flowsint_enrichers.osint_common import (
+    CLASS_INFERRED,
+    host_api_post,
+    provenance,
+    stamp,
+)
 
-HOST_API_URL = "http://host.docker.internal:8000/trigger-mycase-docs"
 FLM_API_URL = "http://host.docker.internal:52625/v1/chat/completions"
-FLM_MODEL = "qwen3.5:4b"
+FLM_MODEL = "qwen3.5:9b"
 
 SYSTEM_PROMPT = (
     "You are an expert legal analyst. Summarize the court case documents below "
@@ -94,29 +98,22 @@ class CourtCaseToFlmDocsEnricher(Enricher):
         return cleaned
 
     def __fetch_docs(self, case_number: str) -> Optional[Dict[str, Any]]:
-        try:
-            response = requests.post(
-                HOST_API_URL, json={"case_number": case_number}, timeout=300
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("error"):
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[FLM-DOCS] Host API error: {data['error']}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[FLM-DOCS] Host API status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[FLM-DOCS] Host API exception: {exc}"}
-            )
-            return None
+        status, data = host_api_post(
+            "/trigger-mycase-docs", {"case_number": case_number}, timeout=300
+        )
+        if status == 200:
+            if data.get("error"):
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[FLM-DOCS] Host API error: {data['error']}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[FLM-DOCS] Host API status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     def __summarize(self, docs_text: str) -> Optional[str]:
         if not docs_text.strip():
@@ -193,6 +190,11 @@ class CourtCaseToFlmDocsEnricher(Enricher):
             case = extraction["case"]
             doc = extraction["doc"]
             self.create_node(stamp(case))
-            self.create_node(stamp(doc))
-            self.create_relationship(case, doc, "HAS_SUMMARY")
+            self.create_node(
+                stamp(doc, source=f"flm:{FLM_MODEL}", classification=CLASS_INFERRED)
+            )
+            self.create_relationship(
+                case, doc, "HAS_SUMMARY",
+                properties=provenance(f"flm:{FLM_MODEL}"),
+            )
         return results

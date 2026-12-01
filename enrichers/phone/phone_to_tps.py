@@ -3,21 +3,35 @@
 Input: a Phone node. Output: the Individual the number belongs to, plus
 the full TPS fan-out (phones, emails, addresses, relatives/associates).
 
-Calls the Kali-local OSINT host API
-(http://host.docker.internal:8000/trigger-tps-phone), which wraps tps.py.
+Calls the host API bridge (/trigger-tps-phone), which wraps tps.py.
+
+Investigation-role rules: a reverse lookup discovers a person; it does
+not make them an investigation subject. The discovered owner is marked
+related_person with enrichment blocked. If they are the subject, entity
+resolution unifies them with the subject node (subject role wins in
+merges), or the investigator promotes them explicitly.
 """
 
-import requests
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Email, Individual, Location, Phone
+from flowsint_types import Individual, Phone
 
+from flowsint_enrichers.osint_common import (
+    ROLE_RELATED_PERSON,
+    RelationshipTracker,
+    fan_out_tps_person,
+    host_api_post,
+    mark_related,
+    person_key,
+    provenance,
+    stamp,
+    tps_person_to_individual,
+)
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
 
-TPS_API_URL = "http://host.docker.internal:8000/trigger-tps-phone"
+SOURCE = "truepeoplesearch"
 
 
 @flowsint_enricher
@@ -91,69 +105,22 @@ class PhoneToTpsEnricher(Enricher):
             self.sketch_id,
             {"message": f"[TPS] Reverse phone lookup for {number}..."},
         )
-        try:
-            response = requests.post(
-                TPS_API_URL, json={"phone": number}, timeout=300
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("error"):
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[TPS] API returned error: {data['error']}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[TPS] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[TPS] Exception triggering API: {exc}"}
-            )
-            return None
-
-    def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
-        """Build an Individual from a TPS person dict."""
-        from flowsint_enrichers.common import age_from_yyyy_mm, born_to_yyyy_mm
-
-        name = (
-            person.get("canonical_name")
-            or person.get("name")
-            or person.get("full_name")
-            or ""
+        status, data = host_api_post(
+            "/trigger-tps-phone", {"phone": number}, timeout=300
         )
-        ind = Individual.from_string(name) if name else Individual(full_name=name)
-        # Birth date: TPS gives month + year only ("January 1956");
-        # store as "YYYY-MM" and set age (from TPS, else computed).
-        born = person.get("born")
-        yyyy_mm = born_to_yyyy_mm(born) if born else None
-        if yyyy_mm:
-            ind.birth_date = yyyy_mm
-        if person.get("age"):
-            try:
-                ind.age = int(person["age"])
-            except (TypeError, ValueError):
-                pass
-        elif yyyy_mm:
-            computed = age_from_yyyy_mm(yyyy_mm)
-            if computed is not None:
-                ind.age = computed
-        aliases = person.get("aliases") or []
-        if aliases:
-            ind.aliases = list(aliases)
-        return ind
-
-    def _convert_tps_address_to_location(self, addr: dict) -> Location:
-        return Location(
-            address=addr.get("street", ""),
-            city=addr.get("city", ""),
-            state=addr.get("state", ""),
-            zip=addr.get("zip", ""),
-            country="US",
+        if status == 200:
+            if data.get("error"):
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[TPS] API returned error: {data['error']}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[TPS] API request failed with status {status}: {data.get('error', '')}"},
         )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Enrich phone numbers via reverse TPS lookup."""
@@ -173,20 +140,13 @@ class PhoneToTpsEnricher(Enricher):
             person_data = outcome.get("person", {})
             if not person_data:
                 continue
-            individual = self._person_to_individual(person_data)
-            if person_data.get("age"):
-                try:
-                    individual.age = int(person_data["age"])
-                except (TypeError, ValueError):
-                    pass
+            individual = tps_person_to_individual(person_data)
+            # Reverse-lookup discovery: related person, not a subject.
+            mark_related(individual, ROLE_RELATED_PERSON)
             self._extracted_data.append(
-                {
-                    "phone": phone,
-                    "individual": individual,
-                    "tps_data": person_data,
-                }
+                {"phone": phone, "individual": individual, "tps_data": person_data}
             )
-            enriched.append(stamp(individual))
+            enriched.append(stamp(individual, source=SOURCE))
 
         return enriched
 
@@ -197,66 +157,23 @@ class PhoneToTpsEnricher(Enricher):
         if not self._graph_service:
             return results
 
-        processed_emails: Set[str] = set()
-        processed_phones: Set[str] = set()
-        processed_addresses: Set[str] = set()
-        processed_relatives: Set[str] = set()
-
+        tracker = RelationshipTracker()
         for extraction in self._extracted_data:
             phone = extraction["phone"]
             individual = extraction["individual"]
             tps_data = extraction["tps_data"]
 
-            self.create_node(stamp(individual))
-            # Link the owner to the phone that was searched.
-            self.create_node(stamp(phone))
-            self.create_relationship(individual, phone, "HAS_PHONE")
-
-            for phone_info in tps_data.get("phones", []):
-                num = phone_info.get("number")
-                if num and num not in processed_phones:
-                    processed_phones.add(num)
-                    phone_obj = Phone(number=num)
-                    self.create_node(stamp(phone_obj))
-                    self.create_relationship(individual, phone_obj, "HAS_PHONE")
-
-            for em in tps_data.get("emails", []):
-                if em and em not in processed_emails:
-                    processed_emails.add(em)
-                    email_obj = Email(email=em)
-                    self.create_node(stamp(email_obj))
-                    self.create_relationship(individual, email_obj, "HAS_EMAIL")
-
-            curr_addr = tps_data.get("current_address")
-            if curr_addr:
-                loc = self._convert_tps_address_to_location(curr_addr)
-                addr_id = f"{loc.address}_{loc.city}_{loc.zip}"
-                if addr_id not in processed_addresses:
-                    processed_addresses.add(addr_id)
-                    self.create_node(stamp(loc))
-                    self.create_relationship(individual, loc, "LIVES_AT")
-
-            for prev_addr in tps_data.get("previous_addresses", []):
-                loc = self._convert_tps_address_to_location(prev_addr)
-                addr_id = f"{loc.address}_{loc.city}_{loc.zip}"
-                if addr_id not in processed_addresses:
-                    processed_addresses.add(addr_id)
-                    self.create_node(stamp(loc))
-                    self.create_relationship(individual, loc, "LIVED_AT")
-
-            for category, rel_type in [
-                ("possible_relatives", "RELATED_TO"),
-                ("possible_associates", "ASSOCIATED_WITH"),
-            ]:
-                for person_dict in tps_data.get(category, []):
-                    rel_name = person_dict.get("name")
-                    rel_age = person_dict.get("age")
-                    if rel_name and rel_name not in processed_relatives:
-                        processed_relatives.add(rel_name)
-                        rel_individual = Individual.from_string(rel_name)
-                        if rel_age:
-                            rel_individual.age = rel_age
-                        self.create_node(stamp(rel_individual))
-                        self.create_relationship(individual, rel_individual, rel_type)
+            self.create_node(stamp(individual, source=SOURCE))
+            self.create_node(stamp(phone, source=SOURCE))
+            src_key = person_key(
+                individual.full_name or "", getattr(individual, "age", None)
+            )
+            if tracker.should_create_relationship(
+                src_key, f"phone:{phone.number}", "HAS_PHONE"
+            ):
+                self.create_relationship(
+                    individual, phone, "HAS_PHONE", properties=provenance(SOURCE)
+                )
+            fan_out_tps_person(self, individual, tps_data, tracker, source=SOURCE)
 
         return results

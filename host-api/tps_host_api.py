@@ -53,7 +53,7 @@ Request/response shapes match what the Flowsint enrichers read:
 Runs under ``xvfb-run`` (headful Chrome for TPS, same as the Maltego
 service) and binds 0.0.0.0 so Docker containers can reach it via
 host.docker.internal. Intended for Mat's private tailnet/LAN only;
-it has no auth.
+every POST requires TPS_HOST_API_TOKEN; GET /health is public.
 """
 
 import json
@@ -62,7 +62,11 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager, nullcontext
+from threading import BoundedSemaphore
+import hmac
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -77,6 +81,33 @@ logger = logging.getLogger("osint_host_api")
 
 HOST = os.environ.get("TPS_HOST_API_HOST", "0.0.0.0")
 PORT = int(os.environ.get("TPS_HOST_API_PORT", "8000"))
+HOST_API_TOKEN = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
+MAX_REQUEST_BYTES = int(os.environ.get("TPS_HOST_API_MAX_REQUEST_BYTES", "1048576"))
+# Bound concurrent requests and serialize browser-backed work that shares a
+# persistent Chrome profile/CDP endpoint.
+_REQUEST_SLOTS = BoundedSemaphore(int(os.environ.get("TPS_HOST_API_MAX_CONCURRENT", "4")))
+_BROWSER_LOCK = BoundedSemaphore(1)
+_BROWSER_ENDPOINTS = {
+    "/trigger-tps", "/trigger-tps-phone", "/trigger-tps-email",
+    "/trigger-tps-address", "/trigger-ftn", "/trigger-beacon-name",
+    "/trigger-beacon-address", "/trigger-mycase", "/trigger-mycase-case",
+    "/trigger-mycase-docs", "/trigger-imll", "/trigger-blackbird",
+}
+
+
+@contextmanager
+def _browser_slot():
+    """Serialize browser-backed jobs with a bounded wait.
+
+    Raises TimeoutError when the queue does not drain in time so the
+    handler can answer 503 instead of hanging the request forever.
+    """
+    if not _BROWSER_LOCK.acquire(timeout=240):
+        raise TimeoutError("browser-backed job queue is busy")
+    try:
+        yield
+    finally:
+        _BROWSER_LOCK.release()
 
 
 def _build_client() -> TruePeopleSearch:
@@ -502,7 +533,9 @@ def _run_tookie(username: str) -> Dict[str, Any]:
     Only entries with found=true are returned.
     """
     project_dir = Path(__file__).resolve().parent
-    venv_py = str(project_dir / ".venv-sdk" / "bin" / "python")
+    venv_py = os.environ.get(
+        "BLACKBIRD_PYTHON", str(project_dir / ".venv-sdk" / "bin" / "python")
+    )
     brib_py = str(project_dir / "tookie-osint" / "brib.py")
     with tempfile.TemporaryDirectory(prefix="tookie_") as tmp:
         try:
@@ -604,13 +637,18 @@ def _run_blackbird(target: str, mode: str) -> Dict[str, Any]:
     import glob
 
     project_dir = Path(__file__).resolve().parent
-    venv_py = str(project_dir / ".venv-sdk" / "bin" / "python")
-    blackbird_dir = Path("/home/elliot/Projects/OSINT/Tools/blackbird")
+    venv_py = os.environ.get(
+        "BLACKBIRD_PYTHON", str(project_dir / ".venv-sdk" / "bin" / "python")
+    )
+    blackbird_dir = Path(os.environ.get(
+        "BLACKBIRD_DIR", str(Path.home() / "Projects" / "OSINT" / "Tools" / "blackbird")
+    )).expanduser()
     blackbird_py = str(blackbird_dir / "blackbird.py")
     flag = "-u" if mode == "username" else "-e"
     # Blackbird reads its site list from data/wmn-data.json relative to the
     # working directory, so it must run from its own directory. Results land
     # in results/<target>_<date>_blackbird/ under that directory.
+    started_at = time.time()
     try:
         proc = subprocess.run(
             [venv_py, blackbird_py, flag, target,
@@ -624,8 +662,11 @@ def _run_blackbird(target: str, mode: str) -> Dict[str, Any]:
     # Blackbird writes results/<target>_<MM_DD_YYYY>_blackbird/*.json
     # under the blackbird directory; take the newest one.
     candidates = sorted(
-        glob.glob(str(blackbird_dir / "results" / "*" / "*.json")),
-        key=lambda p: Path(p).stat().st_mtime,
+        (
+            path for path in glob.glob(str(blackbird_dir / "results" / "*" / "*.json"))
+            if Path(path).stat().st_mtime >= started_at - 1
+        ),
+        key=lambda path: Path(path).stat().st_mtime,
     )
     found: List[Dict[str, Any]] = []
     if candidates:
@@ -657,15 +698,15 @@ FLOWSINT_API_BASE = os.environ.get(
     "FLOWSINT_API_BASE", "http://127.0.0.1:5001/api"
 )
 FLOWSINT_ENV = Path(os.environ.get(
-    "FLOWSINT_ENV", "/home/elliot/Github/flowsint/.env"
+    "FLOWSINT_ENV", str(Path.home() / "Github" / "flowsint" / ".env")
 ))
 
 
 def _flowsint_token() -> str:
-    """Mint a Flowsint API JWT (sub=mathewconder3@gmail.com, HS256).
+    """Mint a short-lived Flowsint API JWT for a dedicated service account.
 
-    Reads AUTH_SECRET from the Flowsint repo .env. Used by the
-    /trigger-merge endpoint to call the Flowsint REST API.
+    Reads AUTH_SECRET from the configured Flowsint .env and uses the
+    FLOWSINT_SERVICE_SUBJECT environment variable as the token subject.
     """
     import base64
     import hashlib
@@ -686,7 +727,15 @@ def _flowsint_token() -> str:
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
     header = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = _b64(json.dumps({"sub": "mathewconder3@gmail.com"}).encode())
+    service_subject = os.environ.get("FLOWSINT_SERVICE_SUBJECT", "").strip()
+    if not service_subject:
+        raise RuntimeError("FLOWSINT_SERVICE_SUBJECT must identify a dedicated service account")
+    issued_at = int(time.time())
+    payload = _b64(json.dumps({
+        "sub": service_subject,
+        "iat": issued_at,
+        "exp": issued_at + 300,
+    }).encode())
     sig = _b64(hmac.new(
         secret.encode(), f"{header}.{payload}".encode(), hashlib.sha256
     ).digest())
@@ -709,16 +758,38 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self) -> bool:
+        # Fail closed: an empty server token must never silently disable auth.
+        if not HOST_API_TOKEN:
+            return False
+        supplied = self.headers.get("Authorization", "")
+        scheme, _, token = supplied.partition(" ")
+        return (
+            scheme.lower() == "bearer"
+            and bool(token)
+            and hmac.compare_digest(token.strip(), HOST_API_TOKEN)
+        )
+
     def _read_body(self) -> Dict[str, Any]:
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise ValueError("Content-Type must be application/json")
         try:
             length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("invalid Content-Length")
+        if length > MAX_REQUEST_BYTES:
+            raise OverflowError("request body too large")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
-            return json.loads(raw.decode("utf-8") or "{}")
-        except json.JSONDecodeError as exc:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"invalid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("JSON request body must be an object")
+        return payload
 
     def do_GET(self) -> None:
         if self.path in ("/health", "/"):
@@ -727,57 +798,84 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        if not HOST_API_TOKEN:
+            logger.error("TPS_HOST_API_TOKEN is unset; rejecting host API requests")
+            self._send_json(503, {"error": "host API authentication is not configured"})
+            return
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
         try:
             body = self._read_body()
+        except OverflowError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
             return
 
-        path = self.path
+        path = self.path.split("?", 1)[0]
+        # Queue rather than reject: Celery may run enrichers in parallel,
+        # and a queued request is cheaper than a failed enrichment. The
+        # timeout keeps a wedged job from stalling the queue forever.
+        if not _REQUEST_SLOTS.acquire(timeout=240):
+            self._send_json(503, {"error": "host API is busy; retry later"})
+            return
         try:
-            if path == "/trigger-tps":
-                result = self._handle_tps_person(body)
-            elif path == "/trigger-tps-phone":
-                result = self._handle_tps_phone(body)
-            elif path == "/trigger-tps-email":
-                result = self._handle_tps_email(body)
-            elif path == "/trigger-tps-address":
-                result = self._handle_tps_address(body)
-            elif path == "/trigger-mycase":
-                result = self._handle_mycase(body)
-            elif path == "/trigger-mycase-case":
-                result = self._handle_mycase_case(body)
-            elif path == "/trigger-mycase-docs":
-                result = self._handle_mycase_docs(body)
-            elif path == "/trigger-imll":
-                result = self._handle_imll(body)
-            elif path == "/trigger-sherlock":
-                result = self._handle_sherlock(body)
-            elif path == "/trigger-holehe":
-                result = self._handle_holehe(body)
-            elif path == "/trigger-maigret":
-                result = self._handle_maigret(body)
-            elif path == "/trigger-tookie":
-                result = self._handle_tookie(body)
-            elif path == "/trigger-phoneinfoga":
-                result = self._handle_phoneinfoga(body)
-            elif path == "/trigger-blackbird":
-                result = self._handle_blackbird(body)
-            elif path == "/trigger-ftn":
-                result = self._handle_ftn(body)
-            elif path == "/trigger-beacon-name":
-                result = self._handle_beacon_name(body)
-            elif path == "/trigger-beacon-address":
-                result = self._handle_beacon_address(body)
-            elif path == "/trigger-merge":
-                result = self._handle_merge(body)
-            else:
-                self._send_json(404, {"error": "not found"})
-                return
+            browser_context = (
+                _browser_slot() if path in _BROWSER_ENDPOINTS else nullcontext()
+            )
+            with browser_context:
+                if path == "/trigger-tps":
+                    result = self._handle_tps_person(body)
+                elif path == "/trigger-tps-phone":
+                    result = self._handle_tps_phone(body)
+                elif path == "/trigger-tps-email":
+                    result = self._handle_tps_email(body)
+                elif path == "/trigger-tps-address":
+                    result = self._handle_tps_address(body)
+                elif path == "/trigger-mycase":
+                    result = self._handle_mycase(body)
+                elif path == "/trigger-mycase-case":
+                    result = self._handle_mycase_case(body)
+                elif path == "/trigger-mycase-docs":
+                    result = self._handle_mycase_docs(body)
+                elif path == "/trigger-imll":
+                    result = self._handle_imll(body)
+                elif path == "/trigger-sherlock":
+                    result = self._handle_sherlock(body)
+                elif path == "/trigger-holehe":
+                    result = self._handle_holehe(body)
+                elif path == "/trigger-maigret":
+                    result = self._handle_maigret(body)
+                elif path == "/trigger-tookie":
+                    result = self._handle_tookie(body)
+                elif path == "/trigger-phoneinfoga":
+                    result = self._handle_phoneinfoga(body)
+                elif path == "/trigger-blackbird":
+                    result = self._handle_blackbird(body)
+                elif path == "/trigger-ftn":
+                    result = self._handle_ftn(body)
+                elif path == "/trigger-beacon-name":
+                    result = self._handle_beacon_name(body)
+                elif path == "/trigger-beacon-address":
+                    result = self._handle_beacon_address(body)
+                elif path == "/trigger-merge":
+                    result = self._handle_merge(body)
+                else:
+                    self._send_json(404, {"error": "not found"})
+                    return
+        except TimeoutError:
+            self._send_json(
+                503, {"error": "browser-backed job queue is busy; retry later"}
+            )
+            return
         except Exception as exc:  # noqa: BLE001 - surface any failure as JSON
             logger.exception("lookup failed on %s", path)
-            self._send_json(200, {"error": str(exc)})
+            self._send_json(500, {"error": "internal host API error"})
             return
+        finally:
+            _REQUEST_SLOTS.release()
         self._send_json(200, result)
 
     def _handle_tps_person(self, body: Dict[str, Any]) -> Dict[str, Any]:

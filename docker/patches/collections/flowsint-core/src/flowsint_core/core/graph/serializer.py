@@ -172,26 +172,47 @@ class GraphSerializer:
             neo4j_dict_flatten.pop("uuid", None)
         return neo4j_dict_flatten
 
+    # Edge keys that are storage/matching internals, never surfaced as
+    # relationship properties.
+    _EDGE_INTERNAL_KEYS = {
+        "uuid", "sketch_id", "deleted_at",
+        "from_type", "from_label", "to_type", "to_label", "rel_label",
+    }
+
     @staticmethod
     def neo4j_dict_to_graph_edge(edge_dict: Dict[str, Any]) -> GraphEdge:
         """Convert a Neo4j relationship record to a GraphEdge instance."""
         edge_data = edge_dict.get("data") or {}
+        properties = {
+            k: v
+            for k, v in edge_data.items()
+            if k not in GraphSerializer._EDGE_INTERNAL_KEYS
+        }
         return GraphEdge(
             id=str(edge_dict.get("id")),
             uuid=edge_data.get("uuid"),
             source=str(edge_dict.get("source")),
             target=str(edge_dict.get("target")),
             label=str(edge_dict.get("type")),
+            properties=properties,
         )
 
     @staticmethod
     def graph_edge_to_neo4j_dict(
-        from_obj: BaseModel, to_obj: BaseModel, label: str
+        from_obj: BaseModel,
+        to_obj: BaseModel,
+        label: str,
+        properties: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build a Neo4j relationship dict for matching nodes by type and label.
 
         Creates a relationship descriptor that identifies source and target nodes
         by their nodeType and nodeLabel, allowing relationship creation without IDs.
+
+        ``properties`` (e.g. provenance: collected_at, source,
+        information_classification) are flattened into the dict; the
+        repository writes the whole dict with ``SET r += $props``, so
+        only primitive values are kept.
         """
         from_type = (
             from_obj.__class__.__name__.lower()
@@ -203,13 +224,24 @@ class GraphSerializer:
             if isinstance(to_obj, FlowsintType)
             else to_obj.nodeType
         )
-        return {
+        edge = {
             "from_type": from_type,
             "from_label": from_obj.nodeLabel,
             "to_type": to_type,
             "to_label": to_obj.nodeLabel,
             "rel_label": label,
         }
+        if properties:
+            for key, value in properties.items():
+                if value is None or key in edge:
+                    continue
+                if isinstance(value, (str, int, float, bool)):
+                    edge[key] = value
+                elif isinstance(value, (list, tuple)) and all(
+                    isinstance(v, (str, int, float, bool)) for v in value
+                ):
+                    edge[key] = list(value)
+        return edge
 
     @staticmethod
     def deserialize_nodes(

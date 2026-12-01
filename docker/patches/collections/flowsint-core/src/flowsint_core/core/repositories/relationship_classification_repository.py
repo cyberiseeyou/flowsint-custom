@@ -12,18 +12,19 @@ class RelationshipClassificationRepository(
     model = RelationshipClassification
 
     def get_by_relationship_uuid(
-        self, relationship_uuid: str
+        self, sketch_id, relationship_uuid: str
     ) -> Optional[RelationshipClassification]:
         return (
             self._db.query(RelationshipClassification)
             .filter(
+                RelationshipClassification.sketch_id == sketch_id,
                 RelationshipClassification.relationship_uuid == relationship_uuid
             )
             .first()
         )
 
     def get_by_relationship_uuids(
-        self, relationship_uuids: List[str]
+        self, sketch_id, relationship_uuids: List[str]
     ) -> List[RelationshipClassification]:
         """Classifications for a batch of relationships (e.g. one sketch's
         edges, resolved to their durable uuids by the caller)."""
@@ -32,27 +33,34 @@ class RelationshipClassificationRepository(
         return (
             self._db.query(RelationshipClassification)
             .filter(
+                RelationshipClassification.sketch_id == sketch_id,
                 RelationshipClassification.relationship_uuid.in_(relationship_uuids)
             )
             .all()
         )
 
     def get_by_verification_status(
-        self, status: VerificationStatus
+        self, sketch_id, status: VerificationStatus
     ) -> List[RelationshipClassification]:
         return (
             self._db.query(RelationshipClassification)
-            .filter(RelationshipClassification.verification_status == status)
+            .filter(
+                RelationshipClassification.sketch_id == sketch_id,
+                RelationshipClassification.verification_status == status,
+            )
             .order_by(RelationshipClassification.updated_at.desc())
             .all()
         )
 
     def get_by_classification(
-        self, kind: ClassificationKind
+        self, sketch_id, kind: ClassificationKind
     ) -> List[RelationshipClassification]:
         return (
             self._db.query(RelationshipClassification)
-            .filter(RelationshipClassification.classification == kind)
+            .filter(
+                RelationshipClassification.sketch_id == sketch_id,
+                RelationshipClassification.classification == kind,
+            )
             .order_by(RelationshipClassification.updated_at.desc())
             .all()
         )

@@ -73,6 +73,27 @@ A self-hosted OSINT workbench for an investigator:
 - **FLM (FastFlowLM)** serves a local LLM (`qwen3.5:9b`) through an
   OpenAI-compatible API on port 52625. The Flowsint chat assistant and
   the LLM transforms both use it. No cloud LLM, no API keys.
+- **Investigation boundaries** distinguish the primary POI from related
+  people and unverified leads. Individual enrichment is fail-closed: a node
+  must explicitly have `investigation_role="primary_subject"` and
+  `enrichment_allowed=true`. Related people, residents, co-owners and reverse
+  lookup candidates are marked non-enrichable. The boundary is enforced at
+  three layers: the enricher framework gate (covers upstream enrichers too),
+  each custom Individual enricher, and the chat tools. To investigate a
+  related person, promote them first — in the graph property editor, or by
+  asking the chat assistant, which proposes the change and applies it only
+  after you confirm in chat (the change is recorded on the node).
+- **Provenance** rides on every node and relationship the custom enrichers
+  create: `collected_at`, `source`/`sources`, and an
+  `information_classification` (`observed` → `corroborated` when a second
+  independent source reports the same fact; LLM output is `inferred`;
+  `verified` is investigator-set and never downgraded by stamping). Edges
+  carry the same properties, so a relationship shows which source asserted
+  it and when.
+- **Evidence and classifications** are scoped to a sketch. Legacy rows
+  created before the scope migration remain unassigned (`sketch_id=NULL`)
+  and are not returned by sketch-scoped APIs until an administrator assigns
+  the correct owning sketch.
 - **Advanced Collections** adds an organization layer to the graph:
   nested collections with collapse/expand, relationship
   classifications with Admiralty Code confidence, evidence records,
@@ -116,14 +137,21 @@ A self-hosted OSINT workbench for an investigator:
 
 Key facts:
 
-- The scrapers never talk to a site with a bare HTTP client. Every fetch
-  goes through a real Chrome tab (CDP), so the TLS fingerprint, cookies,
-  and behavior match a human browser.
+- Browser-backed people/property scrapers use a persistent Chrome session
+  through CDP where required. Other integrations may use their own supported
+  HTTP or CLI clients; source access behavior is documented per integration.
 - The enrichers run inside Docker and cannot reach the scrapers directly;
   they call the host API on `host.docker.internal:8000`.
-- The host API and the Maltego server bind `0.0.0.0` with **no auth** —
-  the same posture as FLM. Keep them on a trusted network (Tailscale /
-  localhost) and do not expose them to the internet.
+- The host API binds to `0.0.0.0` so Docker containers can reach it, but
+  every POST request requires a dedicated bearer token (`TPS_HOST_API_TOKEN`).
+  `setup.sh` generates the token and shares it with the host systemd service
+  and the Flowsint API/Celery containers. Keep the API on a trusted network;
+  do not expose it directly to the internet. The `/health` endpoint is
+  intentionally unauthenticated and returns no sensitive information.
+- Identity resolution is review-first: deterministic and LLM matches are
+  recorded as candidates by default. Automatic merges require the explicit
+  `OSINT_ENTITY_AUTO_MERGE=true` opt-in and should only be enabled after
+  validating the matcher against a labeled test corpus.
 - The Flowsint chat assistant uses FLM through the OpenAI-compatible
   endpoint. FLM ignores the API key; any non-empty value works.
 
@@ -135,7 +163,9 @@ flowsint-osint/
 ├── README.md
 ├── LICENSE                  # MIT
 ├── .gitignore
-├── enrichers/               # 20 custom Flowsint enrichers
+├── enrichers/               # custom Flowsint enrichers + shared policy/client helpers
+│   ├── host_api_client.py   # authenticated host API client
+│   └── osint_policy.py      # related-entity enrichment guard
 │   ├── individual/          # individual_to_tps, _mycase, _imll,
 │   │                        #   _flm_summary, _ftn, _beacon
 │   ├── phone/               # phone_to_tps, phone_to_phoneinfoga
@@ -147,7 +177,9 @@ flowsint-osint/
 │   ├── tps.py               # TruePeopleSearch scraper
 │   ├── ftn.py               # FamilyTreeNow scraper
 │   ├── beacon.py            # Beacon / Schneider property scraper
-│   ├── chrome_cdp.py        # shared Chrome-via-CDP session helper
+│   ├── chrome_cdp.py        # shared configurable Chrome-via-CDP session helper
+│   ├── name_variants.py     # shared name normalization / variants
+│   ├── entity_resolution.py # host-side identity resolution
 │   ├── mycase_docs.py       # MyCase case-document downloader / PDF text
 │   ├── mlpl.py              # Indiana marriage-license lookup (MLPL)
 │   ├── warmup_tps.py        # warm the TPS Chrome profile before a lookup
@@ -181,7 +213,7 @@ flowsint-osint/
         ├── chat_service.py          # grounding + temperature fixes
         ├── key_repository.py        # CHAT_KEY_NAMES includes OPENAI_API_KEY
         ├── key_service.py           # env fallback for the chat key
-        └── collections/             # Advanced Collections (58 files,
+        └── collections/             # Advanced Collections (59 files,
                                      #   mirrors upstream paths)
 ```
 
@@ -231,7 +263,9 @@ a name.
 | `courtcase_to_flm_docket` | CourtCase → docket summary (Document) |
 | `courtcase_to_flm_docs` | CourtCase → per-document summaries |
 
-All run on the local `qwen3.5:9b` model. No data leaves the machine.
+All LLM inference runs on the configured local FLM model. Source lookups
+still send the search terms required by the selected public service; those
+requests leave the machine and are subject to that service's privacy policy.
 
 ### Username / email tools — 6
 
@@ -288,18 +322,18 @@ second inherits the last name).
 |---|---|
 | `individual_to_merge` | Individual → merged canonical Individual |
 
-Compares one Individual against every other Individual in the sketch
-and merges duplicates. Deterministic rules auto-merge clear cases
-(same normalized name + same birth month/year, phone, or email);
-ambiguous pairs go to the local FLM model for review. A merge never
-deletes: the duplicate is marked `status="merged"` with a
-`merged_into` pointer and a `MERGED_INTO` edge, the canonical node
-inherits the duplicate's edges, and provenance (`merged_from`,
-`merge_sources`) is kept. Pairs checked and found distinct are
-recorded in `distinct_from` and never re-reviewed; uncertain pairs
-get a `needs_review` flag and a `NEEDS_REVIEW` edge for the
-investigator. Run it one Individual at a time (or
-`POST /trigger-merge` on the host API).
+Compares eligible Individual nodes in the sketch. Related people,
+associates, witnesses and other entities marked `enrichment_allowed=false`
+are excluded. Strong deterministic matches and LLM recommendations are
+flagged for investigator review by default; no identity is automatically
+merged unless `OSINT_ENTITY_AUTO_MERGE=true` is explicitly configured.
+When an authorized merge is enabled, the duplicate is marked
+`status="merged"` with a `merged_into` pointer and a `MERGED_INTO` edge;
+graph mutation warnings are returned as `partial_failure` rather than
+silently ignored. Pairs checked and found distinct are recorded in
+`distinct_from`; uncertain pairs get a `needs_review` flag and a
+`NEEDS_REVIEW` edge. Run it one Individual at a time (or
+`POST /trigger-merge` on the authenticated host API).
 
 Shared data-quality rules across all enrichers: nickname → formal-name
 retry (`Jim` → `James`, 40+ mappings), TPS/FTN birth month-year +
@@ -395,7 +429,7 @@ Environment variables (all optional, with the defaults shown):
 | Variable | Default |
 |---|---|
 | `CHROME_MAIN_PROFILE` | `~/.config/chrome-main` |
-| `CHROME_BIN` | `/usr/bin/google-chrome` |
+| `CHROME_BIN` | auto-detected Google Chrome / Chromium, or explicit executable path |
 | `TPS_PROFILE_DIR` | `~/.maltego/tps/_tps_profile` |
 | `FTN_PROFILE_DIR` | `~/.maltego/ftn/_ftn_profile` |
 | `BEACON_PROFILE_DIR` | `~/.maltego/beacon/_beacon_profile` |
@@ -405,9 +439,11 @@ Environment variables (all optional, with the defaults shown):
 
 ## The host API
 
-`host-api/tps_host_api.py` — a stdlib `http.server` on port 8000 (no auth;
-bind to localhost or a trusted network only). The enrichers call it from
-inside Docker via `host.docker.internal:8000`.
+`host-api/tps_host_api.py` — a stdlib `http.server` on port 8000. Every
+POST requires `Authorization: Bearer <TPS_HOST_API_TOKEN>`; the health
+endpoint is public. Keep the service on a trusted network and do not expose
+it directly to the internet. The enrichers call it from Docker via
+`host.docker.internal:8000`.
 
 | Endpoint | Body | What it does |
 |---|---|---|
@@ -534,7 +570,7 @@ open http://localhost:5173
 | Neo4j browser / Bolt | 7474 / 7687 | dev stack |
 | Postgres | 5433 | dev stack |
 | Redis | 6380 (host) / 6379 | dev stack (override) |
-| Host API | 8000 | scrapers bridge, no auth |
+| Host API | 8000 | authenticated POST bridge; public health check |
 | FLM | 52625 | OpenAI-compatible LLM API |
 | Maltego server | 3000 | HTTPS loopback only |
 
@@ -552,10 +588,15 @@ open http://localhost:5173
 | `LLM_MODEL` | FLM model tag, e.g. `qwen3.5:9b` |
 | `OPENAI_API_KEY` | Ignored by FLM; any non-empty value |
 | `OPENAI_BASE_URL` | `http://host.docker.internal:52625/v1` |
+| `TPS_HOST_API_TOKEN` | Dedicated bearer token shared with the host API service |
 
 Scraper env vars are listed in [The CDP bot-avoidance pattern](#the-cdp-bot-avoidance-pattern).
 The host API also reads `TPS_CAPTURE_DIR`, `TPS_HEADLESS` (0 = headful),
-`TPS_REAL_CHROME` (1 = system Chrome).
+`TPS_REAL_CHROME` (1 = system Chrome), and `FLOWSINT_SERVICE_SUBJECT`
+(the dedicated Flowsint service-account subject used only by merge resolution).
+The setup script stores the host-side variables in
+`~/.config/flowsint-osint/host-api.env`; add `FLOWSINT_SERVICE_SUBJECT` there
+after creating a dedicated least-privilege Flowsint account.
 
 ### Upstream Flowsint patches
 
@@ -633,7 +674,7 @@ cp docker/patches/chat_inactive.tsx \
 ### Advanced Collections
 
 A collections layer on top of the stock Flowsint graph, in
-`docker/patches/collections/` (58 files mirroring upstream paths —
+`docker/patches/collections/` (59 files mirroring upstream paths —
 `setup.sh` applies them automatically). Collections organize an
 investigation without changing its facts: Neo4j stays the source of
 truth for entities and relationships, while PostgreSQL holds the

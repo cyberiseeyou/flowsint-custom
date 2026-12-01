@@ -9,7 +9,6 @@ Calls the Kali-local OSINT host API
 (http://host.docker.internal:8000/trigger-phoneinfoga).
 """
 
-import requests
 from typing import Any, Dict, List, Optional, Set, Union
 
 from flowsint_core.core.enricher_base import Enricher
@@ -17,9 +16,15 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
+from flowsint_enrichers.osint_common import (
+    RelationshipTracker,
+    host_api_post,
+    provenance,
+    stamp,
+)
 
-API_URL = "http://host.docker.internal:8000/trigger-phoneinfoga"
+API_PATH = "/trigger-phoneinfoga"
+SOURCE = "phoneinfoga"
 
 
 @flowsint_enricher
@@ -93,29 +98,22 @@ class PhoneToPhoneinfogaEnricher(Enricher):
             self.sketch_id,
             {"message": f"[PhoneInfoga] Scanning phone {number}..."},
         )
-        try:
-            response = requests.post(
-                API_URL, json={"phone": number}, timeout=300
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("error"):
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[PhoneInfoga] API returned error: {data['error']}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[PhoneInfoga] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[PhoneInfoga] Exception triggering API: {exc}"}
-            )
-            return None
+        status, data = host_api_post(
+            API_PATH, {"phone": number}, timeout=300
+        )
+        if status == 200:
+            if data.get("error"):
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[PhoneInfoga] API returned error: {data['error']}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[PhoneInfoga] API request failed with status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Scan phone numbers with PhoneInfoga."""
@@ -146,7 +144,7 @@ class PhoneToPhoneinfogaEnricher(Enricher):
                     "enriched": enriched_phone,
                 }
             )
-            enriched.append(stamp(enriched_phone))
+            enriched.append(stamp(enriched_phone, source=SOURCE))
 
         return enriched
 
@@ -157,16 +155,16 @@ class PhoneToPhoneinfogaEnricher(Enricher):
         if not self._graph_service:
             return results
 
-        seen: Set[str] = set()
+        tracker = RelationshipTracker()
         for extraction in self._extracted_data:
             phone = extraction["phone"]
             enriched = extraction["enriched"]
-            key = enriched.number
-            if key in seen:
+            key = f"phone:{enriched.number}"
+            if tracker.node_seen(key):
                 continue
-            seen.add(key)
-            self.create_node(stamp(phone))
-            self.create_node(stamp(enriched))
-            self.create_relationship(enriched, phone, "SAME_AS")
+            tracker.mark_node(key)
+            self.create_node(stamp(phone, source=SOURCE))
+            self.create_node(stamp(enriched, source=SOURCE))
+            self.create_relationship(enriched, phone, "SAME_AS", properties=provenance(SOURCE))
 
         return results

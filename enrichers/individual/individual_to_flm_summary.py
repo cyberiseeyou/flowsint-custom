@@ -8,7 +8,12 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Individual
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
+from flowsint_enrichers.osint_common import (
+    CLASS_INFERRED,
+    provenance,
+    stamp,
+)
+from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 
 FASTFLOW_API_BASE = "http://host.docker.internal:52625/v1"
 
@@ -46,7 +51,7 @@ class IndividualToFLMSummaryEnricher(Enricher):
                 "type": "string",
                 "description": "The FastFlowLM model to use (default: qwen3.5:4b)",
                 "required": False,
-                "default": "qwen3.5:4b"
+                "default": "qwen3.5:9b"
             }
         ]
 
@@ -69,6 +74,12 @@ class IndividualToFLMSummaryEnricher(Enricher):
             raise ValueError(f"Expected list input, got {type(data).__name__}")
         cleaned: List[InputType] = []
         for item in data:
+            try:
+                assert_enrichment_allowed(item)
+            except ValueError as exc:
+                Logger.error(self.sketch_id, {"message": str(exc)})
+                continue
+
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
@@ -146,7 +157,7 @@ class IndividualToFLMSummaryEnricher(Enricher):
         documents: List[OutputType] = []
         self._extracted_data = []
 
-        model_param = self.params.get("model", "qwen3.5:4b") if self.params else "qwen3.5:4b"
+        model_param = self.params.get("model", "qwen3.5:9b") if self.params else "qwen3.5:9b"
 
         for individual in data:
             if not individual.full_name:
@@ -179,8 +190,14 @@ class IndividualToFLMSummaryEnricher(Enricher):
             individual = extraction["individual"]
             doc = extraction["doc"]
             
+            # The report is LLM analysis: inferred, never observed fact.
             self.create_node(stamp(individual))
-            self.create_node(stamp(doc))
-            self.create_relationship(individual, doc, "HAS_REPORT")
+            self.create_node(
+                stamp(doc, source=f"flm:{doc.author}", classification=CLASS_INFERRED)
+            )
+            self.create_relationship(
+                individual, doc, "HAS_REPORT",
+                properties=provenance(f"flm:{doc.author}"),
+            )
             
         return results

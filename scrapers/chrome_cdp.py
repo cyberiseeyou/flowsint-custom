@@ -39,16 +39,24 @@ with --remote-debugging-port=9222 in the desktop launcher.
 
 from __future__ import annotations
 
+import os
+import shutil
 import socket
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional
 
-CHROME_MAIN_PROFILE = Path("/home/elliot/.config/chrome-main")
-CDP_PORT = 9222
+CHROME_MAIN_PROFILE = Path(
+    os.environ.get("CHROME_MAIN_PROFILE", str(Path.home() / ".config" / "chrome-main"))
+).expanduser()
+CDP_PORT = int(os.environ.get("CHROME_CDP_PORT", "9222"))
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
-CHROME_BIN = "/usr/bin/google-chrome"
+CHROME_BIN = os.environ.get("CHROME_BIN") or next(
+    (path for name in ("google-chrome", "google-chrome-stable", "chromium")
+     if (path := shutil.which(name))),
+    "google-chrome",
+)
 
 
 def _cdp_available(timeout: float = 3.0) -> bool:
