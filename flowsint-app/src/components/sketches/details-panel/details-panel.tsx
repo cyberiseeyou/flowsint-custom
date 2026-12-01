@@ -577,6 +577,45 @@ const DetailsPanel = memo(() => {
         <span className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-muted text-muted-foreground">
           {node.nodeType}
         </span>
+        {node.nodeType?.toLowerCase() === 'individual' &&
+          (formData.nodeProperties.legal_name ||
+            formData.nodeProperties.preferred_name ||
+            (Array.isArray(formData.nodeProperties.aliases) &&
+              formData.nodeProperties.aliases.length > 0)) && (
+            <div className="rounded-lg border bg-card px-3 py-2 space-y-1 text-[12px] leading-relaxed">
+              {formData.nodeProperties.legal_name && (
+                <p>
+                  <span className="text-muted-foreground">Legal name: </span>
+                  <span className="font-medium">{String(formData.nodeProperties.legal_name)}</span>
+                  {formData.nodeProperties.legal_name_source && (
+                    <span className="text-muted-foreground">
+                      {' '}
+                      (
+                      {String(formData.nodeProperties.legal_name_source) === 'mycase'
+                        ? 'court record'
+                        : 'marriage license'}
+                      )
+                    </span>
+                  )}
+                </p>
+              )}
+              {formData.nodeProperties.preferred_name && (
+                <p>
+                  <span className="text-muted-foreground">Preferred name: </span>
+                  <span className="font-medium">
+                    {String(formData.nodeProperties.preferred_name)}
+                  </span>
+                </p>
+              )}
+              {Array.isArray(formData.nodeProperties.aliases) &&
+                formData.nodeProperties.aliases.length > 0 && (
+                  <p>
+                    <span className="text-muted-foreground">Also known as: </span>
+                    {formData.nodeProperties.aliases.map(String).join(', ')}
+                  </p>
+                )}
+            </div>
+          )}
       </div>
 
       {/* Enrich CTA */}

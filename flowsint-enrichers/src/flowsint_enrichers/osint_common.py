@@ -641,6 +641,70 @@ def set_node_prop(node: Any, key: str, value: Any) -> Any:
     return node
 
 
+# Sources authoritative for a person's legal name, in priority
+# order. Court records and marriage licenses outrank people-search
+# canonical names, which outrank the investigator's seed name.
+LEGAL_NAME_SOURCES = ("mycase", "marriage_license")
+
+
+def set_legal_name(node: Any, name: str, source: str) -> Any:
+    """Record a court-sourced legal name on an Individual node.
+
+    Legal name and preferred name are distinct facts: the legal
+    name comes from court/marriage records (source of truth),
+    the preferred name is what the person goes by. A legal name
+    that differs from the display name joins the aliases (people
+    legitimately carry several names — they union, never
+    conflict). An existing legal name from an authoritative
+    source is kept when the new one merely restates it; a
+    genuinely different court name replaces it and the old one
+    moves to aliases.
+
+    Args:
+        node: Individual node object.
+        name: Legal name as recorded by the source.
+        source: "mycase" or "marriage_license".
+
+    Returns:
+        The node, for chaining.
+    """
+    legal = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not legal or source not in LEGAL_NAME_SOURCES:
+        return node
+    existing = str(_get_prop(node, "legal_name") or "").strip()
+    aliases_raw = _get_prop(node, "aliases") or []
+    aliases = (
+        [str(a) for a in aliases_raw if a]
+        if isinstance(aliases_raw, (list, tuple))
+        else []
+    )
+    display = str(getattr(node, "full_name", "") or "").strip()
+    for candidate in (existing, legal):
+        if candidate and candidate.lower() != display.lower() and candidate not in aliases:
+            aliases.append(candidate)
+    set_node_prop(node, "legal_name", legal)
+    set_node_prop(node, "legal_name_source", source)
+    if aliases:
+        set_node_prop(node, "aliases", aliases)
+    return node
+
+
+def set_preferred_name(node: Any, name: str) -> Any:
+    """Record the name a person goes by (investigator-stated).
+
+    Args:
+        node: Individual node object.
+        name: Preferred name as stated (e.g. the seed name).
+
+    Returns:
+        The node, for chaining.
+    """
+    preferred = re.sub(r"\s+", " ", str(name or "")).strip()
+    if preferred:
+        set_node_prop(node, "preferred_name", preferred)
+    return node
+
+
 def mark_subject(node: Any) -> Any:
     """Mark an Individual as the primary investigation subject.
 

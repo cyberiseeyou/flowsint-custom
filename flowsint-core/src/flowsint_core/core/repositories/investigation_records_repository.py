@@ -12,6 +12,7 @@ from ..models import (
     MergeCandidate,
     Observation,
     PrimarySubject,
+    SuggestionReview,
 )
 from .base import BaseRepository
 
@@ -297,6 +298,95 @@ class ContradictionReviewRepository(BaseRepository[ContradictionReview]):
         row.resolved_value = value
         row.resolved_by = resolved_by
         row.resolved_at = resolved_at
+        self._db.commit()
+        self._db.refresh(row)
+        return row
+
+
+class SuggestionReviewRepository(BaseRepository[SuggestionReview]):
+    """Persisted investigator decisions on review suggestions."""
+
+    model = SuggestionReview
+
+    def get_by_sketch(self, sketch_id: UUID) -> List[SuggestionReview]:
+        """All decision rows for a sketch, newest first.
+
+        Args:
+            sketch_id: Sketch whose decisions to list.
+
+        Returns:
+            Decision rows ordered by creation time descending.
+        """
+        return (
+            self._db.query(SuggestionReview)
+            .filter(SuggestionReview.sketch_id == sketch_id)
+            .order_by(SuggestionReview.created_at.desc())
+            .all()
+        )
+
+    def get_by_key(
+        self, sketch_id: UUID, suggestion_key: str
+    ) -> Optional[SuggestionReview]:
+        """The decision row for one suggestion key, if any.
+
+        Args:
+            sketch_id: Sketch the suggestion belongs to.
+            suggestion_key: Stable key from ``suggestion_key``.
+
+        Returns:
+            The matching row, or None.
+        """
+        return (
+            self._db.query(SuggestionReview)
+            .filter(
+                SuggestionReview.sketch_id == sketch_id,
+                SuggestionReview.suggestion_key == suggestion_key,
+            )
+            .first()
+        )
+
+    def record_decision(
+        self,
+        sketch_id: UUID,
+        suggestion_key: str,
+        kind: str,
+        status: str,
+        label: Optional[str] = None,
+        notes: Optional[str] = None,
+        decided_by: Optional[UUID] = None,
+        decided_at: Any = None,
+    ) -> SuggestionReview:
+        """Create or replace the decision for one suggestion key.
+
+        Args:
+            sketch_id: Sketch the suggestion belongs to.
+            suggestion_key: Stable suggestion key.
+            kind: Suggestion kind ("relationship" or
+                "shared_identifier").
+            status: "dismissed" or "accepted".
+            label: Relationship label chosen on acceptance.
+            notes: Investigator note attached to the decision.
+            decided_by: User who made the decision.
+            decided_at: Decision timestamp.
+
+        Returns:
+            The persisted row (committed).
+        """
+        row = self.get_by_key(sketch_id, suggestion_key)
+        if row is None:
+            row = SuggestionReview(
+                sketch_id=sketch_id,
+                suggestion_key=suggestion_key,
+                kind=kind,
+                status=status,
+            )
+            self._db.add(row)
+        row.kind = kind
+        row.status = status
+        row.label = label
+        row.notes = notes
+        row.decided_by = decided_by
+        row.decided_at = decided_at
         self._db.commit()
         self._db.refresh(row)
         return row

@@ -35,12 +35,155 @@ from ..repositories import (
     ObservationRepository,
     PrimarySubjectRepository,
     SketchRepository,
+    SuggestionReviewRepository,
 )
 from .audit_service import AuditService
 from .collection_base import SketchScopedService
 from .exceptions import NotFoundError, ValidationError
 
 _IDENTIFIER_TYPES = {"phone", "email", "location", "username", "website"}
+
+# Identifier types whose sharing never justifies a direct
+# person-to-person edge: the connection is modeled through the
+# identifier node itself (each person links to the Phone/Email,
+# and the shared node shows the link). Locations are different —
+# co-residence can justify a relationship suggestion.
+_SHARED_IDENTIFIER_TYPES = {"phone", "email", "username", "website"}
+
+# Months of phone-tenure separation beyond which two holders are
+# sequential (number reuse), not connected. Mirrors the enricher
+# temporal-relevance rule.
+_PHONE_OVERLAP_WINDOW_MONTHS = 12
+
+_RELATIONSHIP_LABEL_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,39}$")
+
+
+def suggestion_key(kind: str, *parts: str) -> str:
+    """Stable key for one review suggestion.
+
+    Args:
+        kind: Suggestion kind ("relationship" or
+            "shared_identifier").
+        parts: Identifying components (node/identifier uuids),
+            order-insensitive within the caller's normalization.
+
+    Returns:
+        16-char sha1 hex key persisted with investigator decisions.
+    """
+    raw = "|".join([kind, *parts])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _month_index(value: Any) -> Optional[int]:
+    """Month-precision index for a date-ish value, or None.
+
+    Args:
+        value: "YYYY-MM", "YYYY", or an ISO date/datetime string.
+
+    Returns:
+        ``year * 12 + (month - 1)``, or None when unparseable.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    match = re.match(r"^(\d{4})(?:-(\d{1,2}))?", text)
+    if not match:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2) or 1)
+    if not 1 <= month <= 12:
+        return None
+    return year * 12 + (month - 1)
+
+
+def _month_label(index: Optional[int]) -> str:
+    """Render a month index back as YYYY-MM ("" for None)."""
+    if index is None:
+        return ""
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+def _edge_period(props: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+    """Residence period (start, end) month indexes from edge props.
+
+    Args:
+        props: LIVED_AT/LIVES_AT edge properties (valid_from,
+            valid_until, is_current).
+
+    Returns:
+        (start, end) month indexes; end is None for current/open
+        residences, start is None when unreported.
+    """
+    start = _month_index(props.get("valid_from"))
+    if props.get("is_current") in (True, "true", "True", 1):
+        return start, None
+    return start, _month_index(props.get("valid_until"))
+
+
+def _periods_verdict(
+    a: Tuple[Optional[int], Optional[int]],
+    b: Tuple[Optional[int], Optional[int]],
+) -> str:
+    """Overlap verdict for two residence periods.
+
+    Disjointness must be proven: unknown bounds yield "unknown",
+    never a false "no_overlap".
+
+    Args:
+        a: (start, end) month indexes; None end = open (present).
+        b: Same.
+
+    Returns:
+        "overlap", "no_overlap", or "unknown".
+    """
+    a_start, a_end = a
+    b_start, b_end = b
+    if a_end is not None and b_start is not None and a_end < b_start:
+        return "no_overlap"
+    if b_end is not None and a_start is not None and b_end < a_start:
+        return "no_overlap"
+    if a_start is not None and b_start is not None:
+        return "overlap"
+    return "unknown"
+
+
+def _phone_tenure_verdict(a_last: Any, b_last: Any) -> str:
+    """Verdict from two holders' last-reported months.
+
+    Args:
+        a_last: Last-reported value for holder A.
+        b_last: Last-reported value for holder B.
+
+    Returns:
+        "overlap" when the reports fall within the overlap
+        window, "no_overlap" when clearly sequential, else
+        "unknown".
+    """
+    a_idx, b_idx = _month_index(a_last), _month_index(b_last)
+    if a_idx is None or b_idx is None:
+        return "unknown"
+    if abs(a_idx - b_idx) <= _PHONE_OVERLAP_WINDOW_MONTHS:
+        return "overlap"
+    return "no_overlap"
+
+
+def _surname(label: str) -> str:
+    """Canonical surname (last name token) from a person label."""
+    tokens = [t for t in re.split(r"[^A-Za-z'-]+", label or "") if t]
+    return tokens[-1].lower() if tokens else ""
+
+
+def _labels_agree(a_label: str, b_label: str) -> bool:
+    """Whether two person labels name-agree (likely same person).
+
+    Nickname-aware first+last agreement via the contradiction
+    canonicalizer: "Kenny Ingram" and "Kenneth R Ingram" agree.
+    Duplicate nodes of one person belong to merge review, not to
+    relationship/shared-identifier suggestions.
+    """
+    a = _canonical_name("full_name", a_label or "")
+    b = _canonical_name("full_name", b_label or "")
+    return bool(a and b and a == b)
 
 
 def _node_props(node) -> Dict[str, Any]:
@@ -172,6 +315,247 @@ def _value_text(value: Any) -> str:
     if isinstance(value, (list, dict)):
         return json.dumps(value, sort_keys=True, default=str)
     return str(value)
+
+
+# --- Contradiction value normalization -----------------------------------
+#
+# Two sources reporting the same fact in different formats are not in
+# conflict: "2125 N 26th St" vs "2125 N 26th Street, Terre Haute, US"
+# is one address; Kenny vs Kenneth is one name; a person simply has
+# several aliases, phones, and past addresses. Contradiction
+# detection therefore compares canonical forms, and set-valued
+# properties never contradict (their values union).
+
+# Properties whose values accumulate rather than compete.
+MULTI_VALUE_PROPERTIES = frozenset({
+    "aliases", "phones", "emails", "phone_numbers", "email_addresses",
+    "previous_addresses", "addresses", "social_media_profiles",
+    "partial_phones", "partial_emails", "completed_partials",
+    "phone_prefixes_partial", "masked_emails_partial", "sources",
+    "children_names", "parents_names", "keywords", "tags",
+})
+
+# Derived or time-varying properties: differences reflect collection
+# timing, not conflicting facts (age derives from birth_date, which
+# is the stable value that can genuinely conflict).
+NON_CONTRADICTING_PROPERTIES = frozenset({
+    "age",
+    # Enricher annotations, not identity facts: successive runs
+    # legitimately restate them with better evidence.
+    "temporal_relevance",
+    "temporal_basis",
+    "holder_kind",
+    "identity_verification",
+    "collected_at",
+    "needs_review",
+    "review_reason",
+})
+
+_ADDRESS_PROPERTIES = frozenset({
+    "current_address", "address", "place_of_residence", "residence",
+    "location", "home_address", "mailing_address",
+})
+
+_NAME_PROPERTIES = frozenset({
+    "full_name", "name", "first_name", "last_name", "middle_name",
+    "maiden_name", "legal_name", "preferred_name",
+})
+
+# Nickname -> formal first name (mirrors enrichers/osint_common.py;
+# core cannot import the enricher package, so the map is duplicated
+# here — keep the two in sync when adding entries).
+_NICKNAME_TO_FORMAL = {
+    "kenny": "kenneth", "ken": "kenneth", "bill": "william",
+    "will": "william", "willie": "william", "bob": "robert",
+    "rob": "robert", "bobby": "robert", "rick": "richard",
+    "dick": "richard", "rich": "richard", "jim": "james",
+    "jimmy": "james", "jamie": "james", "joe": "joseph",
+    "joey": "joseph", "mike": "michael", "mick": "michael",
+    "mickey": "michael", "tom": "thomas", "tommy": "thomas",
+    "dave": "david", "davey": "david", "steve": "steven",
+    "stephen": "steven", "chris": "christopher", "topher": "christopher",
+    "dan": "daniel", "danny": "daniel", "matt": "matthew",
+    "mat": "matthew", "andy": "andrew", "drew": "andrew",
+    "tony": "anthony", "ant": "anthony", "ed": "edward",
+    "eddie": "edward", "ted": "edward", "ned": "edward",
+    "fred": "frederick", "freddie": "frederick", "al": "albert",
+    "bert": "albert", "charlie": "charles", "chuck": "charles",
+    "chas": "charles", "sam": "samuel", "sammy": "samuel",
+    "ben": "benjamin", "benny": "benjamin", "jake": "jacob",
+    "josh": "joshua", "zach": "zachary", "zack": "zachary",
+    "nick": "nicholas", "nicky": "nicholas", "alex": "alexander",
+    "alec": "alexander", "pat": "patrick", "paddy": "patrick",
+    "larry": "lawrence", "law": "lawrence", "jerry": "gerald",
+    "gerry": "gerald", "terry": "terence", "ray": "raymond",
+    "ron": "ronald", "ronnie": "ronald", "don": "donald",
+    "donnie": "donald", "donny": "donald", "gary": "garry",
+    "jeff": "jeffrey", "geoff": "jeffrey", "greg": "gregory",
+    "tim": "timothy", "timmy": "timothy", "jon": "jonathan",
+    "johnny": "john", "jack": "john", "hank": "henry",
+    "harry": "henry", "lars": "larry", "walt": "walter",
+    "wally": "walter", "art": "arthur", "arth": "arthur",
+    "liz": "elizabeth", "beth": "elizabeth", "betty": "elizabeth",
+    "eliza": "elizabeth", "kate": "katherine", "kathy": "katherine",
+    "katie": "katherine", "kat": "katherine", "cathy": "catherine",
+    "sue": "susan", "susie": "susan", "suzy": "susan",
+    "peggy": "margaret", "maggie": "margaret", "marge": "margaret",
+    "jen": "jennifer", "jenny": "jennifer", "jenn": "jennifer",
+    "jess": "jessica", "jessie": "jessica", "becky": "rebecca",
+    "becca": "rebecca", "vicky": "victoria", "vicki": "victoria",
+    "tori": "victoria", "deb": "deborah", "debbie": "deborah",
+    "kim": "kimberly", "kimmy": "kimberly", "cindy": "cynthia",
+    "sandy": "sandra", "sandi": "sandra", "pam": "pamela",
+    "barb": "barbara", "barbie": "barbara", "connie": "constance",
+    "char": "charlene", "charly": "charlene", "fay": "faye",
+    "gail": "abigail", "abby": "abigail", "mandy": "amanda",
+    "missy": "melissa", "mel": "melissa", "angie": "angela",
+    "ang": "angela", "racheal": "rachel", "rach": "rachel",
+    "michelle": "michel", "shelly": "michelle", "shelley": "michelle",
+}
+
+_STREET_SUFFIXES = {
+    "st": "street", "street": "street", "str": "street",
+    "ave": "avenue", "avenue": "avenue", "av": "avenue",
+    "blvd": "boulevard", "boulevard": "boulevard",
+    "rd": "road", "road": "road", "dr": "drive", "drive": "drive",
+    "ln": "lane", "lane": "lane", "ct": "court", "court": "court",
+    "pl": "place", "place": "place", "cir": "circle",
+    "circle": "circle", "hwy": "highway", "highway": "highway",
+    "trl": "trail", "trail": "trail", "pkwy": "parkway",
+    "parkway": "parkway", "sq": "square", "square": "square",
+    "ter": "terrace", "terrace": "terrace", "trlr": "trailer",
+    "trlr.": "trailer", "trl": "trail",
+}
+
+_DIRECTIONALS = {
+    "n": "north", "north": "north", "s": "south", "south": "south",
+    "e": "east", "east": "east", "w": "west", "west": "west",
+    "ne": "northeast", "northeast": "northeast", "nw": "northwest",
+    "northwest": "northwest", "se": "southeast",
+    "southeast": "southeast", "sw": "southwest",
+    "southwest": "southwest",
+}
+
+_UNIT_WORDS = {"apt", "apartment", "ste", "suite", "unit", "no", "number"}
+
+
+def _canonical_address_text(text: str) -> str:
+    """Canonical form of a free-text address for comparison."""
+    cleaned = re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower())
+    tokens = []
+    for token in cleaned.split():
+        if token in ("us", "usa", "united", "states"):
+            continue
+        token = _STREET_SUFFIXES.get(token, token)
+        token = _DIRECTIONALS.get(token, token)
+        if token in _UNIT_WORDS:
+            token = "unit"
+        tokens.append(token)
+    # ZIP+4 and ZIP5 are the same address.
+    tokens = [
+        t[:5] if re.fullmatch(r"\d{9}", t) else t for t in tokens
+    ]
+    return " ".join(tokens)
+
+
+def _canonical_address(value_text: str, value_json: Any) -> str:
+    """Canonical address from a dict value or free text."""
+    data = value_json
+    if not isinstance(data, dict):
+        try:
+            parsed = json.loads(value_text or "")
+            data = parsed if isinstance(parsed, dict) else None
+        except (json.JSONDecodeError, TypeError):
+            data = None
+    if isinstance(data, dict):
+        parts = [
+            str(data.get("street") or data.get("address") or ""),
+            str(data.get("city") or ""),
+            str(data.get("state") or ""),
+            str(data.get("zip") or data.get("zipcode") or "")[:5],
+        ]
+        return _canonical_address_text(" ".join(p for p in parts if p))
+    return _canonical_address_text(value_text or "")
+
+
+def _formal_first(first: str) -> str:
+    """Formal form of a first name (itself when not a nickname)."""
+    return _NICKNAME_TO_FORMAL.get(first, first)
+
+
+def _canonical_name(prop: str, value_text: str) -> str:
+    """Canonical name: nickname variants and initials agree."""
+    tokens = re.findall(r"[a-z]+", (value_text or "").lower())
+    if not tokens:
+        return (value_text or "").strip().lower()
+    if prop == "first_name":
+        return _formal_first(tokens[0])
+    if prop == "middle_name":
+        return tokens[0][:1]
+    if prop in ("last_name", "maiden_name"):
+        return tokens[-1]
+    if len(tokens) == 1:
+        return _formal_first(tokens[0])
+    return f"{_formal_first(tokens[0])} {tokens[-1]}"
+
+
+def _birth_parts(value_text: str) -> Tuple[Optional[int], Optional[int]]:
+    """(year, month) from a birth-date value at its own precision."""
+    text = (value_text or "").strip()
+    m = re.match(r"^(\d{4})(?:-(\d{1,2}))?", text)
+    if m:
+        month = int(m.group(2)) if m.group(2) else None
+        return int(m.group(1)), month
+    m = re.search(r"\b(19|20)\d{2}\b", text)
+    if m:
+        return int(m.group(0)), None
+    return None, None
+
+
+def _birth_values_conflict(values: List[str]) -> bool:
+    """True when birth-date values genuinely disagree.
+
+    Precision differences are not conflicts: "1991" and "1991-08"
+    are compatible; "1991-08" and "1991-09" are not.
+    """
+    parts = [_birth_parts(v) for v in values]
+    parts = [(y, m) for y, m in parts if y is not None]
+    if len(parts) < 2:
+        return False
+    years = {y for y, _m in parts}
+    if len(years) > 1:
+        return True
+    months = {m for _y, m in parts if m is not None}
+    return len(months) > 1
+
+
+def _canonical_value(prop: str, value_text: str, value_json: Any = None) -> str:
+    """Canonical comparison form of one observed property value."""
+    if prop in _ADDRESS_PROPERTIES:
+        return _canonical_address(value_text, value_json)
+    if prop in _NAME_PROPERTIES:
+        return _canonical_name(prop, value_text)
+    if prop in ("number", "phone", "phone_number"):
+        return re.sub(r"\D", "", value_text or "")[-10:]
+    if prop in ("email", "email_address"):
+        return (value_text or "").strip().lower()
+    if prop == "birth_date":
+        year, month = _birth_parts(value_text)
+        if year is None:
+            return (value_text or "").strip().lower()
+        return f"{year:04d}-{month:02d}" if month else f"{year:04d}"
+    return re.sub(r"\s+", " ", (value_text or "").strip().lower())
+
+
+def _is_json_list(value_text: str) -> bool:
+    """True when the observed text is a JSON list (set semantics)."""
+    text = (value_text or "").strip()
+    if not text.startswith("["):
+        return False
+    try:
+        return isinstance(json.loads(text), list)
+    except (json.JSONDecodeError, TypeError):
+        return False
 
 
 def _iso_or_none(value: Any) -> Optional[str]:
@@ -708,6 +1092,9 @@ class ReviewService(SketchScopedService):
         contradiction_review_repo: Optional[
             ContradictionReviewRepository
         ] = None,
+        suggestion_review_repo: Optional[
+            SuggestionReviewRepository
+        ] = None,
         **kwargs,
     ):
         super().__init__(
@@ -721,6 +1108,7 @@ class ReviewService(SketchScopedService):
         self._suggestion_repo = suggestion_repo
         self._audit = audit_service
         self._contradiction_review_repo = contradiction_review_repo
+        self._suggestion_review_repo = suggestion_review_repo
 
     # --- Contradictions -------------------------------------------------
 
@@ -746,26 +1134,62 @@ class ReviewService(SketchScopedService):
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         contradictions: List[Dict[str, Any]] = []
 
-        # 1. Same node+property, different values from different sources.
+        # 1. Same node+property, genuinely different values from
+        # different sources. Comparison is canonical (address/name/
+        # phone formats agree), set-valued properties union instead
+        # of conflicting, and birth dates compare at their own
+        # precision.
         observations = self._observation_repo.get_by_sketch(sketch_id, limit=5000)
         grouped: Dict[Tuple[str, str], List] = defaultdict(list)
         for obs in observations:
             grouped[(obs.node_uuid, obs.property_name)].append(obs)
         for (node_uuid, prop), rows in grouped.items():
-            by_value: Dict[str, Set[str]] = defaultdict(set)
+            if prop in MULTI_VALUE_PROPERTIES:
+                continue
+            if prop in NON_CONTRADICTING_PROPERTIES:
+                continue
+            if prop.endswith(".collected_at"):
+                continue
+            if all(_is_json_list(r.value_text or "") for r in rows):
+                continue
+            canon_groups: Dict[str, Dict[str, Set[str]]] = defaultdict(
+                lambda: defaultdict(set)
+            )
             for row in rows:
-                by_value[row.value_text or ""].add(row.source)
-            if len(by_value) >= 2:
-                sources = set().union(*by_value.values())
+                canon = _canonical_value(
+                    prop, row.value_text or "", getattr(row, "value_json", None)
+                )
+                canon_groups[canon][row.value_text or ""].add(row.source)
+            if prop == "birth_date":
+                conflict = _birth_values_conflict(
+                    [r.value_text or "" for r in rows]
+                )
+                canon_count = 2 if conflict else 1
+            else:
+                canon_count = len(canon_groups)
+            if canon_count >= 2:
+                sources: Set[str] = set()
+                values = []
+                for canon in sorted(canon_groups):
+                    originals = canon_groups[canon]
+                    group_sources: Set[str] = set()
+                    for srcs in originals.values():
+                        group_sources |= srcs
+                    sources |= group_sources
+                    # Representative original: the most-sourced form.
+                    representative = max(
+                        originals.items(), key=lambda kv: len(kv[1])
+                    )[0]
+                    values.append({
+                        "value": representative,
+                        "sources": sorted(group_sources),
+                    })
                 if len(sources) >= 2:
                     contradictions.append({
                         "kind": "conflicting_values",
                         "node_uuid": node_uuid,
                         "property": prop,
-                        "values": [
-                            {"value": value, "sources": sorted(srcs)}
-                            for value, srcs in sorted(by_value.items())
-                        ],
+                        "values": values,
                     })
 
         # 2. Identity conflicts: two Individuals share an identifier
@@ -783,7 +1207,7 @@ class ReviewService(SketchScopedService):
             birth_b = str(props_b.get("birth_date") or "")
             name_a = str(props_a.get("full_name") or "").lower()
             name_b = str(props_b.get("full_name") or "").lower()
-            birth_conflict = bool(birth_a and birth_b and birth_a != birth_b)
+            birth_conflict = _birth_values_conflict([birth_a, birth_b])
             name_conflict = bool(
                 name_a and name_b
                 and name_a.split()[-1:] != name_b.split()[-1:]
@@ -1596,23 +2020,42 @@ class ReviewService(SketchScopedService):
 
     # --- Relationship suggestions ---------------------------------------
 
+    # --- Suggestions: shared identifiers & co-residence -----------------
+    #
+    # A shared Phone/Email/Username/Website never justifies a direct
+    # person-to-person edge: each person links to the identifier
+    # node and the connection shows through it. Such sharings are
+    # surfaced as shared-identifier review items carrying the
+    # temporal verdict (overlap / number reuse / timing unknown).
+    # Co-residence at a shared Location can justify a relationship
+    # suggestion, with the residence periods as evidence.
+
+    def _suggestion_decisions(self, sketch_id: UUID) -> Dict[str, Any]:
+        """Persisted investigator decisions keyed by suggestion key."""
+        if self._suggestion_review_repo is None:
+            return {}
+        return {
+            row.suggestion_key: row
+            for row in self._suggestion_review_repo.get_by_sketch(sketch_id)
+        }
+
+    def _roles_by_uuid(self, sketch_id: UUID) -> Dict[str, str]:
+        """Investigation roles by node uuid."""
+        return {
+            s.node_uuid: _enum_value(s.role)
+            for s in self._subject_repo.get_by_sketch(sketch_id)
+        }
+
     def _shared_identifier_pairs(self, graph) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
-        """Individual pairs sharing a Phone/Email/Location/etc. node."""
-        node_by_id = {n.id: n for n in graph.nodes}
-        neighbors: Dict[str, Set[str]] = defaultdict(set)
-        for edge in graph.edges:
-            neighbors[edge.source].add(edge.target)
-            neighbors[edge.target].add(edge.source)
+        """Individual pairs sharing an identifier node (all types).
+
+        Used by identity-conflict detection; suggestion surfaces
+        use the richer per-identifier holders instead.
+        """
         pairs: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
-        for node in graph.nodes:
-            if (node.nodeType or "").lower() not in _IDENTIFIER_TYPES:
-                continue
-            people = [
-                node_by_id[nid] for nid in neighbors.get(node.id, set())
-                if nid in node_by_id
-                and (node_by_id[nid].nodeType or "").lower() == "individual"
-                and node_by_id[nid].uuid
-            ]
+        for entry in self._identifier_holders(graph).values():
+            node = entry["node"]
+            people = [h["node"] for h in entry["holders"]]
             for i in range(len(people)):
                 for j in range(i + 1, len(people)):
                     key = tuple(sorted([people[i].uuid, people[j].uuid]))
@@ -1623,39 +2066,455 @@ class ReviewService(SketchScopedService):
                     })
         return dict(pairs)
 
+    def _identifier_holders(self, graph) -> Dict[str, Dict[str, Any]]:
+        """Identifier nodes with their Individual holders and edges.
+
+        Returns:
+            Mapping identifier node id -> {"node", "holders"} where
+            each holder is {"node", "edge"} (the connecting edge,
+            carrying holder_kind/last_reported/period props).
+        """
+        node_by_id = {n.id: n for n in graph.nodes}
+        result: Dict[str, Dict[str, Any]] = {}
+        for node in graph.nodes:
+            if _node_type(node) not in _IDENTIFIER_TYPES:
+                continue
+            holders = []
+            seen: Set[str] = set()
+            for edge in graph.edges:
+                other_id = None
+                if edge.source == node.id:
+                    other_id = edge.target
+                elif edge.target == node.id:
+                    other_id = edge.source
+                if other_id is None or other_id in seen:
+                    continue
+                other = node_by_id.get(other_id)
+                if other is None or _node_type(other) != "individual":
+                    continue
+                if not other.uuid:
+                    continue
+                seen.add(other_id)
+                holders.append({"node": other, "edge": edge})
+            if len(holders) >= 2:
+                result[node.id] = {"node": node, "holders": holders}
+        return result
+
+    def _direct_pairs(self, graph) -> Set[Tuple[str, str]]:
+        """Individual uuid pairs already joined by a real edge.
+
+        POSSIBLE_CONNECTION edges do not count: they are exactly
+        the shared-identifier annotations the review items replace.
+        """
+        node_by_id = {n.id: n for n in graph.nodes}
+        pairs: Set[Tuple[str, str]] = set()
+        for edge in graph.edges:
+            if (edge.label or "").upper() == "POSSIBLE_CONNECTION":
+                continue
+            src = node_by_id.get(edge.source)
+            tgt = node_by_id.get(edge.target)
+            if src is None or tgt is None:
+                continue
+            if _node_type(src) != "individual" or _node_type(tgt) != "individual":
+                continue
+            if src.uuid and tgt.uuid:
+                pairs.add(tuple(sorted([src.uuid, tgt.uuid])))
+        return pairs
+
+    def _residence_periods(self, graph, person_id: str) -> List[Tuple[str, Tuple[Optional[int], Optional[int]]]]:
+        """(place_key, period) pairs for one person's residences."""
+        node_by_id = {n.id: n for n in graph.nodes}
+        periods: List[Tuple[str, Tuple[Optional[int], Optional[int]]]] = []
+        for edge in graph.edges:
+            if (edge.label or "").upper() not in ("LIVED_AT", "LIVES_AT"):
+                continue
+            if edge.source != person_id:
+                continue
+            location = node_by_id.get(edge.target)
+            if location is None:
+                continue
+            props = dict(edge.properties or {})
+            label = location.nodeLabel or ""
+            parts = [p.strip() for p in label.split(",")]
+            place = ", ".join(parts[-2:]).lower() if len(parts) >= 2 else label.lower()
+            periods.append((place, _edge_period(props)))
+        return periods
+
+    def _holder_verdict(
+        self, graph, holder: Dict[str, Any], reference: Optional[Dict[str, Any]]
+    ) -> Tuple[str, str]:
+        """Temporal verdict for one holder against a reference holder.
+
+        Enricher-computed verdicts stored on the holder node win;
+        otherwise the verdict is derived from phone tenure and
+        residence-period overlap. A shared identifier implies a
+        connection only when the timelines overlap; proven
+        sequential tenure with no residence overlap is number
+        reuse, noted but not a connection.
+
+        Returns:
+            (verdict, basis) with verdict in temporal_overlap /
+            non_overlapping / temporal_unknown.
+        """
+        node = holder["node"]
+        props = node_props_dict(node)
+        stored = str(props.get("temporal_relevance") or "")
+        if stored in ("temporal_overlap", "non_overlapping", "temporal_unknown"):
+            return stored, str(props.get("temporal_basis") or "")
+        if reference is None:
+            return "temporal_unknown", "no reference holder to compare timelines"
+        holder_edge_props = dict(holder["edge"].properties or {})
+        ref_edge_props = dict(reference["edge"].properties or {})
+        tenure = _phone_tenure_verdict(
+            holder_edge_props.get("last_reported"),
+            ref_edge_props.get("last_reported"),
+        )
+        if tenure == "overlap":
+            return (
+                "temporal_overlap",
+                "both reported with the identifier within "
+                f"{_PHONE_OVERLAP_WINDOW_MONTHS} months",
+            )
+        holder_res = self._residence_periods(graph, node.id)
+        ref_res = self._residence_periods(graph, reference["node"].id)
+        residence_verdicts: List[str] = []
+        for h_place, h_period in holder_res:
+            for r_place, r_period in ref_res:
+                if h_place and h_place == r_place:
+                    verdict = _periods_verdict(h_period, r_period)
+                    residence_verdicts.append(verdict)
+                    if verdict == "overlap":
+                        return (
+                            "temporal_overlap",
+                            f"both lived in {h_place.title()} during "
+                            "overlapping periods",
+                        )
+        if tenure == "no_overlap" and all(
+            v == "no_overlap" for v in residence_verdicts
+        ):
+            return (
+                "non_overlapping",
+                "identifier tenure is sequential and no residence "
+                "periods overlap (number reuse)",
+            )
+        return (
+            "temporal_unknown",
+            "reported timelines are incomplete; overlap cannot be "
+            "confirmed or ruled out",
+        )
+
+    def shared_identifier_items(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> List[Dict[str, Any]]:
+        """Shared Phone/Email/etc. nodes needing investigator review.
+
+        Each item anchors on the identifier node (the graph already
+        links every holder to it) and carries each holder's role,
+        tenure facts, and temporal verdict against the primary
+        subject holder (or the first holder). Items whose holders
+        are all already directly related are suppressed — that
+        connection is already modeled. Dismissed items stay hidden.
+
+        Args:
+            sketch_id: Sketch to analyze.
+            user_id: Requesting user (permission-checked for read).
+
+        Returns:
+            Item dicts sorted with overlaps first.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["read"])
+        _, _, graph = self._graph_uuid_sets(sketch_id)
+        decisions = self._suggestion_decisions(sketch_id)
+        roles = self._roles_by_uuid(sketch_id)
+        direct = self._direct_pairs(graph)
+        node_by_id = {n.id: n for n in graph.nodes}
+        possible_edges: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+        for edge in graph.edges:
+            if (edge.label or "").upper() != "POSSIBLE_CONNECTION":
+                continue
+            src = node_by_id.get(edge.source)
+            tgt = node_by_id.get(edge.target)
+            if src is not None and tgt is not None and src.uuid and tgt.uuid:
+                possible_edges[tuple(sorted([src.uuid, tgt.uuid]))].append(edge.id)
+
+        items: List[Dict[str, Any]] = []
+        for entry in self._identifier_holders(graph).values():
+            identifier = entry["node"]
+            if _node_type(identifier) not in _SHARED_IDENTIFIER_TYPES:
+                continue
+            holders = entry["holders"]
+            holder_uuids = sorted(h["node"].uuid for h in holders)
+            key = suggestion_key(
+                "shared_identifier", identifier.uuid or identifier.id,
+                ",".join(holder_uuids),
+            )
+            decision = decisions.get(key)
+            if decision is not None and decision.status == "dismissed":
+                continue
+            pairs = [
+                tuple(sorted([holder_uuids[i], holder_uuids[j]]))
+                for i in range(len(holder_uuids))
+                for j in range(i + 1, len(holder_uuids))
+            ]
+            if pairs and all(p in direct for p in pairs):
+                continue
+            # Holders who all name-agree are duplicate nodes of one
+            # person — merge review owns them, not this list.
+            holder_labels = [h["node"].nodeLabel or "" for h in holders]
+            if all(
+                _labels_agree(holder_labels[i], holder_labels[j])
+                for i in range(len(holder_labels))
+                for j in range(i + 1, len(holder_labels))
+            ):
+                continue
+            reference = next(
+                (h for h in holders
+                 if roles.get(h["node"].uuid) == "primary_subject"),
+                holders[0],
+            )
+            holder_rows: List[Dict[str, Any]] = []
+            verdicts: List[str] = []
+            for holder in holders:
+                node = holder["node"]
+                edge_props = dict(holder["edge"].properties or {})
+                node_props = node_props_dict(node)
+                if node.uuid == reference["node"].uuid:
+                    verdict, basis = "reference", ""
+                else:
+                    verdict, basis = self._holder_verdict(graph, holder, reference)
+                    verdicts.append(verdict)
+                holder_rows.append({
+                    "uuid": node.uuid,
+                    "node_id": node.id,
+                    "label": node.nodeLabel,
+                    "role": roles.get(node.uuid) or node_props.get("investigation_role") or "associate",
+                    "holder_kind": edge_props.get("holder_kind") or node_props.get("holder_kind"),
+                    "last_reported": edge_props.get("last_reported"),
+                    "temporal_relevance": verdict,
+                    "temporal_basis": basis,
+                })
+            if "temporal_overlap" in verdicts:
+                item_verdict = "temporal_overlap"
+            elif verdicts and all(v == "non_overlapping" for v in verdicts):
+                item_verdict = "non_overlapping"
+            else:
+                item_verdict = "temporal_unknown"
+            linked_possible = [
+                eid for p in pairs for eid in possible_edges.get(p, [])
+            ]
+            holder_text = "; ".join(
+                f"{h['label']}"
+                + (f" (reported {h['last_reported']})" if h["last_reported"] else "")
+                + (f", {h['holder_kind']} holder" if h["holder_kind"] else "")
+                for h in holder_rows
+            )
+            evidence = (
+                f"{identifier.nodeType} {identifier.nodeLabel} links "
+                f"{len(holder_rows)} people: {holder_text}. "
+                + (
+                    "Timelines overlap — a real connection is possible "
+                    "and needs review."
+                    if item_verdict == "temporal_overlap"
+                    else "Timelines do not overlap — sequential use "
+                    "(number reuse), noted for the record."
+                    if item_verdict == "non_overlapping"
+                    else "Reported timelines are incomplete — overlap "
+                    "cannot be confirmed or ruled out."
+                )
+            )
+            items.append({
+                "key": key,
+                "kind": "shared_identifier",
+                "identifier": {
+                    "type": identifier.nodeType,
+                    "label": identifier.nodeLabel,
+                    "uuid": identifier.uuid,
+                    "node_id": identifier.id,
+                },
+                "holders": holder_rows,
+                "verdict": item_verdict,
+                "evidence": evidence,
+                "possible_connection_edge_ids": linked_possible,
+            })
+        order = {"temporal_overlap": 0, "temporal_unknown": 1, "non_overlapping": 2}
+        items.sort(key=lambda i: (order.get(i["verdict"], 3), i["identifier"]["label"] or ""))
+        return items
+
     def suggest_relationships(
         self, sketch_id: UUID, user_id: UUID
     ) -> List[Dict[str, Any]]:
-        """Proposed relationships from shared identifiers (no direct edge)."""
+        """Proposed relationships from co-residence at a shared address.
+
+        Only shared Locations propose a direct relationship, and
+        only when the residence periods overlap or their timing is
+        unknown. Proven-disjoint co-residence proposes nothing
+        (sequential occupancy). Shared phones/emails never appear
+        here — see shared_identifier_items.
+
+        Args:
+            sketch_id: Sketch to analyze.
+            user_id: Requesting user (permission-checked for read).
+
+        Returns:
+            Suggestion dicts with a stable key, proposed label
+            (RELATED_TO when surnames match, else ASSOCIATED_WITH),
+            and period evidence. Dismissed suggestions are hidden.
+        """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         _, _, graph = self._graph_uuid_sets(sketch_id)
+        decisions = self._suggestion_decisions(sketch_id)
+        direct = self._direct_pairs(graph)
         node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
-        direct: Set[Tuple[str, str]] = set()
-        for edge in graph.edges:
-            src = next((n.uuid for n in graph.nodes if n.id == edge.source), None)
-            tgt = next((n.uuid for n in graph.nodes if n.id == edge.target), None)
-            if src and tgt:
-                direct.add(tuple(sorted([src, tgt])))
+
+        pair_locations: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        for entry in self._identifier_holders(graph).values():
+            location = entry["node"]
+            if _node_type(location) != "location":
+                continue
+            holders = entry["holders"]
+            for i in range(len(holders)):
+                for j in range(i + 1, len(holders)):
+                    a, b = holders[i], holders[j]
+                    pair = tuple(sorted([a["node"].uuid, b["node"].uuid]))
+                    a_period = _edge_period(dict(a["edge"].properties or {}))
+                    b_period = _edge_period(dict(b["edge"].properties or {}))
+                    pair_locations[pair].append({
+                        "uuid": location.uuid,
+                        "label": location.nodeLabel,
+                        "verdict": _periods_verdict(a_period, b_period),
+                        "a_period": a_period,
+                        "b_period": b_period,
+                        "a_uuid": a["node"].uuid,
+                    })
+
+        def period_text(period: Tuple[Optional[int], Optional[int]]) -> str:
+            start, end = period
+            if start is None and end is None:
+                return "dates unreported"
+            return f"{_month_label(start) or '?'} to {_month_label(end) or 'present'}"
+
         suggestions: List[Dict[str, Any]] = []
-        for (a_uuid, b_uuid), identifiers in self._shared_identifier_pairs(graph).items():
+        for (a_uuid, b_uuid), locations in pair_locations.items():
             if (a_uuid, b_uuid) in direct:
+                continue
+            if all(loc["verdict"] == "no_overlap" for loc in locations):
                 continue
             a, b = node_by_uuid.get(a_uuid), node_by_uuid.get(b_uuid)
             if a is None or b is None:
                 continue
+            # Name-agreeing pairs are duplicate nodes of one person
+            # (merge review), never a relationship suggestion.
+            if _labels_agree(a.nodeLabel or "", b.nodeLabel or ""):
+                continue
+            key = suggestion_key(
+                "relationship", a_uuid, b_uuid,
+                ",".join(sorted(str(loc["uuid"]) for loc in locations)),
+            )
+            decision = decisions.get(key)
+            if decision is not None and decision.status == "dismissed":
+                continue
+            same_surname = (
+                _surname(a.nodeLabel or "") != ""
+                and _surname(a.nodeLabel or "") == _surname(b.nodeLabel or "")
+            )
+            evidence_parts = []
+            for loc in locations:
+                a_p = loc["a_period"] if loc["a_uuid"] == a_uuid else loc["b_period"]
+                b_p = loc["b_period"] if loc["a_uuid"] == a_uuid else loc["a_period"]
+                timing = (
+                    "overlapping periods"
+                    if loc["verdict"] == "overlap"
+                    else "periods do not overlap"
+                    if loc["verdict"] == "no_overlap"
+                    else "timing unknown"
+                )
+                evidence_parts.append(
+                    f"both at {loc['label']} — {a.nodeLabel}: "
+                    f"{period_text(a_p)}; {b.nodeLabel}: "
+                    f"{period_text(b_p)} ({timing})"
+                )
             suggestions.append({
+                "key": key,
+                "kind": "relationship",
                 "node_a_uuid": a_uuid,
                 "node_b_uuid": b_uuid,
                 "node_a_label": a.nodeLabel,
                 "node_b_label": b.nodeLabel,
-                "shared_identifiers": identifiers,
-                "evidence": (
-                    f"Both individuals link to "
-                    + ", ".join(f"{i['type']} {i['label']}" for i in identifiers)
-                ),
-                "proposed_label": "ASSOCIATED_WITH",
+                "shared_locations": [
+                    {"type": "Location", "label": loc["label"], "uuid": loc["uuid"]}
+                    for loc in locations
+                ],
+                "evidence": "Co-residence: " + "; ".join(evidence_parts),
+                "proposed_label": "RELATED_TO" if same_surname else "ASSOCIATED_WITH",
             })
+        suggestions.sort(key=lambda s: (s["node_a_label"] or "", s["node_b_label"] or ""))
         return suggestions
+
+    def dismiss_suggestion(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        key: str,
+        kind: str,
+        notes: Optional[str] = None,
+        actor_type: AuditActorType = AuditActorType.INVESTIGATOR,
+    ) -> Dict[str, Any]:
+        """Dismiss one suggestion so it stops reappearing.
+
+        Dismissing a shared-identifier item also soft-deletes any
+        POSSIBLE_CONNECTION annotation edges between its holders —
+        the investigator has judged the sharing not a connection.
+
+        Args:
+            sketch_id: Sketch the suggestion belongs to.
+            user_id: Requesting user (permission-checked for update).
+            key: Stable suggestion key.
+            kind: "relationship" or "shared_identifier".
+            notes: Optional investigator note.
+            actor_type: Audit actor type.
+
+        Returns:
+            Status dict including how many annotation edges were
+            removed.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        if kind not in ("relationship", "shared_identifier"):
+            raise ValidationError(f"unknown suggestion kind {kind!r}")
+        removed = 0
+        if kind == "shared_identifier":
+            item = next(
+                (i for i in self.shared_identifier_items(sketch_id, user_id)
+                 if i["key"] == key),
+                None,
+            )
+            edge_ids = (item or {}).get("possible_connection_edge_ids") or []
+            if edge_ids:
+                from ..graph import create_graph_service
+
+                factory = self._graph_service_factory or create_graph_service
+                graph_service = factory(
+                    sketch_id=str(sketch_id), enable_batching=False
+                )
+                removed = graph_service.delete_relationships(list(edge_ids))
+        if self._suggestion_review_repo is not None:
+            self._suggestion_review_repo.record_decision(
+                sketch_id, key, kind, "dismissed",
+                notes=notes, decided_by=user_id,
+                decided_at=datetime.now(timezone.utc),
+            )
+        if self._audit:
+            self._audit.record(
+                action="suggestion.dismissed",
+                actor_type=actor_type,
+                actor_id=user_id,
+                sketch_id=sketch_id,
+                target_type="suggestion",
+                target_id=key,
+                details={"kind": kind, "notes": notes,
+                         "possible_connection_edges_removed": removed},
+            )
+        return {"status": "dismissed", "key": key,
+                "possible_connection_edges_removed": removed}
 
     def accept_relationship_suggestion(
         self,
@@ -1664,12 +2523,28 @@ class ReviewService(SketchScopedService):
         node_a_uuid: str,
         node_b_uuid: str,
         classification: ClassificationKind = ClassificationKind.PERSONAL,
+        label: Optional[str] = None,
         actor_type: AuditActorType = AuditActorType.INVESTIGATOR,
     ) -> Dict[str, Any]:
         """Create the suggested edge + a proposed classification.
 
-        The classification starts REPORTED (suggested, unverified);
-        verifying it remains an investigator decision.
+        The investigator may accept with a different label than
+        proposed (manual change). The classification starts
+        REPORTED (suggested, unverified); verifying it remains an
+        investigator decision.
+
+        Args:
+            sketch_id: Sketch the suggestion belongs to.
+            user_id: Requesting user (permission-checked for update).
+            node_a_uuid: First person.
+            node_b_uuid: Second person.
+            classification: Relationship classification kind.
+            label: Edge label override (UPPER_SNAKE); defaults to
+                the suggestion's proposed label.
+            actor_type: Audit actor type.
+
+        Returns:
+            Status dict with the created edge's uuid.
         """
         self._get_sketch_with_permission(sketch_id, user_id, ["update"])
         suggestions = self.suggest_relationships(sketch_id, user_id)
@@ -1680,7 +2555,12 @@ class ReviewService(SketchScopedService):
         )
         if match is None:
             raise ValidationError(
-                "No shared-identifier suggestion exists for this pair"
+                "No co-residence suggestion exists for this pair"
+            )
+        edge_label = (label or match.get("proposed_label") or "ASSOCIATED_WITH").upper()
+        if not _RELATIONSHIP_LABEL_RE.match(edge_label):
+            raise ValidationError(
+                f"relationship label must be UPPER_SNAKE, got {edge_label!r}"
             )
         _, _, graph = self._graph_uuid_sets(sketch_id)
         node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
@@ -1690,14 +2570,14 @@ class ReviewService(SketchScopedService):
 
         factory = self._graph_service_factory or create_graph_service
         graph_service = factory(sketch_id=str(sketch_id), enable_batching=False)
-        graph_service.create_relationship(a, b, "ASSOCIATED_WITH")
+        graph_service.create_relationship(a, b, edge_label)
 
         # Find the new edge's durable uuid and classify it as proposed.
         _, _, after = self._graph_uuid_sets(sketch_id)
         edge_uuid = None
         for edge in after.edges:
             pair = {edge.source, edge.target}
-            if pair == {a.id, b.id} and (edge.label or "").upper() == "ASSOCIATED_WITH":
+            if pair == {a.id, b.id} and (edge.label or "").upper() == edge_label:
                 edge_uuid = edge.uuid
                 break
         classification_row = None
@@ -1714,7 +2594,13 @@ class ReviewService(SketchScopedService):
                 edge_uuid,
                 classification,
                 verification_status=VerificationStatus.REPORTED,
-                notes=f"Suggested from shared identifier: {match['evidence']}",
+                notes=f"Suggested from co-residence: {match['evidence']}",
+            )
+        if self._suggestion_review_repo is not None:
+            self._suggestion_review_repo.record_decision(
+                sketch_id, match["key"], "relationship", "accepted",
+                label=edge_label, decided_by=user_id,
+                decided_at=datetime.now(timezone.utc),
             )
         if self._audit:
             self._audit.record(
@@ -1725,10 +2611,12 @@ class ReviewService(SketchScopedService):
                 target_type="relationship",
                 target_id=edge_uuid,
                 details={"node_a": node_a_uuid, "node_b": node_b_uuid,
+                         "label": edge_label,
                          "evidence": match["evidence"]},
             )
         return {
             "status": "accepted",
+            "label": edge_label,
             "relationship_uuid": edge_uuid,
             "classification_id": str(classification_row.id) if classification_row else None,
             "verification_status": VerificationStatus.REPORTED.value,
@@ -2425,6 +3313,9 @@ class ReviewService(SketchScopedService):
             "relationship_suggestions": self.suggest_relationships(
                 sketch_id, user_id
             ),
+            "shared_identifiers": self.shared_identifier_items(
+                sketch_id, user_id
+            ),
             "contradictions": self.find_contradictions(sketch_id, user_id),
             "flagged_nodes": flagged_nodes,
             "failed_jobs": [
@@ -2451,4 +3342,5 @@ def create_review_service(db: Session) -> ReviewService:
         CollectionSuggestionRepository(db),
         audit_service=create_audit_service(db),
         contradiction_review_repo=ContradictionReviewRepository(db),
+        suggestion_review_repo=SuggestionReviewRepository(db),
     )

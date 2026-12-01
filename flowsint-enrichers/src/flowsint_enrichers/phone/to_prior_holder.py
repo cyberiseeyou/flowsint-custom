@@ -442,6 +442,24 @@ class PhoneToPriorHolderEnricher(Enricher):
                     set_node_prop(person, "temporal_relevance", holder["verdict"])
                     set_node_prop(person, "temporal_basis", holder["basis"])
                 mark_related(person, ROLE_RELATED_PERSON)
+                # No direct person-to-person edge for a shared
+                # number: the holder annotation plus the Review
+                # tab's shared-identifier item carry the overlap.
+                # Non-overlapping holders are number reuse — note
+                # only, no review flag.
+                effective_verdict = holder.get("detail_verdict") or holder["verdict"]
+                if (
+                    poi is not None
+                    and holder["reasons"]
+                    and effective_verdict != tr.VERDICT_NO_OVERLAP
+                ):
+                    set_node_prop(person, "needs_review", True)
+                    set_node_prop(
+                        person,
+                        "review_reason",
+                        "Possible connection via shared phone "
+                        f"{phone.number}: {holder['basis']}",
+                    )
                 key = person_key(name, cand.get("age"))
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
@@ -452,25 +470,6 @@ class PhoneToPriorHolderEnricher(Enricher):
                     if not holder.get("detail_verdict"):
                         props["temporal_relevance"] = holder["verdict"]
                     self.create_relationship(person, phone, "HAS_PHONE", properties=props)
-                # Non-overlapping holders are number reuse, not a
-                # connection: annotate only, no possible-connection edge.
-                effective_verdict = holder.get("detail_verdict") or holder["verdict"]
-                if (
-                    poi is not None
-                    and holder["reasons"]
-                    and effective_verdict != tr.VERDICT_NO_OVERLAP
-                ):
-                    if tracker.should_create_relationship(poi_key, key, "POSSIBLE_CONNECTION"):
-                        props = provenance(SOURCE)
-                        props["information_classification"] = CLASS_INFERRED
-                        props["needs_review"] = True
-                        props["connection_basis"] = "; ".join(holder["reasons"])
-                        props["temporal_relevance"] = effective_verdict
-                        props["temporal_basis"] = holder["basis"]
-                        props["via_phone"] = phone.number
-                        self.create_relationship(
-                            poi, person, "POSSIBLE_CONNECTION", properties=props
-                        )
 
             doc_key = f"document:{doc.title}"
             if not tracker.node_seen(doc_key):

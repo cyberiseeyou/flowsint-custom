@@ -1010,3 +1010,45 @@ class ContradictionReview(Base):
         ),
         Index("idx_contradiction_reviews_sketch_id", "sketch_id"),
     )
+
+
+class SuggestionReview(Base):
+    """Persisted investigator decision on one review suggestion.
+
+    Suggestions (relationship proposals, shared-identifier items)
+    are recomputed from graph structure; this row stores the
+    investigator's decision by stable suggestion key so dismissed
+    items stay dismissed and accepted ones keep their chosen label.
+    """
+
+    __tablename__ = "suggestion_reviews"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    suggestion_key: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    label: Mapped[str] = mapped_column(String, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=True)
+    decided_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    decided_at = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "sketch_id", "suggestion_key",
+            name="uq_suggestion_reviews_sketch_key",
+        ),
+        Index("idx_suggestion_reviews_sketch_id", "sketch_id"),
+    )

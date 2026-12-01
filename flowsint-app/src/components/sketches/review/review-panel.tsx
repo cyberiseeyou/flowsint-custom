@@ -7,13 +7,16 @@ import {
   AlertTriangle,
   Check,
   Eye,
+  EyeOff,
   GitMerge,
   Link2,
   ListChecks,
   Loader2,
+  MessageSquare,
   Play,
   RefreshCw,
   RotateCcw,
+  Share2,
   Sparkles,
   Split,
   Star,
@@ -21,6 +24,7 @@ import {
   X
 } from 'lucide-react'
 import { useCollectionStore } from '@/stores/collection-store'
+import { useLayoutStore } from '@/stores/layout-store'
 import { useGraphControls } from '@/stores/graph-controls-store'
 import { usePermissions } from '@/hooks/use-can'
 import { enricherService } from '@/api/enricher-service'
@@ -33,7 +37,9 @@ import {
   type IdentifierEvidence,
   type MergeCandidate,
   type NextStep,
-  type ReviewQueue
+  type RelationshipSuggestion,
+  type ReviewQueue,
+  type SharedIdentifierItem
 } from '@/api/investigation-records-service'
 
 const identifierText = (entry: IdentifierEvidence): string => {
@@ -607,6 +613,206 @@ const ContradictionCard = memo(
   }
 )
 
+const VERDICT_BADGE: Record<string, { label: string; className: string }> = {
+  temporal_overlap: {
+    label: 'Timelines overlap — review',
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/40'
+  },
+  non_overlapping: {
+    label: 'No overlap — reuse',
+    className: 'bg-muted text-muted-foreground border-border'
+  },
+  temporal_unknown: {
+    label: 'Timing unknown',
+    className: 'bg-background text-muted-foreground border-border'
+  }
+}
+
+const SharedIdentifierCard = memo(
+  ({
+    item,
+    busy,
+    canEdit,
+    onDismiss,
+    onDiscuss,
+    onPromote
+  }: {
+    item: SharedIdentifierItem
+    busy: boolean
+    canEdit: boolean
+    onDismiss: (item: SharedIdentifierItem) => void
+    onDiscuss: (item: SharedIdentifierItem) => void
+    onPromote: (holderUuid: string, holderLabel: string) => void
+  }) => {
+    const badge = VERDICT_BADGE[item.verdict] ?? VERDICT_BADGE.temporal_unknown
+    return (
+      <div className="rounded-lg border bg-card p-3 space-y-2">
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-sm font-medium leading-snug">
+            {item.identifier.type} {item.identifier.label}
+          </p>
+          <Badge variant="outline" className={`text-[10px] px-1.5 py-0 shrink-0 ${badge.className}`}>
+            {badge.label}
+          </Badge>
+        </div>
+        <div className="space-y-1">
+          {item.holders.map((h) => (
+            <div key={h.uuid} className="flex items-center gap-1.5 text-[11px] leading-relaxed">
+              <span className="font-medium">{h.label}</span>
+              <span className="text-muted-foreground">
+                {h.role.replace('_', ' ')}
+                {h.holder_kind ? ` · ${h.holder_kind} holder` : ''}
+                {h.last_reported ? ` · reported ${h.last_reported}` : ''}
+              </span>
+              {canEdit &&
+                h.temporal_relevance !== 'reference' &&
+                h.role !== 'primary_subject' &&
+                h.role !== 'family_member' && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-5 px-1.5 text-[10px] ml-auto"
+                    disabled={busy}
+                    onClick={() => onPromote(h.uuid, h.label)}
+                  >
+                    <UserPlus className="h-3 w-3 mr-0.5" /> Promote
+                  </Button>
+                )}
+            </div>
+          ))}
+        </div>
+        <p className="text-[11px] text-muted-foreground leading-relaxed">{item.evidence}</p>
+        <p className="text-[11px] text-muted-foreground">
+          Each person links to this {item.identifier.type.toLowerCase()} node — no direct
+          person-to-person edge is proposed.
+        </p>
+        <div className="flex flex-wrap gap-2 pt-1">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            disabled={busy}
+            onClick={() => onDiscuss(item)}
+          >
+            <MessageSquare className="h-3 w-3 mr-1" /> Discuss with AI
+          </Button>
+          {canEdit && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 text-xs"
+              disabled={busy}
+              onClick={() => onDismiss(item)}
+            >
+              <EyeOff className="h-3 w-3 mr-1" /> Ignore
+            </Button>
+          )}
+        </div>
+      </div>
+    )
+  }
+)
+
+const RELATIONSHIP_LABELS = [
+  'ASSOCIATED_WITH',
+  'RELATED_TO',
+  'SPOUSE_OF',
+  'SIBLING_OF',
+  'PARENT_OF',
+  'CHILD_OF',
+  'ROOMMATE_OF'
+]
+
+const RelationshipSuggestionCard = memo(
+  ({
+    suggestion,
+    busy,
+    canEdit,
+    onAccept,
+    onDismiss,
+    onDiscuss
+  }: {
+    suggestion: RelationshipSuggestion
+    busy: boolean
+    canEdit: boolean
+    onAccept: (suggestion: RelationshipSuggestion, label: string) => void
+    onDismiss: (suggestion: RelationshipSuggestion) => void
+    onDiscuss: (suggestion: RelationshipSuggestion) => void
+  }) => {
+    const [label, setLabel] = useState(suggestion.proposed_label)
+    const [customLabel, setCustomLabel] = useState('')
+    const effectiveLabel =
+      label === 'CUSTOM'
+        ? customLabel.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+        : label
+    return (
+      <div className="rounded-lg border bg-card p-3 space-y-2">
+        <p className="text-sm font-medium leading-snug">
+          {suggestion.node_a_label} ↔ {suggestion.node_b_label}
+        </p>
+        <p className="text-[11px] text-muted-foreground leading-relaxed">{suggestion.evidence}</p>
+        {canEdit && (
+          <div className="flex items-center gap-2">
+            <label className="text-[11px] text-muted-foreground shrink-0">Relationship</label>
+            <select
+              className="h-7 text-xs rounded-md border bg-background px-1.5"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            >
+              {RELATIONSHIP_LABELS.map((l) => (
+                <option key={l} value={l}>
+                  {l.replace(/_/g, ' ')}
+                </option>
+              ))}
+              <option value="CUSTOM">Custom…</option>
+            </select>
+            {label === 'CUSTOM' && (
+              <input
+                className="h-7 text-xs rounded-md border bg-background px-1.5 flex-1 min-w-0"
+                placeholder="e.g. EMPLOYED_BY"
+                value={customLabel}
+                onChange={(e) => setCustomLabel(e.target.value)}
+              />
+            )}
+          </div>
+        )}
+        <div className="flex flex-wrap gap-2 pt-1">
+          {canEdit && (
+            <Button
+              size="sm"
+              className="h-7 text-xs"
+              disabled={busy || !effectiveLabel}
+              onClick={() => onAccept(suggestion, effectiveLabel)}
+            >
+              <Check className="h-3 w-3 mr-1" /> Accept as reported
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            disabled={busy}
+            onClick={() => onDiscuss(suggestion)}
+          >
+            <MessageSquare className="h-3 w-3 mr-1" /> Discuss with AI
+          </Button>
+          {canEdit && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 text-xs"
+              disabled={busy}
+              onClick={() => onDismiss(suggestion)}
+            >
+              <EyeOff className="h-3 w-3 mr-1" /> Ignore
+            </Button>
+          )}
+        </div>
+      </div>
+    )
+  }
+)
+
 /**
  * Review tab: everything awaiting an investigator decision — merge
  * candidates (approve/reject/retry), relationship suggestions,
@@ -765,12 +971,17 @@ export const ReviewPanel = memo(function ReviewPanel() {
     }
   }
 
-  const acceptRelationship = async (a: string, b: string) => {
+  const acceptRelationship = async (s: RelationshipSuggestion, label: string) => {
     if (!sketchId) return
     setBusy(true)
     try {
-      await investigationRecordsService.acceptRelationshipSuggestion(sketchId, a, b)
-      toast.success('Relationship created as reported (unverified).')
+      await investigationRecordsService.acceptRelationshipSuggestion(
+        sketchId,
+        s.node_a_uuid,
+        s.node_b_uuid,
+        label
+      )
+      toast.success(`Relationship created as ${label.replace(/_/g, ' ')} (reported, unverified).`)
       refreshGraph?.()
       await load()
     } catch (error) {
@@ -778,6 +989,87 @@ export const ReviewPanel = memo(function ReviewPanel() {
     } finally {
       setBusy(false)
     }
+  }
+
+  const dismissSuggestion = async (
+    key: string,
+    kind: 'relationship' | 'shared_identifier'
+  ) => {
+    if (!sketchId) return
+    setBusy(true)
+    try {
+      const result = await investigationRecordsService.dismissSuggestion(sketchId, key, kind)
+      toast.success(
+        result.possible_connection_edges_removed > 0
+          ? 'Ignored — possible-connection annotation removed.'
+          : 'Ignored. It will not reappear.'
+      )
+      refreshGraph?.()
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Dismiss failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const promoteHolder = async (holderUuid: string, holderLabel: string) => {
+    if (!sketchId) return
+    setBusy(true)
+    try {
+      await investigationRecordsService.designateSubject(sketchId, {
+        node_uuid: holderUuid,
+        role: 'family_member',
+        notes: 'Promoted from shared-identifier review'
+      })
+      toast.success(`${holderLabel} designated as family member.`)
+      refreshGraph?.()
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Promotion failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const discussWithAi = (prompt: string) => {
+    try {
+      sessionStorage.setItem('flowsint:chat-prefill', prompt)
+    } catch {
+      // Storage unavailable; the event below still carries it.
+    }
+    useLayoutStore.getState().openChat()
+    window.dispatchEvent(new CustomEvent('flowsint:chat-prefill', { detail: prompt }))
+    toast.success('Opened the AI assistant with this item loaded.')
+  }
+
+  const discussSharedIdentifier = (item: SharedIdentifierItem) => {
+    const holders = item.holders
+      .map(
+        (h) =>
+          `${h.label} (uuid ${h.uuid}, role ${h.role}` +
+          `${h.last_reported ? `, reported ${h.last_reported}` : ''}` +
+          `${h.temporal_basis ? `; ${h.temporal_basis}` : ''})`
+      )
+      .join('; ')
+    discussWithAi(
+      `Let's discuss this shared identifier from the Review tab.\n\n` +
+        `${item.evidence}\n\nHolders: ${holders}.\n\n` +
+        `Is this a real connection to the primary subject or sequential reuse? ` +
+        `Check the holders with search_nodes/get_node and the residence timelines ` +
+        `before answering, and tell me whether I should promote anyone, ignore it, ` +
+        `or dig further — and with which enrichers.`
+    )
+  }
+
+  const discussRelationship = (s: RelationshipSuggestion) => {
+    discussWithAi(
+      `Let's discuss this co-residence relationship suggestion from the Review tab.\n\n` +
+        `${s.node_a_label} (uuid ${s.node_a_uuid}) and ${s.node_b_label} ` +
+        `(uuid ${s.node_b_uuid}).\n${s.evidence}\nProposed label: ${s.proposed_label}.\n\n` +
+        `Check both people with search_nodes/get_node. Should I accept it as ` +
+        `${s.proposed_label}, use a different label, or ignore it? Explain the evidence.`
+    )
   }
 
   // Enricher launches take Neo4j element ids; review records carry
@@ -930,33 +1222,48 @@ export const ReviewPanel = memo(function ReviewPanel() {
           ))}
 
           <SectionTitle
+            icon={<Share2 className="h-3.5 w-3.5 text-muted-foreground" />}
+            title="Shared identifiers"
+            count={queue?.shared_identifiers?.length ?? 0}
+          />
+          {(queue?.shared_identifiers ?? []).map((item) => (
+            <SharedIdentifierCard
+              key={item.key}
+              item={item}
+              busy={busy}
+              canEdit={canEdit}
+              onDismiss={(i) => dismissSuggestion(i.key, 'shared_identifier')}
+              onDiscuss={discussSharedIdentifier}
+              onPromote={promoteHolder}
+            />
+          ))}
+          {queue && (queue.shared_identifiers?.length ?? 0) === 0 && (
+            <p className="text-[11px] text-muted-foreground">
+              No phones, emails, or usernames are shared between people.
+            </p>
+          )}
+
+          <SectionTitle
             icon={<Link2 className="h-3.5 w-3.5 text-muted-foreground" />}
             title="Relationship suggestions"
             count={queue?.relationship_suggestions.length ?? 0}
           />
           {(queue?.relationship_suggestions ?? []).map((s) => (
-            <div
-              key={`${s.node_a_uuid}-${s.node_b_uuid}`}
-              className="rounded-lg border bg-card p-3 space-y-2"
-            >
-              <p className="text-sm font-medium leading-snug">
-                {s.node_a_label} ↔ {s.node_b_label}
-              </p>
-              <p className="text-[11px] text-muted-foreground leading-relaxed">{s.evidence}</p>
-              {canEdit && (
-                <Button
-                  size="sm"
-                  className="h-7 text-xs"
-                  disabled={busy}
-                  onClick={() => acceptRelationship(s.node_a_uuid, s.node_b_uuid)}
-                >
-                  <Check className="h-3 w-3 mr-1" /> Accept as reported
-                </Button>
-              )}
-            </div>
+            <RelationshipSuggestionCard
+              key={s.key}
+              suggestion={s}
+              busy={busy}
+              canEdit={canEdit}
+              onAccept={acceptRelationship}
+              onDismiss={(sug) => dismissSuggestion(sug.key, 'relationship')}
+              onDiscuss={discussRelationship}
+            />
           ))}
           {queue && queue.relationship_suggestions.length === 0 && (
-            <p className="text-[11px] text-muted-foreground">No shared-identifier suggestions.</p>
+            <p className="text-[11px] text-muted-foreground">
+              No co-residence suggestions. Shared phones and emails appear under Shared
+              identifiers — they never become direct edges.
+            </p>
           )}
 
           <SectionTitle

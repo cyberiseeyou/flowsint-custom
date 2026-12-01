@@ -25,6 +25,38 @@ export const ChatPanel = ({ onSend, isLoading }: ChatPanelProps) => {
   const clearSelectedNodes = useGraphStore((s) => s.clearSelectedNodes)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
+  // "Discuss with AI" handoff from the Review tab: a prefilled
+  // prompt arrives via sessionStorage (panel was closed) or a
+  // window event (panel already open). Load it into the input
+  // for the investigator to review and send.
+  useEffect(() => {
+    const applyPrefill = (text: string) => {
+      if (!text) return
+      setInput(text)
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    }
+    try {
+      const pending = sessionStorage.getItem('flowsint:chat-prefill')
+      if (pending) {
+        sessionStorage.removeItem('flowsint:chat-prefill')
+        applyPrefill(pending)
+      }
+    } catch {
+      // Storage unavailable; the event listener below still works.
+    }
+    const onPrefill = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail
+      try {
+        sessionStorage.removeItem('flowsint:chat-prefill')
+      } catch {
+        // Ignore storage errors.
+      }
+      applyPrefill(detail || '')
+    }
+    window.addEventListener('flowsint:chat-prefill', onPrefill)
+    return () => window.removeEventListener('flowsint:chat-prefill', onPrefill)
+  }, [])
+
   // Handle Enter key submission
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
