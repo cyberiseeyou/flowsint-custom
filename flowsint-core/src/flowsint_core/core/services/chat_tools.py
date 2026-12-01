@@ -775,9 +775,9 @@ class ChatToolExecutor:
         if not entities:
             raise ValueError(f"node {node_id} could not be loaded for enrichment")
         # Record the enrichment job (duplicate active launches reuse it).
-        from flowsint_core.core.services import create_enricher_job_service
+        from flowsint_core.core.services import create_enrichment_job_service
 
-        job_service = create_enricher_job_service(self._db)
+        job_service = create_enrichment_job_service(self._db)
         node_uuid = node.get("uuid") or properties.get("uuid") or ""
         job = job_service.create_job(
             UUID(sketch_id),
