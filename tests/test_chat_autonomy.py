@@ -827,6 +827,39 @@ def test_get_next_steps_passes_through_review_steps() -> None:
     assert executor.suggest_next_steps() == result
 
 
+def test_enrichment_gate_individuals_unchanged() -> None:
+    graph = family_graph()
+    executor = make_executor(graph)
+    by_id = {n["id"]: n for n in graph["nds"]}
+    assert executor._enrichment_gate_error(by_id["subj"]) is None
+    assert executor._enrichment_gate_error(by_id["mom"]) is None
+    wife_error = executor._enrichment_gate_error(by_id["wife"])
+    assert wife_error and "set_investigation_role" in wife_error
+
+
+def test_enrichment_gate_identifiers_authorized_through_owner() -> None:
+    graph = family_graph()
+    # A phone belonging to the associate wife, and an orphan email.
+    graph["nds"].append(node("ph2", "phone", "812-555-0199"))
+    graph["nds"].append(node("em1", "email", "unknown@example.com"))
+    graph["rls"].append(edge("e8", "wife", "ph2", "HAS_PHONE"))
+    executor = make_executor(graph)
+    by_id = {n["id"]: n for n in graph["nds"]}
+    # Subject's phone and location: allowed through the subject.
+    assert executor._enrichment_gate_error(by_id["ph1"]) is None
+    assert executor._enrichment_gate_error(by_id["loc1"]) is None
+    # Orphan identifier: allowed (enriching it finds the owner).
+    assert executor._enrichment_gate_error(by_id["em1"]) is None
+    # Associate's phone: blocked, with promotion guidance.
+    blocked = executor._enrichment_gate_error(by_id["ph2"])
+    assert blocked and "restricted" in blocked
+    assert "set_investigation_role" in blocked
+    # Explicitly disabled identifier: blocked even for the subject.
+    by_id["ph1"]["nodeProperties"]["enrichment_allowed"] = False
+    disabled = executor._enrichment_gate_error(by_id["ph1"])
+    assert disabled and "explicitly false" in disabled
+
+
 # -- investigation start (creation tools) ------------------------------------
 
 
