@@ -293,14 +293,18 @@ class ReviewService(SketchScopedService):
             enriched_targets.update(job.target_node_uuids or [])
 
         for subject in subjects:
-            if subject.role.value != "primary_subject":
+            if subject.role.value not in ("primary_subject", "family_member"):
                 continue
             if subject.node_uuid not in enriched_targets:
                 steps.append({
                     "kind": "enrich_subject",
                     "node_uuid": subject.node_uuid,
                     "label": subject.node_label,
-                    "detail": "Primary subject has no enrichment job yet",
+                    "detail": (
+                        "Primary subject has no enrichment job yet"
+                        if subject.role.value == "primary_subject"
+                        else "Family member has no enrichment job yet"
+                    ),
                 })
         failed = [j for j in jobs if j.status.value == "failed"]
         for job in failed[:5]:
@@ -326,10 +330,12 @@ class ReviewService(SketchScopedService):
                 "count": len(contradictions),
                 "detail": "Conflicting values or identity conflicts need review",
             })
-        # Related people carrying strong identifiers are promotable leads.
+        # Restricted related people carrying strong identifiers are
+        # promotable leads. Family members are already unrestricted,
+        # so they are covered by the enrich_subject step above.
         node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
         for subject in subjects:
-            if subject.role.value == "primary_subject":
+            if subject.role.value in ("primary_subject", "family_member"):
                 continue
             node = node_by_uuid.get(subject.node_uuid)
             if node is None:

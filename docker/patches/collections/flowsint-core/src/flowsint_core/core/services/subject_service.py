@@ -71,14 +71,19 @@ class SubjectService(SketchScopedService):
     ) -> PrimarySubject:
         """Set a node's investigation role in PG + Neo4j, with audit.
 
-        enrichment_allowed is derived: true only for primary_subject.
+        enrichment_allowed is derived: true for primary_subject and
+        family_member (relatives unrestricted — Mat, 2026-12-01);
+        associates and all other roles stay restricted.
         """
         sketch = self._get_sketch_with_permission(sketch_id, user_id, ["update"])
         node_uuids, _, graph = self._graph_uuid_sets(sketch_id)
         if node_uuid not in node_uuids:
             raise NotFoundError("Node not found in sketch graph")
         node = next(n for n in graph.nodes if n.uuid == node_uuid)
-        allowed = role == InvestigationRole.PRIMARY_SUBJECT
+        allowed = role in (
+            InvestigationRole.PRIMARY_SUBJECT,
+            InvestigationRole.FAMILY_MEMBER,
+        )
 
         record = self._subject_repo.get_by_node(sketch_id, node_uuid)
         previous_role = record.role.value if record else None
@@ -98,7 +103,11 @@ class SubjectService(SketchScopedService):
         self._commit()
         self._refresh(record)
 
-        # Mirror onto the graph node the enricher gate reads.
+        # Mirror onto the graph node the enricher gate reads. The gate
+        # and graph reads resolve role props from the typed entity
+        # (stored flattened as nodeProperties.*), so write both the
+        # nested entity keys and the top-level duplicates; writing
+        # only top-level leaves a stale nested role that wins on read.
         factory = self._graph_service_factory
         from ..graph import create_graph_service
 
@@ -107,7 +116,14 @@ class SubjectService(SketchScopedService):
         )
         graph_service.update_node(
             node.id,
-            {"investigation_role": role.value, "enrichment_allowed": allowed},
+            {
+                "investigation_role": role.value,
+                "enrichment_allowed": allowed,
+                "nodeProperties": {
+                    "investigation_role": role.value,
+                    "enrichment_allowed": allowed,
+                },
+            },
         )
 
         self._audit.record(
@@ -147,8 +163,9 @@ class SubjectService(SketchScopedService):
                 role = InvestigationRole(role_raw)
             except ValueError:
                 continue
-            allowed = _truthy(props.get("enrichment_allowed")) and (
-                role == InvestigationRole.PRIMARY_SUBJECT
+            allowed = _truthy(props.get("enrichment_allowed")) and role in (
+                InvestigationRole.PRIMARY_SUBJECT,
+                InvestigationRole.FAMILY_MEMBER,
             )
             record = self._subject_repo.get_by_node(sketch_id, node.uuid)
             if record is None:

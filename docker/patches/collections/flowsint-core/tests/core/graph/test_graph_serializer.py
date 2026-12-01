@@ -392,3 +392,23 @@ class TestUuidSerialization:
         )
         result = GraphSerializer.graph_node_to_neo4j_dict(node)
         assert "uuid" not in result
+
+    def test_location_with_empty_required_fields_deserializes(self):
+        # Regression (2026-12-01): _clean_empty_values strips ""
+        # before validation, so a city-level Location (no street
+        # or ZIP yet) lost its required address/zip fields and
+        # every graph read for the sketch raised. Missing required
+        # string fields must be refilled with "".
+        entity = GraphSerializer.parse_flowsint_type(
+            {
+                "address": "",
+                "city": "Terre Haute",
+                "state": "IN",
+                "country": "US",
+                "zip": "",
+            },
+            "location",
+        )
+        assert entity.address == ""
+        assert entity.zip == ""
+        assert entity.city == "Terre Haute"
