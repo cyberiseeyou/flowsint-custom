@@ -381,12 +381,12 @@ else
         if [ -d "$REPO_DIR/enrichers" ]; then
             note "installing custom enrichers into the Flowsint tree"
             ENR_BASE="$FLOWSINT_DIR/flowsint-enrichers/src/flowsint_enrichers"
-            for group in individual phone email location username courtcase; do
+            for group in individual phone email location username courtcase document; do
                 for f in "$REPO_DIR/enrichers/$group"/*.py; do
                     [ -f "$f" ] || continue
                     base="$(basename "$f")"
                     # enrichers/individual/individual_to_tps.py -> individual/to_tps.py
-                    short="${base#*_to_}"
+                    short="to_${base#*_to_}"
                     # handle the flm_summary special case
                     case "$base" in
                         individual_to_flm_summary.py) short="to_flm.py" ;;
@@ -395,7 +395,7 @@ else
                     cp "$f" "$ENR_BASE/$group/$short"
                 done
             done
-            for helper in host_api_client.py osint_policy.py osint_common.py; do
+            for helper in host_api_client.py osint_policy.py osint_common.py report_builder.py; do
                 if [ -f "$REPO_DIR/enrichers/$helper" ]; then
                     cp "$REPO_DIR/enrichers/$helper" "$ENR_BASE/$helper"
                     ok "enrichers/$helper"
@@ -466,6 +466,29 @@ scrapers/warmup_tps.py:warmup_tps.py
 scrapers/beacon_tool.py:beacon_tool.py
 scrapers/name_variants.py:name_variants.py
 scrapers/entity_resolution.py:entity_resolution.py
+scrapers/findagrave.py:findagrave.py
+scrapers/obituary_parser.py:obituary_parser.py
+scrapers/phone_tools.py:phone_tools.py
+scrapers/behindtheemail.py:behindtheemail.py
+scrapers/zehef.py:zehef.py
+scrapers/whatsmyname.py:whatsmyname.py
+scrapers/thatsthem.py:thatsthem.py
+scrapers/photo_collector.py:photo_collector.py
+scrapers/anywho.py:anywho.py
+scrapers/idcrawl.py:idcrawl.py
+scrapers/nuwber.py:nuwber.py
+scrapers/deepfind.py:deepfind.py
+scrapers/social_profiles.py:social_profiles.py
+scrapers/legacy.py:legacy.py
+scrapers/github_emails.py:github_emails.py
+scrapers/email_permutations.py:email_permutations.py
+scrapers/xposedornot.py:xposedornot.py
+scrapers/hibp.py:hibp.py
+scrapers/socialscan.py:socialscan.py
+scrapers/dork_runner.py:dork_runner.py
+scrapers/records_directory.py:records_directory.py
+scrapers/reverse_image.py:reverse_image.py
+scrapers/exif_tools.py:exif_tools.py
 scrapers/tools/inject_tps_cookies.py:tools/inject_tps_cookies.py
 scrapers/tools/inject_beacon_cookies.py:tools/inject_beacon_cookies.py
 scrapers/tools/refresh_beacon_cookies_from_har.py:tools/refresh_beacon_cookies_from_har.py
@@ -605,7 +628,7 @@ fi
 step "Verifying installed runtime files"
 MISSING=0
 if [ -n "${ENR_BASE:-}" ] && [ -d "$ENR_BASE" ]; then
-    for f in osint_common.py osint_policy.py host_api_client.py; do
+    for f in osint_common.py osint_policy.py host_api_client.py report_builder.py; do
         if [ ! -f "$ENR_BASE/$f" ]; then
             warn "missing enricher helper: $ENR_BASE/$f"
             MISSING=1

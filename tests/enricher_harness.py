@@ -22,9 +22,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StubType:
-    """Generic FlowsintType stand-in: kwargs become attributes."""
+    """Generic FlowsintType stand-in: kwargs become attributes.
+
+    Mirrors live pydantic required-field validation for types whose
+    missing-field failures have bitten in production (Location
+    requires address/city/state/zip/country — a missing country
+    silently killed Wave 1/2 people-search enrichers live while
+    stubbed tests passed, 2026-12-01).
+    """
+
+    _REQUIRED_FIELDS = {
+        "Location": ("address", "city", "state", "zip", "country"),
+    }
 
     def __init__(self, **kwargs: Any) -> None:
+        required = self._REQUIRED_FIELDS.get(type(self).__name__, ())
+        missing = [field for field in required if field not in kwargs]
+        if missing:
+            raise ValueError(
+                f"{type(self).__name__} missing required field(s): {missing}"
+            )
         self.__dict__.update(kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -47,7 +64,7 @@ class StubType:
                 middle_name=" ".join(parts[1:-1]) if len(parts) > 2 else "",
             )
         if cls.__name__ == "Location":
-            return cls(address=value)
+            return cls(address=value, city="", state="", zip="", country="")
         if cls.__name__ == "Phone":
             return cls(number=value)
         if cls.__name__ == "Email":
@@ -195,11 +212,16 @@ def install_stubs() -> Dict[str, Any]:
     osint_common = _load_module(
         "flowsint_enrichers.osint_common", ROOT / "enrichers" / "osint_common.py"
     )
+    report_builder = _load_module(
+        "flowsint_enrichers.report_builder",
+        ROOT / "enrichers" / "report_builder.py",
+    )
     return {
         "types": type_classes,
         "osint_common": osint_common,
         "osint_policy": osint_policy,
         "host_api_client": host_api_client,
+        "report_builder": report_builder,
     }
 
 
