@@ -23,9 +23,14 @@
 #      OPENAI_API_KEY is intentionally NOT set here — put a placeholder
 #      (e.g. "flm-local") in your .env or let setup.sh generate one.
 #      See docker/.env.example for the full list.
+#   4. redis gets restart: unless-stopped. Upstream's dev compose has
+#      no restart policy on redis, so a host reboot leaves redis dead
+#      and every enricher (Celery) down with it. This keeps redis up
+#      across reboots like the rest of the stack.
 
 services:
   redis:
+    restart: unless-stopped
     ports:
       - "6380:6379"
 

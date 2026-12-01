@@ -73,6 +73,11 @@ A self-hosted OSINT workbench for an investigator:
 - **FLM (FastFlowLM)** serves a local LLM (`qwen3.5:9b`) through an
   OpenAI-compatible API on port 52625. The Flowsint chat assistant and
   the LLM transforms both use it. No cloud LLM, no API keys.
+- **Advanced Collections** adds an organization layer to the graph:
+  nested collections with collapse/expand, relationship
+  classifications with Admiralty Code confidence, evidence records,
+  and investigator-approved membership suggestions — without changing
+  the underlying investigative facts.
 
 ## Architecture
 
@@ -168,14 +173,16 @@ flowsint-osint/
 │   └── legacy/
 │       └── TPSPersonSearch.py  # original maltego-trx transform (reference)
 └── docker/
-    ├── docker-compose.override.yml  # redis 6380, extra_hosts, LLM env
+    ├── docker-compose.override.yml  # redis 6380 + restart, extra_hosts, LLM env
     ├── .env.example                 # environment template (no secrets)
     ├── flm.service                  # FastFlowLM systemd user unit
     └── patches/                     # patched upstream Flowsint files
         ├── openai_provider.py       # OpenAIProvider + base_url support
         ├── chat_service.py          # grounding + temperature fixes
         ├── key_repository.py        # CHAT_KEY_NAMES includes OPENAI_API_KEY
-        └── key_service.py           # env fallback for the chat key
+        ├── key_service.py           # env fallback for the chat key
+        └── collections/             # Advanced Collections (58 files,
+                                     #   mirrors upstream paths)
 ```
 
 ## The 20 custom enrichers
@@ -622,6 +629,53 @@ cp docker/patches/chat_inactive.tsx \
 > pip-installed into the api container. A plain `docker compose restart
 > api` does not. If the `openai` SDK goes missing after a recreate,
 > reinstall it into the container venv.
+
+### Advanced Collections
+
+A collections layer on top of the stock Flowsint graph, in
+`docker/patches/collections/` (58 files mirroring upstream paths —
+`setup.sh` applies them automatically). Collections organize an
+investigation without changing its facts: Neo4j stays the source of
+truth for entities and relationships, while PostgreSQL holds the
+organization.
+
+- **Collections** — manual and automatic (rule-based) groupings of
+  nodes and relationships, nestable, with graph collapse/expand: a
+  collapsed collection renders as one virtual node with a
+  Maltego-style hover card.
+- **Relationship classifications** — hybrid taxonomy labels on
+  relationships, with Admiralty Code confidence (source A–F ×
+  credibility 1–6) and a verification status kept separate from
+  confidence. Setting a classification to Verified requires the
+  Owner/Admin `manage` permission.
+- **Evidence records** — documents and notes linked to collections,
+  nodes, or relationships, with their own tabs in the details panel.
+- **Suggestions** — deterministic rules propose collection members;
+  nothing is added until the investigator approves it in the
+  suggestion review UI.
+- **UUID prerequisite** — every Neo4j node/relationship write
+  guarantees a durable `uuid` property (in
+  `core/graph/repository.py`); collections reference entities by
+  that UUID, never by Neo4j's internal element id.
+- **Reload fix** — the patched `flowsint-api/Dockerfile` caps
+  uvicorn's graceful shutdown at 10s in dev. Without it, the graph
+  page's open SSE streams hang `--reload` for minutes.
+
+Apply manually with:
+
+```bash
+F=~/Github/flowsint
+cp -r docker/patches/collections/. $F/
+cd $F && docker compose -f docker-compose.dev.yml \
+    -f docker-compose.override.yml up -d --build api celery app
+docker compose -f docker-compose.dev.yml \
+    -f docker-compose.override.yml exec api alembic upgrade head
+```
+
+> **Notes:** the collections root routes require a trailing slash
+> (the api runs with `redirect_slashes=False`). The classification
+> upsert treats an explicit `null` as "leave unchanged", so fields
+> cannot be cleared through the API yet — a known backend limitation.
 
 ## Usage examples
 

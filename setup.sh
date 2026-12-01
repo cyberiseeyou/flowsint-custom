@@ -369,6 +369,22 @@ else
             note "restart the api/celery containers to pick them up:"
             note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d"
         fi
+        # Apply the Advanced Collections patches. The files under
+        # docker/patches/collections/ mirror upstream paths, so each
+        # one is copied straight over the matching file in the
+        # Flowsint tree (new files are created, upstream files are
+        # replaced). Includes the api Dockerfile reload fix.
+        if [ -d "$REPO_DIR/docker/patches/collections" ]; then
+            note "applying Advanced Collections patches to the Flowsint tree"
+            (cd "$REPO_DIR/docker/patches/collections" && find . -type f | while read -r f; do
+                mkdir -p "$FLOWSINT_DIR/$(dirname "$f")"
+                cp "$f" "$FLOWSINT_DIR/$f"
+            done)
+            ok "Advanced Collections patches applied (58 files)"
+            note "Collections needs an api rebuild and the DB migration:"
+            note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d --build api celery app"
+            note "  docker compose -f docker-compose.dev.yml -f docker-compose.override.yml exec api alembic upgrade head"
+        fi
         # Start the stack (only with confirmation unless --yes).
         if confirm "Start the Flowsint dev stack now? (docker compose up -d)"; then
             (cd "$FLOWSINT_DIR" && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d) \
