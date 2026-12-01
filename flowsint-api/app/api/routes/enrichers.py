@@ -6,6 +6,7 @@ from flowsint_core.core.graph import create_graph_service
 from flowsint_core.core.models import Profile
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
+    create_enricher_job_service,
     create_enricher_service,
     create_enricher_template_service,
 )
@@ -76,6 +77,24 @@ async def launch_enricher(
             is_template = True
 
         task_name = "run_template_enricher" if is_template else "run_enricher"
+
+        # Record the enrichment job; an identical active launch returns
+        # the existing job instead of starting a duplicate run.
+        from uuid import UUID as _UUID
+
+        graph_nodes = graph_service.get_nodes_by_ids(payload.node_ids)
+        job_service = create_enricher_job_service(db)
+        job = job_service.create_job(
+            _UUID(payload.sketch_id),
+            enricher_name,
+            [n.uuid for n in graph_nodes if n.uuid],
+            target_labels=[n.nodeLabel for n in graph_nodes],
+            created_by=current_user.id,
+        )
+        if job.celery_task_id:
+            return {"id": job.celery_task_id, "job_id": str(job.id),
+                    "duplicate": True}
+
         task = celery.send_task(
             task_name,
             args=[
@@ -85,7 +104,8 @@ async def launch_enricher(
                 str(current_user.id),
             ],
         )
-        return {"id": task.id}
+        job_service.attach_task(job.id, task.id)
+        return {"id": task.id, "job_id": str(job.id)}
 
     except HTTPException:
         raise

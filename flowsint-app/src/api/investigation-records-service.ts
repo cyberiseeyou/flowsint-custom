@@ -1,0 +1,214 @@
+import { fetchWithAuth } from './api'
+
+export type EnrichmentJobStatus = 'queued' | 'running' | 'succeeded' | 'failed'
+export type MergeCandidateStatus =
+  | 'proposed'
+  | 'approved'
+  | 'rejected'
+  | 'executed'
+  | 'failed'
+  | 'partial_failure'
+
+export interface EnrichmentJob {
+  id: string
+  sketch_id: string
+  celery_task_id: string | null
+  enricher_name: string
+  target_node_uuids: string[]
+  target_labels: string[] | null
+  status: EnrichmentJobStatus
+  records_returned: number | null
+  nodes_before: number | null
+  nodes_after: number | null
+  edges_before: number | null
+  edges_after: number | null
+  error: string | null
+  created_by: string | null
+  started_at: string | null
+  completed_at: string | null
+  created_at: string
+}
+
+export interface IdentifierEvidence {
+  field: string
+  a?: unknown
+  b?: unknown
+  shared?: unknown[]
+}
+
+export interface MergeCandidate {
+  id: string
+  sketch_id: string
+  node_a_uuid: string
+  node_b_uuid: string
+  node_a_label: string | null
+  node_b_label: string | null
+  confidence: number | null
+  matching_identifiers: IdentifierEvidence[]
+  conflicting_identifiers: IdentifierEvidence[]
+  reasons: string[]
+  decision_source: string | null
+  status: MergeCandidateStatus
+  decided_by: string | null
+  decided_at: string | null
+  merge_operation_id: string | null
+  execution_result: Record<string, unknown> | null
+  created_at: string
+  updated_at: string
+}
+
+export interface RelationshipSuggestion {
+  node_a_uuid: string
+  node_b_uuid: string
+  node_a_label: string
+  node_b_label: string
+  shared_identifiers: { type: string; label: string; uuid: string | null }[]
+  evidence: string
+  proposed_label: string
+}
+
+export interface Contradiction {
+  kind: 'conflicting_values' | 'identity_conflict'
+  node_uuid?: string
+  property?: string
+  values?: { value: string; sources: string[] }[]
+  node_a_uuid?: string
+  node_b_uuid?: string
+  node_a_label?: string
+  node_b_label?: string
+  shared_identifiers?: { type: string; label: string }[]
+  birth_conflict?: boolean
+  name_conflict?: boolean
+}
+
+export interface NextStep {
+  kind: string
+  detail: string
+  node_uuid?: string
+  label?: string | null
+  job_id?: string
+  enricher?: string
+  count?: number
+}
+
+export interface ReviewQueue {
+  merge_candidates: {
+    id: string
+    node_a_label: string | null
+    node_b_label: string | null
+    confidence: number | null
+    matching_identifiers: IdentifierEvidence[]
+    conflicting_identifiers: IdentifierEvidence[]
+    reasons: string[]
+  }[]
+  collection_suggestions: {
+    id: string
+    suggested_name: string
+    rule_name: string
+    member_count: number
+  }[]
+  relationship_suggestions: RelationshipSuggestion[]
+  contradictions: Contradiction[]
+  flagged_nodes: { node_uuid: string | null; label: string; reason: string | null }[]
+  failed_jobs: { id: string; enricher: string; error: string }[]
+  next_steps: NextStep[]
+}
+
+export interface PrimarySubject {
+  id: string
+  sketch_id: string
+  node_uuid: string
+  node_label: string | null
+  role: string
+  enrichment_allowed: boolean
+  designated_by: string | null
+  designated_via: string | null
+  notes: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface Observation {
+  id: string
+  sketch_id: string
+  node_uuid: string
+  property_name: string
+  value_text: string | null
+  source: string
+  classification: 'observed' | 'corroborated' | 'inferred' | 'verified'
+  source_reported_at: string | null
+  collected_at: string
+  enrichment_job_id: string | null
+  evidence_id: string | null
+  created_at: string
+}
+
+const base = (sketchId: string) => `/api/sketches/${sketchId}`
+
+export const investigationRecordsService = {
+  listJobs: async (sketchId: string, limit = 50): Promise<EnrichmentJob[]> => {
+    return fetchWithAuth(`${base(sketchId)}/jobs?limit=${limit}`, { method: 'GET' })
+  },
+  retryJob: async (
+    sketchId: string,
+    jobId: string
+  ): Promise<{ id: string; job_id: string; duplicate?: boolean }> => {
+    return fetchWithAuth(`${base(sketchId)}/jobs/${jobId}/retry`, { method: 'POST' })
+  },
+  listMergeCandidates: async (
+    sketchId: string,
+    status?: MergeCandidateStatus
+  ): Promise<MergeCandidate[]> => {
+    const query = status ? `?status=${status}` : ''
+    return fetchWithAuth(`${base(sketchId)}/merge-candidates${query}`, { method: 'GET' })
+  },
+  decideMergeCandidate: async (
+    sketchId: string,
+    candidateId: string,
+    approve: boolean
+  ): Promise<MergeCandidate> => {
+    return fetchWithAuth(`${base(sketchId)}/merge-candidates/${candidateId}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ approve })
+    })
+  },
+  retryMergeCandidate: async (
+    sketchId: string,
+    candidateId: string
+  ): Promise<MergeCandidate> => {
+    return fetchWithAuth(`${base(sketchId)}/merge-candidates/${candidateId}/retry`, {
+      method: 'POST'
+    })
+  },
+  listSubjects: async (sketchId: string): Promise<PrimarySubject[]> => {
+    return fetchWithAuth(`${base(sketchId)}/subjects`, { method: 'GET' })
+  },
+  designateSubject: async (
+    sketchId: string,
+    body: { node_uuid: string; role: string; notes?: string | null }
+  ): Promise<PrimarySubject> => {
+    return fetchWithAuth(`${base(sketchId)}/subjects`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
+  },
+  getReviewQueue: async (sketchId: string): Promise<ReviewQueue> => {
+    return fetchWithAuth(`${base(sketchId)}/review-queue`, { method: 'GET' })
+  },
+  acceptRelationshipSuggestion: async (
+    sketchId: string,
+    nodeAUuid: string,
+    nodeBUuid: string
+  ): Promise<{ status: string; relationship_uuid: string | null }> => {
+    return fetchWithAuth(`${base(sketchId)}/relationship-suggestions/accept`, {
+      method: 'POST',
+      body: JSON.stringify({ node_a_uuid: nodeAUuid, node_b_uuid: nodeBUuid })
+    })
+  },
+  listObservations: async (sketchId: string, nodeUuid: string): Promise<Observation[]> => {
+    return fetchWithAuth(
+      `${base(sketchId)}/observations?node_uuid=${encodeURIComponent(nodeUuid)}`,
+      { method: 'GET' }
+    )
+  }
+}

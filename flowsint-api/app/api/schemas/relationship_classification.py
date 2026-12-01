@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from pydantic import BaseModel, UUID4
@@ -17,6 +17,8 @@ class ClassificationCreate(BaseModel):
     confidence_source: Optional[str] = None
     confidence_credibility: Optional[int] = None
     notes: Optional[str] = None
+    valid_from: Optional[date] = None
+    valid_until: Optional[date] = None
 
 
 class ClassificationUpdate(BaseModel):
@@ -27,6 +29,8 @@ class ClassificationUpdate(BaseModel):
     confidence_source: Optional[str] = None
     confidence_credibility: Optional[int] = None
     notes: Optional[str] = None
+    valid_from: Optional[date] = None
+    valid_until: Optional[date] = None
 
 
 class ClassificationRead(ORMBase):
@@ -40,6 +44,8 @@ class ClassificationRead(ORMBase):
     confidence_source: Optional[str]
     confidence_credibility: Optional[int]
     notes: Optional[str]
+    valid_from: Optional[date] = None
+    valid_until: Optional[date] = None
     classified_by: Optional[UUID4]
     created_at: datetime
     updated_at: datetime

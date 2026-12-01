@@ -7,6 +7,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -26,10 +27,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
 from flowsint_core.core.enums import (
+    AuditActorType,
     ClassificationKind,
     CollectionMemberType,
+    EnrichmentJobStatus,
     EventLevel,
     EvidenceTargetType,
+    InformationClassification,
+    InvestigationRole,
+    MergeCandidateStatus,
     SuggestionStatus,
     VerificationStatus,
 )
@@ -549,6 +555,10 @@ class RelationshipClassification(Base):
     )
     confidence_source: Mapped[str] = mapped_column(String(1), nullable=True)
     confidence_credibility: Mapped[int] = mapped_column(Integer, nullable=True)
+    # Validity period: when the relationship was believed to exist.
+    # Null bounds mean open-ended/unknown.
+    valid_from = mapped_column(Date, nullable=True)
+    valid_until = mapped_column(Date, nullable=True)
     notes: Mapped[str] = mapped_column(Text, nullable=True)
     classified_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
@@ -608,6 +618,13 @@ class EvidenceRecord(Base):
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
         ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # Set when the record was created automatically from an enrichment
+    # retrieval; null for investigator-created evidence.
+    enrichment_job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("enrichment_jobs.id", onupdate="CASCADE", ondelete="SET NULL"),
         nullable=True,
     )
 
@@ -697,4 +714,244 @@ class CollectionSuggestion(Base):
         ),
         Index("idx_collection_suggestions_sketch_id", "sketch_id"),
         Index("idx_collection_suggestions_status", "status"),
+    )
+
+
+class AuditEvent(Base):
+    """One auditable action in an investigation's history.
+
+    Records who did what (investigator, AI assistant, system, or the
+    host-API service account), against which target, and when. Written
+    for role changes, merge decisions, enrichment job lifecycle events,
+    and graph-changing AI tool calls.
+    """
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,
+    )
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,
+    )
+    actor_type = Column(SQLEnum(AuditActorType), nullable=False)
+    actor_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    target_type: Mapped[str] = mapped_column(String, nullable=True)
+    target_id: Mapped[str] = mapped_column(String, nullable=True)
+    details: Mapped[dict] = mapped_column(JSON, nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_audit_events_sketch_id", "sketch_id"),
+        Index("idx_audit_events_investigation_id", "investigation_id"),
+        Index("idx_audit_events_action", "action"),
+        Index("idx_audit_events_created_at", "created_at"),
+    )
+
+
+class PrimarySubject(Base):
+    """Authoritative designation of an entity's investigation role.
+
+    PostgreSQL is the record of who the primary subjects are and who
+    designated them; the Neo4j node properties (investigation_role,
+    enrichment_allowed) are a mirror written through the same service
+    so the enricher gate stays fast. One row per designated node.
+    """
+
+    __tablename__ = "primary_subjects"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,
+    )
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    node_uuid: Mapped[str] = mapped_column(String, nullable=False)
+    node_label: Mapped[str] = mapped_column(Text, nullable=True)
+    role = Column(SQLEnum(InvestigationRole), nullable=False)
+    enrichment_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    designated_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    designated_via: Mapped[str] = mapped_column(String, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "sketch_id", "node_uuid", name="uq_primary_subject_sketch_node"
+        ),
+        Index("idx_primary_subjects_sketch_id", "sketch_id"),
+        Index("idx_primary_subjects_role", "role"),
+    )
+
+
+class EnrichmentJob(Base):
+    """One enrichment execution: who ran which enricher on what, and
+    what came back. Created at launch, updated by the Celery task
+    wrapper with terminal status, error, and graph-change counts.
+    """
+
+    __tablename__ = "enrichment_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,
+    )
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    celery_task_id: Mapped[str] = mapped_column(String, nullable=True)
+    enricher_name: Mapped[str] = mapped_column(String, nullable=False)
+    target_node_uuids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    target_labels: Mapped[list] = mapped_column(JSON, nullable=True)
+    status = Column(
+        SQLEnum(EnrichmentJobStatus),
+        nullable=False,
+        default=EnrichmentJobStatus.QUEUED,
+    )
+    records_returned: Mapped[int] = mapped_column(Integer, nullable=True)
+    nodes_before: Mapped[int] = mapped_column(Integer, nullable=True)
+    nodes_after: Mapped[int] = mapped_column(Integer, nullable=True)
+    edges_before: Mapped[int] = mapped_column(Integer, nullable=True)
+    edges_after: Mapped[int] = mapped_column(Integer, nullable=True)
+    error: Mapped[str] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    started_at = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_enrichment_jobs_sketch_id", "sketch_id"),
+        Index("idx_enrichment_jobs_status", "status"),
+        Index("idx_enrichment_jobs_celery_task_id", "celery_task_id"),
+        Index("idx_enrichment_jobs_created_at", "created_at"),
+    )
+
+
+class Observation(Base):
+    """One source-attributed value collected about a graph node.
+
+    Observations separate collected facts from identity: two sources
+    reporting the same phone number produce two observation rows
+    supporting one node, each with its own source, dates, and
+    classification. Node properties remain the working view; the
+    observation rows are the provenance record behind them.
+    """
+
+    __tablename__ = "observations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    node_uuid: Mapped[str] = mapped_column(String, nullable=False)
+    property_name: Mapped[str] = mapped_column(String, nullable=False)
+    value_text: Mapped[str] = mapped_column(Text, nullable=True)
+    value_json: Mapped[object] = mapped_column(JSON, nullable=True)
+    source: Mapped[str] = mapped_column(String, nullable=False)
+    classification = Column(
+        SQLEnum(InformationClassification),
+        nullable=False,
+        default=InformationClassification.OBSERVED,
+    )
+    source_reported_at = mapped_column(DateTime(timezone=True), nullable=True)
+    collected_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    enrichment_job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("enrichment_jobs.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    evidence_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("evidence_records.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_observations_sketch_id", "sketch_id"),
+        Index("idx_observations_node_uuid", "node_uuid"),
+        Index("idx_observations_property", "property_name"),
+        Index("idx_observations_source", "source"),
+    )
+
+
+class MergeCandidate(Base):
+    """A proposed identity merge awaiting investigator decision.
+
+    Produced by entity resolution with structured matching/conflicting
+    identifiers. Nothing merges until an investigator approves; the
+    execution result (including partial failures) is recorded here so
+    a failed merge can be retried and reconciled.
+    """
+
+    __tablename__ = "merge_candidates"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    node_a_uuid: Mapped[str] = mapped_column(String, nullable=False)
+    node_b_uuid: Mapped[str] = mapped_column(String, nullable=False)
+    node_a_label: Mapped[str] = mapped_column(Text, nullable=True)
+    node_b_label: Mapped[str] = mapped_column(Text, nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, nullable=True)
+    matching_identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    conflicting_identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    reasons: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    decision_source: Mapped[str] = mapped_column(String, nullable=True)
+    status = Column(
+        SQLEnum(MergeCandidateStatus),
+        nullable=False,
+        default=MergeCandidateStatus.PROPOSED,
+    )
+    decided_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    decided_at = mapped_column(DateTime(timezone=True), nullable=True)
+    merge_operation_id: Mapped[str] = mapped_column(String, nullable=True)
+    execution_result: Mapped[dict] = mapped_column(JSON, nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_merge_candidates_sketch_id", "sketch_id"),
+        Index("idx_merge_candidates_status", "status"),
     )

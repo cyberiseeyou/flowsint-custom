@@ -50,6 +50,8 @@ export interface RelationshipClassification {
   confidence_source: string | null
   confidence_credibility: number | null
   notes: string | null
+  valid_from: string | null
+  valid_until: string | null
   classified_by: string | null
   created_at: string
   updated_at: string
@@ -224,6 +226,8 @@ export const collectionService = {
       confidence_source?: string | null
       confidence_credibility?: number | null
       notes?: string | null
+      valid_from?: string | null
+      valid_until?: string | null
     }
   ): Promise<RelationshipClassification> => {
     return fetchWithAuth(`${base(sketchId)}/relationship-classifications/`, {
@@ -256,6 +260,8 @@ export const collectionService = {
       confidence_source: string | null
       confidence_credibility: number | null
       notes: string | null
+      valid_from: string | null
+      valid_until: string | null
     }>
   ): Promise<RelationshipClassification> => {
     return fetchWithAuth(

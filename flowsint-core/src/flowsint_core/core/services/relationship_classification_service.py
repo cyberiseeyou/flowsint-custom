@@ -69,6 +69,8 @@ class RelationshipClassificationService(SketchScopedService):
         confidence_source: Optional[str] = None,
         confidence_credibility: Optional[int] = None,
         notes: Optional[str] = None,
+        valid_from=None,
+        valid_until=None,
     ) -> RelationshipClassification:
         """Create or update the classification for one relationship."""
         if verification_status == VerificationStatus.VERIFIED:
@@ -76,6 +78,8 @@ class RelationshipClassificationService(SketchScopedService):
         else:
             self._get_sketch_with_permission(sketch_id, user_id, ["update"])
         self._validate_confidence(confidence_source, confidence_credibility)
+        if valid_from is not None and valid_until is not None and valid_until < valid_from:
+            raise ValidationError("valid_until must not precede valid_from")
         if confidence_source is not None:
             confidence_source = confidence_source.upper()
         graph_label = self._validate_relationship_uuid(sketch_id, relationship_uuid)
@@ -103,6 +107,10 @@ class RelationshipClassificationService(SketchScopedService):
                 existing.confidence_credibility = confidence_credibility
             if notes is not None:
                 existing.notes = notes
+            if valid_from is not None:
+                existing.valid_from = valid_from
+            if valid_until is not None:
+                existing.valid_until = valid_until
             self._commit()
             self._refresh(existing)
             return existing
@@ -117,6 +125,8 @@ class RelationshipClassificationService(SketchScopedService):
             confidence_source=confidence_source,
             confidence_credibility=confidence_credibility,
             notes=notes,
+            valid_from=valid_from,
+            valid_until=valid_until,
             classified_by=user_id,
         )
         self._classification_repo.add(row)
