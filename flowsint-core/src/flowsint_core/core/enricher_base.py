@@ -417,25 +417,61 @@ class Enricher(ABC):
         return results
 
     @staticmethod
-    def _enrichment_blocked(item: Any) -> bool:
-        """True when a node's enrichment_allowed property is explicitly False.
-
-        Investigation-role enforcement: related people (relatives,
-        associates, reverse-lookup discoveries) carry
-        enrichment_allowed=False and must never become enrichment
-        targets. Only an explicit False blocks; unset means a legacy
-        node the investigator may enrich.
-        """
+    def _prop(item: Any, key: str) -> Any:
+        """Read a property from a type object or a node dict."""
         if isinstance(item, dict):
-            value = item.get("enrichment_allowed")
+            value = item.get(key)
             if value is None:
                 props = item.get("nodeProperties") or {}
-                value = props.get("enrichment_allowed")
-        else:
-            value = getattr(item, "enrichment_allowed", None)
-        if value is False:
+                value = props.get(key)
+            return value
+        return getattr(item, key, None)
+
+    @staticmethod
+    def _is_individual(item: Any) -> bool:
+        """True when the input represents a person (Individual)."""
+        if type(item).__name__ == "Individual":
             return True
-        return isinstance(value, str) and value.strip().lower() == "false"
+        if isinstance(item, dict):
+            node_type = (
+                item.get("type") or item.get("nodeType") or item.get("node_type")
+            )
+            if node_type == "Individual":
+                return True
+            props = item.get("nodeProperties") or {}
+            return "full_name" in props or "full_name" in item
+        return False
+
+    @classmethod
+    def _enrichment_blocked(cls, item: Any) -> bool:
+        """Investigation-role gate, enforced for every enricher.
+
+        Individual inputs are fail-closed: only an explicitly
+        authorized primary subject (investigation_role=
+        "primary_subject" and enrichment_allowed true — bool True,
+        "true", or 1) may be enriched. Related people, candidates,
+        witnesses, and legacy unclassified Individuals are graph
+        evidence, not enrichment targets, until an investigator
+        promotes them.
+
+        Non-Individual inputs (Phone, Email, Location, ...) pass
+        unless enrichment_allowed is explicitly false.
+        """
+        allowed = cls._prop(item, "enrichment_allowed")
+        if cls._is_individual(item):
+            role = str(cls._prop(item, "investigation_role") or "").strip().lower()
+            allowed_ok = (
+                allowed is True
+                or (
+                    isinstance(allowed, str)
+                    and allowed.strip().lower() in {"true", "1", "yes"}
+                )
+                or (allowed == 1 and not isinstance(allowed, bool))
+            )
+            return not (allowed_ok and role == "primary_subject")
+        if allowed is False:
+            return True
+        return isinstance(allowed, str) and allowed.strip().lower() == "false"
 
     async def execute(self, values: List[Any]) -> List[Dict[str, Any]]:
         if self.name() != "enricher_orchestrator":
@@ -443,10 +479,11 @@ class Enricher(ABC):
         try:
             await self.async_init()
             preprocessed = self.preprocess(values)
-            # Investigation-role gate: drop inputs whose
-            # enrichment_allowed is False (related people are graph
-            # evidence, not enrichment targets). Enforced here so it
-            # covers every enricher, custom and upstream alike.
+            # Investigation-role gate: Individual inputs must be
+            # explicitly authorized primary subjects (fail-closed);
+            # related people are graph evidence, not enrichment
+            # targets. Enforced here so it covers every enricher,
+            # custom and upstream alike.
             allowed = []
             for item in preprocessed:
                 if self._enrichment_blocked(item):
@@ -459,9 +496,10 @@ class Enricher(ABC):
                         self.sketch_id,
                         {"message": (
                             f"Enricher {self.name()} skipped '{label}': "
-                            "enrichment_allowed is false (related person, "
-                            "not an investigation subject). Promote the "
-                            "node to primary_subject to enrich it."
+                            "not an authorized primary subject "
+                            "(investigation_role/enrichment_allowed). "
+                            "Promote the node to primary_subject with "
+                            "enrichment_allowed=true to enrich it."
                         )},
                     )
                 else:
