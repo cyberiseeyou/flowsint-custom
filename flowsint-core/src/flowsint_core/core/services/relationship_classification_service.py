@@ -88,7 +88,7 @@ class RelationshipClassificationService(SketchScopedService):
             )
 
         existing = self._classification_repo.get_by_relationship_uuid(
-            relationship_uuid
+            sketch_id, relationship_uuid
         )
         if existing is not None:
             existing.classification = classification
@@ -108,6 +108,7 @@ class RelationshipClassificationService(SketchScopedService):
             return existing
 
         row = RelationshipClassification(
+            sketch_id=sketch_id,
             relationship_uuid=relationship_uuid,
             label=label,
             classification=classification,
@@ -127,7 +128,9 @@ class RelationshipClassificationService(SketchScopedService):
         self, sketch_id: UUID, user_id: UUID, relationship_uuid: str
     ) -> RelationshipClassification:
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
-        row = self._classification_repo.get_by_relationship_uuid(relationship_uuid)
+        row = self._classification_repo.get_by_relationship_uuid(
+            sketch_id, relationship_uuid
+        )
         if row is None:
             raise NotFoundError("Classification not found")
         return row
@@ -139,7 +142,7 @@ class RelationshipClassificationService(SketchScopedService):
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         _, edge_uuids, _ = self._graph_uuid_sets(sketch_id)
         return self._classification_repo.get_by_relationship_uuids(
-            sorted(edge_uuids)
+            sketch_id, sorted(edge_uuids)
         )
 
     def _validate_confidence(

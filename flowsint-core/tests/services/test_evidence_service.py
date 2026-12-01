@@ -161,3 +161,19 @@ def test_link_to_collection(db_session):
         str(collection.id),
     )
     assert link.target_uuid == str(collection.id)
+
+
+def test_evidence_records_are_isolated_between_sketches(db_session):
+    user_a, sketch_a = make_sketch(db_session)
+    user_b, sketch_b = make_sketch(db_session)
+    service = _service(db_session)
+    record = service.create_record(sketch_a, user_a, "Private sketch evidence")
+    assert record.sketch_id == sketch_a
+    assert [item.id for item in service.list_records(sketch_a, user_a)] == [record.id]
+    assert service.list_records(sketch_b, user_b) == []
+    with pytest.raises(NotFoundError):
+        service.get_record(sketch_b, user_b, record.id)
+    with pytest.raises(NotFoundError):
+        service.link_evidence(
+            sketch_b, user_b, record.id, EvidenceTargetType.NODE, NODE_UUID
+        )

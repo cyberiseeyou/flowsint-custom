@@ -71,6 +71,7 @@ class EvidenceService(SketchScopedService):
         if not title or not title.strip():
             raise ValidationError("Evidence title is required")
         record = EvidenceRecord(
+            sketch_id=sketch_id,
             title=title.strip(),
             source_type=source_type,
             source_url=source_url,
@@ -86,7 +87,7 @@ class EvidenceService(SketchScopedService):
         self, sketch_id: UUID, user_id: UUID, evidence_id: UUID
     ) -> EvidenceRecord:
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
-        record = self._evidence_repo.get_by_id(evidence_id)
+        record = self._evidence_repo.get_by_id_and_sketch(evidence_id, sketch_id)
         if record is None:
             raise NotFoundError("Evidence record not found")
         return record
@@ -94,9 +95,9 @@ class EvidenceService(SketchScopedService):
     def list_records(
         self, sketch_id: UUID, user_id: UUID
     ) -> List[EvidenceRecord]:
-        """Evidence records created by the current user."""
+        """Evidence records visible within the authorized sketch."""
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
-        return self._evidence_repo.get_by_creator(user_id)
+        return self._evidence_repo.get_by_sketch(sketch_id)
 
     def list_by_target(
         self,
@@ -108,7 +109,7 @@ class EvidenceService(SketchScopedService):
         """Evidence records linked to one graph object or collection."""
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         self._validate_target(sketch_id, target_type, target_uuid)
-        return self._evidence_repo.get_by_target(target_uuid, target_type)
+        return self._evidence_repo.get_by_target(sketch_id, target_uuid, target_type)
 
     def update_record(
         self,
@@ -118,7 +119,7 @@ class EvidenceService(SketchScopedService):
         updates: Dict[str, Any],
     ) -> EvidenceRecord:
         self._get_sketch_with_permission(sketch_id, user_id, ["update"])
-        record = self._evidence_repo.get_by_id(evidence_id)
+        record = self._evidence_repo.get_by_id_and_sketch(evidence_id, sketch_id)
         if record is None:
             raise NotFoundError("Evidence record not found")
         allowed = {"title", "source_type", "source_url", "description"}
@@ -146,7 +147,7 @@ class EvidenceService(SketchScopedService):
         link_type: Optional[str] = None,
     ) -> EvidenceLink:
         self._get_sketch_with_permission(sketch_id, user_id, ["create"])
-        record = self._evidence_repo.get_by_id(evidence_id)
+        record = self._evidence_repo.get_by_id_and_sketch(evidence_id, sketch_id)
         if record is None:
             raise NotFoundError("Evidence record not found")
         self._validate_target(sketch_id, target_type, target_uuid)
@@ -176,7 +177,7 @@ class EvidenceService(SketchScopedService):
     ) -> None:
         """Remove a link. The record and the target are never deleted."""
         self._get_sketch_with_permission(sketch_id, user_id, ["update"])
-        record = self._evidence_repo.get_by_id(evidence_id)
+        record = self._evidence_repo.get_by_id_and_sketch(evidence_id, sketch_id)
         if record is None:
             raise NotFoundError("Evidence record not found")
         removed = self._evidence_repo.remove_link(
@@ -190,7 +191,7 @@ class EvidenceService(SketchScopedService):
         self, sketch_id: UUID, user_id: UUID, evidence_id: UUID
     ) -> List[EvidenceLink]:
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
-        record = self._evidence_repo.get_by_id(evidence_id)
+        record = self._evidence_repo.get_by_id_and_sketch(evidence_id, sketch_id)
         if record is None:
             raise NotFoundError("Evidence record not found")
         return self._evidence_repo.get_links(evidence_id)

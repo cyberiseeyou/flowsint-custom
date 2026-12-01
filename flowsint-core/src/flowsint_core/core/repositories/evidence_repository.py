@@ -10,10 +10,10 @@ from .base import BaseRepository
 class EvidenceRepository(BaseRepository[EvidenceRecord]):
     model = EvidenceRecord
 
-    def get_by_creator(self, created_by: UUID) -> List[EvidenceRecord]:
+    def get_by_sketch(self, sketch_id: UUID) -> List[EvidenceRecord]:
         return (
             self._db.query(EvidenceRecord)
-            .filter(EvidenceRecord.created_by == created_by)
+            .filter(EvidenceRecord.sketch_id == sketch_id)
             .order_by(EvidenceRecord.collected_at.desc())
             .all()
         )
@@ -27,13 +27,17 @@ class EvidenceRepository(BaseRepository[EvidenceRecord]):
         )
 
     def get_by_target(
-        self, target_uuid: str, target_type: Optional[EvidenceTargetType] = None
+        self, sketch_id: UUID, target_uuid: str,
+        target_type: Optional[EvidenceTargetType] = None
     ) -> List[EvidenceRecord]:
         """All evidence linked to one target (node/relationship/collection)."""
         query = (
             self._db.query(EvidenceRecord)
             .join(EvidenceLink, EvidenceLink.evidence_id == EvidenceRecord.id)
-            .filter(EvidenceLink.target_uuid == target_uuid)
+            .filter(
+                EvidenceLink.target_uuid == target_uuid,
+                EvidenceRecord.sketch_id == sketch_id,
+            )
         )
         if target_type is not None:
             query = query.filter(EvidenceLink.target_type == target_type)
@@ -42,6 +46,13 @@ class EvidenceRepository(BaseRepository[EvidenceRecord]):
     def add_link(self, link: EvidenceLink) -> EvidenceLink:
         self._db.add(link)
         return link
+
+    def get_by_id_and_sketch(self, evidence_id: UUID, sketch_id: UUID) -> Optional[EvidenceRecord]:
+        return (
+            self._db.query(EvidenceRecord)
+            .filter(EvidenceRecord.id == evidence_id, EvidenceRecord.sketch_id == sketch_id)
+            .first()
+        )
 
     def get_link(
         self,

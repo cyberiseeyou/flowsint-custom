@@ -175,3 +175,20 @@ def test_viewer_can_read_but_not_classify(db_session):
             sketch_id, user_id, RELATED_UUID, ClassificationKind.FAMILY
         )
     assert service.list_classifications(sketch_id, user_id) == []
+
+
+def test_relationship_classifications_are_scoped_to_sketch(db_session):
+    user_a, sketch_a = make_sketch(db_session)
+    user_b, sketch_b = make_sketch(db_session)
+    service = _service(db_session)
+    first = service.classify(
+        sketch_a, user_a, RELATED_UUID, ClassificationKind.FAMILY
+    )
+    second = service.classify(
+        sketch_b, user_b, RELATED_UUID, ClassificationKind.PROFESSIONAL
+    )
+    assert first.sketch_id == sketch_a
+    assert second.sketch_id == sketch_b
+    assert first.id != second.id
+    assert service.get_classification(sketch_a, user_a, RELATED_UUID).id == first.id
+    assert service.get_classification(sketch_b, user_b, RELATED_UUID).id == second.id

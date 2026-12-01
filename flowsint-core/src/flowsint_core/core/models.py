@@ -533,6 +533,11 @@ class RelationshipClassification(Base):
     __tablename__ = "relationship_classifications"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,  # nullable for safe upgrade of legacy classifications
+    )
     relationship_uuid: Mapped[str] = mapped_column(String, nullable=False)
     label: Mapped[str] = mapped_column(Text, nullable=False)
     classification = Column(SQLEnum(ClassificationKind), nullable=False)
@@ -557,7 +562,8 @@ class RelationshipClassification(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "relationship_uuid", name="uq_relationship_classification_uuid"
+            "sketch_id", "relationship_uuid",
+            name="uq_relationship_classification_sketch_uuid"
         ),
         CheckConstraint(
             "confidence_source IS NULL OR confidence_source IN "
@@ -573,6 +579,7 @@ class RelationshipClassification(Base):
             "idx_relationship_classifications_relationship_uuid",
             "relationship_uuid",
         ),
+        Index("idx_relationship_classifications_sketch_id", "sketch_id"),
         Index(
             "idx_relationship_classifications_verification_status",
             "verification_status",
@@ -588,6 +595,11 @@ class EvidenceRecord(Base):
     __tablename__ = "evidence_records"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,  # nullable for safe upgrade of legacy evidence records
+    )
     title: Mapped[str] = mapped_column(Text, nullable=False)
     source_type: Mapped[str] = mapped_column(String, nullable=True)
     source_url: Mapped[str] = mapped_column(Text, nullable=True)
@@ -606,6 +618,7 @@ class EvidenceRecord(Base):
 
     __table_args__ = (
         Index("idx_evidence_records_created_by", "created_by"),
+        Index("idx_evidence_records_sketch_id", "sketch_id"),
     )
 
 
