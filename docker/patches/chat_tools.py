@@ -1363,10 +1363,19 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "suggest_relationships",
             "description": (
-                "Find proposed relationships: pairs of people who share a "
-                "phone, email, address, or other identifier node but have "
-                "no direct relationship edge yet. Each suggestion cites "
-                "the shared identifier as evidence. Read-only."
+                "Find review items about connections between people. "
+                "Returns two lists: relationship_suggestions "
+                "(co-residence at a shared address with overlapping "
+                "or unknown residence periods — the only pairs that "
+                "may earn a direct edge) and shared_identifiers "
+                "(phones/emails/etc. linked to 2+ people, each with "
+                "a temporal verdict: temporal_overlap = possible "
+                "connection needing review, non_overlapping = "
+                "sequential use / number reuse, temporal_unknown = "
+                "timelines incomplete). A shared phone or email "
+                "never justifies a direct person-to-person edge — "
+                "the connection shows through the identifier node. "
+                "Read-only."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -1376,12 +1385,14 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "accept_relationship_suggestion",
             "description": (
-                "Accept a shared-identifier relationship suggestion "
-                "immediately (no confirmation needed): creates an "
-                "ASSOCIATED_WITH edge classified as reported "
-                "(unverified). The edge is an addition, not a "
-                "removal; report it in your answer as reported, "
-                "never as a verified fact."
+                "Accept a co-residence relationship suggestion "
+                "immediately (no confirmation needed): creates the "
+                "edge with the proposed label (or your chosen "
+                "label) classified as reported (unverified). The "
+                "edge is an addition, not a removal; report it in "
+                "your answer as reported, never as a verified fact. "
+                "Shared phones/emails are not acceptable here — "
+                "they never become direct edges."
             ),
             "parameters": {
                 "type": "object",
@@ -1393,6 +1404,14 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "node_b_uuid": {
                         "type": "string",
                         "description": "Durable uuid of the second person",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": (
+                            "Optional UPPER_SNAKE edge label override "
+                            "(e.g. RELATED_TO, ROOMMATE_OF); defaults "
+                            "to the suggestion's proposed label"
+                        ),
                     },
                     "approved": {
                         "type": "boolean",
@@ -1752,7 +1771,15 @@ class ChatToolExecutor:
         )
         base = (
             f"Tools operate on sketch {sketch_id}.{count}{extra} Only ever "
-            "operate on this sketch."
+            "operate on this sketch. Connection model: two people are "
+            "never linked directly just because they share a phone, "
+            "email, or username — each links to the identifier node "
+            "and the connection shows through it. A shared identifier "
+            "implies a possible connection only when the reported "
+            "timelines overlap (temporal_overlap); sequential holders "
+            "are number reuse, noted but not a connection. Use "
+            "suggest_relationships to see shared-identifier verdicts "
+            "and co-residence suggestions."
         )
         if n_nodes == 0:
             base += (
@@ -2280,7 +2307,14 @@ class ChatToolExecutor:
                 raise ValueError("email must contain '@'")
 
         tokens = name.split(" ")
-        props: Dict[str, Any] = {"full_name": name, "first_name": tokens[0]}
+        props: Dict[str, Any] = {
+            "full_name": name,
+            "first_name": tokens[0],
+            # The investigator's stated name is the preferred name;
+            # legal name is established later from court/marriage
+            # records, never assumed from the seed.
+            "preferred_name": name,
+        }
         if len(tokens) > 1:
             props["last_name"] = tokens[-1]
         if residence:
@@ -3047,20 +3081,30 @@ class ChatToolExecutor:
 
     def suggest_relationships(self) -> Dict[str, Any]:
         sketch_id = self._require_sketch()
-        suggestions = self._review_service().suggest_relationships(
+        service = self._review_service()
+        suggestions = service.suggest_relationships(
             UUID(sketch_id), self._user_id
         )
-        return {"suggestions": suggestions, "count": len(suggestions)}
+        shared = service.shared_identifier_items(
+            UUID(sketch_id), self._user_id
+        )
+        return {
+            "relationship_suggestions": suggestions,
+            "shared_identifiers": shared,
+            "count": len(suggestions) + len(shared),
+        }
 
     def accept_relationship_suggestion(
-        self, node_a_uuid: str, node_b_uuid: str, approved: bool = False
+        self, node_a_uuid: str, node_b_uuid: str, approved: bool = False,
+        label: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Accept a relationship suggestion immediately.
+        """Accept a co-residence relationship suggestion immediately.
 
-        The suggestion adds a reported (unverified) ASSOCIATED_WITH
-        edge — an addition, not a removal — so it applies without
+        The suggestion adds a reported (unverified) edge — an
+        addition, not a removal — so it applies without
         confirmation under the autonomy model. ``approved`` is
-        accepted for compatibility and ignored.
+        accepted for compatibility and ignored. ``label`` overrides
+        the proposed edge label.
         """
         del approved
         sketch_id = self._require_sketch()
@@ -3073,13 +3117,15 @@ class ChatToolExecutor:
         )
         if match is None:
             raise ValueError(
-                "no shared-identifier suggestion exists for this pair; "
-                "call suggest_relationships first"
+                "no co-residence suggestion exists for this pair; "
+                "call suggest_relationships first (shared phones/"
+                "emails never become direct edges)"
             )
         from flowsint_core.core.enums import AuditActorType
 
         return service.accept_relationship_suggestion(
             UUID(sketch_id), self._user_id, node_a_uuid, node_b_uuid,
+            label=label,
             actor_type=AuditActorType.AI_ASSISTANT,
         )
 
@@ -3742,6 +3788,7 @@ class ChatToolExecutor:
                     str(args["node_a_uuid"]),
                     str(args["node_b_uuid"]),
                     bool(args.get("approved", False)),
+                    str(args["label"]) if args.get("label") else None,
                 )
             elif name == "organize_graph":
                 result = self.organize_graph(str(args["layout"]))

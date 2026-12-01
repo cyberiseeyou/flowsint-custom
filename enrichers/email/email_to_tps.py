@@ -292,6 +292,11 @@ class EmailToTpsEnricher(Enricher):
                     self.create_relationship(
                         individual, email, "HAS_EMAIL", properties=props
                     )
+                # A shared email never becomes a direct
+                # person-to-person edge: each person links to the
+                # Email node, and the Review tab's shared-identifier
+                # item carries the verdict. Flag the holder for
+                # review when overlap is possible.
                 owner = classification["owner"]
                 shared_place = bool(
                     set(owner.get("cities") or set())
@@ -302,23 +307,14 @@ class EmailToTpsEnricher(Enricher):
                     or shared_place
                     or classification.get("direct_reasons")
                 ):
-                    owner_obj = Individual.from_string(owner["name"])
-                    owner_key = person_key(owner["name"], owner.get("age"))
-                    if tracker.should_create_relationship(
-                        owner_key, src_key, "POSSIBLE_CONNECTION"
-                    ):
-                        props = provenance(SOURCE)
-                        props["information_classification"] = CLASS_INFERRED
-                        props["needs_review"] = True
-                        props["via_email"] = email.email
-                        props["temporal_relevance"] = verdict["verdict"]
-                        props["connection_basis"] = verdict["basis"]
-                        self.create_relationship(
-                            owner_obj,
-                            individual,
-                            "POSSIBLE_CONNECTION",
-                            properties=props,
-                        )
+                    set_node_prop(individual, "needs_review", True)
+                    set_node_prop(
+                        individual,
+                        "review_reason",
+                        "Possible connection via shared email "
+                        f"{email.email}: {verdict['basis']}",
+                    )
+                    self.create_node(stamp(individual, source=SOURCE))
                 continue
 
             if tracker.should_create_relationship(src_key, email_key, "HAS_EMAIL"):

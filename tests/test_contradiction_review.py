@@ -64,6 +64,7 @@ def _install_stubs() -> types.ModuleType:
         "ObservationRepository",
         "PrimarySubjectRepository",
         "SketchRepository",
+        "SuggestionReviewRepository",
     ):
         setattr(repos, repo_name, type(repo_name, (), {}))
     sys.modules["flowsint_core.core.repositories"] = repos
@@ -699,3 +700,94 @@ class ResolveTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NormalizationTests(unittest.TestCase):
+    """Same fact, different formats: not a contradiction (2026-12-01).
+
+    Mat's report: address "conflicts" for the same address, alias
+    "conflicts" though people have several aliases. Canonical
+    comparison + set-valued properties fix both.
+    """
+
+    def _contradictions(self, prop: str, pairs: List[Any]) -> List[Any]:
+        person = make_node("Individual", "Kenny Ingram", {"full_name": "Kenny Ingram"})
+        observations = [
+            make_observation(person.uuid, prop, value, source)
+            for value, source in pairs
+        ]
+        service = build_service([person], [], observations)
+        return [
+            c for c in service.find_contradictions(uuid.uuid4(), uuid.uuid4())
+            if c.get("property") == prop
+        ]
+
+    def test_same_address_variants_agree(self) -> None:
+        result = self._contradictions("current_address", [
+            ('{"street": "2125 N 26th St", "city": "Terre Haute", "state": "IN", "zip": "47804"}', "tps"),
+            ("2125 North 26th Street, Terre Haute, IN 47804, US", "anywho"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_different_addresses_still_conflict(self) -> None:
+        result = self._contradictions("current_address", [
+            ('{"street": "2125 N 26th St", "city": "Terre Haute", "state": "IN", "zip": "47804"}', "tps"),
+            ('{"street": "897 Michigan Ave", "city": "Battle Creek", "state": "MI", "zip": "49014"}', "anywho"),
+        ])
+        self.assertEqual(len(result), 1)
+
+    def test_aliases_union_not_conflict(self) -> None:
+        result = self._contradictions("aliases", [
+            ('["Charlene Fay Cosby"]', "tps"),
+            ('["Connie Cosby", "Charlene F Smith"]', "anywho"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_json_list_values_union(self) -> None:
+        result = self._contradictions("phone_numbers", [
+            ('["8128414949"]', "tps"),
+            ('["8122293812", "8128414949"]', "anywho"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_nickname_name_agrees(self) -> None:
+        result = self._contradictions("full_name", [
+            ("Kenny Ingram", "investigator"),
+            ("Kenneth R Ingram", "tps"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_different_name_conflicts(self) -> None:
+        result = self._contradictions("full_name", [
+            ("Kenny Ingram", "investigator"),
+            ("Kevin Ingram", "tps"),
+        ])
+        self.assertEqual(len(result), 1)
+
+    def test_birth_precision_compatible(self) -> None:
+        result = self._contradictions("birth_date", [
+            ("1991", "anywho"),
+            ("1991-08", "tps"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_birth_month_conflict(self) -> None:
+        result = self._contradictions("birth_date", [
+            ("1991-08", "tps"),
+            ("1991-09", "anywho"),
+        ])
+        self.assertEqual(len(result), 1)
+
+    def test_age_never_contradicts(self) -> None:
+        result = self._contradictions("age", [
+            ("35", "tps"),
+            ("36", "anywho"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_phone_formats_agree(self) -> None:
+        result = self._contradictions("number", [
+            ("+18128414949", "tps"),
+            ("(812) 841-4949", "anywho"),
+        ])
+        self.assertEqual(result, [])

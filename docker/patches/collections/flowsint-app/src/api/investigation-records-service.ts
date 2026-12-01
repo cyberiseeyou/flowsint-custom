@@ -67,13 +67,38 @@ export interface MergeCandidate {
 }
 
 export interface RelationshipSuggestion {
+  key: string
+  kind: 'relationship'
   node_a_uuid: string
   node_b_uuid: string
   node_a_label: string
   node_b_label: string
-  shared_identifiers: { type: string; label: string; uuid: string | null }[]
+  shared_locations: { type: string; label: string; uuid: string | null }[]
   evidence: string
   proposed_label: string
+}
+
+export type TemporalVerdict = 'temporal_overlap' | 'non_overlapping' | 'temporal_unknown'
+
+export interface SharedIdentifierHolder {
+  uuid: string
+  node_id: string
+  label: string
+  role: string
+  holder_kind: string | null
+  last_reported: string | null
+  temporal_relevance: TemporalVerdict | 'reference'
+  temporal_basis: string
+}
+
+export interface SharedIdentifierItem {
+  key: string
+  kind: 'shared_identifier'
+  identifier: { type: string; label: string; uuid: string | null; node_id: string }
+  holders: SharedIdentifierHolder[]
+  verdict: TemporalVerdict
+  evidence: string
+  possible_connection_edge_ids: string[]
 }
 
 export type ContradictionVerdict =
@@ -179,6 +204,7 @@ export interface ReviewQueue {
     member_count: number
   }[]
   relationship_suggestions: RelationshipSuggestion[]
+  shared_identifiers: SharedIdentifierItem[]
   contradictions: Contradiction[]
   flagged_nodes: { node_uuid: string | null; label: string; reason: string | null }[]
   failed_jobs: { id: string; enricher: string; error: string }[]
@@ -296,11 +322,27 @@ export const investigationRecordsService = {
   acceptRelationshipSuggestion: async (
     sketchId: string,
     nodeAUuid: string,
-    nodeBUuid: string
-  ): Promise<{ status: string; relationship_uuid: string | null }> => {
+    nodeBUuid: string,
+    label?: string
+  ): Promise<{ status: string; label: string; relationship_uuid: string | null }> => {
     return fetchWithAuth(`${base(sketchId)}/relationship-suggestions/accept`, {
       method: 'POST',
-      body: JSON.stringify({ node_a_uuid: nodeAUuid, node_b_uuid: nodeBUuid })
+      body: JSON.stringify({
+        node_a_uuid: nodeAUuid,
+        node_b_uuid: nodeBUuid,
+        ...(label ? { label } : {})
+      })
+    })
+  },
+  dismissSuggestion: async (
+    sketchId: string,
+    key: string,
+    kind: 'relationship' | 'shared_identifier',
+    notes?: string
+  ): Promise<{ status: string; possible_connection_edges_removed: number }> => {
+    return fetchWithAuth(`${base(sketchId)}/suggestions/dismiss`, {
+      method: 'POST',
+      body: JSON.stringify({ key, kind, ...(notes ? { notes } : {}) })
     })
   },
   listObservations: async (sketchId: string, nodeUuid: string): Promise<Observation[]> => {

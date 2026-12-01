@@ -331,8 +331,11 @@ class PhoneToTpsEnricher(Enricher):
                     self.create_relationship(
                         individual, phone, "HAS_PHONE", properties=props
                     )
-                # A possible connection is earned by temporal overlap
-                # or direct evidence -- never by number reuse alone.
+                # A shared number never becomes a direct
+                # person-to-person edge: each person links to the
+                # Phone node, and the Review tab's shared-identifier
+                # item carries the temporal verdict. Flag the holder
+                # for review when overlap is possible.
                 owner = classification["owner"]
                 shared_place = bool(
                     set(owner.get("cities") or set())
@@ -343,23 +346,14 @@ class PhoneToTpsEnricher(Enricher):
                     or shared_place
                     or classification.get("direct_reasons")
                 ):
-                    owner_obj = Individual.from_string(owner["name"])
-                    owner_key = person_key(owner["name"], owner.get("age"))
-                    if tracker.should_create_relationship(
-                        owner_key, src_key, "POSSIBLE_CONNECTION"
-                    ):
-                        props = provenance(SOURCE)
-                        props["information_classification"] = CLASS_INFERRED
-                        props["needs_review"] = True
-                        props["via_phone"] = phone.number
-                        props["temporal_relevance"] = verdict["verdict"]
-                        props["connection_basis"] = verdict["basis"]
-                        self.create_relationship(
-                            owner_obj,
-                            individual,
-                            "POSSIBLE_CONNECTION",
-                            properties=props,
-                        )
+                    set_node_prop(individual, "needs_review", True)
+                    set_node_prop(
+                        individual,
+                        "review_reason",
+                        "Possible connection via shared phone "
+                        f"{phone.number}: {verdict['basis']}",
+                    )
+                    self.create_node(stamp(individual, source=SOURCE))
                 continue
 
             # Owner (verified same person) or discovery (no graph owner).

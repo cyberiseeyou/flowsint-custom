@@ -474,6 +474,7 @@ class RelationshipSuggestionAccept(BaseModel):
     node_a_uuid: str
     node_b_uuid: str
     classification: Optional[str] = None
+    label: Optional[str] = None
 
 
 @router.post("/relationship-suggestions/accept")
@@ -498,6 +499,43 @@ def accept_relationship_suggestion(
             sketch_id, current_user.id,
             payload.node_a_uuid, payload.node_b_uuid,
             classification=classification,
+            label=payload.label,
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.get("/shared-identifiers")
+def list_shared_identifiers(
+    sketch_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    try:
+        return create_review_service(db).shared_identifier_items(
+            sketch_id, current_user.id
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+class SuggestionDismiss(BaseModel):
+    key: str
+    kind: str
+    notes: Optional[str] = None
+
+
+@router.post("/suggestions/dismiss")
+def dismiss_suggestion(
+    sketch_id: UUID,
+    payload: SuggestionDismiss,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    try:
+        return create_review_service(db).dismiss_suggestion(
+            sketch_id, current_user.id,
+            payload.key, payload.kind, notes=payload.notes,
         )
     except Exception as e:
         _handle_errors(e)

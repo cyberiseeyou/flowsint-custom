@@ -37,8 +37,10 @@ from flowsint_enrichers.osint_common import (
     mark_family,
     mark_related,
     mark_subject,
+    NICKNAME_TO_FORMAL,
     person_key,
     provenance,
+    set_legal_name,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -90,16 +92,50 @@ def _normalize_party_name(name: str) -> str:
     return name.title() if name.isupper() else name
 
 
-def _same_person(a: str, b: str) -> bool:
-    """Loose same-person check on normalized names (token-set equality)."""
-    def tokens(s: str) -> set:
-        return set(re.findall(r"[a-z]+", _normalize_party_name(s).lower()))
+_NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
+_ORG_HINTS = (
+    "state of", "city of", "county", "bank", "llc", "inc", "corp",
+    "department", "university", "hospital", "credit union",
+    "association", "company", "trust", "estate of",
+)
 
-    ta, tb = tokens(a), tokens(b)
-    if not ta or not tb:
+
+def _same_person(a: str, b: str) -> bool:
+    """Same-person check on normalized names.
+
+    Surname (last token) must match, first names must agree
+    exactly or through the nickname map ("Kenny" ~ "Kenneth"),
+    and generational suffixes must not conflict: "Kenneth Ingram
+    Jr." is not assumed to be "Kenneth R Ingram" — a suffix on
+    one side only means a possibly different generation, so the
+    party stays its own node for investigator review.
+    """
+    def parts(s: str) -> tuple:
+        tokens = re.findall(r"[a-z]+", _normalize_party_name(s).lower())
+        suffix = tokens[-1] if tokens and tokens[-1] in _NAME_SUFFIXES else ""
+        core = [t for t in tokens if t not in _NAME_SUFFIXES]
+        if not core:
+            return "", "", suffix
+        return core[0], core[-1], suffix
+
+    fa, la, sa = parts(a)
+    fb, lb, sb = parts(b)
+    if not fa or not fb or la != lb:
         return False
-    # Same last token + same first initial, or identical token sets.
-    return ta == tb or (sorted(ta)[-1] == sorted(tb)[-1] and len(ta & tb) >= 2)
+    if sa != sb:
+        return False
+    if fa == fb:
+        return True
+    return (
+        NICKNAME_TO_FORMAL.get(fa) == fb
+        or NICKNAME_TO_FORMAL.get(fb) == fa
+    )
+
+
+def _looks_like_person(name: str) -> bool:
+    """False for organization party names (no legal name to record)."""
+    lowered = (name or "").lower()
+    return not any(hint in lowered for hint in _ORG_HINTS)
 
 
 @flowsint_enricher
@@ -293,6 +329,15 @@ class IndividualToMyCaseEnricher(Enricher):
                 individual.full_name or "", getattr(individual, "age", None)
             )
             case_key = f"case:{case.case_number}"
+            # Court records are the source of truth for legal name:
+            # the subject's own party entry carries it.
+            for party in case_data.get("party_details") or []:
+                raw_name = party.get("name") or ""
+                if raw_name and _same_person(raw_name, individual.full_name or ""):
+                    set_legal_name(
+                        individual, _normalize_party_name(raw_name), "mycase"
+                    )
+                    break
             if not tracker.node_seen(seed_key):
                 tracker.mark_node(seed_key)
                 self.create_node(stamp(individual, source=SOURCE))
@@ -326,6 +371,7 @@ class IndividualToMyCaseEnricher(Enricher):
                 # Names come only from the record — never invented.
                 if "child" in party_role or "minor" in party_role:
                     child = Individual.from_string(party_name)
+                    set_legal_name(child, party_name, "mycase")
                     mark_related(child, ROLE_RELATED_PERSON)
                     try:
                         child.is_minor = True
@@ -358,6 +404,11 @@ class IndividualToMyCaseEnricher(Enricher):
                     else ROLE_RELATED_PERSON
                 )
                 party_ind = Individual.from_string(party_name)
+                # The party name on a court record is that person's
+                # legal name as recorded by the court (organizations
+                # have no legal name to record).
+                if _looks_like_person(party_name):
+                    set_legal_name(party_ind, party_name, "mycase")
                 # A dissolution counterparty is a former spouse —
                 # family, unrestricted. Other parties stay restricted.
                 if is_dissolution and role == ROLE_RELATED_PERSON:

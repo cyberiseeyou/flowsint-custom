@@ -179,6 +179,24 @@ class EntityResolutionEvalTests(unittest.TestCase):
         self.assertEqual(strong_fp, 0)
         self.assertEqual(review_or_better_fn, 0)
 
+    def test_legal_name_match_is_strong_agreement(self) -> None:
+        # Display names differ (preferred vs court name) but the
+        # court-sourced legal name matches: strong name agreement.
+        a = person(
+            full_name="Kenny Ingram", first_name="Kenny",
+            last_name="Ingram", birth_date="1991-08",
+            phones=["8125550100"],
+        )
+        b = person(
+            full_name="Kenneth R Ingram", first_name="Kenneth",
+            last_name="Ingram", birth_date="1991-08",
+            legal_name="Kenneth Robert Ingram",
+            legal_name_source="mycase",
+        )
+        result = er.score_pair(a, b)
+        self.assertIn(result["verdict"], ("merge", "review"))
+        self.assertNotEqual(result["verdict"], "distinct")
+
     def test_structured_identifiers_reported(self) -> None:
         a = person(full_name="James Behnke", first_name="James",
                    last_name="Behnke", birth_date="1980-05",

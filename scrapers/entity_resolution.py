@@ -717,6 +717,46 @@ def _score_pair_verdict(
     # "Mathew Conder" vs "Mathew Logan Conder" agree on identity name.
     name_agree = bool(fa and fb and fa == fb and same_last)
 
+    # Legal/preferred names: a court-sourced legal name matching
+    # any of the other side's names (display, legal, preferred,
+    # alias) is strong name agreement — "Kenny Ingram" and a
+    # court record for "Kenneth Robert Ingram" are the same
+    # identity name even when display names differ.
+    def _name_set(props: Dict[str, Any], primary: str) -> List[str]:
+        names = [primary] if primary else []
+        for key in ("legal_name", "preferred_name"):
+            value = normalize_name(props.get(key) or "")
+            if value and value not in names:
+                names.append(value)
+        aliases = props.get("aliases") or []
+        if isinstance(aliases, (list, tuple)):
+            for alias in aliases:
+                value = normalize_name(str(alias or ""))
+                if value and value not in names:
+                    names.append(value)
+        return names
+
+    def _names_agree(x: str, y: str) -> bool:
+        if not x or not y:
+            return False
+        if x == y or _is_nickname_variant(x, y):
+            return True
+        fx, _mx, lx = _name_parts(x)
+        fy, _my, ly = _name_parts(y)
+        return bool(fx and fy and fx == fy and lx and lx == ly)
+
+    names_a = _name_set(props_a, name_a)
+    names_b = _name_set(props_b, name_b)
+    legal_a = normalize_name(props_a.get("legal_name") or "")
+    legal_b = normalize_name(props_b.get("legal_name") or "")
+    legal_match = bool(
+        (legal_a and any(_names_agree(legal_a, n) for n in names_b))
+        or (legal_b and any(_names_agree(legal_b, n) for n in names_a))
+    )
+    if legal_match:
+        same_name = True
+        name_agree = True
+
     # Masked-identifier corroboration (That's Them / AnyWho partials
     # checked against known fulls and against each other). Computed
     # before the birth gate so a birth conflict can weigh it.

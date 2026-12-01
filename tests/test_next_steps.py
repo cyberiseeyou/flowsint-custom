@@ -63,6 +63,7 @@ def _install_stubs() -> types.ModuleType:
         "ObservationRepository",
         "PrimarySubjectRepository",
         "SketchRepository",
+        "SuggestionReviewRepository",
     ):
         setattr(repos, repo_name, type(repo_name, (), {}))
     sys.modules["flowsint_core.core.repositories"] = repos

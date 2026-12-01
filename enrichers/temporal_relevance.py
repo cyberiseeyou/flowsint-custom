@@ -315,6 +315,7 @@ def residence_overlap_verdict(
             subject_by_place.setdefault(place, []).append(period)
     shared: List[str] = []
     saw_unknown = False
+    overlaps: List[Tuple[int, str, Period, Period]] = []
     for place, h_period in holder_periods:
         if place not in subject_by_place:
             continue
@@ -323,14 +324,27 @@ def residence_overlap_verdict(
         for s_period in subject_by_place[place]:
             verdict = periods_overlap(s_period, h_period, now_index)
             if verdict == VERDICT_OVERLAP:
-                return (
-                    VERDICT_OVERLAP,
-                    f"both lived in {place} during overlapping periods "
-                    f"(subject {s_period.describe()}, holder "
-                    f"{h_period.describe()})",
+                # Prefer the most specific pair (both starts known,
+                # bounded ends) so the basis cites concrete dates
+                # instead of "? to present".
+                specificity = (
+                    (2 if s_period.start is not None else 0)
+                    + (2 if h_period.start is not None else 0)
+                    + (1 if s_period.end is not None else 0)
+                    + (1 if h_period.end is not None else 0)
                 )
+                overlaps.append((specificity, place, s_period, h_period))
             if verdict == VERDICT_UNKNOWN:
                 saw_unknown = True
+    if overlaps:
+        overlaps.sort(key=lambda item: item[0], reverse=True)
+        _, place, s_period, h_period = overlaps[0]
+        return (
+            VERDICT_OVERLAP,
+            f"both lived in {place} during overlapping periods "
+            f"(subject {s_period.describe()}, holder "
+            f"{h_period.describe()})",
+        )
     if not shared:
         return (VERDICT_NO_OVERLAP, "no shared place of residence")
     if saw_unknown:

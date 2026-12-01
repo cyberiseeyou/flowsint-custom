@@ -732,6 +732,15 @@ class IndividualEnricherTests(unittest.TestCase):
         )
         # A spouse is family: unrestricted (Mat, 2026-12-01).
         assert_family(self, spouse)
+        # Marriage licenses record legal names for both applicants.
+        self.assertEqual(spouse.legal_name, "John Doe")
+        self.assertEqual(spouse.legal_name_source, "marriage_license")
+        subject = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "Jane Q Public"
+        )
+        self.assertEqual(subject.legal_name, "Jane Q Public")
+        self.assertEqual(subject.legal_name_source, "marriage_license")
         labels = {r["label"] for r in enr.created_relationships}
         self.assertIn("MARRIED_TO", labels)
         self.assertIn("HOLDS_LICENSE", labels)
@@ -1012,16 +1021,13 @@ class IdentifierEnricherTests(unittest.TestCase):
         self.assertEqual(holder.temporal_relevance, "temporal_overlap")
         names = {getattr(n, "full_name", "") for n in enr.created_nodes}
         self.assertNotIn("Holder Relative", names)
-        connections = [
-            r for r in enr.created_relationships
-            if r["label"] == "POSSIBLE_CONNECTION"
-        ]
-        self.assertEqual(len(connections), 1)
-        self.assertTrue(connections[0]["properties"].get("needs_review"))
-        self.assertEqual(
-            connections[0]["properties"].get("temporal_relevance"),
-            "temporal_overlap",
-        )
+        # No direct person-to-person edge for a shared number: the
+        # holder is flagged for review instead, and the connection
+        # shows through the Phone node.
+        labels = {r["label"] for r in enr.created_relationships}
+        self.assertNotIn("POSSIBLE_CONNECTION", labels)
+        self.assertTrue(holder.needs_review)
+        self.assertIn("shared phone", holder.review_reason)
 
     def test_phone_holder_already_in_graph_still_holder(self) -> None:
         # Regression (Charlene Cosby): the holder already has a
@@ -1050,11 +1056,9 @@ class IdentifierEnricherTests(unittest.TestCase):
         self.assertEqual(holder.temporal_relevance, "temporal_overlap")
         names = {getattr(n, "full_name", "") for n in enr.created_nodes}
         self.assertNotIn("Holder Relative", names)
-        connections = [
-            r for r in enr.created_relationships
-            if r["label"] == "POSSIBLE_CONNECTION"
-        ]
-        self.assertEqual(len(connections), 1)
+        labels = {r["label"] for r in enr.created_relationships}
+        self.assertNotIn("POSSIBLE_CONNECTION", labels)
+        self.assertTrue(holder.needs_review)
 
     def test_phone_owner_verified_full_fanout(self) -> None:
         # Wave2 graph: Jane owns the number and is the authorized
@@ -2086,13 +2090,14 @@ class Wave2EnricherTests(unittest.TestCase):
         self.assertEqual(len(holders), 2)
         for holder in holders:
             assert_restricted(self, holder)
-        connections = [
-            r for r in enr.created_relationships if r["label"] == "POSSIBLE_CONNECTION"
-        ]
-        self.assertEqual(len(connections), 1)
-        self.assertEqual(connections[0]["to"].full_name, "Bob Prior")
-        self.assertTrue(connections[0]["properties"].get("needs_review"))
-        self.assertIn("Terre Haute", connections[0]["properties"].get("connection_basis", ""))
+        # No direct person-to-person edge: the overlapping holder
+        # is flagged for review; the connection shows through the
+        # Phone node in the Review tab's shared-identifier items.
+        labels = {r["label"] for r in enr.created_relationships}
+        self.assertNotIn("POSSIBLE_CONNECTION", labels)
+        bob = next(h for h in holders if h.full_name == "Bob Prior")
+        self.assertTrue(bob.needs_review)
+        self.assertIn("Terre Haute", bob.review_reason)
 
     def test_family_graph_composes_kinship(self) -> None:
         mock = HostMock()
@@ -2177,6 +2182,19 @@ class Wave2EnricherTests(unittest.TestCase):
         married = [r for r in enr.created_relationships if r["label"] == "MARRIED_TO"]
         self.assertEqual(len(married), 1)
         self.assertTrue(married[0]["properties"].get("possible_children"))
+        # Court party names are legal names (source of truth).
+        subject = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "Jane Q Public"
+        )
+        self.assertEqual(subject.legal_name, "Jane Q Public")
+        self.assertEqual(subject.legal_name_source, "mycase")
+        spouse = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "John Doe"
+        )
+        self.assertEqual(spouse.legal_name, "John Doe")
+        self.assertEqual(spouse.legal_name_source, "mycase")
         # No invented child nodes.
         children = [
             n for n in enr.created_nodes

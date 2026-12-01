@@ -495,8 +495,9 @@ def test_accept_relationship_suggestion_applies_immediately() -> None:
                 "evidence": "shared phone",
             }]
 
-        def accept_relationship_suggestion(self, sketch_id, user_id, a, b, actor_type=None):
+        def accept_relationship_suggestion(self, sketch_id, user_id, a, b, label=None, actor_type=None):
             accepted["pair"] = (a, b)
+            accepted["label"] = label
             return {"status": "accepted", "edge_id": "e-new"}
 
     executor._review_service = lambda: FakeReview()  # type: ignore[method-assign]

@@ -27,6 +27,7 @@ from .investigation_records_repository import (
     MergeCandidateRepository,
     ObservationRepository,
     PrimarySubjectRepository,
+    SuggestionReviewRepository,
 )
 
 __all__ = [
@@ -53,4 +54,5 @@ __all__ = [
     "MergeCandidateRepository",
     "ObservationRepository",
     "PrimarySubjectRepository",
+    "SuggestionReviewRepository",
 ]

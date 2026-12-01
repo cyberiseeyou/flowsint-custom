@@ -25,6 +25,7 @@ from flowsint_enrichers.osint_common import (
     mark_subject,
     person_key,
     provenance,
+    set_legal_name,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -225,6 +226,16 @@ class IndividualToIMLLEnricher(Enricher):
             if record.get("marriage_date"):
                 prov["source_reported_at"] = str(record["marriage_date"])
 
+            # A marriage license records both applicants' legal
+            # names — source of truth for legal name.
+            subj_norm = _normalize_name(individual.full_name or "")
+            for applicant in (record.get("applicant_1"), record.get("applicant_2")):
+                if applicant and _normalize_name(applicant) == subj_norm:
+                    set_legal_name(
+                        individual, _display_name(applicant), "marriage_license"
+                    )
+                    break
+
             if not tracker.node_seen(seed_key):
                 tracker.mark_node(seed_key)
                 self.create_node(stamp(individual, source=SOURCE))
@@ -255,6 +266,7 @@ class IndividualToIMLLEnricher(Enricher):
             if other_applicant:
                 spouse_name = _display_name(other_applicant)
                 spouse_ind = Individual.from_string(spouse_name)
+                set_legal_name(spouse_ind, spouse_name, "marriage_license")
                 # A spouse is family: unrestricted (Mat, 2026-12-01).
                 mark_family(spouse_ind)
                 skey = person_key(spouse_name, None)
