@@ -22,6 +22,7 @@ from .relationship_classification_repository import (
 from .collection_suggestion_repository import CollectionSuggestionRepository
 from .investigation_records_repository import (
     AuditEventRepository,
+    ContradictionReviewRepository,
     EnrichmentJobRepository,
     MergeCandidateRepository,
     ObservationRepository,
@@ -47,6 +48,7 @@ __all__ = [
     "RelationshipClassificationRepository",
     "CollectionSuggestionRepository",
     "AuditEventRepository",
+    "ContradictionReviewRepository",
     "EnrichmentJobRepository",
     "MergeCandidateRepository",
     "ObservationRepository",

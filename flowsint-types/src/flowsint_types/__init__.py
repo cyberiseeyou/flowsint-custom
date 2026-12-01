@@ -28,6 +28,7 @@ from .email import Email
 from .file import File
 from .flowsint_base import FlowsintType
 from .gravatar import Gravatar
+from .image import Image
 from .individual import Individual
 from .ip import Ip
 from .leak import Leak
@@ -76,6 +77,7 @@ __all__ = [
     "Email",
     "File",
     "Gravatar",
+    "Image",
     "Individual",
     "Ip",
     "Leak",
@@ -149,6 +151,7 @@ TYPE_TO_MODEL: Dict[str, Type[BaseModel]] = {
     "creditcard": CreditCard,
     "dnsrecord": DNSRecord,
     "gravatar": Gravatar,
+    "image": Image,
     "leak": Leak,
     "license": License,
     "message": Message,

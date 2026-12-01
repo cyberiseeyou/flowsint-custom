@@ -2,7 +2,13 @@
 
 Input: an Individual (the investigation subject). Output: the same
 Individual enriched with phones, emails, addresses, relatives, and
-associates from TruePeopleSearch, via the host API bridge.
+associates from TruePeopleSearch, via the host API bridge — only
+when the host-side person-verification gate confirms the TPS
+candidate is the correct person (name agreement + corroboration
+against known subject facts, re-verified against the detail
+page). Unverified or ambiguous candidates (match_status
+"selection_required") write nothing; the rejection reasons are
+logged for review.
 
 Investigation-role rules: the Individual this enricher runs on is
 marked primary_subject (the investigator explicitly chose to enrich
@@ -10,6 +16,7 @@ them). Relatives and associates are created as related people with
 enrichment blocked — relationship evidence, not new targets.
 """
 
+import json
 from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
@@ -21,10 +28,14 @@ from flowsint_enrichers.osint_common import (
     age_from_yyyy_mm,
     born_to_yyyy_mm,
     fan_out_tps_person,
+    graph_subject_facts,
     host_api_post,
     mark_subject,
     names_match,
     stamp,
+    unverified_message,
+    verification_ok,
+    verification_summary,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -123,9 +134,10 @@ class IndividualToTpsEnricher(Enricher):
     ) -> Optional[Dict[str, Any]]:
         """Run the TPS lookup through the authenticated host API.
 
-        The subject's age is passed through so the lookup can score and
-        select the right same-name candidate (TPS gives +500 for an exact
-        age match and excludes non-matching ages when one is supplied).
+        The subject's age is passed through so the lookup can
+        corroborate same-name candidates, and the full subject
+        facts (graph locations, relatives, identifiers) drive the
+        host-side person-verification gate.
         """
         city = ""
         state = ""
@@ -141,6 +153,7 @@ class IndividualToTpsEnricher(Enricher):
             "city": city,
             "state": state,
             "age": age,
+            "subject_facts": graph_subject_facts(self, individual),
         }
         if not payload["first"] or not payload["last"]:
             if individual.full_name:
@@ -156,7 +169,11 @@ class IndividualToTpsEnricher(Enricher):
         # TPS lookups run headful Chrome and can take over 2 minutes.
         status, data = host_api_post("/trigger-tps", payload, timeout=300)
         if status == 200:
-            if data.get("error"):
+            # A verification block means the lookup ran and the
+            # gate decided (possibly no_match with an explanatory
+            # error string); return it so scan() can log the
+            # rejection reasons instead of a bare failure.
+            if data.get("error") and not data.get("verification"):
                 Logger.error(self.sketch_id, {"message": f"[TPS] API returned error: {data['error']}"})
                 return None
             return data
@@ -185,11 +202,27 @@ class IndividualToTpsEnricher(Enricher):
             outcome = self.__run_tps_on_host(
                 individual, location_param, age=getattr(individual, "age", None)
             )
-            if not outcome or not outcome.get("match_found"):
-                Logger.info(
-                    self.sketch_id,
-                    {"message": f"[TPS] No match found for {individual.full_name}"},
-                )
+            # Defense in depth: fan out only a verified selection.
+            # match_found alone is not enough — the host must
+            # report match_status "selected" with a verified
+            # person-verification block.
+            verified = bool(
+                outcome
+                and outcome.get("match_found")
+                and outcome.get("match_status") == "selected"
+                and verification_ok(outcome)
+            )
+            if not verified:
+                if outcome and outcome.get("verification"):
+                    Logger.info(
+                        self.sketch_id,
+                        {"message": unverified_message("TPS", individual.full_name or "", outcome)},
+                    )
+                else:
+                    Logger.info(
+                        self.sketch_id,
+                        {"message": f"[TPS] No match found for {individual.full_name}"},
+                    )
                 enriched_individuals.append(individual)
                 continue
 
@@ -247,8 +280,21 @@ class IndividualToTpsEnricher(Enricher):
                     [a for a in person_data["aliases"] if a not in individual.aliases]
                 )
 
+            # Audit trail: record how identity was verified.
+            try:
+                individual.identity_verification = json.dumps(
+                    verification_summary(outcome.get("verification"))
+                )
+            except Exception:
+                pass
+
             self._extracted_data.append(
-                {"individual": individual, "tps_data": person_data}
+                {
+                    "individual": individual,
+                    "tps_data": person_data,
+                    "verification": outcome.get("verification"),
+                    "match_status": outcome.get("match_status"),
+                }
             )
             enriched_individuals.append(individual)
 
@@ -265,6 +311,17 @@ class IndividualToTpsEnricher(Enricher):
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             tps_data = extraction["tps_data"]
+            # Re-check the gate before any graph write: scan()
+            # already filtered, but postprocess must never fan out
+            # an unverified record.
+            if extraction.get("match_status") != "selected" or not verification_ok(
+                {"verification": extraction.get("verification")}
+            ):
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[TPS] Skipping unverified record for {individual.full_name}"},
+                )
+                continue
 
             self.create_node(stamp(individual, source=SOURCE))
             fan_out_tps_person(self, individual, tps_data, tracker, source=SOURCE)

@@ -4,7 +4,8 @@ Drop-in new file: flowsint_core/core/services/chat_tools.py.
 Provides the tools the assistant can call against the investigation
 graph (get_graph, list_sketches, list_enrichers, get_node,
 update_node_properties, add_note, merge_nodes, run_enricher,
-run_enrichers, find_contradictions, get_next_steps,
+run_enrichers, find_contradictions, review_contradictions,
+resolve_contradiction, get_next_steps,
 suggest_relationships, accept_relationship_suggestion,
 set_investigation_role, organize_graph, style_nodes,
 create_collection, create_analysis, delete_nodes,
@@ -1016,9 +1017,83 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "Find conflicting information in the sketch: properties "
                 "with different values from different sources, and people "
                 "who share identifiers but look like different individuals. "
-                "Read-only."
+                "Each contradiction carries a stable key plus any "
+                "persisted AI review and resolution state. Read-only."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "review_contradictions",
+            "description": (
+                "AI-review contradictions immediately (no confirmation "
+                "needed): assembles the evidence deterministically and "
+                "produces a verdict per contradiction (accept a value, "
+                "same/different person, or ambiguous) with a "
+                "recommended action. Pass a contradiction key (from "
+                "find_contradictions) to review one, or omit it to "
+                "review all new/changed contradictions (up to 20). "
+                "Reviews never change graph data; apply a resolution "
+                "with resolve_contradiction when the investigator "
+                "directs it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": (
+                            "Contradiction key from find_contradictions; "
+                            "omit to review all"
+                        ),
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resolve_contradiction",
+            "description": (
+                "Resolve one contradiction immediately when the "
+                "investigator directs it: accept_value sets the node "
+                "property to the accepted value (losing values stay "
+                "in the observation record), propose_merge creates a "
+                "merge candidate for the pair, mark_distinct "
+                "annotates both people as distinct persons. Every "
+                "resolution is audit-logged; report exactly what "
+                "was applied."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Contradiction key from find_contradictions",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "accept_value",
+                            "propose_merge",
+                            "mark_distinct",
+                        ],
+                        "description": "Resolution to apply",
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": (
+                            "For accept_value: the conflicting value "
+                            "to accept, verbatim"
+                        ),
+                    },
+                },
+                "required": ["key", "action"],
+            },
         },
     },
     {
@@ -1908,6 +1983,106 @@ class ChatToolExecutor:
         )
         return {"contradictions": contradictions, "count": len(contradictions)}
 
+    @staticmethod
+    def _compact_review(review: Dict[str, Any]) -> Dict[str, Any]:
+        """Trim one review dict to the fields the model needs.
+
+        Args:
+            review: Full review dict from the review service.
+
+        Returns:
+            Compact dict with key, verdict fields, and truncated
+            reasoning.
+        """
+        verdict = review.get("verdict") or {}
+        return {
+            "key": review.get("key"),
+            "kind": review.get("kind"),
+            "verdict": verdict.get("verdict"),
+            "recommended_value": verdict.get("recommended_value"),
+            "confidence": verdict.get("confidence"),
+            "reasoning": _truncate(str(verdict.get("reasoning") or ""), 400),
+            "recommended_action": verdict.get("recommended_action"),
+            "suggested_enricher": verdict.get("suggested_enricher"),
+            "deterministic": verdict.get("note") is not None,
+        }
+
+    def review_contradictions(
+        self, key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """AI-review one contradiction, or all new/changed ones.
+
+        Executes immediately under the autonomy model; reviews
+        persist verdicts but never change graph data.
+
+        Args:
+            key: Contradiction key to review; None reviews all
+                (capped at 20 by the service).
+
+        Returns:
+            Compact verdicts plus reviewed/skipped/total counts.
+        """
+        sketch_id = self._require_sketch()
+        service = self._review_service()
+        if key:
+            review = service.review_contradiction(
+                UUID(sketch_id), self._user_id, str(key)
+            )
+            return {
+                "status": "reviewed",
+                "reviewed": [self._compact_review(review)],
+                "skipped": 0,
+                "total": 1,
+            }
+        result = service.review_all_contradictions(
+            UUID(sketch_id), self._user_id
+        )
+        return {
+            "status": "reviewed",
+            "reviewed": [
+                self._compact_review(r) for r in result.get("reviewed") or []
+            ],
+            "skipped": result.get("skipped"),
+            "total": result.get("total"),
+        }
+
+    def resolve_contradiction(
+        self, key: str, action: str, value: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Resolve one contradiction at the investigator's direction.
+
+        Executes immediately (the investigator directed it in
+        chat) and is audit-logged by the review service as an
+        AI-assistant action.
+
+        Args:
+            key: Contradiction key.
+            action: accept_value, propose_merge, or mark_distinct.
+            value: Accepted value for accept_value.
+
+        Returns:
+            The service resolution result, compacted.
+        """
+        from flowsint_core.core.enums import AuditActorType
+
+        sketch_id = self._require_sketch()
+        result = self._review_service().resolve_contradiction(
+            UUID(sketch_id),
+            self._user_id,
+            str(key),
+            str(action),
+            value=str(value) if value is not None else None,
+            actor_type=AuditActorType.AI_ASSISTANT,
+        )
+        return {
+            "status": result.get("status"),
+            "key": result.get("key"),
+            "kind": result.get("kind"),
+            "action": result.get("action"),
+            "detail": result.get("detail"),
+            "resolution": result.get("resolution"),
+        }
+
     def get_next_steps(self) -> Dict[str, Any]:
         """Actionable next steps from the review service.
 
@@ -1996,6 +2171,7 @@ class ChatToolExecutor:
             "accept_relationship_suggestion", "organize_graph",
             "style_nodes", "create_collection", "create_analysis",
             "delete_nodes", "delete_relationships",
+            "review_contradictions", "resolve_contradiction",
         }
         if name not in graph_changing or result.get("error"):
             return
@@ -2580,6 +2756,16 @@ class ChatToolExecutor:
                 result = self.run_enrichers(list(args["runs"]))
             elif name == "find_contradictions":
                 result = self.find_contradictions()
+            elif name == "review_contradictions":
+                result = self.review_contradictions(
+                    str(args["key"]) if args.get("key") else None
+                )
+            elif name == "resolve_contradiction":
+                result = self.resolve_contradiction(
+                    str(args["key"]),
+                    str(args["action"]),
+                    str(args["value"]) if args.get("value") is not None else None,
+                )
             elif name == "get_next_steps":
                 result = self.get_next_steps()
             elif name == "suggest_next_steps":

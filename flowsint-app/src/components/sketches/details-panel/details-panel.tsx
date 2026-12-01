@@ -264,6 +264,64 @@ const StatusCodeBadge = memo(({ statusCode }: { statusCode: number }) => {
 })
 StatusCodeBadge.displayName = 'StatusCodeBadge'
 
+const asHttpUrl = (value: unknown): string | null =>
+  typeof value === 'string' && /^https?:\/\//i.test(value.trim()) ? value.trim() : null
+
+const asDisplayText = (value: unknown): string | null => {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  if (typeof value === 'string' && value.trim()) return value.trim()
+  return null
+}
+
+/**
+ * Photo preview at the top of the details content. Shows for Image
+ * nodes (nodeProperties.url), any node with a nodeImage, and
+ * Individuals carrying a photo_url. Broken/expired URLs hide the
+ * preview instead of breaking the panel.
+ */
+function ImagePreview({ node }: { node: GraphNode }) {
+  const props = node.nodeProperties ?? {}
+  const isImageType = (node.nodeType ?? '').toLowerCase() === 'image'
+  const url = isImageType
+    ? (asHttpUrl(props.url) ?? asHttpUrl(node.nodeImage) ?? asHttpUrl(props.photo_url))
+    : (asHttpUrl(node.nodeImage) ?? asHttpUrl(props.photo_url))
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setFailed(false)
+  }, [url])
+
+  if (!url || failed) return null
+
+  const width = asDisplayText(props.width)
+  const height = asDisplayText(props.height)
+  const source = asDisplayText(props.source)
+  const phash = asDisplayText(props.phash)
+  const duplicates = asDisplayText(props.duplicate_count)
+  const metaParts: string[] = []
+  if (width && height) metaParts.push(`${width}×${height}`)
+  if (source) metaParts.push(source)
+  if (phash) metaParts.push(`phash ${phash.length > 12 ? `${phash.slice(0, 12)}…` : phash}`)
+  if (duplicates && duplicates !== '0') metaParts.push(`${duplicates} duplicates`)
+
+  return (
+    <div className="px-6 pt-4 pb-1">
+      <a href={url} target="_blank" rel="noopener noreferrer" title="Open full image">
+        <img
+          src={url}
+          alt={node.nodeLabel || 'Node image'}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          className="max-h-[220px] w-full rounded-lg border bg-muted/30 object-contain"
+        />
+      </a>
+      {isImageType && metaParts.length > 0 && (
+        <p className="pt-1.5 text-[11px] text-muted-foreground">{metaParts.join(' · ')}</p>
+      )}
+    </div>
+  )
+}
+
 // ── Main Component ────────────────────────────────────────────────────────────
 
 const DetailsPanel = memo(() => {
@@ -574,6 +632,7 @@ const DetailsPanel = memo(() => {
 
         {/* Properties tab */}
         <TabsContent value="properties" className="flex-1 min-h-0 overflow-y-auto mt-0 pb-6">
+          <ImagePreview node={node} />
           {(node.nodeType ?? '').toLowerCase() === 'individual' && (
             <InvestigationPanel node={node} />
           )}

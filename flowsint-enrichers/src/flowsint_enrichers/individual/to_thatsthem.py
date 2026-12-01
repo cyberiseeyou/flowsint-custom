@@ -1,16 +1,19 @@
 """Flowsint enricher: That's Them people search (T83).
 
 Input: an Individual (primary subject or family member). Searches
-That's Them, scores candidates against known facts (birth year,
-age, city/state), and on a confident match writes birth month/year
-and aliases onto the subject, creates partial-address Location
-nodes (street name + city/state/ZIP — house numbers are masked on
-the free tier and flagged partial), fans out listed family members
-as unrestricted relatives, and stores masked phone prefixes /
-emails as structured partial identifiers on the subject: they
-partially verify candidates against known full values, accumulate
-across sources, and complete when a full value satisfies the mask
-(never written as full Phone or Email nodes).
+That's Them and, only when the host-side person-verification
+gate confirms the candidate is the correct person (name
+agreement + corroboration against known subject facts), writes
+birth month/year and aliases onto the subject, creates
+partial-address Location nodes (street name + city/state/ZIP —
+house numbers are masked on the free tier and flagged partial),
+fans out listed family members as unrestricted relatives, and
+stores masked phone prefixes / emails as structured partial
+identifiers on the subject: they partially verify candidates
+against known full values, accumulate across sources, and
+complete when a full value satisfies the mask (never written as
+full Phone or Email nodes). Unverified or ambiguous candidates
+write nothing; the rejection reasons are logged for review.
 
 Calls the Kali-local OSINT host API (/trigger-thatsthem), which
 drives Mat's real Chrome via CDP.
@@ -29,6 +32,7 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     fan_out_family,
+    graph_subject_facts,
     host_api_post,
     known_identifiers,
     mark_related,
@@ -37,6 +41,9 @@ from flowsint_enrichers.osint_common import (
     provenance,
     reconcile_partials,
     stamp,
+    unverified_message,
+    verification_ok,
+    verification_summary,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 
@@ -146,6 +153,9 @@ class IndividualToThatsThemEnricher(Enricher):
                 # Known full/partial identifiers let masked candidate
                 # data partially verify the match host-side.
                 **known_identifiers(individual),
+                # Full subject facts (graph locations, relatives,
+                # identifiers) drive the person-verification gate.
+                "subject_facts": graph_subject_facts(self, individual),
             }
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
@@ -156,10 +166,13 @@ class IndividualToThatsThemEnricher(Enricher):
                 enriched.append(individual)
                 continue
             chosen = result.get("chosen")
-            if not chosen:
+            # Defense in depth: never trust a chosen candidate the
+            # verification gate did not confirm — no subject stamp,
+            # no field writes, nothing for postprocess to fan out.
+            if not chosen or not verification_ok(result):
                 Logger.info(
                     self.sketch_id,
-                    {"message": f"[That's Them] No confident match for {first} {last} ({len(result.get('candidates') or [])} candidates)"},
+                    {"message": unverified_message("That's Them", f"{first} {last}", result)},
                 )
                 enriched.append(individual)
                 continue
@@ -184,6 +197,7 @@ class IndividualToThatsThemEnricher(Enricher):
                 "chosen": chosen,
                 "candidates": result.get("candidates") or [],
                 "search_url": result.get("search_url"),
+                "verification": result.get("verification"),
             })
             enriched.append(individual)
         return enriched
@@ -198,6 +212,15 @@ class IndividualToThatsThemEnricher(Enricher):
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             chosen = extraction["chosen"]
+            # Re-check the gate before any graph write: scan()
+            # already filtered, but postprocess must never fan out
+            # an unverified record.
+            if not verification_ok({"verification": extraction.get("verification")}):
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[That's Them] Skipping unverified record for {individual.full_name}"},
+                )
+                continue
 
             # Masked identifiers become structured partials on the
             # subject (accumulating across sources), then any full
@@ -291,6 +314,9 @@ class IndividualToThatsThemEnricher(Enricher):
             doc = Document(
                 title=f"That's Them record: {chosen.get('name') or individual.full_name}",
                 description=json.dumps({
+                    "identity_verification": verification_summary(
+                        extraction.get("verification")
+                    ),
                     "match_score": chosen.get("score"),
                     "candidates_considered": len(extraction.get("candidates") or []),
                     "birth": {

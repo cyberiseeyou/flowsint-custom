@@ -341,6 +341,7 @@ class TypeRegistryService(BaseService):
                 "children": [
                     ("Document", "title", "document"),
                     ("File", "filename", "file"),
+                    ("Image", "url", "image"),
                 ],
             },
             {

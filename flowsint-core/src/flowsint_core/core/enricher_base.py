@@ -115,6 +115,14 @@ class Enricher(ABC):
     InputType = NotImplemented
     OutputType = NotImplemented
 
+    # Terminal job outcome override. An enricher that ran cleanly
+    # but could not check every applicable source (prerequisite
+    # enrichers still needed) sets this to a dict with
+    # status="incomplete", a reason, and suggested_prerequisites;
+    # the Celery task wrapper then closes the job INCOMPLETE
+    # instead of SUCCEEDED. None means a normal succeeded close.
+    _job_outcome = None
+
     def __init__(
         self,
         sketch_id: Optional[str] = None,

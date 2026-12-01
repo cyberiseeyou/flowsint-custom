@@ -1,7 +1,7 @@
 """Schemas for investigation records: subjects, jobs, merge
 candidates, audit events, and observations."""
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, UUID4
@@ -53,6 +53,9 @@ class EnrichmentJobRead(ORMBase):
     edges_before: Optional[int] = None
     edges_after: Optional[int] = None
     error: Optional[str] = None
+    # Structured outcome for INCOMPLETE jobs (reason, sources
+    # checked/unchecked, suggested prerequisite enrichers).
+    outcome: Optional[Dict[str, Any]] = None
     created_by: Optional[UUID4] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None

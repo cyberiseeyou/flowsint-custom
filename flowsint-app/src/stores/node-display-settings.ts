@@ -24,6 +24,7 @@ export type ItemType =
   | 'device'
   | 'document'
   | 'file'
+  | 'image'
   | 'malware'
   | 'sslcertificate'
   | 'location'
@@ -66,6 +67,7 @@ export const ITEM_TYPES: ItemType[] = [
   'device',
   'document',
   'file',
+  'image',
   'malware',
   'sslcertificate',
   'location',
@@ -110,6 +112,7 @@ export const TYPE_TO_ICON: Record<string, keyof typeof LucideIcons> = {
   device: 'Smartphone',
   document: 'FileText',
   file: 'File',
+  image: 'Camera',
   malware: 'Bug',
   sslcertificate: 'Lock',
   location: 'MapPin',
@@ -154,6 +157,7 @@ const DEFAULT_COLORS: Record<ItemType, string> = {
   device: '#E3A857', // orange sable
   document: '#8F9CA3', // gris bleuté
   file: '#8F9CA3', // gris bleuté
+  image: '#E8590C', // orange vif
   malware: '#4AA29E', // teal saturé
   sslcertificate: '#BFAF80', // sable chaud
   location: '#E57373', // rouge rosé

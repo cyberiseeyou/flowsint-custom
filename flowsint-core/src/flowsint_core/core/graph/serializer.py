@@ -131,6 +131,9 @@ class GraphSerializer:
         node_properties.pop(
             "nodeLabel", None
         )  # remove nodeLabel from original pydantic
+        # nodeImage belongs to the GraphNode display fields, not the
+        # entity; tolerate a nested copy from older writes.
+        nested_image = node_properties.pop("nodeImage", None)
 
         entity = GraphSerializer.parse_flowsint_type(
             node_properties, node_type, type_resolver=type_resolver
@@ -142,7 +145,7 @@ class GraphSerializer:
             nodeType=node_type,
             nodeColor=node_dict.get("nodeColor"),
             nodeSize=node_dict.get("nodeSize"),
-            nodeImage=node_dict.get("nodeImage"),
+            nodeImage=node_dict.get("nodeImage") or nested_image,
             nodeIcon=node_dict.get("nodeIcon"),
             nodeFlag=node_dict.get("nodeFlag"),
             nodeShape=node_dict.get("nodeShape"),
@@ -159,11 +162,15 @@ class GraphSerializer:
         node_shape = (
             "square" if node_type in ["document", "image", "bankaccount"] else "circle"
         )
+        # An entity may carry a display image as an extra attribute
+        # (e.g. Image nodes and Individuals with a collected photo);
+        # lift it to the top-level GraphNode.nodeImage the UI reads.
+        node_image = getattr(entity, "nodeImage", None)
         graph_node = GraphNode(
             id="",
             nodeColor=None,
             nodeIcon=None,
-            nodeImage=None,
+            nodeImage=str(node_image) if node_image else None,
             nodeFlag=None,
             nodeShape=node_shape,
             nodeLabel=node_label or "",
@@ -185,6 +192,12 @@ class GraphSerializer:
         neo4j_dict_flatten.pop(
             "nodeProperties.nodeLabel", None
         )  # remove nodeLabel from original pydantic
+        # nodeImage is a top-level GraphNode display field; an entity
+        # extra of the same name must not persist inside
+        # nodeProperties. Lift it when the top level is unset.
+        nested_image = neo4j_dict_flatten.pop("nodeProperties.nodeImage", None)
+        if not neo4j_dict_flatten.get("nodeImage") and nested_image:
+            neo4j_dict_flatten["nodeImage"] = nested_image
         # Never write a null uuid into Neo4j: SET with a null value deletes
         # the property, and the repository heals a missing uuid with
         # coalesce(n.uuid, randomUUID()) on write.

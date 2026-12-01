@@ -40,8 +40,37 @@ const edgeEndId = (end: string | { id: string }): string =>
 const nodeLabel = (node: LayoutNode): string =>
   node.nodeLabel || String(node.nodeProperties?.label ?? node.id)
 
+/**
+ * Display order for node types in type-grouped layouts. Types not
+ * listed sort after the listed ones, alphabetically.
+ */
+const TYPE_ORDER = [
+  'individual',
+  'phone',
+  'email',
+  'username',
+  'location',
+  'document',
+  'image',
+  'file',
+  'courtcase',
+  'socialaccount',
+  'website',
+  'organization',
+  'domain',
+  'ip'
+]
+
+const typeRank = (nodeType: string): number => {
+  const rank = TYPE_ORDER.indexOf(nodeType.toLowerCase())
+  return rank === -1 ? TYPE_ORDER.length : rank
+}
+
+const byTypeOrder = (a: string, b: string): number =>
+  typeRank(a) - typeRank(b) || a.localeCompare(b)
+
 const byTypeThenLabel = (a: LayoutNode, b: LayoutNode): number =>
-  a.nodeType.localeCompare(b.nodeType) || nodeLabel(a).localeCompare(nodeLabel(b))
+  byTypeOrder(a.nodeType, b.nodeType) || nodeLabel(a).localeCompare(nodeLabel(b))
 
 /** Undirected adjacency over the given edges. */
 const buildAdjacency = (
@@ -121,7 +150,7 @@ export const layoutClusters = (nodes: LayoutNode[]): NodePosition[] => {
     group.push(node)
     groups.set(node.nodeType, group)
   })
-  const groupList = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+  const groupList = [...groups.entries()].sort((a, b) => byTypeOrder(a[0], b[0]))
   const clusterCols = Math.max(1, Math.ceil(Math.sqrt(groupList.length)))
   const positions: NodePosition[] = []
   let rowY = 0
@@ -266,7 +295,7 @@ const extractYear = (node: LayoutNode): number | null => {
  * Nodes without a year sit at the right end of their type row.
  */
 export const layoutTimeline = (nodes: LayoutNode[]): NodePosition[] => {
-  const types = [...new Set(nodes.map((n) => n.nodeType))].sort()
+  const types = [...new Set(nodes.map((n) => n.nodeType))].sort(byTypeOrder)
   const years = nodes.map(extractYear).filter((y): y is number => y !== null)
   const minYear = years.length > 0 ? Math.min(...years) : 2000
   const maxYear = years.length > 0 ? Math.max(...years) : minYear

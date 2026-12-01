@@ -12,6 +12,7 @@ import {
   Palette,
   Play,
   RotateCcw,
+  Scale,
   Search,
   Sparkles,
   Users,
@@ -77,6 +78,7 @@ const TYPE_PALETTE: Record<string, string> = {
   email: '#8E7CC3',
   location: '#E57373',
   document: '#8F9CA3',
+  image: '#E8590C',
   organization: '#BCA18A',
   username: '#8B83C1',
   socialaccount: '#A76DAA',
@@ -93,7 +95,8 @@ const COLLECTION_DEFS: { label: string; name: string; types: string[] }[] = [
   { label: 'Create Phones collection', name: 'Phones', types: ['phone'] },
   { label: 'Create Emails collection', name: 'Emails', types: ['email'] },
   { label: 'Create Locations collection', name: 'Locations', types: ['location'] },
-  { label: 'Create Documents collection', name: 'Documents', types: ['document', 'file'] }
+  { label: 'Create Documents collection', name: 'Documents', types: ['document', 'file'] },
+  { label: 'Create Images collection', name: 'Images', types: ['image'] }
 ]
 
 const endId = (end: unknown): string =>
@@ -316,6 +319,27 @@ export function Command() {
     )
   })
 
+  const reviewAllContradictions = runAction(async () => {
+    if (!sketchCtx) return
+    const toastId = toast.loading('AI is reviewing contradictions…')
+    try {
+      const result = await investigationRecordsService.reviewAllContradictions(
+        sketchCtx.sketchId
+      )
+      openPanel()
+      setActiveTab('review')
+      toast.success(
+        `AI reviewed ${result.reviewed.length} of ${result.total} contradictions` +
+          (result.skipped > 0 ? ` (${result.skipped} skipped).` : '.'),
+        { id: toastId }
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'AI review failed.', {
+        id: toastId
+      })
+    }
+  })
+
   const launchOnSubject = (enricher: string, label: string) =>
     runAction(async () => {
       if (!sketchCtx) return
@@ -527,6 +551,16 @@ export function Command() {
                   <div className="flex items-center gap-2">
                     <Play className="h-4 w-4" />
                     <span>Run top next steps</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="review all contradictions ai"
+                  keywords={['contradictions', 'ai', 'review', 'conflicts', 'resolve']}
+                  onSelect={reviewAllContradictions}
+                >
+                  <div className="flex items-center gap-2">
+                    <Scale className="h-4 w-4" />
+                    <span>Review all contradictions (AI)</span>
                   </div>
                 </CommandItem>
                 <CommandItem

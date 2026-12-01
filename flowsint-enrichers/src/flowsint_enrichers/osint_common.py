@@ -288,6 +288,240 @@ def known_identifiers(node: Any) -> Dict[str, Any]:
     }
 
 
+def _parse_residence(text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Parse "Street, City, ST ZIP" / "City, ST" into (street, city, state)."""
+    parts = [p.strip() for p in (text or "").split(",") if p.strip()]
+    if not parts:
+        return None, None, None
+    state = None
+    city = None
+    street = None
+    for i, part in enumerate(parts):
+        m = re.match(r"^([A-Za-z]{2})\b", part)
+        if m and len(part) <= 12:
+            state = m.group(1).upper()
+            if i > 0:
+                city = parts[i - 1]
+            break
+    if city is None:
+        city = parts[0]
+    if len(parts) >= 3 and parts[0] != city:
+        street = parts[0]
+    return street, city, state
+
+
+def subject_facts(
+    individual: Any,
+    nodes: Optional[List[Dict[str, Any]]] = None,
+    edges: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Known subject facts for person-verification corroboration.
+
+    Builds the SubjectFacts dict the host API forwards to the
+    people-search scrapers, where candidates must match the name
+    AND corroborate against these facts before anything fans out:
+
+    * names/aliases, birth year, and age from the Individual;
+    * cities/states/streets from ``place_of_residence`` (and a
+      ``current_address`` prop when present) plus graph Location
+      neighbors of the subject;
+    * phones/emails/partials via :func:`known_identifiers` plus
+      graph Phone/Email neighbors;
+    * relative names from RELATED_TO / IS_RELATED_TO Individual
+      neighbors in the graph.
+
+    Graph-derived facts are best-effort: without nodes/edges (or
+    when the subject is not in the graph yet) the Individual's
+    own fields still apply.
+    """
+    first = str(_get_prop(individual, "first_name") or "").strip()
+    last = str(_get_prop(individual, "last_name") or "").strip()
+    full_name = str(_get_prop(individual, "full_name") or "").strip()
+    if not (first and last) and full_name:
+        parts = full_name.split()
+        if len(parts) >= 2:
+            first = first or parts[0]
+            last = last or parts[-1]
+    aliases_raw = _get_prop(individual, "aliases") or []
+    aliases = [str(a) for a in aliases_raw if a] if isinstance(aliases_raw, (list, tuple)) else []
+    birth_year: Optional[int] = None
+    for raw in (_get_prop(individual, "birth_date"), _get_prop(individual, "birth_year")):
+        if raw:
+            m = re.search(r"(\d{4})", str(raw))
+            if m:
+                birth_year = int(m.group(1))
+                break
+    age_raw = _get_prop(individual, "age")
+    try:
+        age = int(age_raw) if age_raw is not None else None
+    except (TypeError, ValueError):
+        age = None
+
+    cities: List[str] = []
+    states: List[str] = []
+    streets: List[str] = []
+
+    def _add_place(street: Any, city: Any, state: Any) -> None:
+        if street:
+            streets.append(str(street))
+        if city:
+            cities.append(str(city))
+        if state:
+            states.append(str(state).upper()[:2])
+
+    street, city, state = _parse_residence(
+        str(_get_prop(individual, "place_of_residence") or "")
+    )
+    _add_place(street, city, state)
+    current = _get_prop(individual, "current_address")
+    if isinstance(current, dict):
+        _add_place(current.get("street"), current.get("city"), current.get("state"))
+    elif current:
+        _add_place(*_parse_residence(str(current)))
+
+    known = known_identifiers(individual)
+    phones = list(known["known_phones"])
+    emails = list(known["known_emails"])
+    relative_names: List[str] = []
+
+    if nodes and edges:
+        try:
+            from flowsint_enrichers.report_builder import find_anchor
+
+            anchor = find_anchor(
+                nodes, full_name,
+                birth_date=str(_get_prop(individual, "birth_date") or "") or None,
+                age=age,
+            )
+        except Exception as exc:  # noqa: BLE001 - graph facts are best-effort
+            logger.warning("subject_facts anchor lookup failed: %s", exc)
+            anchor = None
+        if anchor:
+            by_id = {n["id"]: n for n in nodes}
+            anchor_id = anchor["id"]
+            for edge in edges:
+                if edge["source"] == anchor_id:
+                    other = by_id.get(edge["target"])
+                elif edge["target"] == anchor_id:
+                    other = by_id.get(edge["source"])
+                else:
+                    continue
+                if not other:
+                    continue
+                props = other["props"]
+                ntype = other["type"]
+                if "location" in ntype:
+                    _add_place(
+                        props.get("address") or props.get("street"),
+                        props.get("city"),
+                        props.get("state"),
+                    )
+                elif "phone" in ntype:
+                    number = props.get("number") or props.get("phone")
+                    if number:
+                        phones.append(str(number))
+                elif "email" in ntype:
+                    email = props.get("email") or props.get("value")
+                    if email:
+                        emails.append(str(email).lower())
+                elif "individual" in ntype and "related" in edge["label"].lower():
+                    name = props.get("full_name")
+                    if name:
+                        relative_names.append(str(name))
+
+    def _dedupe(values: List[str]) -> List[str]:
+        seen: Set[str] = set()
+        out: List[str] = []
+        for value in values:
+            key = value.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(value.strip())
+        return out
+
+    return {
+        "first": first,
+        "last": last,
+        "aliases": _dedupe(aliases),
+        "birth_year": birth_year,
+        "age": age,
+        "cities": _dedupe(cities),
+        "states": _dedupe(states),
+        "streets": _dedupe(streets),
+        "phones": _dedupe(phones),
+        "emails": _dedupe(emails),
+        "partial_phones": known["known_partial_phones"],
+        "partial_emails": known["known_partial_emails"],
+        "relative_names": _dedupe(relative_names),
+    }
+
+
+def graph_subject_facts(enricher: Any, individual: Any) -> Dict[str, Any]:
+    """Subject facts including graph neighbors, via an enricher's graph.
+
+    Reads the sketch graph through the enricher's graph service;
+    any failure degrades to Individual-only facts (logged, never
+    fatal — verification simply has less to corroborate against).
+    """
+    nodes: Optional[List[Dict[str, Any]]] = None
+    edges: Optional[List[Dict[str, Any]]] = None
+    graph_service = getattr(enricher, "_graph_service", None)
+    if graph_service is not None:
+        try:
+            from flowsint_enrichers.report_builder import normalize_graph
+
+            nodes, edges = normalize_graph(graph_service.get_sketch_graph())
+        except Exception as exc:  # noqa: BLE001 - degrade to node-only facts
+            logger.warning("graph_subject_facts graph read failed: %s", exc)
+    return subject_facts(individual, nodes, edges)
+
+
+def verification_ok(result: Dict[str, Any]) -> bool:
+    """True when a host people-search result carries a verified match.
+
+    Fail-closed: a missing verification block (older host build)
+    counts as unverified, so no person data fans out on trust.
+    """
+    verification = result.get("verification") or {}
+    return bool(verification.get("verified"))
+
+
+def verification_summary(verification: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compact identity-verification summary for record Documents."""
+    verification = verification or {}
+    chosen = verification.get("chosen_verdict") or {}
+    return {
+        "verified": bool(verification.get("verified")),
+        "ambiguous": bool(verification.get("ambiguous")),
+        "name_agreement": chosen.get("name_agreement"),
+        "corroborators": chosen.get("corroborators") or [],
+        "score": chosen.get("score"),
+        "reasons": chosen.get("reasons") or [],
+    }
+
+
+def unverified_message(source_label: str, name: str, result: Dict[str, Any]) -> str:
+    """Log line explaining why a people-search result was not used."""
+    verification = result.get("verification") or {}
+    verdicts = verification.get("candidate_verdicts") or []
+    reasons: List[str] = []
+    for verdict in verdicts[:5]:
+        cand_reasons = verdict.get("reasons") or []
+        if cand_reasons:
+            reasons.append("; ".join(cand_reasons))
+    detail = verification.get("detail_verdict") or {}
+    if detail.get("reasons"):
+        reasons.append("detail: " + "; ".join(detail["reasons"]))
+    ambiguity = "ambiguous (multiple verified candidates)" if verification.get("ambiguous") else "no verified candidate"
+    suffix = f" — {ambiguity}"
+    if reasons:
+        suffix += ": " + " | ".join(reasons)
+    return (
+        f"[{source_label}] No verified match for {name} "
+        f"({len(result.get('candidates') or verdicts)} candidates){suffix}"
+    )
+
+
 def merge_partial_identifiers(
     node: Any,
     partial_phones: List[Dict[str, Any]],

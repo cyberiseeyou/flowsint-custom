@@ -567,6 +567,108 @@ def build_timeline(
     }
 
 
+def gravatar_url(email: str) -> str:
+    """Return the Gravatar avatar URL for an email address.
+
+    Args:
+        email: Email address (any case/whitespace).
+
+    Returns:
+        Gravatar URL with ``d=404`` so a missing avatar fails the
+        download instead of returning a placeholder.
+    """
+    import hashlib
+
+    digest = hashlib.md5((email or "").strip().lower().encode()).hexdigest()
+    return f"https://www.gravatar.com/avatar/{digest}?s=512&d=404"
+
+
+_EMAIL_TOKEN_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _emails_from_value(value: Any) -> List[str]:
+    """Extract email addresses from a prop value of any shape.
+
+    Handles plain strings, comma/space-separated lists, JSON list
+    strings, and real lists.
+
+    Args:
+        value: Raw property value.
+
+    Returns:
+        Normalized (lowercased, deduped) email addresses.
+    """
+    found: List[str] = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(_emails_from_value(item))
+    elif isinstance(value, str):
+        found.extend(m.group(0).lower() for m in _EMAIL_TOKEN_RE.finditer(value))
+    seen: set = set()
+    unique: List[str] = []
+    for email in found:
+        if email not in seen:
+            seen.add(email)
+            unique.append(email)
+    return unique
+
+
+def extract_emails(value: Any) -> List[str]:
+    """Extract normalized email addresses from a prop value.
+
+    Public wrapper over :func:`_emails_from_value` for enrichers
+    that need email discovery outside graph candidate collection.
+
+    Args:
+        value: Raw property value (string, JSON list string, list).
+
+    Returns:
+        Normalized (lowercased, deduped) email addresses.
+    """
+    return _emails_from_value(value)
+
+
+def collect_anchor_emails(
+    anchor_id: str,
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+) -> List[str]:
+    """Collect every email address known for an anchor Individual.
+
+    Sources: the anchor's own ``emails``/``email`` props (plain
+    strings written by people-search fan-outs) and linked Email
+    neighbor nodes. Used both for Gravatar derivation and for
+    photo-prerequisite analysis (no emails means Gravatar cannot
+    be checked at all).
+
+    Args:
+        anchor_id: Element id of the anchor node.
+        nodes: Normalized graph nodes.
+        edges: Normalized graph edges.
+
+    Returns:
+        Normalized, deduped email addresses.
+    """
+    graph = _Graph(nodes, edges)
+    anchor = graph.nodes.get(anchor_id)
+    if not anchor:
+        return []
+    emails: List[str] = []
+    for key in ("emails", "email"):
+        emails.extend(_emails_from_value(anchor["props"].get(key)))
+    for _edge, other, _d in graph.neighbors(anchor_id):
+        if "email" in other["type"]:
+            emails.extend(_emails_from_value(other["props"].get("email")))
+            emails.extend(_emails_from_value(other["props"].get("value")))
+    seen: set = set()
+    unique: List[str] = []
+    for email in emails:
+        if email not in seen:
+            seen.add(email)
+            unique.append(email)
+    return unique
+
+
 def collect_photo_candidates(
     anchor_id: str,
     nodes: List[Dict[str, Any]],
@@ -577,10 +679,9 @@ def collect_photo_candidates(
     Sources: photo_url/avatar_url/photo_urls props on the anchor and
     its contact/account neighbors, photo lists embedded in linked
     Document JSON (Zehef/BTE profiles), and a Gravatar URL derived
-    from each linked email (validated later by download).
+    from every known email — linked Email nodes and the anchor's
+    own ``emails`` prop alike (validated later by download).
     """
-    import hashlib
-
     graph = _Graph(nodes, edges)
     anchor = graph.nodes.get(anchor_id)
     if not anchor:
@@ -615,6 +716,11 @@ def collect_photo_candidates(
                 add(url, str(p.get("source") or node["type"]), name)
 
     from_node(anchor)
+    # Gravatar from every known email, including the anchor's own
+    # plain-string emails prop (people-search fan-outs write emails
+    # there without always creating Email nodes).
+    for email in collect_anchor_emails(anchor_id, nodes, edges):
+        add(gravatar_url(email), "gravatar-derived", email)
     for _edge, other, _d in graph.neighbors(anchor_id):
         if "document" in other["type"]:
             description = other["props"].get("description") or ""
@@ -631,15 +737,6 @@ def collect_photo_candidates(
                         add(gh.get("avatar_url"), "zehef-github", _display_name(other))
             continue
         from_node(other)
-        if "email" in other["type"]:
-            email = str(other["props"].get("email") or "").strip().lower()
-            if email:
-                digest = hashlib.md5(email.encode()).hexdigest()
-                add(
-                    f"https://www.gravatar.com/avatar/{digest}?s=512&d=404",
-                    "gravatar-derived",
-                    email,
-                )
         # Accounts 2 hops out carry profile photos too.
         for _e2, acct, _d2 in graph.neighbors(other["id"], {"HAS_ACCOUNT", "REGISTERED_ON"}):
             from_node(acct)
