@@ -906,6 +906,32 @@ def _run_whatsmyname(body: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+def _known_identifiers(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Known full/partial identifiers for partial-verify scoring.
+
+    Enrichers pass the subject's known full phones/emails and stored
+    partials so masked candidate data can partially verify a match.
+    """
+    def _str_list(key: str) -> List[str]:
+        value = body.get(key)
+        if isinstance(value, list):
+            return [str(v) for v in value if v]
+        return []
+
+    def _dict_list(key: str) -> List[Dict[str, Any]]:
+        value = body.get(key)
+        if isinstance(value, list):
+            return [v for v in value if isinstance(v, dict)]
+        return []
+
+    return {
+        "known_phones": _str_list("known_phones"),
+        "known_emails": _str_list("known_emails"),
+        "known_partial_phones": _dict_list("known_partial_phones"),
+        "known_partial_emails": _dict_list("known_partial_emails"),
+    }
+
+
 def _run_thatsthem(body: Dict[str, Any]) -> Dict[str, Any]:
     """T83 That's Them people search."""
     import thatsthem
@@ -923,6 +949,7 @@ def _run_thatsthem(body: Dict[str, Any]) -> Dict[str, Any]:
         age=int(age) if age is not None else None,
         city=str(body.get("city") or "") or None,
         state=str(body.get("state") or "") or None,
+        **_known_identifiers(body),
     )
 
 
@@ -956,7 +983,7 @@ def _run_anywho(body: Dict[str, Any]) -> Dict[str, Any]:
     args = _person_search_args(body)
     if not (args["first"] and args["last"]):
         return {"candidates": [], "chosen": None, "error": "first and last required"}
-    return anywho.search_person(**args)
+    return anywho.search_person(**args, **_known_identifiers(body))
 
 
 def _run_idcrawl(body: Dict[str, Any]) -> Dict[str, Any]:

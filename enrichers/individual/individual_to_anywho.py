@@ -27,8 +27,11 @@ from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     fan_out_family,
     host_api_post,
+    known_identifiers,
     mark_subject,
+    merge_partial_identifiers,
     provenance,
+    reconcile_partials,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -123,6 +126,9 @@ class IndividualToAnyWhoEnricher(Enricher):
             payload = {
                 "first": first, "last": last,
                 "age": individual.age, "city": city, "state": state,
+                # Known full/partial identifiers let masked candidate
+                # data partially verify the match host-side.
+                **known_identifiers(individual),
             }
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
@@ -178,6 +184,31 @@ class IndividualToAnyWhoEnricher(Enricher):
             individual = extraction["individual"]
             chosen = extraction["chosen"]
             detail = chosen.get("detail") or {}
+
+            # Masked identifiers (card prefixes + detail carriers /
+            # masked emails) become structured partials on the
+            # subject; known full values complete the masks they
+            # satisfy.
+            partial_phones = list(chosen.get("partial_phones") or []) + list(
+                detail.get("partial_phones") or []
+            )
+            partial_emails = list(detail.get("partial_emails") or [])
+            merge_partial_identifiers(
+                individual, partial_phones, partial_emails, SOURCE
+            )
+            known = known_identifiers(individual)
+            completions = reconcile_partials(
+                individual,
+                known["known_phones"],
+                known["known_emails"],
+                SOURCE,
+            )
+            if completions:
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[AnyWho] {len(completions)} partial(s) completed for {individual.full_name}"},
+                )
+
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
 
@@ -248,6 +279,8 @@ class IndividualToAnyWhoEnricher(Enricher):
                     "counts": chosen.get("counts"),
                     "phone_prefixes_partial": detail.get("phones") or chosen.get("phone_prefixes"),
                     "masked_emails_partial": detail.get("masked_emails"),
+                    "partial_corroboration": chosen.get("partial_corroboration"),
+                    "partial_completions": completions,
                     "online_presence": detail.get("online_presence"),
                     "legal_records_count": detail.get("legal_records"),
                 }, indent=1, default=str)[:8000],

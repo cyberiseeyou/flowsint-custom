@@ -209,6 +209,10 @@ def install_stubs() -> Dict[str, Any]:
         "flowsint_enrichers.host_api_client",
         ROOT / "enrichers" / "host_api_client.py",
     )
+    partial_identifiers = _load_module(
+        "flowsint_enrichers.partial_identifiers",
+        ROOT / "enrichers" / "partial_identifiers.py",
+    )
     osint_common = _load_module(
         "flowsint_enrichers.osint_common", ROOT / "enrichers" / "osint_common.py"
     )
@@ -222,6 +226,7 @@ def install_stubs() -> Dict[str, Any]:
         "osint_policy": osint_policy,
         "host_api_client": host_api_client,
         "report_builder": report_builder,
+        "partial_identifiers": partial_identifiers,
     }
 
 

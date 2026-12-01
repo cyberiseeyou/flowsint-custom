@@ -19,6 +19,7 @@ Run: python3 -m unittest tests.test_enrichers -v   (or directly)
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -274,6 +275,17 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
             "aliases": ["Jane Public"], "city": "Terre Haute", "state": "IN",
             "birth_month": 3, "birth_year": 1985, "age": 41,
             "phone_prefixes": ["812-555-"],
+            "partial_phones": [{
+                "raw": "812-555-", "pattern": "812555????", "area": "812",
+                "exchange": "555", "last4": "", "visible_digits": 6,
+                "complete": False,
+            }],
+            "partial_emails": [{
+                "raw": "j@example.com", "local_prefix": "j",
+                "local_suffix": "", "domain": "example.com",
+                "visible_local": 1, "complete": False,
+            }],
+            "partial_corroboration": {"tier": "none", "evidence": [], "conflicts": []},
             "current_address": {"street": "Main St", "city": "Terre Haute",
                                 "state": "IN", "zip": "47805", "partial": True},
             "previous_addresses": [
@@ -306,7 +318,19 @@ HOST_RESPONSES: Dict[str, Dict[str, Any]] = {
             "detail": {
                 "name": "Jane Q Public", "age": 41, "aliases": ["Jane Public"],
                 "phones": [{"prefix": "(812) 555-", "city_state": "Terre Haute, IN", "carrier": "EXAMPLE"}],
+                "partial_phones": [{
+                    "raw": "(812) 555-", "pattern": "812555????", "area": "812",
+                    "exchange": "555", "last4": "", "visible_digits": 6,
+                    "complete": False, "carrier": "EXAMPLE",
+                    "city_state": "Terre Haute, IN",
+                }],
                 "masked_emails": [{"masked": "j@example.com", "provider": "Example", "profiles": 2}],
+                "partial_emails": [{
+                    "raw": "j@example.com", "local_prefix": "j",
+                    "local_suffix": "", "domain": "example.com",
+                    "visible_local": 1, "complete": False,
+                    "provider": "Example", "profiles": 2,
+                }],
                 "addresses": [
                     {"street": "Main St", "city": "Terre Haute", "state": "IN", "zip": "",
                      "partial": True, "valid_from": "2019", "valid_until": "2026",
@@ -547,6 +571,7 @@ class HostMock:
 
     def __init__(self) -> None:
         self.calls: List[str] = []
+        self.payloads: Dict[str, Any] = {}
         self.mode = "ok"  # ok | http500 | error_payload
 
     def post(self, url: str, json: Any = None, timeout: int = 300) -> _FakeResponse:
@@ -557,6 +582,7 @@ class HostMock:
                 path = known
                 break
         self.calls.append(path)
+        self.payloads[path] = json or {}
         if self.mode == "http500":
             return _FakeResponse(500, {"error": "host exploded"})
         if self.mode == "error_payload":
@@ -1092,6 +1118,16 @@ class Wave1EnricherTests(unittest.TestCase):
         self.assertTrue({"LIVES_AT", "LIVED_AT", "HAS_RECORD"} <= labels)
         subject = next(n for n in individuals if n.full_name == "Jane Q Public")
         self.assertEqual(subject.birth_date, "1985-03")
+        # Masked identifiers land as structured partials on the subject.
+        partial_phones = json.loads(subject.partial_phones)
+        self.assertEqual(partial_phones[0]["pattern"], "812555????")
+        self.assertEqual(partial_phones[0]["sources"], ["thatsthem"])
+        partial_emails = json.loads(subject.partial_emails)
+        self.assertEqual(partial_emails[0]["domain"], "example.com")
+        # The host payload carried the subject's known identifiers.
+        payload = mock.payloads["/trigger-thatsthem"]
+        self.assertIn("known_phones", payload)
+        self.assertIn("known_partial_phones", payload)
 
     def test_thatsthem_restricted_never_reaches_host(self) -> None:
         mock = HostMock()

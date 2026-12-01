@@ -19,6 +19,8 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
+import partial_identifiers as pi
+
 logger = logging.getLogger(__name__)
 
 BASE = "https://www.anywho.com"
@@ -144,6 +146,12 @@ def parse_search_html(html: str) -> List[Dict[str, Any]]:
         m = re.search(r"PHONE NUMBER\(S\):\s*(.+?)\s+MAY BE RELATED TO:", upper)
         if m:
             cand["phone_prefixes"] = re.findall(r"\(\d{3}\)\s*\d{3}-", m.group(1))
+            cand["partial_phones"] = [
+                p for p in (
+                    pi.parse_partial_phone(prefix)
+                    for prefix in cand["phone_prefixes"]
+                ) if p
+            ]
         m = re.search(r"MAY BE RELATED TO:\s*(.+?)\s+PHONE NUMBERS \(", upper)
         if m:
             raw = re.search(r"May be related to:\s*(.+?)\s+Phone Numbers \(", text, re.IGNORECASE)
@@ -194,6 +202,13 @@ def parse_detail_html(html: str) -> Dict[str, Any]:
             "city_state": pm.group(3).strip(),
             "carrier": pm.group(4).strip(),
         })
+    out["partial_phones"] = []
+    for phone in out["phones"]:
+        parsed = pi.parse_partial_phone(phone["prefix"])
+        if parsed:
+            parsed["carrier"] = phone["carrier"]
+            parsed["city_state"] = phone["city_state"]
+            out["partial_phones"].append(parsed)
 
     m = re.search(r"Email Contacts \(\d+\)(.+?)Address History", text)
     if m:
@@ -203,6 +218,13 @@ def parse_detail_html(html: str) -> Dict[str, Any]:
                 "provider": em.group(3),
                 "profiles": int(em.group(4)),
             })
+    out["partial_emails"] = []
+    for masked in out["masked_emails"]:
+        parsed = pi.parse_partial_email(masked["masked"])
+        if parsed:
+            parsed["provider"] = masked["provider"]
+            parsed["profiles"] = masked["profiles"]
+            out["partial_emails"].append(parsed)
 
     # Address history: segment triples "Street" | "City, ST" | "YYYY-YYYY".
     addr_h2 = soup.find("h2", string=lambda s: s and "Address History" in s)
@@ -293,8 +315,18 @@ def score_candidate(
     age: Optional[int] = None,
     city: Optional[str] = None,
     state: Optional[str] = None,
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
 ) -> float:
-    """Score an AnyWho candidate 0..1 against known facts."""
+    """Score an AnyWho candidate 0..1 against known facts.
+
+    Masked identifiers partially verify a candidate: a phone prefix
+    consistent with a known full value (or a stored partial) adds
+    corroboration — strong +0.2, weak +0.1. Conflicts never
+    subtract: a person holds multiple lines.
+    """
     score = 0.0
     target = f"{first} {last}".strip().lower()
     names = [str(cand.get("name") or "").lower()] + [
@@ -318,7 +350,55 @@ def score_candidate(
         score += 0.15
     if state and cand.get("lives_in") and (cand["lives_in"].get("state") or "").upper() == state.upper():
         score += 0.1
+    corroboration = partial_corroboration(
+        cand, known_phones, known_emails,
+        known_partial_phones, known_partial_emails,
+    )
+    cand["partial_corroboration"] = corroboration
+    if corroboration["tier"] == "strong":
+        score += 0.2
+    elif corroboration["tier"] == "weak":
+        score += 0.1
     return max(0.0, min(1.0, score))
+
+
+def partial_corroboration(
+    cand: Dict[str, Any],
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Corroboration of a candidate's masks against known identifiers.
+
+    Checks candidate partials (card-level, plus detail-level when
+    present) against known full values and stored partials.
+    """
+    detail = cand.get("detail") or {}
+    cand_phones = list(cand.get("partial_phones") or []) + list(
+        detail.get("partial_phones") or []
+    )
+    cand_emails = list(cand.get("partial_emails") or []) + list(
+        detail.get("partial_emails") or []
+    )
+    result = pi.corroborate(
+        cand_phones, cand_emails, known_phones or [], known_emails or []
+    )
+    tiers = [result["tier"]]
+    for cp in cand_phones:
+        for kp in known_partial_phones or []:
+            check = pi.phone_partials_check(cp, kp)
+            if check["verdict"] == "consistent":
+                tiers.append(check["strength"])
+                result["evidence"].append(
+                    f"phone partial {cp.get('raw')} agrees with stored "
+                    f"partial {kp.get('raw')} on overlapping digits"
+                )
+    if "strong" in tiers or tiers.count("weak") >= 2:
+        result["tier"] = "strong"
+    elif "weak" in tiers:
+        result["tier"] = "weak"
+    return result
 
 
 def _is_interstitial(html: str) -> bool:
@@ -347,18 +427,38 @@ def _fetch_cdp(url: str, wait_ms: int = 5000, timeout_ms: int = 45000) -> Option
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(wait_ms)
-            html = page.content()
+            html = _page_content(page)
             waited = wait_ms
             while _is_interstitial(html) and waited < timeout_ms:
                 page.wait_for_timeout(2000)
                 waited += 2000
-                html = page.content()
+                html = _page_content(page)
             if not _is_interstitial(html):
                 page.wait_for_timeout(1500)
-                html = page.content()
+                html = _page_content(page)
             return html
         finally:
             page.close()
+
+
+def _page_content(page: Any, attempts: int = 5) -> str:
+    """Read page HTML, retrying through navigation races.
+
+    Playwright raises "Unable to retrieve content because the page
+    is navigating" when content() lands mid-navigation. Wait for
+    the page to settle and retry instead of failing the fetch.
+    """
+    last_exc: Optional[Exception] = None
+    for _ in range(attempts):
+        try:
+            return page.content()
+        except Exception as exc:  # noqa: BLE001 - navigation race, retry
+            last_exc = exc
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001
+                page.wait_for_timeout(1000)
+    raise last_exc  # type: ignore[misc]
 
 
 def search_person(
@@ -367,8 +467,15 @@ def search_person(
     age: Optional[int] = None,
     city: Optional[str] = None,
     state: Optional[str] = None,
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Search AnyWho for a person; parse the best candidate's detail.
+
+    Known full/partial identifiers partially verify candidates via
+    their masked phone prefixes and emails.
 
     Returns:
         Dict with candidates (scored), chosen (card + detail merged),
@@ -403,7 +510,12 @@ def search_person(
         return result
     candidates = parse_search_html(html)
     for cand in candidates:
-        cand["score"] = round(score_candidate(cand, first, last, age, city, state), 3)
+        cand["score"] = round(score_candidate(
+            cand, first, last, age, city, state,
+            known_phones=known_phones, known_emails=known_emails,
+            known_partial_phones=known_partial_phones,
+            known_partial_emails=known_partial_emails,
+        ), 3)
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
     if not candidates or candidates[0]["score"] < 0.5:
@@ -416,6 +528,12 @@ def search_person(
         detail_html = _fetch_cdp(detail_url)
         if detail_html:
             chosen["detail"] = parse_detail_html(detail_html)
+            # Detail-level masks (carriers, masked emails) can
+            # corroborate beyond the card-level prefixes.
+            chosen["partial_corroboration"] = partial_corroboration(
+                chosen, known_phones, known_emails,
+                known_partial_phones, known_partial_emails,
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning("anywho detail fetch failed: %s", exc)
     result["chosen"] = chosen

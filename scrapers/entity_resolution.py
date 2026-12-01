@@ -31,12 +31,20 @@ keeps its original edges (nothing is deleted or moved).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+try:  # Partial (masked) identifier matching; installed beside this module.
+    import partial_identifiers as _pi
+except Exception:  # noqa: BLE001 - partial matching is additive, never fatal
+    _pi = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Nickname map
@@ -495,6 +503,73 @@ def _is_nickname_variant(name_a: str, name_b: str) -> bool:
 # Deterministic scoring (Part A)
 # ---------------------------------------------------------------------------
 
+def _partial_corroboration(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Corroboration from masked identifiers, both directions.
+
+    A partial on either side is checked against the other side's
+    full phones/emails, and phone partials are checked against
+    each other (two masks of one number agree on shared positions).
+    Returns the strongest tier found with evidence and conflicts;
+    tier "none" when no partials exist or nothing can be checked.
+    """
+    empty = {"tier": "none", "evidence": [], "conflicts": []}
+    if _pi is None:
+        return empty
+    try:
+        phones_pa, emails_pa = _pi.partials_from_props(props_a)
+        phones_pb, emails_pb = _pi.partials_from_props(props_b)
+        if not (phones_pa or emails_pa or phones_pb or emails_pb):
+            return empty
+        fulls_a_p = _get_phones(props_a)
+        fulls_b_p = _get_phones(props_b)
+        fulls_a_e = _get_emails(props_a)
+        fulls_b_e = _get_emails(props_b)
+        results = [
+            _pi.corroborate(phones_pa, emails_pa, fulls_b_p, fulls_b_e),
+            _pi.corroborate(phones_pb, emails_pb, fulls_a_p, fulls_a_e),
+        ]
+        evidence: List[str] = []
+        conflicts: List[str] = []
+        tiers: List[str] = []
+        for res in results:
+            tiers.append(res["tier"])
+            evidence.extend(res["evidence"])
+            conflicts.extend(res["conflicts"])
+        # Partial-vs-partial: masks from different sources of the
+        # same number corroborate each other on overlapping digits.
+        for pa in phones_pa:
+            for pb in phones_pb:
+                check = _pi.phone_partials_check(pa, pb)
+                if check["verdict"] == "consistent":
+                    tiers.append(check["strength"])
+                    evidence.append(
+                        f"phone partials {pa.get('raw')} and {pb.get('raw')} "
+                        f"agree on overlapping digits "
+                        f"({check['visible_digits']} jointly visible)"
+                    )
+                elif check["verdict"] == "inconsistent":
+                    conflicts.append(
+                        f"phone partials {pa.get('raw')} and {pb.get('raw')} "
+                        "conflict on overlapping digits"
+                    )
+        if "strong" in tiers:
+            tier = "strong"
+        elif tiers.count("weak") >= 2:
+            tier = "strong"
+        elif "weak" in tiers:
+            tier = "weak"
+        elif conflicts:
+            tier = "conflict"
+        else:
+            tier = "none"
+        return {"tier": tier, "evidence": evidence, "conflicts": conflicts}
+    except Exception as exc:  # noqa: BLE001 - additive signal, never fatal
+        logger.warning("partial corroboration failed: %s", exc)
+        return empty
+
+
 def _structured_identifiers(
     props_a: Dict[str, Any], props_b: Dict[str, Any]
 ) -> Dict[str, List[Dict[str, Any]]]:
@@ -532,6 +607,18 @@ def _structured_identifiers(
         shared = sorted(values_a & values_b)
         if shared:
             matching.append({"field": field, "shared": shared})
+    partial = _partial_corroboration(props_a, props_b)
+    if partial["tier"] in ("strong", "weak"):
+        matching.append({
+            "field": "partial_identifier",
+            "tier": partial["tier"],
+            "evidence": partial["evidence"],
+        })
+    if partial["conflicts"]:
+        conflicting.append({
+            "field": "partial_identifier",
+            "conflicts": partial["conflicts"],
+        })
     return {"matching_identifiers": matching,
             "conflicting_identifiers": conflicting}
 
@@ -567,6 +654,9 @@ def _score_pair_verdict(
       - same normalized name + same phone
       - same normalized name + same email
       - nickname-variant name + same birth month/year + shared phone/email
+      - name agreement + strong masked-identifier corroboration
+        (a partial consistent with a known full value, or two masks
+        agreeing on overlapping digits) at reduced confidence
     Shared phone/email + same birth month/year WITHOUT name agreement is
     MEDIUM (review), never STRONG: households share identifiers.
     MEDIUM (LLM recommendation / investigator review) rules:
@@ -627,6 +717,12 @@ def _score_pair_verdict(
     # "Mathew Conder" vs "Mathew Logan Conder" agree on identity name.
     name_agree = bool(fa and fb and fa == fb and same_last)
 
+    # Masked-identifier corroboration (That's Them / AnyWho partials
+    # checked against known fulls and against each other). Computed
+    # before the birth gate so a birth conflict can weigh it.
+    partial = _partial_corroboration(props_a, props_b)
+    partial_tier = partial["tier"]
+
     reasons: List[str] = []
     matched: List[str] = []
 
@@ -638,14 +734,22 @@ def _score_pair_verdict(
     # and the investigator decides. Without strong agreement it is
     # distinct outright. ---
     if birth_a and birth_b and birth_a != birth_b:
-        if (same_name or name_agree) and (shared_phones or shared_emails):
+        if (same_name or name_agree) and (
+            shared_phones or shared_emails
+            or partial_tier in ("strong", "weak")
+        ):
             reasons.append(
                 f"name and identifier agree ({name_a}) but birth "
                 f"month/year conflicts ({birth_a} vs {birth_b}) — "
                 "possible same-name relative or source typo; review"
             )
             matched += ["full_name"]
-            matched += ["phone"] if shared_phones else ["email"]
+            if shared_phones:
+                matched += ["phone"]
+            elif shared_emails:
+                matched += ["email"]
+            else:
+                matched += ["partial_identifier"]
             return {"verdict": "review", "confidence": 0.55, "reasons": reasons,
                     "matched_fields": sorted(set(matched))}
         reasons.append(
@@ -696,6 +800,66 @@ def _score_pair_verdict(
         matched += ["full_name", "birth_date"]
         matched += ["phone"] if shared_phones else ["email"]
         return {"verdict": "merge", "confidence": 0.9, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+
+    # --- STRONG via masked identifiers: a partial that is consistent
+    # with a known full value (or two masks agreeing on overlapping
+    # digits) corroborates identity below exact-identifier strength.
+    # Confidence stays under the exact rules (0.93-0.95) because a
+    # mask leaves room for coincidence a full value does not. ---
+    if (same_name or name_agree) and partial_tier == "strong":
+        reasons.append(
+            f"name agrees ({name_a}) and masked identifiers corroborate: "
+            + "; ".join(partial["evidence"])
+        )
+        matched += ["full_name", "partial_identifier"]
+        return {"verdict": "merge",
+                "confidence": 0.88 if same_name else 0.86,
+                "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if nickname_variant and same_birth and partial_tier == "strong":
+        reasons.append(
+            f"nickname variant ({name_a} vs {name_b}), same birth month/year "
+            f"({birth_a}) and masked-identifier corroboration: "
+            + "; ".join(partial["evidence"])
+        )
+        matched += ["full_name", "birth_date", "partial_identifier"]
+        return {"verdict": "merge", "confidence": 0.85, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if (same_name or name_agree) and partial_tier == "weak":
+        reasons.append(
+            f"name agrees ({name_a}) and a masked identifier is consistent "
+            f"with a known value: " + "; ".join(partial["evidence"])
+        )
+        matched += ["full_name", "partial_identifier"]
+        return {"verdict": "review", "confidence": 0.72, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if nickname_variant and partial_tier == "strong":
+        reasons.append(
+            f"nickname variant ({name_a} vs {name_b}) and masked-identifier "
+            f"corroboration: " + "; ".join(partial["evidence"])
+        )
+        matched += ["full_name", "partial_identifier"]
+        return {"verdict": "review", "confidence": 0.75, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if same_birth and partial_tier == "strong":
+        # No name agreement: a consistent mask + birth agreement is
+        # review evidence only (households share lines and domains).
+        reasons.append(
+            f"masked identifiers corroborate and birth month/year agrees "
+            f"({birth_a}) but names differ ({name_a} vs {name_b}): "
+            + "; ".join(partial["evidence"])
+        )
+        matched += ["birth_date", "partial_identifier"]
+        return {"verdict": "review", "confidence": 0.75, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if (same_name or name_agree) and partial_tier == "conflict":
+        reasons.append(
+            f"name agrees ({name_a}) but masked identifiers conflict: "
+            + "; ".join(partial["conflicts"])
+        )
+        matched += ["full_name"]
+        return {"verdict": "review", "confidence": 0.55, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
     if shared_phones and same_birth:
         # No name agreement: household members share phones, and a shared
@@ -880,6 +1044,36 @@ def merge_properties(
             aliases.append(str(name_val))
     if aliases:
         merged["aliases"] = aliases
+
+    # Masked identifiers accumulate across a merge: compatible masks
+    # from both nodes combine into stronger partials, and completion
+    # records union. Stored as JSON strings (graph-safe).
+    if _pi is not None:
+        try:
+            canon_pp, canon_pe = _pi.partials_from_props(canonical)
+            dup_pp, dup_pe = _pi.partials_from_props(duplicate)
+            if canon_pp or dup_pp:
+                combined = _pi.merge_phone_partials(
+                    canon_pp, dup_pp, "merge", _now_iso()
+                )
+                merged["partial_phones"] = json.dumps(combined)
+                if "partial_phones" not in changed:
+                    changed.append("partial_phones")
+            if canon_pe or dup_pe:
+                combined_e = _pi.merge_email_partials(
+                    canon_pe, dup_pe, "merge", _now_iso()
+                )
+                merged["partial_emails"] = json.dumps(combined_e)
+                if "partial_emails" not in changed:
+                    changed.append("partial_emails")
+            completions = _merge_list_values(
+                _pi._coerce_partial_list(canonical.get("completed_partials")),
+                _pi._coerce_partial_list(duplicate.get("completed_partials")),
+            )
+            if completions:
+                merged["completed_partials"] = json.dumps(completions)
+        except Exception as exc:  # noqa: BLE001 - additive, never fatal
+            logger.warning("partial merge failed: %s", exc)
 
     # Provenance.
     merged_from = _merge_list_values(

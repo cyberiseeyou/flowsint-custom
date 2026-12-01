@@ -30,13 +30,16 @@ Contents:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
+
+from flowsint_enrichers import partial_identifiers as _pi
 
 logger = logging.getLogger("flowsint_enrichers.osint_common")
 
@@ -213,6 +216,181 @@ def provenance(source: str) -> Dict[str, str]:
         "source": source,
         "information_classification": CLASS_OBSERVED,
     }
+
+
+# ---------------------------------------------------------------------------
+# Partial (masked) identifiers
+#
+# People-search sources mask phones/emails server-side. The masks are
+# stored on the Individual as structured partials (JSON props
+# ``partial_phones`` / ``partial_emails``) so they can partially
+# verify later candidates and be completed when a full value from
+# another source satisfies the mask (``completed_partials`` records
+# each completion). Logic lives in partial_identifiers.py, shared
+# with the host-side scrapers and entity resolution.
+# ---------------------------------------------------------------------------
+
+_PARTIAL_PROP_KEYS = (
+    "partial_phones", "partial_emails",
+    "phone_prefixes_partial", "masked_emails_partial",
+    "completed_partials",
+)
+
+
+def _node_props_dict(node: Any) -> Dict[str, Any]:
+    """Collect the partial-identifier props of a node into a dict."""
+    if isinstance(node, dict):
+        props = node.get("nodeProperties") or node
+        return {k: props.get(k) for k in _PARTIAL_PROP_KEYS}
+    return {k: _get_prop(node, k) for k in _PARTIAL_PROP_KEYS}
+
+
+def _identifier_strings(value: Any, attr: str) -> List[str]:
+    """Flatten Phone/Email objects or raw strings to value strings."""
+    out: List[str] = []
+    if value is None:
+        return out
+    items = value if isinstance(value, (list, tuple)) else [value]
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, dict):
+            raw = item.get(attr) or item.get("value") or item.get("email")
+        else:
+            raw = getattr(item, attr, None)
+        text = str(raw if raw is not None else item).strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def known_identifiers(node: Any) -> Dict[str, Any]:
+    """Known full + partial identifiers of a node, for host-API calls.
+
+    Returns the payload fields people-search endpoints accept for
+    partial verification: ``known_phones``, ``known_emails``,
+    ``known_partial_phones``, ``known_partial_emails``.
+    """
+    phones = _identifier_strings(_get_prop(node, "phone_numbers"), "number")
+    phones += _identifier_strings(_get_prop(node, "phones"), "number")
+    phones += _identifier_strings(_get_prop(node, "phone"), "number")
+    emails = _identifier_strings(_get_prop(node, "email_addresses"), "email")
+    emails += _identifier_strings(_get_prop(node, "emails"), "email")
+    emails += _identifier_strings(_get_prop(node, "email"), "email")
+    partial_phones, partial_emails = _pi.partials_from_props(
+        _node_props_dict(node)
+    )
+    return {
+        "known_phones": sorted(set(phones)),
+        "known_emails": sorted(set(e.lower() for e in emails)),
+        "known_partial_phones": partial_phones,
+        "known_partial_emails": partial_emails,
+    }
+
+
+def merge_partial_identifiers(
+    node: Any,
+    partial_phones: List[Dict[str, Any]],
+    partial_emails: List[Dict[str, Any]],
+    source: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Merge new masked identifiers into a node's stored partials.
+
+    Compatible masks accumulate (a prefix mask plus a last-4 mask
+    of the same number merge into a stronger partial); conflicting
+    masks stay separate. Props are stored as JSON strings.
+
+    Returns:
+        The node's full (partial_phones, partial_emails) after merge.
+    """
+    existing_p, existing_e = _pi.partials_from_props(_node_props_dict(node))
+    stamp_time = now_iso()
+    merged_p = _pi.merge_phone_partials(
+        existing_p, partial_phones or [], source, stamp_time
+    )
+    merged_e = _pi.merge_email_partials(
+        existing_e, partial_emails or [], source, stamp_time
+    )
+    try:
+        if merged_p:
+            _set_prop(node, "partial_phones", json.dumps(merged_p))
+        if merged_e:
+            _set_prop(node, "partial_emails", json.dumps(merged_e))
+    except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
+        logger.warning("merge_partial_identifiers failed: %s", exc)
+    return merged_p, merged_e
+
+
+def reconcile_partials(
+    node: Any,
+    full_phones: List[str],
+    full_emails: List[str],
+    source: str,
+) -> List[Dict[str, Any]]:
+    """Complete stored partials that new full values satisfy.
+
+    A partial is completed when a full phone/email matches every
+    visible position of the mask. Completed partials move to the
+    ``completed_partials`` prop with the full value, the completing
+    source, and a timestamp; the partial itself is retained there
+    as evidence (nothing is deleted).
+
+    Returns:
+        The completion records created by this call.
+    """
+    partial_phones, partial_emails = _pi.partials_from_props(
+        _node_props_dict(node)
+    )
+    if not (partial_phones or partial_emails):
+        return []
+    completions: List[Dict[str, Any]] = []
+    remaining_p: List[Dict[str, Any]] = []
+    for partial in partial_phones:
+        record = None
+        for full in full_phones or []:
+            record = _pi.complete_phone_partial(partial, full, source)
+            if record:
+                break
+        if record:
+            record["completed_at"] = now_iso()
+            record["partial_sources"] = partial.get("sources") or []
+            completions.append(record)
+        else:
+            remaining_p.append(partial)
+    remaining_e: List[Dict[str, Any]] = []
+    for partial in partial_emails:
+        record = None
+        for full in full_emails or []:
+            record = _pi.complete_email_partial(partial, full, source)
+            if record:
+                break
+        if record:
+            record["completed_at"] = now_iso()
+            record["partial_sources"] = partial.get("sources") or []
+            completions.append(record)
+        else:
+            remaining_e.append(partial)
+    if not completions:
+        return []
+    try:
+        _set_prop(node, "partial_phones", json.dumps(remaining_p))
+        _set_prop(node, "partial_emails", json.dumps(remaining_e))
+        existing = _pi._coerce_partial_list(
+            _get_prop(node, "completed_partials")
+        )
+        _set_prop(
+            node, "completed_partials", json.dumps(existing + completions)
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reconcile_partials failed: %s", exc)
+        return []
+    for record in completions:
+        logger.info(
+            "partial completed: %s %s -> %s (by %s)",
+            record.get("kind"), record.get("partial_raw"),
+            record.get("full"), source,
+        )
+    return completions
 
 
 def mark_subject(node: Any) -> Any:
@@ -435,11 +613,14 @@ def fan_out_tps_person(
         getattr(individual, "age", None),
     )
     prov = provenance(source)
+    full_phones: List[str] = []
+    full_emails: List[str] = []
 
     for phone_info in tps_data.get("phones", []):
         num = phone_info.get("number")
         if not num:
             continue
+        full_phones.append(str(num))
         key = f"phone:{num}"
         phone_obj = Phone(number=num)
         if not tracker.node_seen(key):
@@ -457,6 +638,7 @@ def fan_out_tps_person(
     for em in tps_data.get("emails", []):
         if not em:
             continue
+        full_emails.append(str(em))
         key = f"email:{em.strip().lower()}"
         email_obj = Email(email=em)
         if not tracker.node_seen(key):
@@ -523,6 +705,39 @@ def fan_out_tps_person(
                 enricher.create_relationship(
                     individual, rel_individual, rel_type, properties=prov
                 )
+
+    # Full values from this source complete any stored masks they
+    # satisfy (e.g. a That's Them prefix completed by a TPS number).
+    if full_phones or full_emails:
+        reconcile_partials(individual, full_phones, full_emails, source)
+
+    # Plain-string identifier props: Phone/Email objects do not
+    # survive graph serialization as node props (they live as nodes
+    # + edges), so entity resolution and partial verification read
+    # these string lists from the Individual itself.
+    try:
+        existing_phones = _identifier_strings(
+            _get_prop(individual, "phones"), "number"
+        )
+        merged_phones = sorted(set(existing_phones) | set(full_phones))
+        if merged_phones:
+            _set_prop(individual, "phones", merged_phones)
+        existing_emails = _identifier_strings(
+            _get_prop(individual, "emails"), "email"
+        )
+        merged_emails = sorted(
+            set(e.lower() for e in existing_emails)
+            | set(e.lower() for e in full_emails)
+        )
+        if merged_emails:
+            _set_prop(individual, "emails", merged_emails)
+    except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
+        logger.warning("identifier string props failed: %s", exc)
+
+    # The subject node was created before this fan-out ran; persist
+    # the props mutated above (phones/emails strings, reconciled
+    # partials, current/previous addresses) with a second upsert.
+    enricher.create_node(stamp(individual, source=source))
 
 
 def formal_first_name(first: str) -> Optional[str]:

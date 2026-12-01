@@ -27,6 +27,8 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
+import partial_identifiers as pi
+
 logger = logging.getLogger(__name__)
 
 BASE = "https://thatsthem.com"
@@ -187,6 +189,17 @@ def parse_record(card: Any) -> Dict[str, Any]:
     family = _names_from(sections.get("family", []))
     associates = _names_from(sections.get("associates", []))
 
+    partial_phones = []
+    for prefix in dict.fromkeys(phone_prefixes):
+        parsed = pi.parse_partial_phone(prefix)
+        if parsed:
+            partial_phones.append(parsed)
+    partial_emails = []
+    for masked in dict.fromkeys(masked_emails):
+        parsed = pi.parse_partial_email(masked)
+        if parsed:
+            partial_emails.append(parsed)
+
     return {
         "name": name,
         "aliases": aliases,
@@ -196,6 +209,8 @@ def parse_record(card: Any) -> Dict[str, Any]:
         "birth_year": birth_year,
         "age": age,
         "phone_prefixes": list(dict.fromkeys(phone_prefixes)),
+        "partial_phones": partial_phones,
+        "partial_emails": partial_emails,
         "phones_full": _full_phones_in_card(card),
         "current_address": (
             (_parse_addresses(sections.get("current address", [])) or [None])[0]
@@ -233,8 +248,19 @@ def score_candidate(
     age: Optional[int] = None,
     city: Optional[str] = None,
     state: Optional[str] = None,
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
 ) -> float:
-    """Score a candidate 0..1 against known subject facts."""
+    """Score a candidate 0..1 against known subject facts.
+
+    Masked identifiers partially verify a candidate: a phone prefix
+    or masked email consistent with a known full value (or with a
+    previously stored partial) adds corroboration — strong +0.2,
+    weak +0.1. Conflicts never subtract: a person holds multiple
+    lines, so a non-matching mask is not evidence against identity.
+    """
     score = 0.0
     target = f"{first} {last}".strip().lower()
     names = [str(cand.get("name") or "").lower()] + [
@@ -260,7 +286,72 @@ def score_candidate(
         score += 0.1
     if state and (cand.get("state") or "").upper() == state.upper():
         score += 0.05
+    corroboration = partial_corroboration(
+        cand, known_phones, known_emails,
+        known_partial_phones, known_partial_emails,
+    )
+    cand["partial_corroboration"] = corroboration
+    if corroboration["tier"] == "strong":
+        score += 0.2
+    elif corroboration["tier"] == "weak":
+        score += 0.1
     return max(0.0, min(1.0, score))
+
+
+def partial_corroboration(
+    cand: Dict[str, Any],
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Corroboration of a candidate's masks against known identifiers.
+
+    Checks candidate partials against known full values and against
+    previously stored partials (mask-vs-mask agreement).
+    """
+    result = pi.corroborate(
+        cand.get("partial_phones") or [],
+        cand.get("partial_emails") or [],
+        known_phones or [],
+        known_emails or [],
+    )
+    tiers = [result["tier"]]
+    for cp in cand.get("partial_phones") or []:
+        for kp in known_partial_phones or []:
+            check = pi.phone_partials_check(cp, kp)
+            if check["verdict"] == "consistent":
+                tiers.append(check["strength"])
+                result["evidence"].append(
+                    f"phone partial {cp.get('raw')} agrees with stored "
+                    f"partial {kp.get('raw')} on overlapping digits"
+                )
+    if "strong" in tiers or tiers.count("weak") >= 2:
+        result["tier"] = "strong"
+    elif "weak" in tiers:
+        result["tier"] = "weak"
+    return result
+
+
+def _page_content(page: Any, attempts: int = 5) -> str:
+    """Read page HTML, retrying through navigation races.
+
+    Playwright raises "Unable to retrieve content because the page
+    is navigating" when content() lands mid-navigation (redirects,
+    late script navigations). Wait for the page to settle and retry
+    instead of failing the fetch.
+    """
+    last_exc: Optional[Exception] = None
+    for _ in range(attempts):
+        try:
+            return page.content()
+        except Exception as exc:  # noqa: BLE001 - navigation race, retry
+            last_exc = exc
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001
+                page.wait_for_timeout(1000)
+    raise last_exc  # type: ignore[misc]
 
 
 def _fetch_cdp(url: str, wait_selector: str = "div.record") -> Optional[str]:
@@ -280,7 +371,7 @@ def _fetch_cdp(url: str, wait_selector: str = "div.record") -> Optional[str]:
             except Exception:  # noqa: BLE001 - zero-result pages have no cards
                 page.wait_for_timeout(3000)
             page.wait_for_timeout(1500)
-            return page.content()
+            return _page_content(page)
         finally:
             page.close()
 
@@ -292,8 +383,16 @@ def search_person(
     age: Optional[int] = None,
     city: Optional[str] = None,
     state: Optional[str] = None,
+    known_phones: Optional[List[str]] = None,
+    known_emails: Optional[List[str]] = None,
+    known_partial_phones: Optional[List[Dict[str, Any]]] = None,
+    known_partial_emails: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Search That's Them for a person; return scored candidates + best.
+
+    Known full/partial identifiers partially verify candidates:
+    masks consistent with them raise the candidate's score and are
+    reported per candidate as ``partial_corroboration``.
 
     Returns:
         Dict with candidates (each with score), chosen (best at or
@@ -318,7 +417,12 @@ def search_person(
     candidates = parse_search_html(html)
     for cand in candidates:
         cand["score"] = round(
-            score_candidate(cand, first, last, birth_year, age, city, state), 3
+            score_candidate(
+                cand, first, last, birth_year, age, city, state,
+                known_phones=known_phones, known_emails=known_emails,
+                known_partial_phones=known_partial_phones,
+                known_partial_emails=known_partial_emails,
+            ), 3
         )
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates

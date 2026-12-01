@@ -7,8 +7,10 @@ and aliases onto the subject, creates partial-address Location
 nodes (street name + city/state/ZIP — house numbers are masked on
 the free tier and flagged partial), fans out listed family members
 as unrestricted relatives, and stores masked phone prefixes /
-emails in a Document as partial evidence (never as full Phone or
-Email nodes).
+emails as structured partial identifiers on the subject: they
+partially verify candidates against known full values, accumulate
+across sources, and complete when a full value satisfies the mask
+(never written as full Phone or Email nodes).
 
 Calls the Kali-local OSINT host API (/trigger-thatsthem), which
 drives Mat's real Chrome via CDP.
@@ -21,16 +23,19 @@ from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Document, Individual, Location
+from flowsint_types import Document, Individual, Location, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     fan_out_family,
     host_api_post,
+    known_identifiers,
     mark_related,
     mark_subject,
+    merge_partial_identifiers,
     provenance,
+    reconcile_partials,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -138,6 +143,9 @@ class IndividualToThatsThemEnricher(Enricher):
                 "age": individual.age,
                 "city": city,
                 "state": state,
+                # Known full/partial identifiers let masked candidate
+                # data partially verify the match host-side.
+                **known_identifiers(individual),
             }
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
@@ -190,8 +198,47 @@ class IndividualToThatsThemEnricher(Enricher):
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             chosen = extraction["chosen"]
+
+            # Masked identifiers become structured partials on the
+            # subject (accumulating across sources), then any full
+            # values already known — or found in this record's
+            # attributes — complete the masks they satisfy.
+            merge_partial_identifiers(
+                individual,
+                chosen.get("partial_phones") or [],
+                chosen.get("partial_emails") or [],
+                SOURCE,
+            )
+            known = known_identifiers(individual)
+            full_phones = list(chosen.get("phones_full") or [])
+            completions = reconcile_partials(
+                individual,
+                known["known_phones"] + full_phones,
+                known["known_emails"],
+                SOURCE,
+            )
+            if completions:
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[That's Them] {len(completions)} partial(s) completed for {individual.full_name}"},
+                )
+
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
+
+            # Full numbers actually present in page attributes become
+            # Phone nodes (never fabricated from prefixes).
+            for num in full_phones:
+                key = f"phone:{num}"
+                phone_obj = Phone(number=num)
+                if not tracker.node_seen(key):
+                    tracker.mark_node(key)
+                    self.create_node(stamp(phone_obj, source=SOURCE))
+                if tracker.should_create_relationship(src_key, key, "HAS_PHONE"):
+                    self.create_relationship(
+                        individual, phone_obj, "HAS_PHONE",
+                        properties=provenance(SOURCE),
+                    )
 
             addresses: List[Any] = []
             if chosen.get("current_address"):
@@ -255,6 +302,9 @@ class IndividualToThatsThemEnricher(Enricher):
                     "lives_in": {"city": chosen.get("city"), "state": chosen.get("state")},
                     "phone_prefixes_partial": chosen.get("phone_prefixes"),
                     "masked_emails_partial": chosen.get("masked_emails"),
+                    "partial_corroboration": chosen.get("partial_corroboration"),
+                    "partial_completions": completions,
+                    "phones_full": full_phones,
                     "family": chosen.get("family"),
                     "associates": chosen.get("associates"),
                 }, indent=1, default=str)[:8000],

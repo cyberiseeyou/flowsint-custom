@@ -395,7 +395,7 @@ else
                     cp "$f" "$ENR_BASE/$group/$short"
                 done
             done
-            for helper in host_api_client.py osint_policy.py osint_common.py report_builder.py; do
+            for helper in host_api_client.py osint_policy.py osint_common.py report_builder.py partial_identifiers.py; do
                 if [ -f "$REPO_DIR/enrichers/$helper" ]; then
                     cp "$REPO_DIR/enrichers/$helper" "$ENR_BASE/$helper"
                     ok "enrichers/$helper"
@@ -466,6 +466,7 @@ scrapers/warmup_tps.py:warmup_tps.py
 scrapers/beacon_tool.py:beacon_tool.py
 scrapers/name_variants.py:name_variants.py
 scrapers/entity_resolution.py:entity_resolution.py
+scrapers/partial_identifiers.py:partial_identifiers.py
 scrapers/findagrave.py:findagrave.py
 scrapers/obituary_parser.py:obituary_parser.py
 scrapers/phone_tools.py:phone_tools.py
@@ -628,7 +629,7 @@ fi
 step "Verifying installed runtime files"
 MISSING=0
 if [ -n "${ENR_BASE:-}" ] && [ -d "$ENR_BASE" ]; then
-    for f in osint_common.py osint_policy.py host_api_client.py report_builder.py; do
+    for f in osint_common.py osint_policy.py host_api_client.py report_builder.py partial_identifiers.py; do
         if [ ! -f "$ENR_BASE/$f" ]; then
             warn "missing enricher helper: $ENR_BASE/$f"
             MISSING=1
