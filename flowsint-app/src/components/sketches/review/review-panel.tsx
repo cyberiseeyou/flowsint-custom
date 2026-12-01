@@ -413,7 +413,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
           {(queue?.next_steps ?? []).map((s, i) => (
             <div key={i} className="rounded-lg border bg-card p-3 space-y-1">
               <p className="text-sm font-medium">
-                {s.label ?? s.enricher ?? s.kind.replaceAll('_', ' ')}
+                {s.label ?? s.enricher ?? s.kind.split('_').join(' ')}
               </p>
               <p className="text-[11px] text-muted-foreground leading-relaxed">{s.detail}</p>
             </div>
