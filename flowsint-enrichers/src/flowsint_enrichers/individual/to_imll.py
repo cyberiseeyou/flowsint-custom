@@ -1,15 +1,35 @@
-import json
-import requests
-from typing import Any, Dict, List, Optional, Set, Union
+"""Flowsint enricher: Indiana marriage-license search.
+
+Input: an Individual (the investigation subject). Output: License
+nodes for the subject's marriage licenses, the spouse as a related
+person (enrichment blocked), and the officiant as an organization
+contact. The MARRIED_TO edge carries the license date as its
+source-reported date.
+
+Calls the host API bridge (/trigger-imll).
+"""
+
+from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import License, Individual
+from flowsint_types import Individual, License
 
+from flowsint_enrichers.osint_common import (
+    ROLE_ORGANIZATION_CONTACT,
+    ROLE_RELATED_PERSON,
+    RelationshipTracker,
+    host_api_post,
+    mark_related,
+    mark_subject,
+    person_key,
+    provenance,
+    stamp,
+)
+from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
 
-API_URL = "http://host.docker.internal:8000/trigger-imll"
+SOURCE = "indiana_marriage_licenses"
 
 
 def _normalize_name(name: str) -> str:
@@ -32,6 +52,12 @@ def _normalize_name(name: str) -> str:
         out = " ".join(p for p in (first, middle, last.strip()) if p)
         return out
     return " ".join(name.replace(".", "").split())
+
+
+def _display_name(name: str) -> str:
+    """Convert an MLPL "LAST, FIRST M." name to "First M. Last" display form."""
+    normalized = _normalize_name(name)
+    return normalized.title() if normalized else (name or "").strip()
 
 
 @flowsint_enricher
@@ -83,14 +109,20 @@ class IndividualToIMLLEnricher(Enricher):
             raise ValueError(f"Expected list input, got {type(data).__name__}")
         cleaned: List[InputType] = []
         for item in data:
+            try:
+                assert_enrichment_allowed(item)
+            except ValueError as exc:
+                Logger.error(self.sketch_id, {"message": str(exc)})
+                continue
+
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
-                    firstname = parts[0]
-                    lastname = " ".join(parts[1:])
                     cleaned.append(
                         Individual(
-                            first_name=firstname, last_name=lastname, full_name=item
+                            first_name=parts[0],
+                            last_name=" ".join(parts[1:]),
+                            full_name=item,
                         )
                     )
             elif isinstance(item, dict) and item.get("first_name") and item.get("last_name"):
@@ -106,32 +138,30 @@ class IndividualToIMLLEnricher(Enricher):
             "first": individual.first_name or "",
             "last": individual.last_name or "",
             "city": "",
-            "state": ""
+            "state": "",
         }
-        
         if not payload["first"] or not payload["last"]:
             if individual.full_name:
                 parts = individual.full_name.split(maxsplit=1)
                 payload["first"] = parts[0]
                 if len(parts) > 1:
                     payload["last"] = parts[1]
-                    
-        Logger.info(self.sketch_id, {"message": f"[IMLL] Triggering IMLL API for {payload['first']} {payload['last']}..."})
-        
-        try:
-            response = requests.post(API_URL, json=payload, timeout=300)
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("error"):
-                    Logger.error(self.sketch_id, {"message": f"[IMLL] API returned error: {data['error']}"})
-                    return None
-                return data
-            else:
-                Logger.error(self.sketch_id, {"message": f"[IMLL] API request failed with status {response.status_code}"})
+
+        Logger.info(
+            self.sketch_id,
+            {"message": f"[IMLL] Triggering IMLL API for {payload['first']} {payload['last']}..."},
+        )
+        status, data = host_api_post("/trigger-imll", payload, timeout=300)
+        if status == 200:
+            if data.get("error"):
+                Logger.error(self.sketch_id, {"message": f"[IMLL] API returned error: {data['error']}"})
                 return None
-        except Exception as e:
-            Logger.error(self.sketch_id, {"message": f"[IMLL] Exception triggering API: {e}"})
-            return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[IMLL] API request failed with status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         licenses: List[OutputType] = []
@@ -140,35 +170,39 @@ class IndividualToIMLLEnricher(Enricher):
         for individual in data:
             if not individual.full_name and not (individual.first_name and individual.last_name):
                 continue
-                
+
             outcome = self.__run_on_host(individual)
-            
             if not outcome or not outcome.get("records"):
                 Logger.info(self.sketch_id, {"message": f"[IMLL] No match found for {individual.full_name}"})
                 continue
-                
+
+            mark_subject(individual)
             for record in outcome.get("records", []):
                 license_num = record.get("license_number") or record.get("license_id")
-                if license_num:
-                    issued = record.get("marriage_date")
-                    county = record.get("issuing_county")
-
-                    license_obj = License(
-                        license_number=license_num,
-                        license_type="Marriage",
-                        issued_date=issued,
-                        state_or_county=county,
-                        applicant_1=record.get("applicant_1") or None,
-                        applicant_2=record.get("applicant_2") or None,
-                        officiant=record.get("officiant") or None,
-                    )
-                    licenses.append(license_obj)
-
-                    self._extracted_data.append({
+                if not license_num:
+                    continue
+                license_obj = License(
+                    license_number=license_num,
+                    license_type="Marriage",
+                    issued_date=record.get("marriage_date"),
+                    state_or_county=record.get("issuing_county"),
+                    applicant_1=record.get("applicant_1") or None,
+                    applicant_2=record.get("applicant_2") or None,
+                    officiant=record.get("officiant") or None,
+                )
+                stamp(
+                    license_obj,
+                    source=SOURCE,
+                    source_reported_at=record.get("marriage_date") or None,
+                )
+                licenses.append(license_obj)
+                self._extracted_data.append(
+                    {
                         "individual": individual,
                         "license": license_obj,
-                        "record": record
-                    })
+                        "record": record,
+                    }
+                )
 
         return licenses
 
@@ -176,14 +210,30 @@ class IndividualToIMLLEnricher(Enricher):
         if not self._graph_service:
             return results
 
+        tracker = RelationshipTracker()
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             license_obj = extraction["license"]
             record = extraction["record"]
 
-            self.create_node(stamp(individual))
-            self.create_node(stamp(license_obj))
-            self.create_relationship(individual, license_obj, "HOLDS_LICENSE")
+            seed_key = person_key(
+                individual.full_name or "", getattr(individual, "age", None)
+            )
+            lic_key = f"license:{license_obj.license_number}"
+            prov = provenance(SOURCE)
+            if record.get("marriage_date"):
+                prov["source_reported_at"] = str(record["marriage_date"])
+
+            if not tracker.node_seen(seed_key):
+                tracker.mark_node(seed_key)
+                self.create_node(stamp(individual, source=SOURCE))
+            if not tracker.node_seen(lic_key):
+                tracker.mark_node(lic_key)
+                self.create_node(license_obj)
+            if tracker.should_create_relationship(seed_key, lic_key, "HOLDS_LICENSE"):
+                self.create_relationship(
+                    individual, license_obj, "HOLDS_LICENSE", properties=prov
+                )
 
             # The other applicant (the spouse). The host API computes this
             # with mlpl.record_spouse, which understands the "LAST, FIRST"
@@ -202,9 +252,40 @@ class IndividualToIMLLEnricher(Enricher):
                     other_applicant = app2
 
             if other_applicant:
-                other_ind = Individual.from_string(other_applicant)
-                self.create_node(stamp(other_ind))
-                self.create_relationship(other_ind, license_obj, "HOLDS_LICENSE")
-                self.create_relationship(individual, other_ind, "MARRIED_TO")
+                spouse_name = _display_name(other_applicant)
+                spouse_ind = Individual.from_string(spouse_name)
+                mark_related(spouse_ind, ROLE_RELATED_PERSON)
+                skey = person_key(spouse_name, None)
+                if not tracker.node_seen(skey):
+                    tracker.mark_node(skey)
+                    self.create_node(stamp(spouse_ind, source=SOURCE))
+                if tracker.should_create_relationship(skey, lic_key, "HOLDS_LICENSE"):
+                    self.create_relationship(
+                        spouse_ind, license_obj, "HOLDS_LICENSE", properties=prov
+                    )
+                if tracker.should_create_relationship(seed_key, skey, "MARRIED_TO"):
+                    self.create_relationship(
+                        individual, spouse_ind, "MARRIED_TO", properties=prov
+                    )
+
+            # The officiant is a professional contact, not a subject.
+            officiant = record.get("officiant") or ""
+            if officiant:
+                off_name = _display_name(officiant)
+                if _normalize_name(off_name) != _normalize_name(
+                    individual.full_name or ""
+                ):
+                    off_ind = Individual.from_string(off_name)
+                    mark_related(off_ind, ROLE_ORGANIZATION_CONTACT)
+                    okey = person_key(off_name, None)
+                    if not tracker.node_seen(okey):
+                        tracker.mark_node(okey)
+                        self.create_node(stamp(off_ind, source=SOURCE))
+                    if tracker.should_create_relationship(
+                        okey, lic_key, "OFFICIATED"
+                    ):
+                        self.create_relationship(
+                            off_ind, license_obj, "OFFICIATED", properties=prov
+                        )
 
         return results

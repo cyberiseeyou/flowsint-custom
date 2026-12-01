@@ -7,7 +7,6 @@ Calls the Kali-local OSINT host API
 (http://host.docker.internal:8000/trigger-holehe).
 """
 
-import requests
 from typing import Any, Dict, List, Optional, Set, Union
 
 from flowsint_core.core.enricher_base import Enricher
@@ -15,9 +14,15 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Email, Website
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
+from flowsint_enrichers.osint_common import (
+    RelationshipTracker,
+    host_api_post,
+    provenance,
+    stamp,
+)
 
-API_URL = "http://host.docker.internal:8000/trigger-holehe"
+API_PATH = "/trigger-holehe"
+SOURCE = "holehe"
 
 
 @flowsint_enricher
@@ -91,29 +96,22 @@ class EmailToHoleheEnricher(Enricher):
             self.sketch_id,
             {"message": f"[Holehe] Checking email {value}..."},
         )
-        try:
-            response = requests.post(
-                API_URL, json={"email": value}, timeout=300
-            )
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("error"):
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[Holehe] API returned error: {data['error']}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[Holehe] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[Holehe] Exception triggering API: {exc}"}
-            )
-            return None
+        status, data = host_api_post(
+            API_PATH, {"email": value}, timeout=300
+        )
+        if status == 200:
+            if data.get("error"):
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[Holehe] API returned error: {data['error']}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[Holehe] API request failed with status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Check emails with Holehe."""
@@ -156,16 +154,18 @@ class EmailToHoleheEnricher(Enricher):
         if not self._graph_service:
             return results
 
-        seen: Set[str] = set()
+        tracker = RelationshipTracker()
         for extraction in self._extracted_data:
             email = extraction["email"]
-            self.create_node(stamp(email))
+            self.create_node(stamp(email, source=SOURCE))
             for site in extraction["sites"]:
-                key = str(site.url)
-                if key in seen:
-                    continue
-                seen.add(key)
-                self.create_node(stamp(site))
-                self.create_relationship(email, site, "REGISTERED_ON")
+                key = f"website:{site.url}"
+                if not tracker.node_seen(key):
+                    tracker.mark_node(key)
+                    self.create_node(stamp(site, source=SOURCE))
+                if tracker.should_create_relationship(
+                    f"email:{email.email}", key, "REGISTERED_ON"
+                ):
+                    self.create_relationship(email, site, "REGISTERED_ON", properties=provenance(SOURCE))
 
         return results

@@ -4,23 +4,36 @@ Input: an Individual node. Output: the enriched Individual plus the full
 FTN fan-out — current + past addresses (Location), phone numbers (Phone),
 and relatives/associates (Individual).
 
-Calls the Kali-local OSINT host API
-(http://host.docker.internal:8000/trigger-ftn), which wraps ftn.py
-(Scrapling StealthyFetcher, headful real Chrome, persistent profile —
-the same browser structure as the TPS scraper).
+Calls the host API bridge (/trigger-ftn), which wraps ftn.py.
+
+Investigation-role rules: the seed Individual (and its FTN profile,
+linked SAME_AS) is the primary subject. Relatives and associates are
+related people with enrichment blocked.
 """
 
-import requests
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
 from flowsint_types import Individual, Location, Phone
 
+from flowsint_enrichers.osint_common import (
+    ROLE_ASSOCIATE,
+    ROLE_RELATED_PERSON,
+    RelationshipTracker,
+    age_from_yyyy_mm,
+    host_api_post,
+    mark_related,
+    mark_subject,
+    names_match,
+    person_key,
+    provenance,
+    stamp,
+)
+from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.common import stamp
 
-API_URL = "http://host.docker.internal:8000/trigger-ftn"
+SOURCE = "familytreenow"
 
 
 @flowsint_enricher
@@ -72,6 +85,12 @@ class IndividualToFtnEnricher(Enricher):
             raise ValueError(f"Expected list input, got {type(data).__name__}")
         cleaned: List[InputType] = []
         for item in data:
+            try:
+                assert_enrichment_allowed(item)
+            except ValueError as exc:
+                Logger.error(self.sketch_id, {"message": str(exc)})
+                continue
+
             if isinstance(item, str):
                 cleaned.append(Individual.from_string(item.strip()))
             elif isinstance(item, dict) and item.get("full_name"):
@@ -99,11 +118,6 @@ class IndividualToFtnEnricher(Enricher):
                     middle = " ".join(parts[1:-1])
         return {"first": first, "middle": middle, "last": last}
 
-    def _citystatezip(self, ind: Individual) -> str:
-        """Best-effort city/state for the search (from place_of_residence)."""
-        place = (ind.place_of_residence or "").strip()
-        return place
-
     def __run_on_host(self, ind: Individual) -> Optional[Dict[str, Any]]:
         """Call the host API FamilyTreeNow endpoint."""
         parts = self._name_parts(ind)
@@ -113,7 +127,7 @@ class IndividualToFtnEnricher(Enricher):
             "first": parts["first"],
             "middle": parts["middle"],
             "last": parts["last"],
-            "citystatezip": self._citystatezip(ind),
+            "citystatezip": (ind.place_of_residence or "").strip(),
         }
         if ind.age is not None:
             body["age"] = ind.age
@@ -121,32 +135,23 @@ class IndividualToFtnEnricher(Enricher):
             self.sketch_id,
             {"message": f"[FTN] Searching {parts['first']} {parts['last']}..."},
         )
-        try:
-            response = requests.post(API_URL, json=body, timeout=300)
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("status") == "error":
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"[FTN] API returned error: {data.get('error')}"},
-                    )
-                    return None
-                return data
-            Logger.error(
-                self.sketch_id,
-                {"message": f"[FTN] API request failed with status {response.status_code}"},
-            )
-            return None
-        except Exception as exc:  # noqa: BLE001 - log and continue
-            Logger.error(
-                self.sketch_id, {"message": f"[FTN] Exception triggering API: {exc}"}
-            )
-            return None
+        status, data = host_api_post("/trigger-ftn", body, timeout=300)
+        if status == 200:
+            if data.get("status") == "error":
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[FTN] API returned error: {data.get('error')}"},
+                )
+                return None
+            return data
+        Logger.error(
+            self.sketch_id,
+            {"message": f"[FTN] API request failed with status {status}: {data.get('error', '')}"},
+        )
+        return None
 
     def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
         """Build an Individual from an FTN person dict."""
-        from flowsint_enrichers.common import age_from_yyyy_mm
-
         name = person.get("name") or ""
         ind = Individual.from_string(name) if name else Individual(full_name=name)
         if person.get("age"):
@@ -199,13 +204,14 @@ class IndividualToFtnEnricher(Enricher):
             person = outcome.get("person", {})
             if not person:
                 continue
+            # The seed is the subject; its FTN profile is the same person.
+            mark_subject(ind)
             enriched_ind = self._person_to_individual(person)
+            mark_subject(enriched_ind)
             # Name-variant update: if FTN found a different (formal) name
             # than the seed (e.g. seed "Jim Behnke", found "James Behnke"),
             # update the seed node to the formal name and keep the seed
             # name as an alias instead of creating a duplicate node.
-            from flowsint_enrichers.common import names_match
-
             found_name = (person.get("name") or "").strip()
             seed_name = (ind.full_name or "").strip()
             if found_name and seed_name and not names_match(found_name, seed_name):
@@ -222,71 +228,96 @@ class IndividualToFtnEnricher(Enricher):
             self._extracted_data.append(
                 {"individual": ind, "enriched": enriched_ind, "person": person}
             )
-            enriched.append(stamp(enriched_ind))
+            enriched.append(stamp(enriched_ind, source=SOURCE))
 
         return enriched
 
     def postprocess(
         self, results: List[OutputType], original_input: List[InputType]
     ) -> List[OutputType]:
-        """Create the FTN fan-out: addresses, phones, relatives, associates."""
+        """Create the FTN fan-out: addresses, phones, relatives, associates.
+
+        Nodes dedupe by key; relationships dedupe by (source, target,
+        type) — a person who is a relative of one subject and an
+        associate of another keeps both edges.
+        """
         if not self._graph_service:
             return results
 
-        seen_addresses: Set[str] = set()
-        seen_phones: Set[str] = set()
-        seen_people: Set[str] = set()
-
+        tracker = RelationshipTracker()
+        prov = provenance(SOURCE)
         for extraction in self._extracted_data:
             ind = extraction["individual"]
             enriched = extraction["enriched"]
             person = extraction["person"]
 
-            self.create_node(stamp(ind))
-            self.create_node(stamp(enriched))
-            self.create_relationship(enriched, ind, "SAME_AS")
+            self.create_node(stamp(ind, source=SOURCE))
+            self.create_node(stamp(enriched, source=SOURCE))
+            src_key = person_key(
+                enriched.full_name or "", getattr(enriched, "age", None)
+            )
+            seed_key = person_key(ind.full_name or "", getattr(ind, "age", None))
+            if tracker.should_create_relationship(src_key, seed_key, "SAME_AS"):
+                self.create_relationship(
+                    enriched, ind, "SAME_AS", properties=prov
+                )
 
             curr = person.get("current_address") or {}
             if curr.get("street"):
                 loc = self._addr_to_location(curr)
-                key = f"{loc.address}_{loc.city}_{loc.zip}"
-                if key not in seen_addresses:
-                    seen_addresses.add(key)
-                    self.create_node(stamp(loc))
-                    self.create_relationship(enriched, loc, "LIVES_AT")
+                key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
+                if not tracker.node_seen(key):
+                    tracker.mark_node(key)
+                    self.create_node(stamp(loc, source=SOURCE))
+                if tracker.should_create_relationship(src_key, key, "LIVES_AT"):
+                    self.create_relationship(
+                        enriched, loc, "LIVES_AT", properties=prov
+                    )
 
             for addr in person.get("past_addresses", []):
                 if not addr.get("street"):
                     continue
                 loc = self._addr_to_location(addr)
-                key = f"{loc.address}_{loc.city}_{loc.zip}"
-                if key not in seen_addresses:
-                    seen_addresses.add(key)
-                    self.create_node(stamp(loc))
-                    self.create_relationship(enriched, loc, "LIVED_AT")
+                key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
+                if not tracker.node_seen(key):
+                    tracker.mark_node(key)
+                    self.create_node(stamp(loc, source=SOURCE))
+                if tracker.should_create_relationship(src_key, key, "LIVED_AT"):
+                    self.create_relationship(
+                        enriched, loc, "LIVED_AT", properties=prov
+                    )
 
             for phone_info in person.get("phones", []):
                 num = phone_info.get("number")
-                if num and num not in seen_phones:
-                    seen_phones.add(num)
-                    phone_obj = Phone(number=num)
-                    self.create_node(stamp(phone_obj))
-                    self.create_relationship(enriched, phone_obj, "HAS_PHONE")
+                if not num:
+                    continue
+                key = f"phone:{num}"
+                phone_obj = Phone(number=num)
+                if not tracker.node_seen(key):
+                    tracker.mark_node(key)
+                    self.create_node(stamp(phone_obj, source=SOURCE))
+                if tracker.should_create_relationship(src_key, key, "HAS_PHONE"):
+                    self.create_relationship(
+                        enriched, phone_obj, "HAS_PHONE", properties=prov
+                    )
 
-            for rel in person.get("relatives", []):
-                name = rel.get("name")
-                if name and name not in seen_people:
-                    seen_people.add(name)
+            for category, rel_type, role in [
+                ("relatives", "RELATED_TO", ROLE_RELATED_PERSON),
+                ("associates", "ASSOCIATED_WITH", ROLE_ASSOCIATE),
+            ]:
+                for rel in person.get(category, []):
+                    name = rel.get("name")
+                    if not name:
+                        continue
                     rel_ind = self._person_to_individual(rel)
-                    self.create_node(stamp(rel_ind))
-                    self.create_relationship(enriched, rel_ind, "RELATED_TO")
-
-            for assoc in person.get("associates", []):
-                name = assoc.get("name")
-                if name and name not in seen_people:
-                    seen_people.add(name)
-                    assoc_ind = self._person_to_individual(assoc)
-                    self.create_node(stamp(assoc_ind))
-                    self.create_relationship(enriched, assoc_ind, "ASSOCIATED_WITH")
+                    mark_related(rel_ind, role)
+                    key = person_key(name, getattr(rel_ind, "age", None))
+                    if not tracker.node_seen(key):
+                        tracker.mark_node(key)
+                        self.create_node(stamp(rel_ind, source=SOURCE))
+                    if tracker.should_create_relationship(src_key, key, rel_type):
+                        self.create_relationship(
+                            enriched, rel_ind, rel_type, properties=prov
+                        )
 
         return results
