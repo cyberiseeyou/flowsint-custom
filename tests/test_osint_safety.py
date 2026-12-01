@@ -127,6 +127,47 @@ def test_enrichment_policy_allows_explicit_primary_subject():
     osint_policy.assert_enrichment_allowed(Primary())
 
 
+def test_enrichment_policy_allows_family_member():
+    # Relatives are unrestricted (Mat, 2026-12-01).
+    class Relative:
+        full_name = "Relative POI"
+        investigation_role = "family_member"
+        enrichment_allowed = True
+
+    osint_policy.assert_enrichment_allowed(Relative())
+    assert osint_policy.is_enrichment_allowed(
+        {"investigation_role": "family_member", "enrichment_allowed": "true"}
+    )
+
+
+def test_enrichment_policy_blocks_associate_even_if_flagged():
+    class Associate:
+        full_name = "Associate POI"
+        investigation_role = "associate"
+        enrichment_allowed = True
+
+    try:
+        osint_policy.assert_enrichment_allowed(Associate())
+    except ValueError as exc:
+        assert "disabled" in str(exc)
+    else:
+        raise AssertionError("associates must stay restricted")
+
+
+def test_mark_family_and_mark_related_interplay():
+    class Node:
+        investigation_role = "associate"
+        enrichment_allowed = False
+
+    node = osint_common.mark_family(Node())
+    assert node.investigation_role == "family_member"
+    assert node.enrichment_allowed is True
+    # A later associate marking must not downgrade family status.
+    node = osint_common.mark_related(node, osint_common.ROLE_ASSOCIATE)
+    assert node.investigation_role == "family_member"
+    assert node.enrichment_allowed is True
+
+
 def test_host_api_client_fails_closed_without_token():
     client = load_module(
         "osint_host_api_client", ROOT / "enrichers" / "host_api_client.py"

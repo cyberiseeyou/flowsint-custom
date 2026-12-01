@@ -30,6 +30,9 @@ def _load_host_api():
     tps = types.ModuleType("tps")
     tps.TruePeopleSearch = object  # type: ignore[attr-defined]
     sys.modules.setdefault("tps", tps)
+    # Wave 2 _run_* functions import scraper modules lazily; make
+    # them importable the way tps_project is on Kali.
+    sys.path.insert(0, str(ROOT / "scrapers"))
     os.environ["TPS_HOST_API_TOKEN"] = TOKEN
     spec = importlib.util.spec_from_file_location(
         "tps_host_api_under_test", ROOT / "host-api" / "tps_host_api.py"
@@ -122,6 +125,46 @@ class HostApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(body.get("match_found"))
         self.assertIn("required", body.get("error", ""))
+
+    def test_wave2_validation_errors_without_browser(self) -> None:
+        cases = [
+            ("/trigger-anywho", {}),
+            ("/trigger-idcrawl", {}),
+            ("/trigger-nuwber", {}),
+            ("/trigger-deepfind", {}),
+            ("/trigger-social-profile", {}),
+            ("/trigger-bluesky", {}),
+            ("/trigger-legacy", {}),
+            ("/trigger-github-emails", {}),
+            ("/trigger-email-permutations", {}),
+            ("/trigger-xposedornot", {}),
+            ("/trigger-hibp", {}),
+            ("/trigger-socialscan", {}),
+            ("/trigger-dorks", {}),
+            ("/trigger-reverse-image", {}),
+            ("/trigger-exif", {}),
+        ]
+        for path, payload in cases:
+            with self.subTest(path=path):
+                status, body = self._request("POST", path, payload)
+                self.assertEqual(status, 200)
+                error = body.get("error") or (body.get("errors") or {}).get("input", "")
+                self.assertIn("required", str(error))
+
+    def test_records_directory_defaults(self) -> None:
+        status, body = self._request("POST", "/trigger-records-directory", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body.get("jurisdiction"), "IN")
+        self.assertIn("Indiana MyCase", body.get("markdown", ""))
+
+    def test_social_profile_unknown_platform(self) -> None:
+        status, body = self._request(
+            "POST", "/trigger-social-profile",
+            {"platform": "myspace", "handle": "janeq"},
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(body.get("found"))
+        self.assertIn("unknown platform", body.get("error", ""))
 
     def test_execute_merge_candidate_missing_fields(self) -> None:
         status, body = self._request(
