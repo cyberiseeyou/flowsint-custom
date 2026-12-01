@@ -40,6 +40,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 import requests
 
 from flowsint_enrichers import partial_identifiers as _pi
+from flowsint_enrichers import temporal_relevance as _tr
 
 logger = logging.getLogger("flowsint_enrichers.osint_common")
 
@@ -627,6 +628,19 @@ def reconcile_partials(
     return completions
 
 
+def set_node_prop(node: Any, key: str, value: Any) -> Any:
+    """Set a property on a flowsint node object (public wrapper).
+
+    Enrichers use this for investigation props (holder_kind,
+    temporal_relevance, ...) that must persist as node properties.
+    """
+    try:
+        _set_prop(node, key, value)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("set_node_prop %s failed: %s", key, exc)
+    return node
+
+
 def mark_subject(node: Any) -> Any:
     """Mark an Individual as the primary investigation subject.
 
@@ -820,6 +834,8 @@ def fan_out_tps_person(
     tps_data: Dict[str, Any],
     tracker: RelationshipTracker,
     source: str = "truepeoplesearch",
+    fan_out_level: str = "full",
+    subject_authorized: bool = False,
 ) -> None:
     """Create identifier/relative nodes + relationships for one TPS person.
 
@@ -828,10 +844,24 @@ def fan_out_tps_person(
     a phone/email/address/relative, the second person's relationship
     was silently dropped. Here nodes dedupe by key and relationships
     dedupe by (source, target, type) via ``tracker``, so shared
-    identifiers keep every edge. Relatives are marked family_member
-    (unrestricted enrichment targets); associates stay restricted.
-    Every created node and edge carries provenance (collected_at,
-    source, classification).
+    identifiers keep every edge. Every created node and edge carries
+    provenance (collected_at, source, classification), and edges
+    carry the temporal data the source reported: HAS_PHONE gets
+    ``last_reported`` (when the number was last reported for this
+    person), LIVED_AT gets ``valid_from``/``valid_until`` from the
+    reported residence period, LIVES_AT gets ``is_current``. Those
+    dates drive temporal-relevance analysis (see
+    temporal_relevance.py): a shared phone only implies a possible
+    connection when the two holdings overlap in time.
+
+    Fan-out discipline: ``fan_out_level="full"`` imports relatives
+    and associates; ``"discovery"`` imports identifiers and
+    addresses only (reverse-lookup discoveries). Relatives are
+    marked family_member (enrichment-authorized) only when
+    ``subject_authorized`` is true -- the fan-out subject is a
+    designated subject or family member. The relatives of a
+    discovered, restricted person stay restricted: being related to
+    a phone holder does not make someone family of the subject.
 
     Args:
         enricher: The running enricher (create_node/create_relationship).
@@ -839,6 +869,9 @@ def fan_out_tps_person(
         tps_data: The TPS person dict from the host API.
         tracker: Run-scoped RelationshipTracker (one per postprocess).
         source: Provenance source identifier.
+        fan_out_level: "full" or "discovery".
+        subject_authorized: True when the fan-out subject is an
+            authorized investigation subject/relative.
     """
     from flowsint_types import Email, Individual, Phone
 
@@ -861,8 +894,17 @@ def fan_out_tps_person(
             tracker.mark_node(key)
             enricher.create_node(stamp(phone_obj, source=source))
         if tracker.should_create_relationship(src_key, key, "HAS_PHONE"):
+            phone_props = provenance(source)
+            last_reported = phone_info.get("last_reported")
+            if last_reported:
+                normalized = _tr.format_month_index(
+                    _tr.parse_month(last_reported)
+                )
+                phone_props["last_reported"] = normalized or str(last_reported)
+            if phone_info.get("possible_primary"):
+                phone_props["possible_primary"] = True
             enricher.create_relationship(
-                individual, phone_obj, "HAS_PHONE", properties=prov
+                individual, phone_obj, "HAS_PHONE", properties=phone_props
             )
         if not individual.phone_numbers:
             individual.phone_numbers = []
@@ -895,8 +937,16 @@ def fan_out_tps_person(
             tracker.mark_node(key)
             enricher.create_node(stamp(loc, source=source))
         if tracker.should_create_relationship(src_key, key, "LIVES_AT"):
+            lives_props = provenance(source)
+            lives_props["is_current"] = True
+            curr_period = _tr.period_from_reported(
+                curr_addr.get("reported_period")
+            )
+            valid_from = _tr.format_month_index(curr_period.start)
+            if valid_from:
+                lives_props["valid_from"] = valid_from
             enricher.create_relationship(
-                individual, loc, "LIVES_AT", properties=prov
+                individual, loc, "LIVES_AT", properties=lives_props
             )
         individual.current_address = loc
 
@@ -907,18 +957,41 @@ def fan_out_tps_person(
             tracker.mark_node(key)
             enricher.create_node(stamp(loc, source=source))
         if tracker.should_create_relationship(src_key, key, "LIVED_AT"):
+            lived_props = provenance(source)
+            period = _tr.period_from_reported(
+                prev_addr.get("reported_period")
+            )
+            valid_from = _tr.format_month_index(period.start)
+            valid_until = _tr.format_month_index(period.end)
+            if valid_from:
+                lived_props["valid_from"] = valid_from
+            if valid_until:
+                lived_props["valid_until"] = valid_until
+            reported = prev_addr.get("reported_period")
+            raw = (
+                reported.get("raw")
+                if isinstance(reported, dict)
+                else reported
+            )
+            if raw:
+                lived_props["reported_period_raw"] = str(raw)
             enricher.create_relationship(
-                individual, loc, "LIVED_AT", properties=prov
+                individual, loc, "LIVED_AT", properties=lived_props
             )
         if not individual.previous_addresses:
             individual.previous_addresses = []
         if loc not in individual.previous_addresses:
             individual.previous_addresses.append(loc)
 
-    for category, rel_type, is_family in [
-        ("possible_relatives", "RELATED_TO", True),
-        ("possible_associates", "ASSOCIATED_WITH", False),
-    ]:
+    people_categories = (
+        []
+        if fan_out_level == "discovery"
+        else [
+            ("possible_relatives", "RELATED_TO", True),
+            ("possible_associates", "ASSOCIATED_WITH", False),
+        ]
+    )
+    for category, rel_type, is_family in people_categories:
         for person_dict in tps_data.get(category, []):
             rel_name = person_dict.get("name")
             if not rel_name:
@@ -928,8 +1001,12 @@ def fan_out_tps_person(
             rel_individual = Individual.from_string(rel_name)
             if rel_age:
                 rel_individual.age = rel_age
-            if is_family:
+            if is_family and subject_authorized:
                 mark_family(rel_individual)
+            elif is_family:
+                # Family of a restricted discovery stays restricted:
+                # related to a holder is not family of the subject.
+                mark_related(rel_individual, ROLE_RELATED_PERSON)
             else:
                 mark_related(rel_individual, ROLE_ASSOCIATE)
             if not tracker.node_seen(key):
@@ -972,6 +1049,406 @@ def fan_out_tps_person(
     # the props mutated above (phones/emails strings, reconciled
     # partials, current/previous addresses) with a second upsert.
     enricher.create_node(stamp(individual, source=source))
+
+
+# ---------------------------------------------------------------------------
+# Reverse-lookup owner resolution + same-person checks
+#
+# A reverse lookup (phone/email -> person) can return someone other
+# than the person the graph already ties to that identifier: numbers
+# and addresses are reassigned. Before fanning out a reverse-lookup
+# result, resolve who the graph says owns the identifier and verify
+# whether the result is that same person. A different holder gets
+# holder discipline (node + annotated edge, temporal verdict), not a
+# full record import. See temporal_relevance.py.
+# ---------------------------------------------------------------------------
+
+
+def _digits10(value: Any) -> str:
+    """Last-10-digits form of a phone value."""
+    return re.sub(r"\D", "", str(value or ""))[-10:]
+
+
+def place_key(city: Any, state: Any) -> str:
+    """Readable place key for temporal comparisons, e.g. "Terre Haute, IN"."""
+    city_text = str(city or "").strip()
+    state_text = str(state or "").strip().upper()
+    if not city_text and not state_text:
+        return ""
+    if city_text and state_text:
+        return f"{city_text.title()}, {state_text}"
+    return city_text.title() or state_text
+
+
+def _birth_year_from_props(props: Dict[str, Any]) -> Optional[int]:
+    """Birth year from Individual props (birth_date YYYY[-MM[-DD]])."""
+    raw = str(props.get("birth_date") or "")
+    m = re.match(r"^(\d{4})", raw)
+    return int(m.group(1)) if m else None
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def graph_identifier_owners(
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    edge_label: str,
+    identifier_match: Any,
+) -> List[Dict[str, Any]]:
+    """Graph Individuals linked to an identifier node, as fact dicts.
+
+    Args:
+        nodes: Normalized graph nodes (report_builder.normalize_graph).
+        edges: Normalized graph edges.
+        edge_label: "HAS_PHONE" or "HAS_EMAIL".
+        identifier_match: Callable(identifier node dict) -> bool.
+
+    Returns:
+        One fact dict per owner Individual: node_id, name, aliases,
+        birth_year, age, role, authorized, cities (place keys),
+        streets, phones (digits set), emails (lowercase set),
+        relatives (lowercase names), residence_periods
+        [(place_key, Period)], identifier_last_reported.
+    """
+    by_id = {n["id"]: n for n in nodes}
+    owner_ids: List[str] = []
+    identifier_edge_props: Dict[str, Dict[str, Any]] = {}
+    for edge in edges:
+        if edge.get("label") != edge_label:
+            continue
+        target = by_id.get(edge.get("target"))
+        if target is None or not identifier_match(target):
+            continue
+        source_id = edge.get("source")
+        if source_id in by_id and source_id not in owner_ids:
+            owner_ids.append(source_id)
+            identifier_edge_props[source_id] = (
+                edge.get("properties") or edge.get("props") or {}
+            )
+    owners: List[Dict[str, Any]] = []
+    for owner_id in owner_ids:
+        node = by_id[owner_id]
+        props = node.get("props") or {}
+        facts: Dict[str, Any] = {
+            "node_id": owner_id,
+            "name": str(
+                props.get("full_name")
+                or props.get("nodeLabel")
+                or node.get("label")
+                or ""
+            ),
+            "aliases": [str(a) for a in props.get("aliases") or []],
+            "birth_year": _birth_year_from_props(props),
+            "age": _int_or_none(props.get("age")),
+            "role": str(props.get("investigation_role") or ""),
+            "authorized": not enrichment_blocked(props),
+            "cities": set(),
+            "streets": set(),
+            "phones": set(),
+            "emails": set(),
+            "relatives": set(),
+            "residence_periods": [],
+            "identifier_last_reported": identifier_edge_props.get(
+                owner_id, {}
+            ).get("last_reported"),
+        }
+        for raw in props.get("phones") or []:
+            digits = _digits10(raw)
+            if digits:
+                facts["phones"].add(digits)
+        for raw in props.get("emails") or []:
+            text = str(raw).strip().lower()
+            if text:
+                facts["emails"].add(text)
+        for edge in edges:
+            if edge.get("source") != owner_id and edge.get("target") != owner_id:
+                continue
+            other_id = (
+                edge.get("target")
+                if edge.get("source") == owner_id
+                else edge.get("source")
+            )
+            other = by_id.get(other_id)
+            if other is None:
+                continue
+            other_props = other.get("props") or {}
+            other_type = str(other.get("type") or "").lower()
+            label = str(edge.get("label") or "")
+            edge_props = edge.get("properties") or edge.get("props") or {}
+            if "phone" in other_type:
+                digits = _digits10(
+                    other_props.get("number")
+                    or other_props.get("nodeLabel")
+                    or other.get("label")
+                )
+                if digits:
+                    facts["phones"].add(digits)
+            elif "email" in other_type:
+                text = str(
+                    other_props.get("email")
+                    or other_props.get("nodeLabel")
+                    or other.get("label")
+                    or ""
+                ).strip().lower()
+                if text:
+                    facts["emails"].add(text)
+            elif "location" in other_type:
+                key = place_key(
+                    other_props.get("city"), other_props.get("state")
+                )
+                street = str(other_props.get("address") or "").strip().lower()
+                if key:
+                    facts["cities"].add(key)
+                if street:
+                    facts["streets"].add(street)
+                if label in ("LIVES_AT", "LIVED_AT") and key:
+                    facts["residence_periods"].append(
+                        (
+                            key,
+                            _tr.Period(
+                                start=_tr.parse_month(
+                                    edge_props.get("valid_from")
+                                ),
+                                end=_tr.parse_month(
+                                    edge_props.get("valid_until")
+                                ),
+                                current=bool(
+                                    edge_props.get("is_current")
+                                    or label == "LIVES_AT"
+                                ),
+                            ),
+                        )
+                    )
+            elif "individual" in other_type and label in (
+                "RELATED_TO",
+                "ASSOCIATED_WITH",
+            ):
+                name = str(
+                    other_props.get("full_name")
+                    or other_props.get("nodeLabel")
+                    or other.get("label")
+                    or ""
+                ).strip().lower()
+                if name:
+                    facts["relatives"].add(name)
+        owners.append(facts)
+    return owners
+
+
+def merge_owner_facts(owners: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Union owner facts across duplicate nodes of one person.
+
+    A subject often exists as several graph nodes (Kenny Ingram /
+    Kenneth R Ingram) before merges run. Holder analysis must see
+    the union of their temporal data, or the verdict depends on
+    which duplicate the lookup happened to pick.
+    """
+    if not owners:
+        return {}
+    merged = dict(owners[0])
+    for key in ("cities", "streets", "phones", "emails", "relatives"):
+        union: Set[Any] = set()
+        for owner in owners:
+            union |= set(owner.get(key) or set())
+        merged[key] = union
+    periods: List[Tuple[str, Any]] = []
+    for owner in owners:
+        periods.extend(owner.get("residence_periods") or [])
+    merged["residence_periods"] = periods
+    aliases: List[str] = []
+    for owner in owners:
+        for name in [owner.get("name")] + list(owner.get("aliases") or []):
+            if name and name not in aliases:
+                aliases.append(str(name))
+    merged["aliases"] = aliases
+    latest: Optional[int] = None
+    latest_raw: Optional[str] = None
+    for owner in owners:
+        idx = _tr.parse_month(owner.get("identifier_last_reported"))
+        if idx is not None and (latest is None or idx > latest):
+            latest = idx
+            latest_raw = owner.get("identifier_last_reported")
+    merged["identifier_last_reported"] = latest_raw
+    merged["authorized"] = any(o.get("authorized") for o in owners)
+    return merged
+
+
+def tps_candidate_facts(person: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a TPS person detail dict into comparison facts.
+
+    Mirrors the graph-owner fact shape so same_person() can compare
+    the two sides symmetrically. Phone facts keep each number's
+    last_reported date for tenure analysis.
+    """
+    name = (
+        person.get("canonical_name")
+        or person.get("name")
+        or person.get("full_name")
+        or ""
+    )
+    born_yyyy_mm = born_to_yyyy_mm(person.get("born")) if person.get("born") else None
+    birth_year = int(born_yyyy_mm[:4]) if born_yyyy_mm else None
+    facts: Dict[str, Any] = {
+        "name": str(name),
+        "aliases": [str(a) for a in person.get("aliases") or []],
+        "birth_year": birth_year,
+        "age": _int_or_none(person.get("age")),
+        "cities": set(),
+        "streets": set(),
+        "phones": {},
+        "emails": set(),
+        "relatives": set(),
+        "residence_periods": [],
+    }
+    curr = person.get("current_address") or {}
+    if curr:
+        key = place_key(curr.get("city"), curr.get("state"))
+        if key:
+            facts["cities"].add(key)
+            curr_period = _tr.period_from_reported(curr.get("reported_period"))
+            facts["residence_periods"].append(
+                (key, _tr.Period(start=curr_period.start, current=True))
+            )
+        street = str(curr.get("street") or "").strip().lower()
+        if street:
+            facts["streets"].add(street)
+    for prev in person.get("previous_addresses") or []:
+        key = place_key(prev.get("city"), prev.get("state"))
+        if key:
+            facts["cities"].add(key)
+            facts["residence_periods"].append(
+                (key, _tr.period_from_reported(prev.get("reported_period")))
+            )
+        street = str(prev.get("street") or "").strip().lower()
+        if street:
+            facts["streets"].add(street)
+    for phone_info in person.get("phones") or []:
+        digits = _digits10(phone_info.get("number"))
+        if digits:
+            facts["phones"][digits] = phone_info.get("last_reported")
+    for email in person.get("emails") or []:
+        text = str(email).strip().lower()
+        if text:
+            facts["emails"].add(text)
+    for category in ("possible_relatives", "possible_associates"):
+        for entry in person.get(category) or []:
+            rel_name = str(entry.get("name") or "").strip().lower()
+            if rel_name:
+                facts["relatives"].add(rel_name)
+    return facts
+
+
+def _name_tokens(name: str) -> List[str]:
+    """Lowercase alphanumeric name tokens."""
+    return re.findall(r"[a-z]+", (name or "").lower())
+
+
+def _first_last(name: str) -> Tuple[str, str]:
+    """(first, last) tokens of a name, empty strings when absent."""
+    tokens = _name_tokens(name)
+    if not tokens:
+        return "", ""
+    if len(tokens) == 1:
+        return tokens[0], ""
+    return tokens[0], tokens[-1]
+
+
+def _name_agreement(owner_names: List[str], candidate_names: List[str]) -> str:
+    """Name agreement kind: exact | first_last | nickname | none."""
+    best = "none"
+    for owner_name in owner_names:
+        o_first, o_last = _first_last(owner_name)
+        if not o_first:
+            continue
+        for cand_name in candidate_names:
+            c_first, c_last = _first_last(cand_name)
+            if not c_first:
+                continue
+            if " ".join(_name_tokens(owner_name)) == " ".join(
+                _name_tokens(cand_name)
+            ):
+                return "exact"
+            if o_last and o_last == c_last:
+                if o_first == c_first:
+                    best = "first_last"
+                elif (
+                    NICKNAME_TO_FORMAL.get(o_first) == c_first
+                    or NICKNAME_TO_FORMAL.get(c_first) == o_first
+                ):
+                    if best == "none":
+                        best = "nickname"
+    return best
+
+
+def same_person(
+    owner: Dict[str, Any],
+    candidate: Dict[str, Any],
+    exclude_phone_digits: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
+    """Whether a reverse-lookup candidate is the graph owner.
+
+    Mirrors the person-verification gate: name agreement is
+    required, a corroborating fact must agree, and birth/age
+    conflicts hard-reject. The identifier that triggered the lookup
+    never corroborates (both sides hold it by construction).
+
+    Returns:
+        ``(verified, reasons)`` with human-readable audit lines.
+    """
+    reasons: List[str] = []
+    owner_names = [owner.get("name") or ""] + list(owner.get("aliases") or [])
+    cand_names = [candidate.get("name") or ""] + list(
+        candidate.get("aliases") or []
+    )
+    agreement = _name_agreement(owner_names, cand_names)
+    if agreement == "none":
+        return False, [
+            f"candidate {candidate.get('name')!r} does not name-match "
+            f"owner {owner.get('name')!r}"
+        ]
+    reasons.append(f"name agreement: {agreement}")
+    o_birth, c_birth = owner.get("birth_year"), candidate.get("birth_year")
+    if o_birth is not None and c_birth is not None:
+        if abs(o_birth - c_birth) > 2:
+            return False, reasons + [
+                f"birth year conflict: owner {o_birth}, candidate {c_birth}"
+            ]
+    o_age, c_age = owner.get("age"), candidate.get("age")
+    if o_age is not None and c_age is not None and abs(o_age - c_age) > 3:
+        return False, reasons + [
+            f"age conflict: owner {o_age}, candidate {c_age}"
+        ]
+    corroborators: List[str] = []
+    if o_birth is not None and c_birth is not None and o_birth == c_birth:
+        corroborators.append("birth_year")
+    if o_age is not None and c_age is not None and abs(o_age - c_age) <= 2:
+        corroborators.append("age")
+    if set(owner.get("cities") or set()) & set(candidate.get("cities") or set()):
+        corroborators.append("city")
+    if set(owner.get("streets") or set()) & set(candidate.get("streets") or set()):
+        corroborators.append("street")
+    if set(owner.get("emails") or set()) & set(candidate.get("emails") or set()):
+        corroborators.append("email")
+    owner_phones = set(owner.get("phones") or set())
+    cand_phones = set((candidate.get("phones") or {}).keys())
+    shared_phones = owner_phones & cand_phones
+    if exclude_phone_digits:
+        shared_phones.discard(exclude_phone_digits)
+    if shared_phones:
+        corroborators.append("other_phone")
+    if set(owner.get("relatives") or set()) & set(
+        candidate.get("relatives") or set()
+    ):
+        corroborators.append("relative_overlap")
+    if not corroborators:
+        return False, reasons + ["no corroborating fact agrees"]
+    reasons.append("corroborators: " + ", ".join(corroborators))
+    return True, reasons
 
 
 def formal_first_name(first: str) -> Optional[str]:

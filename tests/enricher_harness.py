@@ -234,6 +234,10 @@ def install_stubs() -> Dict[str, Any]:
         "flowsint_enrichers.partial_identifiers",
         ROOT / "enrichers" / "partial_identifiers.py",
     )
+    temporal_relevance = _load_module(
+        "flowsint_enrichers.temporal_relevance",
+        ROOT / "enrichers" / "temporal_relevance.py",
+    )
     osint_common = _load_module(
         "flowsint_enrichers.osint_common", ROOT / "enrichers" / "osint_common.py"
     )
@@ -248,6 +252,7 @@ def install_stubs() -> Dict[str, Any]:
         "host_api_client": host_api_client,
         "report_builder": report_builder,
         "partial_identifiers": partial_identifiers,
+        "temporal_relevance": temporal_relevance,
         "_modules": {
             "flowsint_types": types_mod,
             "flowsint_core": core,
@@ -259,6 +264,7 @@ def install_stubs() -> Dict[str, Any]:
             "flowsint_enrichers.osint_policy": osint_policy,
             "flowsint_enrichers.host_api_client": host_api_client,
             "flowsint_enrichers.partial_identifiers": partial_identifiers,
+            "flowsint_enrichers.temporal_relevance": temporal_relevance,
             "flowsint_enrichers.osint_common": osint_common,
             "flowsint_enrichers.report_builder": report_builder,
         },

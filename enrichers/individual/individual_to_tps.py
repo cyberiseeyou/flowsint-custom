@@ -324,7 +324,17 @@ class IndividualToTpsEnricher(Enricher):
                 continue
 
             self.create_node(stamp(individual, source=SOURCE))
-            fan_out_tps_person(self, individual, tps_data, tracker, source=SOURCE)
+            # Verified subject record: full fan-out, relatives are
+            # family of an authorized subject.
+            fan_out_tps_person(
+                self,
+                individual,
+                tps_data,
+                tracker,
+                source=SOURCE,
+                fan_out_level="full",
+                subject_authorized=True,
+            )
 
             self.log_graph_message(
                 f"Processed TPS data for individual {individual.full_name}"

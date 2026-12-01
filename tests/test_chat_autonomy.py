@@ -1220,3 +1220,108 @@ class TestLowercaseNodeTypes:
         positions = ct.compute_layout(nodes, edges, "family_tree")
         assert positions["c"][1] > positions["p"][1]
         assert positions["ph"][1] > positions["c"][1]
+
+
+# -- search_nodes + summary visibility (Charlene Cosby case) ----------------
+#
+# 2026-12-01: the assistant told Mat a person was "not in the graph"
+# when she was its most-connected node. The summary capped at 25
+# individuals (family crowded her out) and get_graph capped at 60
+# nodes in arbitrary order; no name-search tool existed. These tests
+# pin the fix.
+
+
+def crowded_graph() -> Dict[str, List[Dict[str, Any]]]:
+    """Subject + 35 family + one high-degree restricted holder."""
+    nodes = [
+        node("subj", "Individual", "Kenny Ingram", {
+            "full_name": "Kenny Ingram",
+            "investigation_role": "primary_subject",
+            "enrichment_allowed": True,
+        }),
+        node("holder", "Individual", "Charlene Cosby", {
+            "full_name": "Charlene Cosby",
+            "investigation_role": "related_person",
+            "enrichment_allowed": False,
+            "holder_kind": "current",
+            "temporal_relevance": "non_overlapping",
+            "temporal_basis": "the number changed hands",
+            "aliases": ["Connie Cosby"],
+        }),
+        node("phone", "Phone", "+18128414949"),
+    ]
+    edges = [
+        edge("hp1", "subj", "phone", "HAS_PHONE"),
+        edge("hp2", "holder", "phone", "HAS_PHONE"),
+    ]
+    for i in range(35):
+        nodes.append(node(f"fam{i}", "Individual", f"Family Member {i:02d}", {
+            "full_name": f"Family Member {i:02d}",
+            "investigation_role": "family_member",
+            "enrichment_allowed": True,
+        }))
+        edges.append(edge(f"ef{i}", "subj", f"fam{i}", "RELATED_TO"))
+    for i in range(30):
+        nodes.append(node(f"hn{i}", "Phone", f"+1812555{i:04d}"))
+        edges.append(edge(f"eh{i}", "holder", f"hn{i}", "HAS_PHONE"))
+    return {"nds": nodes, "rls": edges}
+
+
+def test_search_nodes_finds_high_degree_holder() -> None:
+    executor = make_executor(crowded_graph())
+    result = executor.search_nodes("Charlene Cosby")
+    assert result["total_matches"] == 1
+    match = result["matches"][0]
+    assert match["id"] == "holder"
+    assert match["degree"] == 31
+    assert match["investigation_role"] == "related_person"
+    assert match["temporal_relevance"] == "non_overlapping"
+    assert any("+18128414949" in n for n in match["neighbors"])
+
+
+def test_search_nodes_alias_and_partial() -> None:
+    executor = make_executor(crowded_graph())
+    assert executor.search_nodes("Connie")["total_matches"] == 1
+    assert executor.search_nodes("cosby")["total_matches"] == 1
+    assert executor.search_nodes("841-4949")["total_matches"] == 1
+    missing = executor.search_nodes("Nobody Here")
+    assert missing["total_matches"] == 0
+    assert "not in this sketch" in missing["note"]
+
+
+def test_search_nodes_type_filter() -> None:
+    executor = make_executor(crowded_graph())
+    result = executor.search_nodes("Cosby", node_type="Phone")
+    assert result["total_matches"] == 0
+
+
+def test_summary_surfaces_most_connected() -> None:
+    graph = crowded_graph()
+    summary = ct.build_graph_summary(graph["nds"], graph["rls"])
+    assert "Most connected individuals:" in summary
+    assert "Charlene Cosby (degree 31, related_person)" in summary
+    assert "partial list" in summary
+    assert "search_nodes" in summary
+
+
+def test_get_graph_ranking_keeps_holder_visible() -> None:
+    graph = crowded_graph()
+    executor = make_executor(graph)
+    result = executor.get_graph()
+    assert result["nodes_truncated"] is True
+    labels = [n["label"] for n in result["nodes"]]
+    assert "Charlene Cosby" in labels
+    assert "search_nodes" in result["note"]
+
+
+def test_search_nodes_tool_registered() -> None:
+    names = {
+        schema["function"]["name"] for schema in ct.CHAT_TOOL_SCHEMAS
+    }
+    assert "search_nodes" in names
+    executor = make_executor(crowded_graph())
+    import json as _json
+
+    raw = executor.execute("search_nodes", _json.dumps({"query": "Cosby"}))
+    parsed = _json.loads(raw)
+    assert parsed["total_matches"] == 1

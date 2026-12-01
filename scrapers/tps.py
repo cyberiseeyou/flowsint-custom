@@ -4916,17 +4916,15 @@ class TruePeopleSearch:
             outcome.verification["chosen_verdict"] = detail_verdict
 
         if query_age is not None and outcome.person:
-            q_norm = " ".join(_name_parts(subject_name))
-            p_norm = " ".join(_name_parts(outcome.person.get("name", "")))
-
-            name_match = q_norm == p_norm or q_norm in p_norm or p_norm in q_norm
-
-            if not name_match:
-                for alias in outcome.person.get("aliases", []):
-                    a_norm = " ".join(_name_parts(alias))
-                    if q_norm == a_norm or q_norm in a_norm or a_norm in q_norm:
-                        name_match = True
-                        break
+            # Nickname-aware agreement (Kenny == Kenneth): the plain
+            # substring check rejected nickname-seeded subjects whose
+            # TPS record carries the formal name.
+            candidate_names = [outcome.person.get("name", "")] + list(
+                outcome.person.get("aliases", [])
+            )
+            name_match = (
+                pv.name_agreement([subject_name], candidate_names) != "none"
+            )
 
             if not name_match:
                 outcome.match_status = "no_match"

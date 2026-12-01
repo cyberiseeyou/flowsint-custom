@@ -859,6 +859,238 @@ class IndividualEnricherTests(unittest.TestCase):
 
 
 class IdentifierEnricherTests(unittest.TestCase):
+    def _run_phone_tps_with_graph(
+        self, graph: Any, response: Dict[str, Any]
+    ) -> Any:
+        """Run phone_to_tps against a custom graph + host response."""
+        cls = harness.load_enricher("enrichers/phone/phone_to_tps.py")
+        mock = HostMock()
+        HANDLES["host_api_client"].post = mock.post
+        original = HOST_RESPONSES["/trigger-tps-phone"]
+        HOST_RESPONSES["/trigger-tps-phone"] = response
+        try:
+            enricher = cls()
+
+            class _GS:
+                def get_sketch_graph(self) -> Any:
+                    return graph
+
+            enricher._graph_service = _GS()
+            results = asyncio.run(
+                enricher.execute([T["Phone"](number="+18128414949")])
+            )
+            enricher._results = results
+            return enricher
+        finally:
+            HOST_RESPONSES["/trigger-tps-phone"] = original
+
+    def _holder_graph(self) -> Any:
+        """Kenny owns +18128414949 (reported 2019); lived Terre Haute
+        2019-2021, now Indianapolis."""
+        import types as _types
+
+        nodes = [
+            _graph_node("1", "Individual", {
+                "full_name": "Kenny Ingram", "birth_date": "1991-08",
+                "age": 35, "investigation_role": "primary_subject",
+                "enrichment_allowed": True, "source": "tps",
+                "collected_at": "2026-12-01T10:00:00Z",
+            }),
+            _graph_node("2", "Phone", {
+                "number": "+18128414949", "source": "tps",
+                "collected_at": "2026-12-01T10:00:00Z",
+            }),
+            _graph_node("3", "Location", {
+                "address": "2550 N 6th St", "city": "Terre Haute",
+                "state": "IN", "zip": "47804", "source": "tps",
+                "collected_at": "2026-12-01T10:00:00Z",
+            }),
+            _graph_node("4", "Location", {
+                "address": "1 Current Way", "city": "Indianapolis",
+                "state": "IN", "zip": "46201", "source": "tps",
+                "collected_at": "2026-12-01T10:00:00Z",
+            }),
+        ]
+        edges = [
+            _graph_edge("1", "2", "HAS_PHONE", {
+                "source": "tps", "last_reported": "2019-05",
+            }),
+            _graph_edge("1", "3", "LIVED_AT", {
+                "source": "tps", "valid_from": "2019-01",
+                "valid_until": "2021-12",
+            }),
+            _graph_edge("1", "4", "LIVES_AT", {
+                "source": "tps", "is_current": True,
+            }),
+        ]
+        return _types.SimpleNamespace(nodes=nodes, edges=edges)
+
+    def _holder_response(self, th_start: str, th_end: str) -> Dict[str, Any]:
+        """TPS phone reverse: current holder is a different person."""
+        return {
+            "match_found": True,
+            "person": {
+                "name": "Carol Holder",
+                "born": "March 1967",
+                "age": 59,
+                "phones": [
+                    {"number": "8128414949", "last_reported": "Nov 2026"},
+                    {"number": "2695896161", "last_reported": "Oct 2026"},
+                ],
+                "emails": ["carol@example.com"],
+                "current_address": {
+                    "street": "897 Michigan Ave", "city": "Battle Creek",
+                    "state": "MI", "zip": "49014",
+                },
+                "previous_addresses": [{
+                    "street": "1 Old St", "city": "Terre Haute",
+                    "state": "IN", "zip": "47802",
+                    "reported_period": {
+                        "start": th_start, "end": th_end,
+                        "raw": f"({th_start} - {th_end})",
+                    },
+                }],
+                "possible_relatives": [{"name": "Holder Relative", "age": 40}],
+                "possible_associates": [{"name": "Holder Associate", "age": 44}],
+            },
+            "candidates": [
+                {"name": "Carol Holder", "age": 59,
+                 "current_city": "Battle Creek", "current_state": "MI",
+                 "prior_locations": ["Terre Haute, IN"],
+                 "relatives_preview": [], "detail_url": "https://tps.example/carol"},
+                {"name": "Kenny Ingram", "age": 35,
+                 "current_city": "Terre Haute", "current_state": "IN",
+                 "prior_locations": [], "relatives_preview": [],
+                 "detail_url": "https://tps.example/kenny"},
+            ],
+        }
+
+    def test_phone_holder_non_overlapping_no_fanout(self) -> None:
+        # Holder lived in Terre Haute 2008-2012; subject 2019-2021.
+        # Number last reported for subject 2019, holder current.
+        # Sequential tenure + disjoint residence = number reuse.
+        enr = self._run_phone_tps_with_graph(
+            self._holder_graph(),
+            self._holder_response("Jan 2008", "Dec 2012"),
+        )
+        holder = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "Carol Holder"
+        )
+        assert_restricted(self, holder)
+        self.assertEqual(holder.temporal_relevance, "non_overlapping")
+        self.assertEqual(holder.holder_kind, "current")
+        # No fan-out of the holder's record.
+        names = {getattr(n, "full_name", "") for n in enr.created_nodes}
+        self.assertNotIn("Holder Relative", names)
+        self.assertNotIn("Holder Associate", names)
+        labels = {r["label"] for r in enr.created_relationships}
+        self.assertNotIn("RELATED_TO", labels)
+        self.assertNotIn("ASSOCIATED_WITH", labels)
+        self.assertNotIn("POSSIBLE_CONNECTION", labels)
+        has_phone = next(
+            r for r in enr.created_relationships if r["label"] == "HAS_PHONE"
+        )
+        self.assertEqual(has_phone["properties"].get("holder_kind"), "current")
+        self.assertEqual(has_phone["properties"].get("last_reported"), "2026-11")
+        self.assertEqual(
+            has_phone["properties"].get("temporal_relevance"), "non_overlapping"
+        )
+
+    def test_phone_holder_overlapping_flagged_not_fanned(self) -> None:
+        # Holder lived in Terre Haute 2020-2023, overlapping the
+        # subject's 2019-2021 residence: flag for review, still no
+        # fan-out of her record.
+        enr = self._run_phone_tps_with_graph(
+            self._holder_graph(),
+            self._holder_response("Jan 2020", "Dec 2023"),
+        )
+        holder = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "Carol Holder"
+        )
+        self.assertEqual(holder.temporal_relevance, "temporal_overlap")
+        names = {getattr(n, "full_name", "") for n in enr.created_nodes}
+        self.assertNotIn("Holder Relative", names)
+        connections = [
+            r for r in enr.created_relationships
+            if r["label"] == "POSSIBLE_CONNECTION"
+        ]
+        self.assertEqual(len(connections), 1)
+        self.assertTrue(connections[0]["properties"].get("needs_review"))
+        self.assertEqual(
+            connections[0]["properties"].get("temporal_relevance"),
+            "temporal_overlap",
+        )
+
+    def test_phone_holder_already_in_graph_still_holder(self) -> None:
+        # Regression (Charlene Cosby): the holder already has a
+        # HAS_PHONE edge from an earlier import. Matching herself
+        # must not trigger owner mode while an authorized subject
+        # owner exists.
+        import types as _types
+
+        graph = self._holder_graph()
+        graph.nodes.append(_graph_node("5", "Individual", {
+            "full_name": "Carol Holder", "birth_date": "1967-03",
+            "age": 59, "investigation_role": "related_person",
+            "enrichment_allowed": False, "source": "tps",
+            "collected_at": "2026-12-01T10:00:00Z",
+        }))
+        graph.edges.append(_graph_edge("5", "2", "HAS_PHONE", {
+            "source": "tps", "last_reported": "2021-04",
+        }))
+        enr = self._run_phone_tps_with_graph(
+            graph, self._holder_response("Jan 2020", "Dec 2023")
+        )
+        holder = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "Carol Holder"
+        )
+        self.assertEqual(holder.temporal_relevance, "temporal_overlap")
+        names = {getattr(n, "full_name", "") for n in enr.created_nodes}
+        self.assertNotIn("Holder Relative", names)
+        connections = [
+            r for r in enr.created_relationships
+            if r["label"] == "POSSIBLE_CONNECTION"
+        ]
+        self.assertEqual(len(connections), 1)
+
+    def test_phone_owner_verified_full_fanout(self) -> None:
+        # Wave2 graph: Jane owns the number and is the authorized
+        # subject; TPS returns Jane herself -> full fan-out.
+        mock = HostMock()
+        enr = run_wave2_graph_enricher(
+            "enrichers/phone/phone_to_tps.py",
+            [T["Phone"](number="8125550100")], mock,
+        )
+        labels = {r["label"] for r in enr.created_relationships}
+        self.assertIn("RELATED_TO", labels)
+        john = next(
+            n for n in enr.created_nodes
+            if getattr(n, "full_name", "") == "John Public"
+        )
+        assert_family(self, john)
+        lived = [
+            r for r in enr.created_relationships if r["label"] == "LIVED_AT"
+        ]
+        self.assertTrue(lived)
+
+    def test_phone_discovery_imports_no_relatives(self) -> None:
+        # No graph owner: discovery fan-out (identifiers/addresses),
+        # never the discovered person's relatives/associates.
+        mock = HostMock()
+        enr = run_enricher(
+            "enrichers/phone/phone_to_tps.py",
+            [T["Phone"](number="8125550100")], mock,
+        )
+        labels = {r["label"] for r in enr.created_relationships}
+        self.assertNotIn("RELATED_TO", labels)
+        self.assertNotIn("ASSOCIATED_WITH", labels)
+        names = {getattr(n, "full_name", "") for n in enr.created_nodes}
+        self.assertNotIn("John Public", names)
+        self.assertIn("HAS_PHONE", labels)
+
     def test_phone_tps_reverse_restricts_owner(self) -> None:
         mock = HostMock()
         enr = run_enricher(

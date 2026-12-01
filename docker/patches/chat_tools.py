@@ -753,8 +753,24 @@ def build_graph_summary(
     shown = individuals[:GRAPH_SUMMARY_MAX_INDIVIDUALS]
     if shown:
         lines.append(
-            f"Individuals (showing {len(shown)} of {len(individuals)}):"
+            f"Individuals (showing {len(shown)} of {len(individuals)} — "
+            "partial list; anyone not listed may still be in the graph, "
+            "use search_nodes to check):"
         )
+    # The most connected individuals regardless of role: a heavily
+    # linked restricted person (e.g. a phone holder with a large
+    # imported record) must never be invisible in this summary.
+    by_degree = sorted(
+        individuals,
+        key=lambda n: (-len(adj.get(str(n.get("id")), [])), _node_label(n).lower()),
+    )[:5]
+    if by_degree:
+        connected = ", ".join(
+            f"{_node_label(n)} (degree {len(adj.get(str(n.get('id')), []))}, "
+            f"{str(_props_of(n).get('investigation_role') or 'unspecified')})"
+            for n in by_degree
+        )
+        lines.append(f"Most connected individuals: {connected}.")
     for node in shown:
         props = _props_of(node)
         role = str(props.get("investigation_role") or "unspecified")
@@ -866,6 +882,44 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     }
                 },
                 "required": ["node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_nodes",
+            "description": (
+                "Search the active sketch for nodes by name or text: "
+                "matches node labels, full names, aliases, phone "
+                "numbers, and email addresses (case-insensitive "
+                "substring). Returns matching nodes with their ids, "
+                "types, roles, connection counts, and neighbors. Use "
+                "this FIRST whenever the investigator names or tags a "
+                "person or entity, and always before saying someone "
+                "is not in the graph: the graph summary and get_graph "
+                "are truncated on large sketches, so absence from "
+                "them is not evidence of absence."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Name or text to search for, e.g. "
+                            "'Charlene Cosby', 'Cosby', '841-4949'"
+                        ),
+                    },
+                    "node_type": {
+                        "type": "string",
+                        "description": (
+                            "Optional node type filter, e.g. "
+                            "'Individual', 'Phone', 'Location'"
+                        ),
+                    },
+                },
+                "required": ["query"],
             },
         },
     },
@@ -1791,8 +1845,27 @@ class ChatToolExecutor:
         nodes = graph.get("nds", [])
         edges = graph.get("rls", [])
         label_by_id = {n.get("id"): n.get("nodeLabel", "?") for n in nodes}
+        # Rank before capping so truncation keeps subjects, family,
+        # and the most connected nodes instead of arbitrary graph
+        # order (which hid high-degree restricted people entirely).
+        adj = _adjacency(nodes, edges)
+
+        def node_rank(node: Dict[str, Any]) -> Tuple[int, int, int, str]:
+            role = str(
+                _props_of(node).get("investigation_role") or ""
+            ).strip().lower()
+            role_rank = {"primary_subject": 0, "family_member": 1}.get(role, 2)
+            degree = len(adj.get(str(node.get("id")), []))
+            return (
+                _type_rank(str(node.get("nodeType") or "Other")),
+                role_rank,
+                -degree,
+                _node_label(node).lower(),
+            )
+
+        ranked_nodes = sorted(nodes, key=node_rank)
         node_summaries = []
-        for node in nodes[:MAX_GRAPH_NODES]:
+        for node in ranked_nodes[:MAX_GRAPH_NODES]:
             props = node.get("nodeProperties") or {}
             if not isinstance(props, dict):
                 props = {"value": props}
@@ -1822,6 +1895,13 @@ class ChatToolExecutor:
             "node_count": len(nodes),
             "edge_count": len(edges),
             "nodes_truncated": len(nodes) > MAX_GRAPH_NODES,
+            "note": (
+                "Node list is ranked (subjects, family, most connected) "
+                "and capped; nodes not listed may still exist. Use "
+                "search_nodes to find a specific person or entity."
+                if len(nodes) > MAX_GRAPH_NODES
+                else "Complete node list."
+            ),
             "nodes": node_summaries,
             "edges": edge_summaries,
         }
@@ -1876,6 +1956,112 @@ class ChatToolExecutor:
             "type": node.get("nodeType"),
             "label": node.get("nodeLabel"),
             "properties": node.get("nodeProperties") or {},
+        }
+
+    def search_nodes(
+        self, query: str, node_type: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Find nodes by name/text across the whole sketch (no truncation).
+
+        The graph summary and get_graph cap their node lists, so on a
+        large sketch a person can be present yet invisible to both.
+        This search scans every node: label, full_name, aliases, and
+        (for Phone/Email nodes) the identifier itself. Matches rank
+        exact label, then label prefix, then substring, then degree.
+        """
+        graph = self._get_graph_raw()
+        nodes = graph.get("nds", [])
+        edges = graph.get("rls", [])
+        needle = re.sub(r"\s+", " ", str(query or "").strip().lower())
+        if not needle:
+            raise ValueError("search query must not be empty")
+        needle_digits = re.sub(r"\D", "", needle)
+        node_by_id = {str(n.get("id")): n for n in nodes}
+        adj = _adjacency(nodes, edges)
+
+        def match_rank(node: Dict[str, Any]) -> Optional[int]:
+            props = _props_of(node)
+            label = _node_label(node).lower()
+            names = [label]
+            full_name = str(props.get("full_name") or "").lower()
+            if full_name:
+                names.append(full_name)
+            for alias in props.get("aliases") or []:
+                names.append(str(alias).lower())
+            for name in names:
+                if name == needle:
+                    return 0
+            for name in names:
+                if name.startswith(needle):
+                    return 1
+            for name in names:
+                if needle in name:
+                    return 2
+            if needle_digits and len(needle_digits) >= 4:
+                digits = re.sub(r"\D", "", label)
+                if needle_digits in digits:
+                    return 2
+            return None
+
+        scored: List[Tuple[int, int, str, Dict[str, Any]]] = []
+        for node in nodes:
+            if node_type and str(node.get("nodeType") or "").lower() != (
+                node_type.strip().lower()
+            ):
+                continue
+            rank = match_rank(node)
+            if rank is None:
+                continue
+            degree = len(adj.get(str(node.get("id")), []))
+            scored.append((rank, -degree, _node_label(node).lower(), node))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        matches: List[Dict[str, Any]] = []
+        for _rank, neg_degree, _label, node in scored[:20]:
+            props = _props_of(node)
+            neighbors: List[str] = []
+            for nid, edge in adj.get(str(node.get("id")), [])[:12]:
+                neighbor = node_by_id.get(nid)
+                if neighbor is None:
+                    continue
+                edge_label = edge.get("label") or edge.get("type") or "?"
+                neighbors.append(f"{edge_label}: {_node_label(neighbor)}")
+            entry: Dict[str, Any] = {
+                "id": node.get("id"),
+                "type": node.get("nodeType"),
+                "label": _node_label(node),
+                "degree": -neg_degree,
+                "neighbors": neighbors,
+            }
+            role = props.get("investigation_role")
+            if role:
+                entry["investigation_role"] = role
+            birth = _birth_year(props)
+            if birth:
+                entry["birth_year"] = birth
+            for key in (
+                "holder_kind",
+                "temporal_relevance",
+                "temporal_basis",
+                "source",
+                "collected_at",
+            ):
+                if props.get(key):
+                    entry[key] = _truncate(str(props[key]), 200)
+            matches.append(entry)
+        return {
+            "query": query,
+            "total_matches": len(scored),
+            "matches": matches,
+            "note": (
+                "Search covered every node in the sketch. "
+                + (
+                    "No node matches: the person/entity is not in this "
+                    "sketch under that name."
+                    if not scored
+                    else "Use get_node with a match id for full properties."
+                )
+            ),
         }
 
     # -- creation tools (investigation start) ------------------------------
@@ -3465,6 +3651,11 @@ class ChatToolExecutor:
                 result = self.list_enrichers(args.get("input_type"))
             elif name == "get_node":
                 result = self.get_node(str(args["node_id"]))
+            elif name == "search_nodes":
+                result = self.search_nodes(
+                    str(args["query"]),
+                    str(args["node_type"]) if args.get("node_type") else None,
+                )
             elif name == "create_primary_subject":
                 result = self.create_primary_subject(
                     str(args["full_name"]),
