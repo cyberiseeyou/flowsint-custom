@@ -19,6 +19,31 @@ Endpoints:
     POST /trigger-phoneinfoga     -> phone metadata (PhoneInfoga local scanner)
     POST /trigger-blackbird       -> username/email search (Blackbird, 600+ sites)
     POST /trigger-ftn             -> person search (FamilyTreeNow, structured)
+    POST /trigger-findagrave      -> Find a Grave memorial + family (findagrave.py)
+    POST /trigger-phone-validate  -> phone validation (phone_tools.py)
+    POST /trigger-phone-variants  -> phone format-variant search (phone_tools.py)
+    POST /trigger-obituary-parse  -> obituary survivor parsing (obituary_parser.py)
+    POST /trigger-behindtheemail  -> reverse email profile (behindtheemail.py)
+    POST /trigger-zehef           -> email profile aggregation (zehef.py)
+    POST /trigger-whatsmyname     -> username search (whatsmyname.py)
+    POST /trigger-thatsthem       -> people search (thatsthem.py)
+    POST /trigger-photo-collect   -> photo download/hash/dedupe (photo_collector.py)
+    POST /trigger-anywho          -> people search (anywho.py)
+    POST /trigger-idcrawl         -> people/username search (idcrawl.py)
+    POST /trigger-nuwber          -> people search (nuwber.py)
+    POST /trigger-deepfind        -> username presence sweep (deepfind.py)
+    POST /trigger-social-profile  -> TikTok/Instagram/X profile (social_profiles.py)
+    POST /trigger-bluesky         -> Bluesky profile (social_profiles.py)
+    POST /trigger-legacy          -> obituary search + parse (legacy.py)
+    POST /trigger-github-emails   -> GitHub published emails (github_emails.py)
+    POST /trigger-email-permutations -> email permutations (email_permutations.py)
+    POST /trigger-xposedornot     -> breach search (xposedornot.py)
+    POST /trigger-hibp            -> HIBP unifiedsearch (hibp.py)
+    POST /trigger-socialscan      -> availability checks (socialscan.py)
+    POST /trigger-dorks           -> search-engine dorks (dork_runner.py)
+    POST /trigger-records-directory -> records routes (records_directory.py)
+    POST /trigger-reverse-image   -> Lens/Yandex/TinEye (reverse_image.py)
+    POST /trigger-exif            -> file metadata (exif_tools.py)
     POST /trigger-beacon-name     -> Beacon parcel search by owner name
     POST /trigger-beacon-address  -> Beacon parcel search by property address
     POST /trigger-merge           -> entity resolution: merge duplicate
@@ -92,6 +117,11 @@ _BROWSER_ENDPOINTS = {
     "/trigger-tps-address", "/trigger-ftn", "/trigger-beacon-name",
     "/trigger-beacon-address", "/trigger-mycase", "/trigger-mycase-case",
     "/trigger-mycase-docs", "/trigger-imll", "/trigger-blackbird",
+    "/trigger-findagrave", "/trigger-phone-variants",
+    "/trigger-behindtheemail", "/trigger-thatsthem", "/trigger-photo-collect",
+    "/trigger-anywho", "/trigger-idcrawl", "/trigger-nuwber",
+    "/trigger-deepfind", "/trigger-social-profile", "/trigger-legacy",
+    "/trigger-hibp", "/trigger-dorks", "/trigger-reverse-image",
 }
 
 # Source-network restriction: only loopback, Docker bridge networks, and
@@ -212,14 +242,26 @@ def _run_lookup(
 
 
 def _run_phone_lookup(phone: str) -> Dict[str, Any]:
-    """Run a TPS reverse phone lookup."""
+    """Run a TPS reverse phone lookup (owner + all associated holders)."""
     client = _build_client()
     outcome = client.phone_lookup(phone, auto_select_best=True, list_only=False)
     person = getattr(outcome, "person", {}) or {}
+    candidates = []
+    for cand in getattr(outcome, "candidates", []) or []:
+        candidates.append({
+            "name": getattr(cand, "name", ""),
+            "age": getattr(cand, "age", None),
+            "current_city": getattr(cand, "current_city", None),
+            "current_state": getattr(cand, "current_state", None),
+            "prior_locations": list(getattr(cand, "prior_locations", []) or []),
+            "relatives_preview": list(getattr(cand, "relatives_preview", []) or []),
+            "detail_url": getattr(cand, "detail_url", ""),
+        })
     return {
         "match_found": bool(getattr(outcome, "match_found", False)),
         "match_status": getattr(outcome, "match_status", "error"),
         "person": person,
+        "candidates": candidates,
         "detail_url": getattr(outcome, "detail_url", None),
         "error": getattr(outcome, "error", None),
     }
@@ -754,6 +796,381 @@ _TOKEN_CACHE: Dict[str, Any] = {"token": "", "expires_at": 0.0}
 _TOKEN_LOCK = _ThreadLock()
 
 
+def _run_findagrave(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Find a Grave memorial search + obituary parse of the biography."""
+    from findagrave import FindAGrave
+    import obituary_parser
+
+    first = str(body.get("first") or "").strip()
+    last = str(body.get("last") or "").strip()
+    if not (first and last):
+        return {"candidates": [], "chosen": None, "obituary": {}, "error": "first and last required"}
+    result = FindAGrave().search(
+        first, last,
+        birth_year=body.get("birth_year"),
+        death_year=body.get("death_year"),
+        location=body.get("location"),
+    )
+    obituary: Dict[str, Any] = {}
+    chosen = result.get("chosen")
+    if chosen and (chosen.get("bio_text") or ""):
+        parsed = obituary_parser.parse_obituary(
+            chosen["bio_text"], deceased_hint=chosen.get("name")
+        )
+        obituary = parsed
+        poi_name = f"{first} {last}"
+        obituary["poi_relationships"] = obituary_parser.relate_to_poi(parsed, poi_name)
+    result["obituary"] = obituary
+    return result
+
+
+def _run_obituary_parse(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse obituary text into deceased + family structure."""
+    import obituary_parser
+
+    text = str(body.get("text") or "")
+    if len(text.strip()) < 40:
+        return {"parsed": {}, "poi_relationships": None, "error": "text too short"}
+    parsed = obituary_parser.parse_obituary(
+        text, deceased_hint=body.get("deceased_hint")
+    )
+    poi_relationships = None
+    poi_name = str(body.get("poi_name") or "").strip()
+    if poi_name:
+        poi_relationships = obituary_parser.relate_to_poi(parsed, poi_name)
+    return {"parsed": parsed, "poi_relationships": poi_relationships, "error": None}
+
+
+def _run_phone_validate(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T90 phone validation (libphonenumber + ThisNumber)."""
+    import phone_tools
+
+    phone = str(body.get("phone") or "").strip()
+    if not phone:
+        return {"normalized": {}, "thisnumber": None, "error": "phone required"}
+    return phone_tools.validate_phone(phone)
+
+
+def _run_phone_variants(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T11 phone format-variant search."""
+    import phone_tools
+
+    phone = str(body.get("phone") or "").strip()
+    if not phone:
+        return {"normalized": {}, "variants_searched": [], "results": [], "error": "phone required"}
+    try:
+        max_variants = int(body.get("max_variants") or 5)
+    except (TypeError, ValueError):
+        max_variants = 5
+    return phone_tools.variant_search(phone, max_variants=max_variants)
+
+
+def _run_behindtheemail(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T87 Behind the Email reverse-email lookup."""
+    import behindtheemail
+
+    email = str(body.get("email") or "").strip()
+    if not email:
+        return {"error": "email required", "services": [], "has_accounts": []}
+    return behindtheemail.search_email(email)
+
+
+def _run_zehef(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T88 Zehef email profile aggregation."""
+    import zehef
+
+    email = str(body.get("email") or "").strip()
+    if not email:
+        return {"email": "", "gravatar": None, "github": [],
+                "breaches": {"breach_names": [], "details": [], "count": 0},
+                "pastes": [], "errors": {"input": "email required"}}
+    return zehef.lookup_email(email)
+
+
+def _run_whatsmyname(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T01 WhatsMyName username search."""
+    import whatsmyname
+
+    username = str(body.get("username") or "").strip()
+    if not username:
+        return {"username": "", "found": [], "checked": 0, "error": "username required"}
+    try:
+        max_sites = int(body.get("max_sites") or 0)
+    except (TypeError, ValueError):
+        max_sites = 0
+    categories = body.get("categories")
+    if categories is not None and not isinstance(categories, list):
+        categories = None
+    return whatsmyname.search_username(
+        username, max_sites=max_sites, categories=categories
+    )
+
+
+def _run_thatsthem(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T83 That's Them people search."""
+    import thatsthem
+
+    first = str(body.get("first") or "").strip()
+    last = str(body.get("last") or "").strip()
+    if not (first and last):
+        return {"candidates": [], "chosen": None, "error": "first and last required"}
+    birth_year = body.get("birth_year")
+    age = body.get("age")
+    return thatsthem.search_person(
+        first,
+        last,
+        birth_year=int(birth_year) if birth_year else None,
+        age=int(age) if age is not None else None,
+        city=str(body.get("city") or "") or None,
+        state=str(body.get("state") or "") or None,
+    )
+
+
+def _run_photo_collect(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T148 photo download/hash/dedupe."""
+    import photo_collector
+
+    person_name = str(body.get("person_name") or "unknown").strip()
+    candidates = body.get("candidates") or []
+    if not isinstance(candidates, list):
+        return {"photos": [], "duplicates": [], "failures": [{"url": None, "error": "candidates must be a list"}]}
+    return photo_collector.collect_photos(person_name, candidates)
+
+
+def _person_search_args(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Shared first/last/age/city/state extraction for people searches."""
+    age = body.get("age")
+    return {
+        "first": str(body.get("first") or "").strip(),
+        "last": str(body.get("last") or "").strip(),
+        "age": int(age) if age is not None else None,
+        "city": str(body.get("city") or "") or None,
+        "state": str(body.get("state") or "") or None,
+    }
+
+
+def _run_anywho(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T82 AnyWho people search."""
+    import anywho
+
+    args = _person_search_args(body)
+    if not (args["first"] and args["last"]):
+        return {"candidates": [], "chosen": None, "error": "first and last required"}
+    return anywho.search_person(**args)
+
+
+def _run_idcrawl(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T84 IDCrawl people search."""
+    import idcrawl
+
+    args = _person_search_args(body)
+    if not (args["first"] and args["last"]):
+        return {"background_records": [], "chosen": None, "error": "first and last required"}
+    return idcrawl.search_person(**args)
+
+
+def _run_nuwber(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T85 Nuwber people search (direct /name route)."""
+    import nuwber
+
+    args = _person_search_args(body)
+    if not (args["first"] and args["last"]):
+        return {"candidates": [], "chosen": None, "error": "first and last required"}
+    return nuwber.search_person(**args)
+
+
+def _run_deepfind(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T86 DeepFind username search."""
+    import deepfind
+
+    username = str(body.get("username") or "").strip()
+    if not username:
+        return {"username": "", "found": [], "error": "username required"}
+    return deepfind.search_username(username)
+
+
+def _run_social_profile(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T96/T97/T98 public social profile (TikTok/Instagram/X)."""
+    import social_profiles
+
+    platform = str(body.get("platform") or "").strip().lower()
+    handle = str(body.get("handle") or "").strip()
+    if not handle:
+        return {"found": False, "error": "handle required"}
+    fetchers = {
+        "tiktok": social_profiles.tiktok_profile,
+        "instagram": social_profiles.instagram_profile,
+        "x": social_profiles.x_profile,
+    }
+    fetcher = fetchers.get(platform)
+    if fetcher is None:
+        return {"found": False, "error": f"unknown platform: {platform}"}
+    return fetcher(handle)
+
+
+def _run_bluesky(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T102 Bluesky profile via ATProto public API (+ search fallback)."""
+    import social_profiles
+
+    handle = str(body.get("handle") or "").strip()
+    if not handle:
+        return {"found": False, "error": "handle required", "candidates": []}
+    result = social_profiles.bluesky_profile(handle)
+    if not result.get("found"):
+        search = social_profiles.bluesky_search(handle)
+        result["candidates"] = search.get("actors") or []
+    else:
+        result["candidates"] = []
+    return result
+
+
+def _run_legacy(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T145 Legacy obituary search + T144 parse of the best match."""
+    import legacy
+    import obituary_parser
+
+    args = _person_search_args(body)
+    if not (args["first"] and args["last"]):
+        return {"candidates": [], "chosen": None, "obituary": {}, "error": "first and last required"}
+    death_year = body.get("death_year")
+    result = legacy.search_obituaries(
+        args["first"], args["last"],
+        city=args["city"], state=args["state"],
+        death_year=int(death_year) if death_year else None,
+    )
+    obituary: Dict[str, Any] = {}
+    poi_relationships = None
+    chosen = result.get("chosen")
+    if chosen:
+        detail = chosen.get("detail") or {}
+        text = detail.get("obituary_text") or chosen.get("snippet") or ""
+        if len(text.strip()) >= 40:
+            obituary = obituary_parser.parse_obituary(
+                text, deceased_hint=detail.get("name") or chosen.get("name")
+            )
+            poi_name = str(body.get("poi_name") or "").strip()
+            if poi_name:
+                poi_relationships = obituary_parser.relate_to_poi(obituary, poi_name)
+    result["obituary"] = obituary
+    result["poi_relationships"] = poi_relationships
+    return result
+
+
+def _run_github_emails(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T93 GitHub published-email finder."""
+    import github_emails
+
+    username = str(body.get("username") or "").strip()
+    if not username:
+        return {"username": "", "profile": None, "emails": [], "noreply_emails": [], "errors": {"input": "username required"}}
+    return github_emails.find_emails(username)
+
+
+def _run_email_permutations(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T10 email permutation generation + batch check."""
+    import email_permutations
+
+    first = str(body.get("first") or "").strip()
+    last = str(body.get("last") or "").strip()
+    if not (first and last):
+        return {"generated": 0, "checked": 0, "validated": [], "unvalidated": [], "error": "first and last required"}
+    domains = body.get("domains")
+    if domains is not None and not isinstance(domains, list):
+        domains = None
+    birth_year = body.get("birth_year")
+    return email_permutations.check_permutations(
+        first, last,
+        middle=str(body.get("middle") or ""),
+        domains=domains,
+        birth_year=int(birth_year) if birth_year else None,
+        use_breach_check=bool(body.get("use_breach_check")),
+    )
+
+
+def _run_xposedornot(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T89 XposedOrNot breach search."""
+    import xposedornot
+
+    email = str(body.get("email") or "").strip()
+    if not email:
+        return {"email": "", "breach_names": [], "details": [], "count": 0, "error": "email required"}
+    return xposedornot.lookup_email(email)
+
+
+def _run_hibp(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T06 HIBP unifiedsearch lookup (fail-loud)."""
+    import hibp
+
+    email = str(body.get("email") or "").strip()
+    if not email:
+        return {"email": "", "breaches": [], "pastes": [], "count": 0, "error": "email required"}
+    return hibp.lookup_email(email)
+
+
+def _run_socialscan(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T02 SocialScan availability/registration checks."""
+    import socialscan
+
+    username = str(body.get("username") or "").strip()
+    email = str(body.get("email") or "").strip()
+    if email:
+        return socialscan.check_email(email)
+    if username:
+        return socialscan.check_username(username)
+    return {"error": "username or email required"}
+
+
+def _run_dorks(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T30 search-engine dork runner."""
+    import dork_runner
+
+    targets = body.get("targets") or []
+    if not isinstance(targets, list) or not targets:
+        return {"results": [], "errors": {}, "queries_run": 0, "error": "targets required"}
+    engines = body.get("engines")
+    if engines is not None and not isinstance(engines, list):
+        engines = None
+    try:
+        max_dorks = int(body.get("max_dorks_per_target") or 3)
+    except (TypeError, ValueError):
+        max_dorks = 3
+    return dork_runner.run_dorks(targets, engines=engines, max_dorks_per_target=max_dorks)
+
+
+def _run_records_directory(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T124 public records directory router."""
+    import records_directory
+
+    return records_directory.build_markdown(
+        jurisdiction=str(body.get("jurisdiction") or "") or None,
+        record_type=str(body.get("record_type") or "") or None,
+        subject=str(body.get("subject") or ""),
+    )
+
+
+def _run_reverse_image(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T40 reverse image search launcher (Lens/Yandex/TinEye)."""
+    import reverse_image
+
+    image_url = str(body.get("image_url") or "").strip()
+    if not image_url:
+        return {"image_url": "", "launchers": {}, "engines": {}, "error": "image_url required"}
+    return reverse_image.search_image(
+        image_url, parse_results=bool(body.get("parse_results", True))
+    )
+
+
+def _run_exif(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T63/T70 ExifTool metadata + thumbnail/serial pivot."""
+    import exif_tools
+
+    file_path = str(body.get("file_path") or "").strip() or None
+    url = str(body.get("url") or "").strip() or None
+    if not file_path and not url:
+        return {"error": "file_path or url required", "raw": {}}
+    return exif_tools.extract_metadata(file_path=file_path, url=url)
+
+
 def _jwt_expiry(token: str) -> float:
     """Return the exp claim of a JWT without verifying it (0 if unreadable)."""
     import base64
@@ -988,6 +1405,56 @@ class _Handler(BaseHTTPRequestHandler):
                     result = self._handle_blackbird(body)
                 elif path == "/trigger-ftn":
                     result = self._handle_ftn(body)
+                elif path == "/trigger-findagrave":
+                    result = self._handle_findagrave(body)
+                elif path == "/trigger-phone-validate":
+                    result = self._handle_phone_validate(body)
+                elif path == "/trigger-phone-variants":
+                    result = self._handle_phone_variants(body)
+                elif path == "/trigger-behindtheemail":
+                    result = self._handle_behindtheemail(body)
+                elif path == "/trigger-zehef":
+                    result = self._handle_zehef(body)
+                elif path == "/trigger-whatsmyname":
+                    result = self._handle_whatsmyname(body)
+                elif path == "/trigger-thatsthem":
+                    result = self._handle_thatsthem(body)
+                elif path == "/trigger-photo-collect":
+                    result = self._handle_photo_collect(body)
+                elif path == "/trigger-obituary-parse":
+                    result = self._handle_obituary_parse(body)
+                elif path == "/trigger-anywho":
+                    result = self._handle_anywho(body)
+                elif path == "/trigger-idcrawl":
+                    result = self._handle_idcrawl(body)
+                elif path == "/trigger-nuwber":
+                    result = self._handle_nuwber(body)
+                elif path == "/trigger-deepfind":
+                    result = self._handle_deepfind(body)
+                elif path == "/trigger-social-profile":
+                    result = self._handle_social_profile(body)
+                elif path == "/trigger-bluesky":
+                    result = self._handle_bluesky(body)
+                elif path == "/trigger-legacy":
+                    result = self._handle_legacy(body)
+                elif path == "/trigger-github-emails":
+                    result = self._handle_github_emails(body)
+                elif path == "/trigger-email-permutations":
+                    result = self._handle_email_permutations(body)
+                elif path == "/trigger-xposedornot":
+                    result = self._handle_xposedornot(body)
+                elif path == "/trigger-hibp":
+                    result = self._handle_hibp(body)
+                elif path == "/trigger-socialscan":
+                    result = self._handle_socialscan(body)
+                elif path == "/trigger-dorks":
+                    result = self._handle_dorks(body)
+                elif path == "/trigger-records-directory":
+                    result = self._handle_records_directory(body)
+                elif path == "/trigger-reverse-image":
+                    result = self._handle_reverse_image(body)
+                elif path == "/trigger-exif":
+                    result = self._handle_exif(body)
                 elif path == "/trigger-beacon-name":
                     result = self._handle_beacon_name(body)
                 elif path == "/trigger-beacon-address":
@@ -1133,6 +1600,81 @@ class _Handler(BaseHTTPRequestHandler):
                 return {"error": "username is required", "found": [], "count": 0}
         logger.info("Blackbird lookup (%s): %s", mode, target)
         return _run_blackbird(target, mode)
+
+    def _handle_findagrave(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_findagrave(body)
+
+    def _handle_phone_validate(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_phone_validate(body)
+
+    def _handle_phone_variants(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_phone_variants(body)
+
+    def _handle_behindtheemail(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_behindtheemail(body)
+
+    def _handle_zehef(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_zehef(body)
+
+    def _handle_whatsmyname(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_whatsmyname(body)
+
+    def _handle_thatsthem(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_thatsthem(body)
+
+    def _handle_photo_collect(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_photo_collect(body)
+
+    def _handle_obituary_parse(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_obituary_parse(body)
+
+    def _handle_anywho(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_anywho(body)
+
+    def _handle_idcrawl(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_idcrawl(body)
+
+    def _handle_nuwber(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_nuwber(body)
+
+    def _handle_deepfind(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_deepfind(body)
+
+    def _handle_social_profile(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_social_profile(body)
+
+    def _handle_bluesky(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_bluesky(body)
+
+    def _handle_legacy(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_legacy(body)
+
+    def _handle_github_emails(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_github_emails(body)
+
+    def _handle_email_permutations(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_email_permutations(body)
+
+    def _handle_xposedornot(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_xposedornot(body)
+
+    def _handle_hibp(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_hibp(body)
+
+    def _handle_socialscan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_socialscan(body)
+
+    def _handle_dorks(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_dorks(body)
+
+    def _handle_records_directory(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_records_directory(body)
+
+    def _handle_reverse_image(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_reverse_image(body)
+
+    def _handle_exif(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_exif(body)
 
     def _handle_beacon_name(self, body: Dict[str, Any]) -> Dict[str, Any]:
         name = str(body.get("name") or "").strip()

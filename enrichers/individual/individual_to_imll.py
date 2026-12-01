@@ -20,6 +20,7 @@ from flowsint_enrichers.osint_common import (
     ROLE_RELATED_PERSON,
     RelationshipTracker,
     host_api_post,
+    mark_family,
     mark_related,
     mark_subject,
     person_key,
@@ -254,7 +255,8 @@ class IndividualToIMLLEnricher(Enricher):
             if other_applicant:
                 spouse_name = _display_name(other_applicant)
                 spouse_ind = Individual.from_string(spouse_name)
-                mark_related(spouse_ind, ROLE_RELATED_PERSON)
+                # A spouse is family: unrestricted (Mat, 2026-12-01).
+                mark_family(spouse_ind)
                 skey = person_key(spouse_name, None)
                 if not tracker.node_seen(skey):
                     tracker.mark_node(skey)

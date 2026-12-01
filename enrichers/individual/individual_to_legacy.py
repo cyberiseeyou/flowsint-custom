@@ -1,0 +1,219 @@
+"""Flowsint enricher: Legacy obituary aggregator (T145).
+
+Input: an Individual (primary subject or family member). Searches
+Legacy.com for the person's obituary (and, through the POI-relative
+labels, obituaries that name the POI as a survivor), stores the
+obituary text as a Document, and fans the parsed family structure
+into the graph: the deceased and every survivor/predeceased
+relative become unrestricted family members, with inferred edges
+flagged for review. Truncated newspaper obituaries are kept and
+flagged — the snippet often still names survivors.
+
+Calls the Kali-local OSINT host API (/trigger-legacy), which runs
+the Legacy search and the T144 obituary parser.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Union
+
+from flowsint_core.core.enricher_base import Enricher
+from flowsint_core.core.logger import Logger
+from flowsint_types import Document, Individual
+
+from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.osint_common import (
+    RelationshipTracker,
+    fan_out_obituary,
+    host_api_post,
+    mark_subject,
+    provenance,
+    stamp,
+)
+from flowsint_enrichers.osint_policy import assert_enrichment_allowed
+
+API_PATH = "/trigger-legacy"
+SOURCE = "legacy"
+
+
+@flowsint_enricher
+class IndividualToLegacyEnricher(Enricher):
+    """[Legacy] Find obituaries and fan out the family structure."""
+
+    InputType = Individual
+    OutputType = Individual
+
+    def __init__(
+        self,
+        sketch_id: Optional[str] = None,
+        scan_id: Optional[str] = None,
+        vault=None,
+        params: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(
+            sketch_id=sketch_id,
+            scan_id=scan_id,
+            params_schema=self.get_params_schema(),
+            vault=vault,
+            params=params,
+        )
+
+    @classmethod
+    def required_params(cls) -> bool:
+        return False
+
+    @classmethod
+    def get_params_schema(cls) -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": "death_year",
+                "type": "number",
+                "description": "Known death year to sharpen matching (0 = unknown)",
+                "required": False,
+                "default": 0,
+            }
+        ]
+
+    @classmethod
+    def name(cls) -> str:
+        return "individual_to_legacy"
+
+    @classmethod
+    def category(cls) -> str:
+        return "Individual"
+
+    @classmethod
+    def key(cls) -> str:
+        return "full_name"
+
+    def preprocess(
+        self, data: Union[List[str], List[dict], List[InputType]]
+    ) -> List[InputType]:
+        """Keep only authorized subjects/family members with a name."""
+        if not isinstance(data, list):
+            raise ValueError(f"Expected list input, got {type(data).__name__}")
+        cleaned: List[InputType] = []
+        for item in data:
+            try:
+                assert_enrichment_allowed(item)
+            except ValueError as exc:
+                Logger.error(self.sketch_id, {"message": str(exc)})
+                continue
+            if isinstance(item, Individual):
+                cleaned.append(item)
+            elif isinstance(item, dict) and item.get("full_name"):
+                cleaned.append(Individual(**item))
+            elif isinstance(item, str) and len(item.strip().split()) >= 2:
+                cleaned.append(Individual.from_string(item.strip()))
+        return cleaned
+
+    async def scan(self, data: List[InputType]) -> List[OutputType]:
+        """Search Legacy for each authorized individual's obituary."""
+        enriched: List[OutputType] = []
+        self._extracted_data = []
+        death_year = 0
+        if self.params:
+            try:
+                death_year = int(self.params.get("death_year") or 0)
+            except (TypeError, ValueError):
+                death_year = 0
+        for individual in data:
+            first = individual.first_name or ""
+            last = individual.last_name or ""
+            if not (first and last) and individual.full_name:
+                parts = individual.full_name.split()
+                if len(parts) >= 2:
+                    first, last = parts[0], parts[-1]
+            if not (first and last):
+                enriched.append(individual)
+                continue
+            city = state = None
+            residence = individual.place_of_residence or ""
+            if "," in residence:
+                bits = [b.strip() for b in residence.split(",")]
+                city = bits[0] or None
+                state = bits[1][:2] if len(bits) > 1 else None
+            payload = {
+                "first": first, "last": last,
+                "city": city, "state": state,
+                "death_year": death_year or None,
+                "poi_name": individual.full_name or f"{first} {last}",
+            }
+            status, result = host_api_post(API_PATH, payload, timeout=300)
+            if status != 200:
+                Logger.error(
+                    self.sketch_id,
+                    {"message": f"[Legacy] failed for {first} {last}: {result.get('error', status)}"},
+                )
+                enriched.append(individual)
+                continue
+            chosen = result.get("chosen")
+            if not chosen:
+                Logger.info(
+                    self.sketch_id,
+                    {"message": f"[Legacy] No confident obituary for {first} {last} ({len(result.get('candidates') or [])} candidates)"},
+                )
+                enriched.append(individual)
+                continue
+            mark_subject(individual)
+            self._extracted_data.append({
+                "individual": individual,
+                "result": result,
+            })
+            enriched.append(individual)
+        return enriched
+
+    def postprocess(
+        self, results: List[OutputType], original_input: List[InputType]
+    ) -> List[OutputType]:
+        """Store the obituary Document and fan out the family."""
+        if not self._graph_service:
+            return results
+        tracker = RelationshipTracker()
+        for extraction in self._extracted_data:
+            individual = extraction["individual"]
+            result = extraction["result"]
+            chosen = result.get("chosen") or {}
+            detail = chosen.get("detail") or {}
+            self.create_node(stamp(individual, source=SOURCE))
+
+            obituary_text = (
+                detail.get("obituary_text") or chosen.get("snippet") or ""
+            )
+            doc = Document(
+                title=f"Obituary: {detail.get('name') or chosen.get('name') or individual.full_name}",
+                description=obituary_text[:12000],
+                doc_type="Obituary",
+                created_date=datetime.now(timezone.utc).isoformat(),
+                author="legacy",
+                source_url=chosen.get("url"),
+            )
+            try:
+                doc.truncated = bool(detail.get("truncated"))
+                doc.death_date = detail.get("death_date") or chosen.get("death_date") or ""
+                doc.funeral_home = detail.get("funeral_home") or ""
+                doc.match_score = chosen.get("score")
+            except Exception:
+                pass
+            self.create_node(stamp(doc, source=SOURCE))
+            self.create_relationship(
+                individual, doc, "HAS_OBITUARY", properties=provenance(SOURCE)
+            )
+
+            parsed = result.get("obituary") or {}
+            if parsed.get("deceased") or parsed.get("survivors"):
+                outcome = fan_out_obituary(
+                    self, parsed, SOURCE, tracker,
+                    poi=individual,
+                    poi_relationships=result.get("poi_relationships"),
+                )
+                deceased = outcome.get("deceased")
+                if deceased is not None:
+                    self.create_relationship(
+                        doc, deceased, "DOCUMENTS", properties=provenance(SOURCE)
+                    )
+            Logger.info(
+                self.sketch_id,
+                {"message": f"[Legacy] Obituary stored for {individual.full_name} (truncated={bool(detail.get('truncated'))})"},
+            )
+        return results

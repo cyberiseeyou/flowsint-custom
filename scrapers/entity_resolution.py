@@ -1064,9 +1064,12 @@ def _is_individual(props: Dict[str, Any]) -> bool:
     ntype = (props.get("nodeType") or props.get("node_type") or "").lower()
     is_individual = "individual" in label or "individual" in ntype
     role = str(props.get("investigation_role") or "").strip().lower()
+    # Relatives are unrestricted (Mat, 2026-12-01): family members are
+    # merge candidates alongside primary subjects. Associates and other
+    # restricted roles never are.
     restricted_roles = {
         "related_person", "candidate_subject", "associate", "witness", "organization_contact",
-        "family_member", "secondary_subject",
+        "secondary_subject",
     }
     allowed = props.get("enrichment_allowed")
     allowed_ok = (
@@ -1076,7 +1079,7 @@ def _is_individual(props: Dict[str, Any]) -> bool:
     )
     return (
         is_individual
-        and role == "primary_subject"
+        and role in {"primary_subject", "family_member"}
         and allowed_ok
         and role not in restricted_roles
     )
