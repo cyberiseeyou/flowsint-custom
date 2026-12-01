@@ -133,6 +133,45 @@ class FakeSketchService:
         self.update_calls: List[Any] = []
         self.deleted_nodes: List[Any] = []
         self.deleted_relationships: List[Any] = []
+        self.added_nodes: List[Any] = []
+        self.added_relationships: List[Any] = []
+        self.created_sketches: List[Any] = []
+        # Set by make_executor so add_node/add_relationship mutate the
+        # same graph dict the executor reads back.
+        self.graph: Optional[Dict[str, Any]] = None
+
+    def add_node(self, sketch_id, user_id, node):
+        self.added_nodes.append(node)
+        element_id = f"el-{len(self.added_nodes)}"
+        node.id = element_id
+        if self.graph is not None:
+            self.graph["nds"].append({
+                "id": element_id,
+                "uuid": f"uuid-{element_id}",
+                "nodeType": node.nodeType,
+                "nodeLabel": node.nodeLabel,
+                "nodeProperties": dict(node.nodeProperties),
+                "x": node.x,
+                "y": node.y,
+            })
+        return {"status": "node added", "node": node}
+
+    def add_relationship(self, sketch_id, user_id, source, target, label):
+        self.added_relationships.append((source, target, label))
+        edge_id = f"edge-{len(self.added_relationships)}"
+        if self.graph is not None:
+            self.graph["rls"].append({
+                "id": edge_id, "source": source, "target": target,
+                "label": label, "properties": {},
+            })
+        return {"status": "edge added", "edge": {"id": edge_id}}
+
+    def create(self, title, description, investigation_id, owner_id):
+        import types as _types
+
+        sketch = _types.SimpleNamespace(id=uuid4(), title=title)
+        self.created_sketches.append(sketch)
+        return sketch
 
     def update_node_positions(self, sketch_id, user_id, positions):
         self.position_calls.append(positions)
@@ -164,6 +203,7 @@ def make_executor(graph: Dict[str, Any]) -> Any:
         ],
     )
     fake_service = FakeSketchService()
+    fake_service.graph = graph
     executor._get_graph_raw = lambda: graph  # type: ignore[method-assign]
     executor._sketch_service = lambda: fake_service  # type: ignore[method-assign]
     executor.fake_service = fake_service
@@ -787,6 +827,270 @@ def test_get_next_steps_passes_through_review_steps() -> None:
     assert executor.suggest_next_steps() == result
 
 
+# -- investigation start (creation tools) ------------------------------------
+
+
+def _stub_creation_modules(designations: List[Any]) -> Dict[str, Any]:
+    """Install fake flowsint_core modules the creation tools import lazily.
+
+    Returns the saved sys.modules entries so the caller can restore them.
+    """
+    import types as _types
+
+    class FakeGraphNode:
+        def __init__(self, id=None, nodeType="", nodeLabel="",
+                     nodeMetadata=None, nodeProperties=None, x=100.0, y=100.0):
+            self.id = id
+            self.nodeType = nodeType
+            self.nodeLabel = nodeLabel
+            self.nodeMetadata = nodeMetadata
+            self.nodeProperties = nodeProperties or {}
+            self.x = x
+            self.y = y
+
+    class FakeNodeMetadata:
+        pass
+
+    class FakeRole:
+        def __init__(self, value: str):
+            self.value = value
+
+    class FakeSubjectService:
+        def designate(self, sketch_id, node_uuid, role, user_id,
+                      via="api", actor_type=None):
+            designations.append({
+                "sketch_id": sketch_id, "node_uuid": node_uuid,
+                "role": role.value, "via": via,
+            })
+            return {"role": role.value}
+
+    graph_mod = _types.ModuleType("flowsint_core.core.graph")
+    graph_mod.GraphNode = FakeGraphNode
+    graph_types_mod = _types.ModuleType("flowsint_core.core.graph.types")
+    graph_types_mod.NodeMetadata = FakeNodeMetadata
+    enums_mod = _types.ModuleType("flowsint_core.core.enums")
+    enums_mod.AuditActorType = _types.SimpleNamespace(AI_ASSISTANT="ai")
+    enums_mod.InvestigationRole = FakeRole
+    services_mod = _types.ModuleType("flowsint_core.core.services")
+    services_mod.create_subject_service = lambda db: FakeSubjectService()
+    core_mod = _types.ModuleType("flowsint_core.core")
+    root_mod = _types.ModuleType("flowsint_core")
+    mods = {
+        "flowsint_core": root_mod,
+        "flowsint_core.core": core_mod,
+        "flowsint_core.core.graph": graph_mod,
+        "flowsint_core.core.graph.types": graph_types_mod,
+        "flowsint_core.core.enums": enums_mod,
+        "flowsint_core.core.services": services_mod,
+    }
+    saved = {name: sys.modules.get(name) for name in mods}
+    sys.modules.update(mods)
+    return saved
+
+
+def _restore_modules(saved: Dict[str, Any]) -> None:
+    for name, mod in saved.items():
+        if mod is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = mod
+
+
+def test_create_primary_subject_seeds_and_designates() -> None:
+    graph: Dict[str, Any] = {"nds": [], "rls": []}
+    executor = make_executor(graph)
+    designations: List[Any] = []
+    saved = _stub_creation_modules(designations)
+    try:
+        result = executor.create_primary_subject(
+            "Kenny Ingram", place_of_residence="Terre Haute, IN"
+        )
+    finally:
+        _restore_modules(saved)
+    assert result["status"] == "created"
+    assert result["investigation_role"] == "primary_subject"
+    assert result["enrichment_allowed"] is True
+    assert result["node_id"] == "el-1"
+    assert "individual_to_tps" in result["suggested_enrichers"]
+    # Node persisted with investigator-seed provenance.
+    assert len(graph["nds"]) == 1
+    props = graph["nds"][0]["nodeProperties"]
+    assert props["full_name"] == "Kenny Ingram"
+    assert props["first_name"] == "Kenny"
+    assert props["last_name"] == "Ingram"
+    assert props["place_of_residence"] == "Terre Haute, IN"
+    assert props["city"] == "Terre Haute"
+    assert props["state"] == "IN"
+    assert props["source"] == "investigator_seed"
+    assert props["information_classification"] == "reported"
+    assert props["collected_at"]
+    # First node lands at the origin, not the (100,100) default pile.
+    assert (graph["nds"][0]["x"], graph["nds"][0]["y"]) == (0.0, 0.0)
+    # Designation went through the subject service as the AI assistant.
+    assert designations and designations[0]["role"] == "primary_subject"
+    assert designations[0]["via"] == "chat"
+    assert designations[0]["node_uuid"] == "uuid-el-1"
+
+
+def test_create_primary_subject_reuses_existing_person() -> None:
+    graph = {
+        "nds": [node("p1", "individual", "Kenny Ingram",
+                     {"full_name": "Kenny Ingram"})],
+        "rls": [],
+    }
+    executor = make_executor(graph)
+    designations: List[Any] = []
+    saved = _stub_creation_modules(designations)
+    try:
+        result = executor.create_primary_subject("kenny  ingram")
+    finally:
+        _restore_modules(saved)
+    assert result["status"] == "already_exists"
+    assert result["node_id"] == "p1"
+    assert executor.fake_service.added_nodes == []
+    assert len(graph["nds"]) == 1
+    assert designations[0]["role"] == "primary_subject"
+
+
+def test_create_primary_subject_rejects_bad_seed_values() -> None:
+    executor = make_executor({"nds": [], "rls": []})
+    for kwargs in (
+        {"birth_date": "16/10/1991"},
+        {"age": 200},
+        {"age": "old"},
+        {"email": "not-an-email"},
+        {"phone": "123"},
+    ):
+        try:
+            executor.create_primary_subject("Kenny Ingram", **kwargs)
+        except ValueError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError(f"expected ValueError for {kwargs}")
+    try:
+        executor.create_primary_subject("   ")
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError for empty name")
+
+
+def test_create_node_duplicate_guard_and_validation() -> None:
+    graph: Dict[str, Any] = {"nds": [], "rls": []}
+    executor = make_executor(graph)
+    saved = _stub_creation_modules([])
+    try:
+        created = executor.create_node(
+            "phone", "812-555-0100", {"phone_number": "8125550100"}
+        )
+        again = executor.create_node("Phone", "812-555-0100")
+        try:
+            executor.create_node(
+                "individual", "X", {"investigation_role": "primary_subject"}
+            )
+        except ValueError as exc:
+            assert "may not be set at creation" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("expected blocked-property ValueError")
+        try:
+            executor.create_node("spaceship", "NCC-1701")
+        except ValueError as exc:
+            assert "unsupported node type" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("expected unsupported-type ValueError")
+    finally:
+        _restore_modules(saved)
+    assert created["status"] == "created"
+    assert created["node_type"] == "phone"
+    assert again["status"] == "already_exists"
+    assert again["node_id"] == created["node_id"]
+    assert len(graph["nds"]) == 1
+    assert graph["nds"][0]["nodeProperties"]["source"] == "ai_assistant"
+
+
+def test_create_relationship_guards() -> None:
+    graph: Dict[str, Any] = {"nds": [], "rls": []}
+    executor = make_executor(graph)
+    saved = _stub_creation_modules([])
+    try:
+        person = executor.create_primary_subject("Kenny Ingram")
+        phone = executor.create_node("phone", "812-555-0100")
+        made = executor.create_relationship(
+            person["node_id"], phone["node_id"], "has phone"
+        )
+        dup = executor.create_relationship(
+            person["node_id"], phone["node_id"], "HAS_PHONE"
+        )
+        for args in (
+            (person["node_id"], person["node_id"], "SELF"),
+            (person["node_id"], "missing", "HAS_PHONE"),
+            (person["node_id"], phone["node_id"], "bad label!"),
+        ):
+            try:
+                executor.create_relationship(*args)
+            except ValueError:
+                pass
+            else:  # pragma: no cover
+                raise AssertionError(f"expected ValueError for {args}")
+    finally:
+        _restore_modules(saved)
+    assert made["status"] == "created"
+    assert made["label"] == "HAS_PHONE"
+    assert dup["status"] == "already_exists"
+    assert len(graph["rls"]) == 1
+
+
+def test_create_sketch_switches_active_sketch() -> None:
+    executor = make_executor({"nds": [], "rls": []})
+    previous = executor.resolve_sketch()
+    result = executor.create_sketch("Kenny Ingram investigation")
+    assert result["status"] == "created"
+    assert result["previous_sketch_id"] == previous
+    assert executor.resolve_sketch() == result["sketch_id"]
+    assert result["sketch_id"] != previous
+
+
+def test_describe_context_empty_sketch_guides_creation() -> None:
+    import types as _types
+
+    executor = make_executor({"nds": [], "rls": []})
+    # describe_context lists sibling sketches via SketchRepository when
+    # an investigation is bound; stub it (no siblings).
+    repo_mod = _types.ModuleType(
+        "flowsint_core.core.repositories.sketch_repository"
+    )
+
+    class FakeSketchRepository:
+        def __init__(self, db):
+            pass
+
+        def get_by_investigation(self, investigation_id):
+            return []
+
+    repo_mod.SketchRepository = FakeSketchRepository
+    saved = _stub_creation_modules([])
+    sys.modules["flowsint_core.core.repositories.sketch_repository"] = repo_mod
+    try:
+        context = executor.describe_context()
+    finally:
+        sys.modules.pop(
+            "flowsint_core.core.repositories.sketch_repository", None
+        )
+        _restore_modules(saved)
+    assert "EMPTY" in context
+    assert "create_primary_subject" in context
+
+
+def test_creation_tools_in_schemas() -> None:
+    names = {s["function"]["name"] for s in ct.CHAT_TOOL_SCHEMAS}
+    assert {
+        "create_primary_subject", "create_node",
+        "create_relationship", "create_sketch",
+    } <= names
+    by_name = {s["function"]["name"]: s["function"] for s in ct.CHAT_TOOL_SCHEMAS}
+    assert "never invent" in by_name["create_primary_subject"]["description"]
+
+
 # -- prompt (chat_service.py, text-level) ------------------------------------
 
 
@@ -809,6 +1113,11 @@ def test_chat_service_autonomy_prompt() -> None:
     # The old two-step instructions are gone.
     assert "approved=false, show the proposal" not in addendum
     assert "Never approve a role change" not in addendum
+    # Investigation-start guidance: the assistant leads from empty.
+    assert "Starting an investigation" in addendum
+    assert "create_primary_subject" in addendum
+    assert "create_sketch" in addendum
+    assert "never tell the user a node must exist" in addendum
 
 
 class TestToolResultSerialization:

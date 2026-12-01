@@ -2,7 +2,9 @@
 
 Drop-in new file: flowsint_core/core/services/chat_tools.py.
 Provides the tools the assistant can call against the investigation
-graph (get_graph, list_sketches, list_enrichers, get_node,
+graph (get_graph, list_sketches, create_sketch,
+create_primary_subject, create_node, create_relationship,
+list_enrichers, get_node,
 update_node_properties, add_note, merge_nodes, run_enricher,
 run_enrichers, find_contradictions, review_contradictions,
 resolve_contradiction, get_next_steps,
@@ -22,6 +24,15 @@ the investigator's stated goal without asking "yes/continue" at
 every step. The ONLY two-step tools are delete_nodes and
 delete_relationships: data removal requires explicit investigator
 confirmation.
+
+Investigation-start model (2026-12-01): the assistant can begin an
+investigation from an empty sketch. create_sketch opens a sketch
+when the investigation has none, create_primary_subject seeds the
+subject Individual (investigator-stated name/residence only) and
+designates it primary_subject through the subject service, and
+create_node / create_relationship build the rest of the graph.
+Creation is duplicate-guarded: an existing node with the same type
+and normalized label is returned instead of duplicated.
 
 Apply with: cp docker/patches/chat_tools.py \
     <flowsint>/flowsint-core/src/flowsint_core/core/services/chat_tools.py
@@ -861,6 +872,168 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "create_primary_subject",
+            "description": (
+                "Begin an investigation: create the subject's Individual "
+                "node and designate it primary_subject (enrichment "
+                "allowed) so enrichers can run on it. Use this when the "
+                "sketch is empty or the person the user named has no "
+                "node yet. Seed values must come ONLY from what the "
+                "user stated — never invent a residence, age, phone, "
+                "or email. If the user gave no residence, omit it. "
+                "Returns the new node_id and suggested people-search "
+                "enrichers to run next with run_enrichers. If a person "
+                "with the same name already exists, that node is "
+                "returned instead of creating a duplicate."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "full_name": {
+                        "type": "string",
+                        "description": "Subject's full name exactly as the user stated it",
+                    },
+                    "place_of_residence": {
+                        "type": "string",
+                        "description": "Residence as stated, e.g. 'Terre Haute, IN'; omit if unknown",
+                    },
+                    "city": {
+                        "type": "string",
+                        "description": "City of residence if stated separately",
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "State of residence if stated separately (e.g. IN)",
+                    },
+                    "birth_date": {
+                        "type": "string",
+                        "description": "Birth date if stated: YYYY, YYYY-MM, or YYYY-MM-DD",
+                    },
+                    "age": {
+                        "type": "integer",
+                        "description": "Age in years if stated",
+                    },
+                    "phone": {
+                        "type": "string",
+                        "description": "Known phone number if stated",
+                    },
+                    "email": {
+                        "type": "string",
+                        "description": "Known email address if stated",
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Investigator context from the user's request",
+                    },
+                },
+                "required": ["full_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_node",
+            "description": (
+                "Create a node of any type in the active sketch "
+                "(individual, location, phone, email, username, "
+                "document, courtcase, socialaccount, website, "
+                "organization, domain, ip, file, image). Use it to "
+                "record entities the user states or tool results "
+                "establish — never invent property values. For the "
+                "investigation's subject use create_primary_subject "
+                "instead. Pass role only for an individual the user's "
+                "task targets (primary_subject) or identifies as "
+                "family (family_member). If a node of the same type "
+                "and label already exists it is returned instead of "
+                "duplicated."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_type": {
+                        "type": "string",
+                        "description": "Node type, e.g. individual, phone, location",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Node label (name, number, address, title)",
+                    },
+                    "properties": {
+                        "type": "object",
+                        "description": "Property names to values, only values stated by the user or shown in tool results",
+                        "additionalProperties": True,
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "For individuals only: primary_subject, family_member, related_person, associate, witness, organization_contact, candidate_subject, secondary_subject",
+                    },
+                },
+                "required": ["node_type", "label"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_relationship",
+            "description": (
+                "Connect two existing nodes with a labeled "
+                "relationship (e.g. RELATED_TO, HAS_PHONE, LIVES_AT, "
+                "HAS_EMAIL). Only create relationships the data "
+                "supports; never assert a family relationship from "
+                "co-occurrence alone."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the source node",
+                    },
+                    "target_node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the target node",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Relationship label in UPPER_SNAKE_CASE",
+                    },
+                },
+                "required": ["source_node_id", "target_node_id", "label"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_sketch",
+            "description": (
+                "Create a new sketch in this investigation and make "
+                "it the active sketch for tools. Use when the "
+                "investigation has no sketch yet, or when the user "
+                "asks to start a fresh sketch. Then seed it with "
+                "create_primary_subject."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Sketch title, e.g. 'Kenny Ingram investigation'",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "What this sketch investigates",
+                    },
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "update_node_properties",
             "description": (
                 "Set or add properties on a node. Only set properties "
@@ -1485,11 +1658,11 @@ class ChatToolExecutor:
         sketch_id = self.resolve_sketch()
         if not sketch_id:
             return (
-                "No sketch is available for tools in this chat: the "
-                "investigation has no sketches, so get_graph, get_node, "
-                "update_node_properties, add_note, merge_nodes and "
-                "run_enricher will all report that no sketch is available. "
-                "Answer from the provided context only."
+                "No sketch exists yet in this investigation. Call "
+                "create_sketch to open one, then create_primary_subject "
+                "to seed the subject, then run people-search enrichers "
+                "on the returned node_id. Until a sketch exists, the "
+                "graph tools report that no sketch is available."
             )
         graph: Optional[Dict[str, Any]] = None
         try:
@@ -1522,6 +1695,15 @@ class ChatToolExecutor:
             f"Tools operate on sketch {sketch_id}.{count}{extra} Only ever "
             "operate on this sketch."
         )
+        if n_nodes == 0:
+            base += (
+                " The sketch is EMPTY. To begin the investigation, call "
+                "create_primary_subject with the subject's name and any "
+                "residence the user stated, then run the suggested "
+                "people-search enrichers on the returned node_id and "
+                "follow get_next_steps. You CAN create nodes — never "
+                "tell the user a node must exist before you can act."
+            )
         if graph is None:
             return base
         try:
@@ -1549,7 +1731,10 @@ class ChatToolExecutor:
     def _require_sketch(self) -> str:
         sketch_id = self.resolve_sketch()
         if not sketch_id:
-            raise ValueError("no sketch available in this investigation")
+            raise ValueError(
+                "no sketch available in this investigation; "
+                "call create_sketch first"
+            )
         return sketch_id
 
     def _get_graph_raw(self) -> Dict[str, Any]:
@@ -1686,6 +1871,470 @@ class ChatToolExecutor:
             "type": node.get("nodeType"),
             "label": node.get("nodeLabel"),
             "properties": node.get("nodeProperties") or {},
+        }
+
+    # -- creation tools (investigation start) ------------------------------
+    #
+    # The assistant can begin an investigation from an empty sketch:
+    # create_sketch opens a sketch, create_primary_subject seeds and
+    # designates the subject, create_node / create_relationship build
+    # the graph. Creation is duplicate-guarded (same type + normalized
+    # label returns the existing node) and seed facts come only from
+    # structured arguments the investigator stated — authorization
+    # properties still change only through the subject service.
+
+    _CREATION_NODE_TYPES = {
+        "individual", "location", "phone", "email", "username",
+        "document", "courtcase", "socialaccount", "website",
+        "organization", "domain", "ip", "file", "image",
+    }
+    _PEOPLE_SEARCH_ENRICHERS = (
+        "individual_to_tps",
+        "individual_to_thatsthem",
+        "individual_to_anywho",
+    )
+    _MAX_CREATION_PROPERTIES = 30
+
+    @staticmethod
+    def _normalize_label(text: Any) -> str:
+        """Normalize a label/name for duplicate comparison."""
+        return re.sub(r"\s+", " ", str(text or "").strip().lower()).strip(" .")
+
+    @staticmethod
+    def _clean_creation_properties(
+        properties: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Validate seed properties for a new node.
+
+        Unlike property updates (annotation allowlist only), creation
+        accepts the factual seed properties the investigator stated.
+        Blocked/authorization keys are still refused: roles change
+        only through the subject service.
+        """
+        if not isinstance(properties, dict):
+            raise ValueError("properties must be an object")
+        if len(properties) > ChatToolExecutor._MAX_CREATION_PROPERTIES:
+            raise ValueError(
+                "too many properties at once "
+                f"(max {ChatToolExecutor._MAX_CREATION_PROPERTIES})"
+            )
+        cleaned: Dict[str, Any] = {}
+        for key, value in properties.items():
+            if key in _BLOCKED_PROPERTY_KEYS or key.startswith("_"):
+                raise ValueError(
+                    f"property '{key}' may not be set at creation; "
+                    "roles go through set_investigation_role"
+                )
+            if isinstance(value, str):
+                value = _truncate(value, _MAX_STRING_VALUE)
+            elif isinstance(value, list):
+                value = [
+                    _truncate(v, _MAX_STRING_VALUE) if isinstance(v, str) else v
+                    for v in value[:20]
+                ]
+            elif not isinstance(value, (int, float, bool)) and value is not None:
+                value = _truncate(str(value), _MAX_STRING_VALUE)
+            cleaned[key] = value
+        return cleaned
+
+    def _next_position(self) -> Tuple[float, float]:
+        """Next free grid slot so created nodes never stack at (100,100)."""
+        graph = self._get_graph_raw()
+        count = len(graph.get("nds", []))
+        if count == 0:
+            return (0.0, 0.0)
+        col, row = count % 6, count // 6
+        return (float(col * 240 - 600), float(row * 200 - 300))
+
+    def _make_graph_node(
+        self,
+        node_type: str,
+        label: str,
+        properties: Dict[str, Any],
+        x: float,
+        y: float,
+    ) -> Any:
+        """Build the GraphNode the sketch service persists."""
+        from flowsint_core.core.graph import GraphNode
+        from flowsint_core.core.graph.types import NodeMetadata
+
+        return GraphNode(
+            id=None,
+            nodeType=node_type,
+            nodeLabel=label,
+            nodeMetadata=NodeMetadata(),
+            nodeProperties=properties,
+            x=x,
+            y=y,
+        )
+
+    def _add_graph_node(
+        self, node_type: str, label: str, properties: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Persist one node; return its element id and durable uuid."""
+        sketch_id = self._require_sketch()
+        x, y = self._next_position()
+        node = self._make_graph_node(node_type, label, properties, x, y)
+        result = self._sketch_service().add_node(
+            UUID(sketch_id), self._user_id, node
+        )
+        created = result.get("node") if isinstance(result, dict) else None
+        element_id = getattr(created, "id", None)
+        if element_id is None and isinstance(created, dict):
+            element_id = created.get("id")
+        if not element_id:
+            raise ValueError("node creation failed: no element id returned")
+        found = self._find_node(str(element_id))
+        return {
+            "node_id": str(element_id),
+            "uuid": (found or {}).get("uuid"),
+        }
+
+    def _find_node_by_type_label(
+        self, node_type: str, label: str
+    ) -> Optional[Dict[str, Any]]:
+        """Existing node of this type whose label/name matches, or None."""
+        graph = self._get_graph_raw()
+        wanted = self._normalize_label(label)
+        for node in graph.get("nds", []):
+            if _canonical_type(node.get("nodeType")) != node_type:
+                continue
+            props = _props_of(node)
+            names = [node.get("nodeLabel"), props.get("full_name")]
+            if any(
+                self._normalize_label(name) == wanted
+                for name in names
+                if name
+            ):
+                return node
+        return None
+
+    def _suggested_people_search(self) -> List[str]:
+        """People-search enrichers present in the catalog (trio fallback)."""
+        catalog = {e.get("name") for e in self._enricher_catalog}
+        picked = [n for n in self._PEOPLE_SEARCH_ENRICHERS if n in catalog]
+        return picked or list(self._PEOPLE_SEARCH_ENRICHERS)
+
+    def create_primary_subject(
+        self,
+        full_name: str,
+        place_of_residence: Optional[str] = None,
+        city: Optional[str] = None,
+        state: Optional[str] = None,
+        birth_date: Optional[str] = None,
+        age: Optional[int] = None,
+        phone: Optional[str] = None,
+        email: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Seed the investigation subject and designate primary_subject.
+
+        Seed facts come only from the structured arguments (what the
+        investigator stated); nothing is inferred. The node is
+        designated through the subject service (PostgreSQL record +
+        audit) exactly like set_investigation_role, so enrichment is
+        allowed immediately. An existing Individual with the same
+        normalized name is reused and designated instead of creating
+        a duplicate.
+
+        Returns:
+            Creation outcome with node_id, uuid, role, the seed
+            properties set, and suggested people-search enrichers to
+            run next.
+
+        Raises:
+            ValueError: Missing/invalid seed values.
+        """
+        name = re.sub(r"\s+", " ", str(full_name or "").strip())
+        if not name:
+            raise ValueError("full_name is required")
+        residence = (
+            str(place_of_residence).strip() if place_of_residence else None
+        )
+        city_v = str(city).strip() if city else None
+        state_v = str(state).strip() if state else None
+        if residence and (not city_v or not state_v):
+            parts = [p.strip() for p in residence.split(",") if p.strip()]
+            if len(parts) >= 2:
+                city_v = city_v or parts[0]
+                state_v = state_v or parts[-1]
+            elif parts:
+                city_v = city_v or parts[0]
+        if not residence and city_v and state_v:
+            residence = f"{city_v}, {state_v}"
+        birth_v: Optional[str] = None
+        if birth_date:
+            birth_v = str(birth_date).strip()
+            if not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", birth_v):
+                raise ValueError(
+                    "birth_date must be YYYY, YYYY-MM, or YYYY-MM-DD"
+                )
+        age_v: Optional[int] = None
+        if age is not None:
+            try:
+                age_v = int(age)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                raise ValueError("age must be an integer")
+            if not 0 <= age_v <= 130:
+                raise ValueError("age out of range (0-130)")
+        phone_v: Optional[str] = None
+        if phone:
+            phone_v = str(phone).strip()
+            if len(re.sub(r"\D", "", phone_v)) < 7:
+                raise ValueError("phone must contain at least 7 digits")
+        email_v: Optional[str] = None
+        if email:
+            email_v = str(email).strip()
+            if "@" not in email_v:
+                raise ValueError("email must contain '@'")
+
+        tokens = name.split(" ")
+        props: Dict[str, Any] = {"full_name": name, "first_name": tokens[0]}
+        if len(tokens) > 1:
+            props["last_name"] = tokens[-1]
+        if residence:
+            props["place_of_residence"] = residence
+        if city_v:
+            props["city"] = city_v
+        if state_v:
+            props["state"] = state_v
+        if birth_v:
+            props["birth_date"] = birth_v
+        if age_v is not None:
+            props["age"] = age_v
+        if phone_v:
+            props["phones"] = [phone_v]
+        if email_v:
+            props["emails"] = [email_v]
+        if notes:
+            props["investigator_notes"] = _truncate(
+                str(notes), _MAX_STRING_VALUE
+            )
+        props["collected_at"] = _now_iso()
+        props["source"] = "investigator_seed"
+        props["information_classification"] = "reported"
+
+        suggested = self._suggested_people_search()
+        existing = self._find_node_by_type_label("individual", name)
+        if existing:
+            node_id = str(existing.get("id"))
+            role_result = self.set_investigation_role(
+                node_id, "primary_subject"
+            )
+            return {
+                "status": "already_exists",
+                "node_id": node_id,
+                "uuid": existing.get("uuid"),
+                "label": existing.get("nodeLabel"),
+                "node_type": "individual",
+                "investigation_role": role_result["investigation_role"],
+                "enrichment_allowed": role_result["enrichment_allowed"],
+                "suggested_enrichers": suggested,
+                "note": (
+                    "Existing person node reused and designated "
+                    "primary_subject; no duplicate created. Run the "
+                    "suggested enrichers on node_id next."
+                ),
+            }
+        created = self._add_graph_node("individual", name, props)
+        role_result = self.set_investigation_role(
+            created["node_id"], "primary_subject"
+        )
+        return {
+            "status": "created",
+            "node_id": created["node_id"],
+            "uuid": created["uuid"],
+            "label": name,
+            "node_type": "individual",
+            "investigation_role": role_result["investigation_role"],
+            "enrichment_allowed": role_result["enrichment_allowed"],
+            "properties_set": sorted(props.keys()),
+            "suggested_enrichers": suggested,
+            "next_action": (
+                "Run the suggested people-search enrichers on node_id "
+                "with run_enrichers, then call get_next_steps and "
+                "follow them."
+            ),
+        }
+
+    def create_node(
+        self,
+        node_type: str,
+        label: str,
+        properties: Optional[Dict[str, Any]] = None,
+        role: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create one node of any supported type (duplicate-guarded).
+
+        Properties are investigator/tool-established facts only;
+        authorization keys are refused (roles designate through the
+        subject service). An existing node of the same type with the
+        same normalized label is returned instead of duplicated.
+
+        Raises:
+            ValueError: Unknown type, missing label, invalid role,
+                or a refused property key.
+        """
+        canonical = _canonical_type(node_type).replace("_", "").replace(
+            " ", ""
+        )
+        if canonical not in self._CREATION_NODE_TYPES:
+            raise ValueError(
+                f"unsupported node type '{node_type}'; supported: "
+                + ", ".join(sorted(self._CREATION_NODE_TYPES))
+            )
+        props_in = dict(properties or {})
+        label_v = str(label or "").strip()
+        if not label_v:
+            label_v = str(
+                props_in.get("full_name") or props_in.get("name") or ""
+            ).strip()
+        if not label_v:
+            raise ValueError("label is required")
+        role_v: Optional[str] = None
+        if role:
+            role_v = str(role).strip().lower()
+            if canonical != "individual":
+                raise ValueError("role applies to individuals only")
+            if role_v not in self._VALID_ROLES:
+                raise ValueError(
+                    f"invalid investigation role '{role}'; valid roles: "
+                    + ", ".join(sorted(self._VALID_ROLES))
+                )
+        cleaned = self._clean_creation_properties(props_in)
+        cleaned["collected_at"] = _now_iso()
+        cleaned.setdefault("source", "ai_assistant")
+
+        existing = self._find_node_by_type_label(canonical, label_v)
+        if existing:
+            out: Dict[str, Any] = {
+                "status": "already_exists",
+                "node_id": str(existing.get("id")),
+                "uuid": existing.get("uuid"),
+                "label": existing.get("nodeLabel"),
+                "node_type": canonical,
+                "note": "Existing node returned; no duplicate created.",
+            }
+            if role_v:
+                role_result = self.set_investigation_role(
+                    out["node_id"], role_v
+                )
+                out["investigation_role"] = role_result["investigation_role"]
+                out["enrichment_allowed"] = role_result["enrichment_allowed"]
+            return out
+        created = self._add_graph_node(canonical, label_v, cleaned)
+        out = {
+            "status": "created",
+            "node_id": created["node_id"],
+            "uuid": created["uuid"],
+            "label": label_v,
+            "node_type": canonical,
+            "properties_set": sorted(cleaned.keys()),
+        }
+        if role_v:
+            role_result = self.set_investigation_role(
+                created["node_id"], role_v
+            )
+            out["investigation_role"] = role_result["investigation_role"]
+            out["enrichment_allowed"] = role_result["enrichment_allowed"]
+        return out
+
+    def create_relationship(
+        self, source_node_id: str, target_node_id: str, label: str
+    ) -> Dict[str, Any]:
+        """Connect two existing nodes (duplicate-guarded).
+
+        Raises:
+            ValueError: Missing endpoint, self-loop, or a label that
+                is not UPPER_SNAKE_CASE.
+        """
+        source = self._find_node(source_node_id)
+        if not source:
+            raise ValueError(
+                f"source node {source_node_id} not found in the active sketch"
+            )
+        target = self._find_node(target_node_id)
+        if not target:
+            raise ValueError(
+                f"target node {target_node_id} not found in the active sketch"
+            )
+        if source_node_id == target_node_id:
+            raise ValueError("source and target must be different nodes")
+        label_v = re.sub(r"[\s\-]+", "_", str(label or "").strip().upper())
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", label_v):
+            raise ValueError(
+                "label must be UPPER_SNAKE_CASE (letters, digits, "
+                "underscores; max 40 chars)"
+            )
+        graph = self._get_graph_raw()
+        for edge in graph.get("rls", []):
+            edge_label = edge.get("label") or edge.get("type")
+            if (
+                edge.get("source") == source_node_id
+                and edge.get("target") == target_node_id
+                and edge_label == label_v
+            ):
+                return {
+                    "status": "already_exists",
+                    "source": source.get("nodeLabel"),
+                    "target": target.get("nodeLabel"),
+                    "label": label_v,
+                    "note": "Relationship already present; not duplicated.",
+                }
+        sketch_id = self._require_sketch()
+        result = self._sketch_service().add_relationship(
+            UUID(sketch_id),
+            self._user_id,
+            source_node_id,
+            target_node_id,
+            label_v,
+        )
+        edge_value = result.get("edge") if isinstance(result, dict) else None
+        return {
+            "status": "created",
+            "source": source.get("nodeLabel"),
+            "target": target.get("nodeLabel"),
+            "label": label_v,
+            "edge": _truncate(json.dumps(edge_value, default=str), 300),
+        }
+
+    def create_sketch(
+        self, title: str, description: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Create a sketch in this investigation and make it active.
+
+        Raises:
+            ValueError: Chat not bound to an investigation, or a
+                missing title.
+        """
+        if not self._investigation_id:
+            raise ValueError("this chat is not bound to an investigation")
+        title_v = str(title or "").strip()
+        if not title_v:
+            raise ValueError("title is required")
+        previous = self.resolve_sketch()
+        sketch = self._sketch_service().create(
+            title_v,
+            str(description).strip() if description else None,
+            self._investigation_id,
+            self._user_id,
+        )
+        new_id = getattr(sketch, "id", None)
+        if new_id is None and isinstance(sketch, dict):
+            new_id = sketch.get("id")
+        if not new_id:
+            raise ValueError("sketch creation failed: no id returned")
+        self._sketch_id = str(new_id)
+        self._sketch_resolved = True
+        return {
+            "status": "created",
+            "sketch_id": str(new_id),
+            "title": title_v,
+            "previous_sketch_id": previous,
+            "note": (
+                "New sketch is now active for tools. Seed it with "
+                "create_primary_subject."
+            ),
         }
 
     def update_node_properties(
@@ -2731,6 +3380,46 @@ class ChatToolExecutor:
                 result = self.list_enrichers(args.get("input_type"))
             elif name == "get_node":
                 result = self.get_node(str(args["node_id"]))
+            elif name == "create_primary_subject":
+                result = self.create_primary_subject(
+                    str(args["full_name"]),
+                    place_of_residence=(
+                        str(args["place_of_residence"])
+                        if args.get("place_of_residence")
+                        else None
+                    ),
+                    city=str(args["city"]) if args.get("city") else None,
+                    state=str(args["state"]) if args.get("state") else None,
+                    birth_date=(
+                        str(args["birth_date"]) if args.get("birth_date") else None
+                    ),
+                    age=args.get("age"),
+                    phone=str(args["phone"]) if args.get("phone") else None,
+                    email=str(args["email"]) if args.get("email") else None,
+                    notes=str(args["notes"]) if args.get("notes") else None,
+                )
+            elif name == "create_node":
+                result = self.create_node(
+                    str(args["node_type"]),
+                    str(args["label"]),
+                    properties=(
+                        dict(args["properties"])
+                        if isinstance(args.get("properties"), dict)
+                        else None
+                    ),
+                    role=str(args["role"]) if args.get("role") else None,
+                )
+            elif name == "create_relationship":
+                result = self.create_relationship(
+                    str(args["source_node_id"]),
+                    str(args["target_node_id"]),
+                    str(args["label"]),
+                )
+            elif name == "create_sketch":
+                result = self.create_sketch(
+                    str(args["title"]),
+                    str(args["description"]) if args.get("description") else None,
+                )
             elif name == "update_node_properties":
                 result = self.update_node_properties(
                     str(args["node_id"]), dict(args["properties"])
