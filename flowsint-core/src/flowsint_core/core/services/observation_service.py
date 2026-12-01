@@ -36,8 +36,29 @@ _NON_OBSERVATION_PROPERTIES = {
     "status", "needs_review", "review_reason", "review_status",
     "ai_observations", "investigator_notes", "analyst_summary",
     "x", "y", "position", "deleted_at", "nodeType", "nodeLabel",
-    "nodeMetadata",
+    "nodeMetadata", "id", "created_at", "updated_at",
+    "nodeSize", "nodeColor", "nodeIcon", "nodeImage", "nodeFlag",
+    "nodeShape", "merge_operation_id",
 }
+
+
+def _normalize_properties(properties: Dict[str, Any]) -> Dict[str, Any]:
+    """Unflatten Neo4j storage keys to bare property names.
+
+    Repository rows carry flattened keys (``nodeProperties.birth_date``,
+    ``nodeMetadata.created_at``); entity dicts carry bare names. Both
+    must record under the bare name or dedupe/contradiction matching
+    splits into two naming schemes.
+    """
+    normalized: Dict[str, Any] = {}
+    for name, value in (properties or {}).items():
+        if name.startswith("nodeProperties."):
+            normalized[name[len("nodeProperties."):]] = value
+        elif name.startswith("nodeMetadata."):
+            continue
+        else:
+            normalized[name] = value
+    return normalized
 
 
 def _value_text(value: Any) -> Optional[str]:
@@ -97,7 +118,8 @@ class ObservationService(BaseService):
         node/property/value/source rows are deduplicated; a second
         source reporting the same value records a second row.
         """
-        props = properties or {}
+        props = _normalize_properties(properties or {})
+        previous = _normalize_properties(changed_only) if changed_only else None
         source = str(props.get("source") or default_source)
         classification = _classification(props)
         collected_at = _parse_dt(props.get("collected_at")) or datetime.now(timezone.utc)
@@ -106,7 +128,7 @@ class ObservationService(BaseService):
         for name, value in props.items():
             if name in _NON_OBSERVATION_PROPERTIES or value is None:
                 continue
-            if changed_only is not None and changed_only.get(name) == value:
+            if previous is not None and previous.get(name) == value:
                 continue
             text = _value_text(value)
             existing = self._observation_repo.find_existing(

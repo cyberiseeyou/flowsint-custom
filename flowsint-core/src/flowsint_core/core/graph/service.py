@@ -102,6 +102,13 @@ class GraphService:
             node_uuid = props.get("uuid")
             if not node_uuid:
                 return
+            # Repository rows carry flattened storage keys
+            # (nodeProperties.<name>); normalize to bare names.
+            props = {
+                (k[len("nodeProperties."):] if k.startswith("nodeProperties.") else k): v
+                for k, v in props.items()
+                if not k.startswith("nodeMetadata.")
+            }
             from flowsint_core.core.services.observation_service import (
                 record_node_write_observations,
             )
