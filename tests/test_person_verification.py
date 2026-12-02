@@ -140,33 +140,77 @@ class VerifyCandidateTests(unittest.TestCase):
         self.assertNotIn("age", verdict["corroborators"])
 
     def test_correct_person_verified(self) -> None:
+        # Seed carries strong anchors (street/phone/relatives), so
+        # verification needs a strong match — here the street.
         verdict = pv.verify_candidate(mat_facts(), {
             "name": "Mathew Logan Conder", "age": 35,
             "cities": ["Terre Haute"], "states": ["IN"],
+            "streets": ["1911 Spang Ave"],
         })
         self.assertTrue(verdict["verified"])
         self.assertEqual(verdict["name_agreement"], "first_last")
         self.assertIn("age", verdict["corroborators"])
         self.assertIn("city_state", verdict["corroborators"])
+        self.assertEqual(verdict["tier"], "strong")
+
+    def test_age_and_city_only_is_lead_when_strong_anchors_exist(self) -> None:
+        # The Farrah E failure mode: exact name + agreeing age +
+        # city must NOT verify when the seed carries strong
+        # anchors the candidate matches none of.
+        verdict = pv.verify_candidate(mat_facts(), {
+            "name": "Mathew Logan Conder", "age": 35,
+            "cities": ["Terre Haute"], "states": ["IN"],
+        })
+        self.assertFalse(verdict["verified"])
+        self.assertEqual(verdict["tier"], "weak")
+        self.assertEqual(verdict["rejects"], [])
+        self.assertTrue(
+            any("strong anchors" in r for r in verdict["reasons"])
+        )
 
     def test_nickname_plus_city_verified(self) -> None:
+        # No strong anchors on this seed: two weak corroborators
+        # (city + age) verify a nickname agreement.
+        facts = pv.SubjectFacts.from_dict({
+            "first": "Jim", "last": "Behnke", "cities": ["Terre Haute"],
+            "age": 60,
+        })
+        verdict = pv.verify_candidate(facts, {
+            "name": "James Behnke", "cities": ["Terre Haute"], "age": 61,
+        })
+        self.assertTrue(verdict["verified"])
+        self.assertEqual(verdict["name_agreement"], "nickname")
+        self.assertIn("city", verdict["corroborators"])
+
+    def test_nickname_plus_city_only_is_lead(self) -> None:
         facts = pv.SubjectFacts.from_dict({
             "first": "Jim", "last": "Behnke", "cities": ["Terre Haute"],
         })
         verdict = pv.verify_candidate(facts, {
             "name": "James Behnke", "cities": ["Terre Haute"],
         })
-        self.assertTrue(verdict["verified"])
+        self.assertFalse(verdict["verified"])
         self.assertEqual(verdict["name_agreement"], "nickname")
-        self.assertIn("city", verdict["corroborators"])
 
     def test_partial_phone_corroboration_verified(self) -> None:
+        # 7 visible digits = strong partial -> strong corroborator.
+        verdict = pv.verify_candidate(mat_facts(), {
+            "name": "Mathew Conder",
+            "partial_phones": [pi.parse_partial_phone("812-251-6")],
+        })
+        self.assertTrue(verdict["verified"])
+        self.assertIn("partial_identifiers", verdict["corroborators"])
+        self.assertEqual(verdict["tier"], "strong")
+
+    def test_weak_partial_alone_is_lead_when_strong_anchors_exist(self) -> None:
+        # 6 visible digits = weak partial; the seed has strong
+        # anchors, so this is a lead, not a verification.
         verdict = pv.verify_candidate(mat_facts(), {
             "name": "Mathew Conder",
             "partial_phones": [pi.parse_partial_phone("812-251-")],
         })
-        self.assertTrue(verdict["verified"])
-        self.assertIn("partial_identifiers", verdict["corroborators"])
+        self.assertFalse(verdict["verified"])
+        self.assertEqual(verdict["tier"], "weak")
 
     def test_full_phone_equality_verified(self) -> None:
         verdict = pv.verify_candidate(mat_facts(), {
@@ -188,9 +232,13 @@ class VerifyCandidateTests(unittest.TestCase):
             "name": "Mathew Conder", "streets": ["1911 Spang Avenue"],
         })
         self.assertTrue(verdict["verified"])
-        self.assertIn("street_overlap", verdict["corroborators"])
+        self.assertIn("street_address", verdict["corroborators"])
+        self.assertEqual(verdict["tier"], "strong")
 
     def test_masked_street_needs_city_too(self) -> None:
+        # Street name without house number is only a weak match.
+        # mat_facts carries strong anchors, so weak-only stays a
+        # lead even with the city.
         no_city = pv.verify_candidate(mat_facts(), {
             "name": "Mathew Conder", "streets": ["Spang Ave"],
         })
@@ -199,8 +247,22 @@ class VerifyCandidateTests(unittest.TestCase):
             "name": "Mathew Conder", "streets": ["Spang Ave"],
             "cities": ["Terre Haute"],
         })
-        self.assertTrue(with_city["verified"])
-        self.assertIn("street_overlap", with_city["corroborators"])
+        self.assertFalse(with_city["verified"])
+        self.assertIn("street_name", with_city["corroborators"])
+
+    def test_masked_street_verifies_without_strong_anchors(self) -> None:
+        # Seed street has no house number either: street-name +
+        # city are two weak corroborators and verify.
+        facts = pv.SubjectFacts.from_dict({
+            "first": "Mathew", "last": "Conder",
+            "streets": ["Spang Ave"], "cities": ["Terre Haute"],
+        })
+        verdict = pv.verify_candidate(facts, {
+            "name": "Mathew Conder", "streets": ["Spang Ave"],
+            "cities": ["Terre Haute"],
+        })
+        self.assertTrue(verdict["verified"])
+        self.assertIn("street_name", verdict["corroborators"])
 
     def test_surname_substring_never_agrees(self) -> None:
         verdict = pv.verify_candidate(mat_facts(), {
@@ -220,19 +282,31 @@ class VerifyCandidateTests(unittest.TestCase):
         self.assertEqual(verdict["name_agreement"], "none")
 
     def test_candidate_alias_can_agree(self) -> None:
+        # Candidate-asserted alias agreement is the weak "alias"
+        # tier: it verifies only with a strong corroborator.
         verdict = pv.verify_candidate(mat_facts(), {
             "name": "M Conder", "aliases": ["Mathew Conder"],
-            "cities": ["Terre Haute"],
+            "cities": ["Terre Haute"], "phones": ["(812) 251-6879"],
         })
         self.assertTrue(verdict["verified"])
-        self.assertEqual(verdict["name_agreement"], "exact")
+        self.assertEqual(verdict["name_agreement"], "alias")
+
+    def test_candidate_alias_with_weak_only_is_lead(self) -> None:
+        verdict = pv.verify_candidate(mat_facts(), {
+            "name": "M Conder", "aliases": ["Mathew Conder"],
+            "cities": ["Terre Haute"], "age": 35,
+        })
+        self.assertFalse(verdict["verified"])
+        self.assertEqual(verdict["name_agreement"], "alias")
 
     def test_hyphenated_surname_agrees(self) -> None:
         facts = pv.SubjectFacts.from_dict({
-            "first": "Jane", "last": "Public", "cities": ["Terre Haute"],
+            "first": "Jane", "last": "Public",
+            "cities": ["Terre Haute"], "states": ["IN"],
         })
         verdict = pv.verify_candidate(facts, {
-            "name": "Jane Public-Smith", "cities": ["Terre Haute"],
+            "name": "Jane Public-Smith",
+            "cities": ["Terre Haute"], "states": ["IN"],
         })
         self.assertTrue(verdict["verified"])
 
@@ -241,9 +315,11 @@ class SelectVerifiedTests(unittest.TestCase):
     def test_two_verified_within_margin_ambiguous(self) -> None:
         selection = pv.select_verified(mat_facts(), [
             {"name": "Mathew Conder", "age": 35,
-             "cities": ["Terre Haute"], "states": ["IN"]},
+             "cities": ["Terre Haute"], "states": ["IN"],
+             "streets": ["1911 Spang Ave"]},
             {"name": "Mathew Conder", "age": 36,
-             "cities": ["Terre Haute"], "states": ["IN"]},
+             "cities": ["Terre Haute"], "states": ["IN"],
+             "streets": ["1911 Spang Ave"]},
         ])
         self.assertTrue(selection["ambiguous"])
         self.assertIsNone(selection["chosen"])
@@ -484,23 +560,24 @@ class TpsGateTests(unittest.TestCase):
             detail_url="https://tps.example/x",
         )
 
-    def test_sole_exact_name_candidate_selected(self) -> None:
+    def test_sole_exact_name_candidate_is_lead_not_selected(self) -> None:
+        # No sole-candidate bypass: an exact-name card with no
+        # corroboration is a lead, never auto-selected.
         tps = _load_scraper("tps")
 
         chosen, index, _scores = tps.select_best_candidate(
             [self._cand("Mathew Conder", city="Phoenix", state="AZ")],
             query_name="Mathew Conder",
         )
-        self.assertIsNotNone(chosen)
-        self.assertEqual(index, 1)
+        self.assertIsNone(chosen)
+        self.assertIsNone(index)
         selection = tps.verify_tps_candidates(
             [self._cand("Mathew Conder", city="Phoenix", state="AZ")],
             query_name="Mathew Conder",
         )
-        self.assertIn(
-            "only_exact_name_candidate",
-            selection["verdicts"][0]["corroborators"],
-        )
+        self.assertFalse(selection["verdicts"][0]["verified"])
+        self.assertEqual(len(selection["leads"]), 1)
+        self.assertEqual(selection["leads"][0]["name"], "Mathew Conder")
 
     def test_location_match_selects_among_namesakes(self) -> None:
         tps = _load_scraper("tps")

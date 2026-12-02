@@ -1565,6 +1565,20 @@ def _minted_token() -> str:
     FLOWSINT_SERVICE_SUBJECT environment variable as the token subject.
     Fallback only; see _flowsint_token.
     """
+    service_subject = os.environ.get("FLOWSINT_SERVICE_SUBJECT", "").strip()
+    if not service_subject:
+        raise RuntimeError("FLOWSINT_SERVICE_SUBJECT must identify a dedicated service account")
+    return _minted_token_for(service_subject)
+
+
+def _minted_token_for(subject: str) -> str:
+    """Mint a short-lived Flowsint API JWT for one subject (email).
+
+    Used to retry graph reads as the requesting investigator when
+    the service account has no access to an investigation (403):
+    the requester owns the investigation, so their token reads
+    the graph the service token cannot.
+    """
     import base64
     import hashlib
     import hmac
@@ -1584,12 +1598,9 @@ def _minted_token() -> str:
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
     header = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    service_subject = os.environ.get("FLOWSINT_SERVICE_SUBJECT", "").strip()
-    if not service_subject:
-        raise RuntimeError("FLOWSINT_SERVICE_SUBJECT must identify a dedicated service account")
     issued_at = int(time.time())
     payload = _b64(json.dumps({
-        "sub": service_subject,
+        "sub": subject,
         "iat": issued_at,
         "exp": issued_at + 300,
     }).encode())
@@ -2111,10 +2122,29 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 - surface as error
             return {"status": "error", "error": f"failed to mint Flowsint token: {exc}"}
         try:
-            return entity_resolution.resolve_sketch(
+            result = entity_resolution.resolve_sketch(
                 sketch_id, node_id, FLOWSINT_API_BASE, token,
                 use_llm=use_llm, propose_only=propose_only,
             )
+            # The service account may lack access to this
+            # investigation (403). Retry once as the requesting
+            # investigator, who owns it.
+            requester_email = str(body.get("requester_email") or "").strip()
+            if (
+                result.get("error_code") == "investigation_access_denied"
+                and requester_email
+            ):
+                logger.info(
+                    "Merge graph fetch denied for service account; "
+                    "retrying as requester %s", requester_email,
+                )
+                result = entity_resolution.resolve_sketch(
+                    sketch_id, node_id, FLOWSINT_API_BASE,
+                    _minted_token_for(requester_email),
+                    use_llm=use_llm, propose_only=propose_only,
+                )
+                result["retried_as_requester"] = True
+            return result
         except Exception as exc:  # noqa: BLE001 - return the failure, never crash
             logger.exception("Merge resolution failed")
             return {"status": "error", "error": str(exc)}

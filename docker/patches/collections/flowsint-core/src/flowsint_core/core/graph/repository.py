@@ -455,6 +455,58 @@ class Neo4jGraphRepository:
         )
         return result[0]["deleted_count"] if result else 0
 
+    def restore_nodes(self, node_ids: List[str], sketch_id: str) -> int:
+        """Undo a soft delete: clear deleted_at on nodes by element ID.
+
+        Args:
+            node_ids: Neo4j element IDs previously soft-deleted.
+            sketch_id: Investigation sketch ID (for safety).
+
+        Returns:
+            Number of nodes restored.
+        """
+        if not self._connection or not node_ids:
+            return 0
+        query = """
+        UNWIND $node_ids AS node_id
+        MATCH (n)
+        WHERE elementId(n) = node_id AND n.sketch_id = $sketch_id
+        SET n.deleted_at = null
+        RETURN count(DISTINCT n) as restored_count
+        """
+        result = self._connection.query(
+            query, {"node_ids": node_ids, "sketch_id": sketch_id}
+        )
+        return result[0]["restored_count"] if result else 0
+
+    def restore_relationships(
+        self, relationship_ids: List[str], sketch_id: str
+    ) -> int:
+        """Undo a soft delete: clear deleted_at on relationships.
+
+        Args:
+            relationship_ids: Neo4j element IDs previously
+                soft-deleted.
+            sketch_id: Investigation sketch ID (for safety).
+
+        Returns:
+            Number of relationships restored.
+        """
+        if not self._connection or not relationship_ids:
+            return 0
+        query = """
+        UNWIND $relationship_ids AS rel_id
+        MATCH ()-[r]-()
+        WHERE elementId(r) = rel_id AND r.sketch_id = $sketch_id
+        SET r.deleted_at = null
+        RETURN count(DISTINCT r) as restored_count
+        """
+        result = self._connection.query(
+            query,
+            {"relationship_ids": relationship_ids, "sketch_id": sketch_id},
+        )
+        return result[0]["restored_count"] if result else 0
+
     def delete_relationships(self, relationship_ids: List[str], sketch_id: str) -> int:
         """
         Soft delete relationships by their element IDs.
@@ -750,6 +802,35 @@ class Neo4jGraphRepository:
         )
 
         return result
+
+    def get_node_by_type_label(
+        self, node_type: str, node_label: str, sketch_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch one node's flat properties by its MERGE identity.
+
+        Args:
+            node_type: Neo4j label (nodeType) of the node.
+            node_label: nodeLabel value.
+            sketch_id: Investigation sketch ID.
+
+        Returns:
+            Flat properties dict (keys like "nodeProperties.<name>"),
+            or None when no live node matches.
+        """
+        if not self._connection:
+            return None
+        query = f"""
+        MATCH (n:{node_type} {{nodeLabel: $node_label, sketch_id: $sketch_id}})
+        WHERE n.deleted_at IS NULL
+        RETURN properties(n) AS data
+        LIMIT 1
+        """
+        result = self._connection.query(
+            query, {"node_label": node_label, "sketch_id": sketch_id}
+        )
+        if not result:
+            return None
+        return result[0].get("data") or result[0]
 
     def merge_nodes(
         self,

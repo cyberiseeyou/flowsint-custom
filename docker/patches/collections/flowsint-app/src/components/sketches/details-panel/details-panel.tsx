@@ -21,6 +21,7 @@ import {
   ChevronRight as ChevronRightIcon
 } from 'lucide-react'
 import LaunchFlow from '../launch-enricher'
+import { ExcludeWrongPersonButton } from '../exclude-wrong-person'
 import NodeActions from '../graph/node/actions/node-actions'
 import { useParams } from '@tanstack/react-router'
 import { usePermissions } from '@/hooks/use-can'
@@ -620,13 +621,23 @@ const DetailsPanel = memo(() => {
 
       {/* Enrich CTA */}
       {canEdit && (
-        <div className="px-6 pb-4 shrink-0">
+        <div className="px-6 pb-4 shrink-0 flex flex-wrap items-center gap-2">
           <LaunchFlow values={[node.id]} type={node.nodeType}>
             <Button className="rounded-full h-8 gap-1.5 px-4 text-sm" size="sm">
               <Rocket className="size-3.5" strokeWidth={1.7} />
               Enrich
             </Button>
           </LaunchFlow>
+          {node.nodeType?.toLowerCase() === 'individual' &&
+            String(formData.nodeProperties.investigation_role ?? '') !==
+              'primary_subject' &&
+            sketchId && (
+              <ExcludeWrongPersonButton
+                sketchId={sketchId as string}
+                nodeId={node.id}
+                personLabel={formData.nodeLabel}
+              />
+            )}
         </div>
       )}
 

@@ -34,8 +34,10 @@ from flowsint_enrichers.osint_common import (
     names_match,
     stamp,
     unverified_message,
+    unverified_outcome,
     verification_ok,
     verification_summary,
+    write_leads_document,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -187,6 +189,7 @@ class IndividualToTpsEnricher(Enricher):
         """Enrich individuals using TruePeopleSearch."""
         enriched_individuals: List[OutputType] = []
         self._extracted_data = []
+        self._unverified_data = []
 
         for individual in data:
             if not individual.full_name and not (individual.first_name and individual.last_name):
@@ -218,6 +221,13 @@ class IndividualToTpsEnricher(Enricher):
                         self.sketch_id,
                         {"message": unverified_message("TPS", individual.full_name or "", outcome)},
                     )
+                    # Leads are evidence, not fan-out: postprocess
+                    # records their scorecards on a Document and
+                    # the job ends incomplete.
+                    self._unverified_data.append({
+                        "individual": individual,
+                        "verification": outcome.get("verification"),
+                    })
                 else:
                     Logger.info(
                         self.sketch_id,
@@ -239,7 +249,9 @@ class IndividualToTpsEnricher(Enricher):
             # store as "YYYY-MM" and set age (from TPS, else computed).
             born = person_data.get("born")
             yyyy_mm = born_to_yyyy_mm(born) if born else None
-            if yyyy_mm:
+            # Seed birth_date is authoritative; only fill it when
+            # the seed has none (the graph layer enforces this too).
+            if yyyy_mm and not individual.birth_date:
                 individual.birth_date = yyyy_mm
             age_val = person_data.get("age")
             if age_val:
@@ -256,23 +268,34 @@ class IndividualToTpsEnricher(Enricher):
             # than the seed (e.g. seed "Jim Behnke", found "James Behnke"),
             # update the seed node to the formal name and keep the seed
             # name as an alias instead of creating a duplicate node.
+            # Investigator-seeded identity is never overwritten: the
+            # found name becomes an alias and the graph layer records
+            # the conflict as an observation (Farrah E overwrite,
+            # 2026-12-02).
             found_name = (
                 person_data.get("canonical_name")
                 or person_data.get("name")
                 or ""
             )
             seed_name = (individual.full_name or "").strip()
+            investigator_seeded = "investigator_seed" in (
+                getattr(individual, "sources", None) or []
+            )
             if found_name and seed_name and not names_match(found_name, seed_name):
                 if individual.aliases is None:
                     individual.aliases = []
-                if seed_name not in individual.aliases:
-                    individual.aliases.append(seed_name)
-                individual.full_name = found_name
-                parts = found_name.split()
-                if len(parts) >= 2:
-                    individual.first_name = parts[0]
-                    individual.last_name = parts[-1]
-                    individual.middle_name = " ".join(parts[1:-1])
+                if investigator_seeded:
+                    if found_name not in individual.aliases:
+                        individual.aliases.append(found_name)
+                else:
+                    if seed_name not in individual.aliases:
+                        individual.aliases.append(seed_name)
+                    individual.full_name = found_name
+                    parts = found_name.split()
+                    if len(parts) >= 2:
+                        individual.first_name = parts[0]
+                        individual.last_name = parts[-1]
+                        individual.middle_name = " ".join(parts[1:-1])
             if person_data.get("aliases"):
                 if individual.aliases is None:
                     individual.aliases = []
@@ -339,5 +362,30 @@ class IndividualToTpsEnricher(Enricher):
             self.log_graph_message(
                 f"Processed TPS data for individual {individual.full_name}"
             )
+
+        # Unverified subjects: record candidate scorecards as a
+        # leads Document (no fan-out) and end the job incomplete
+        # so the Review tab surfaces the leads instead of a
+        # silent success.
+        unverified_outcomes = []
+        for entry in getattr(self, "_unverified_data", []):
+            individual = entry["individual"]
+            verification = entry.get("verification")
+            write_leads_document(self, individual, "TPS", SOURCE, verification)
+            unverified_outcomes.append(
+                unverified_outcome("TPS", individual.full_name or "", verification)
+            )
+        if unverified_outcomes:
+            if len(unverified_outcomes) == 1 and not self._extracted_data:
+                self._job_outcome = unverified_outcomes[0]
+            else:
+                self._job_outcome = {
+                    "status": "incomplete",
+                    "reason": "; ".join(o["reason"] for o in unverified_outcomes),
+                    "sources_checked": ["TPS"],
+                    "sources_unchecked": [],
+                    "suggested_prerequisites": [],
+                    "subjects": unverified_outcomes,
+                }
 
         return results

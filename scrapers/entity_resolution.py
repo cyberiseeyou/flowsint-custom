@@ -1101,7 +1101,9 @@ def merge_properties(
       - Prefer non-empty values; an empty canonical field takes the
         duplicate's value.
       - On conflict (both non-empty, different), prefer the value with
-        the later ``collected_at`` timestamp.
+        the later ``collected_at`` timestamp — except identity
+        fields, where an investigator-seeded side always wins
+        (seed facts are authoritative).
       - Aliases are unioned (both nodes' aliases + each other's names).
       - Provenance is kept: ``merged_from`` (duplicate node ids) and
         ``merge_sources`` (which source each field came from) are
@@ -1119,6 +1121,21 @@ def merge_properties(
     canon_ts = _parse_collected_at(canonical.get("collected_at"))
     dup_ts = _parse_collected_at(duplicate.get("collected_at"))
 
+    def _seeded(props: Dict[str, Any]) -> bool:
+        sources = props.get("sources")
+        if isinstance(sources, (list, tuple)) and "investigator_seed" in sources:
+            return True
+        return str(props.get("source") or "") == "investigator_seed"
+
+    canon_seeded = _seeded(canonical)
+    dup_seeded = _seeded(duplicate)
+    seed_identity_fields = {
+        "full_name", "first_name", "middle_name", "last_name",
+        "birth_date", "current_address", "place_of_residence",
+        "seed_anchors", "known_addresses", "prior_cities",
+        "employment", "descriptors",
+    }
+
     # Fields that are lists / unions, not single values.
     list_fields = {"aliases", "alias", "phone_numbers", "phones",
                    "emails", "addresses", "merged_from"}
@@ -1134,6 +1151,15 @@ def merge_properties(
         if key in identity_fields:
             continue
         if key == "full_name":
+            # A seeded side's name is authoritative; the formal-
+            # name preference applies only between unseeded names.
+            if canon_seeded and not dup_seeded:
+                continue
+            if dup_seeded and not canon_seeded:
+                if str(merged.get("full_name")) != str(dup_val):
+                    merged["full_name"] = dup_val
+                    changed.append("full_name")
+                continue
             # Prefer the formal name: if the canonical's first name is
             # a nickname and the duplicate's is the formal version,
             # take the duplicate's; otherwise keep the canonical's.
@@ -1158,6 +1184,12 @@ def merge_properties(
                 merged[key] = dup_val
                 changed.append(key)
         elif dup_val not in (None, "", []) and str(canon_val) != str(dup_val):
+            if key in seed_identity_fields and canon_seeded != dup_seeded:
+                # Seeded side wins identity conflicts outright.
+                if dup_seeded:
+                    merged[key] = dup_val
+                    changed.append(key)
+                continue
             # Conflict: later collected_at wins.
             if dup_ts > canon_ts:
                 merged[key] = dup_val
@@ -1702,6 +1734,25 @@ def resolve_sketch(
     # --- Fetch the graph ---
     try:
         graph = _req("GET", f"/sketches/{sketch_id}/graph")
+    except urllib.error.HTTPError as exc:
+        # A 403 means the token's subject has no access to this
+        # investigation (service account never added). Surface a
+        # stable error_code so callers can retry with the
+        # requester's token instead of failing silently.
+        if exc.code == 403:
+            return {
+                "status": "error",
+                "error": (
+                    "failed to fetch graph: HTTP 403 Forbidden — "
+                    "the host service account has no access to "
+                    "this investigation"
+                ),
+                "error_code": "investigation_access_denied",
+                "merges": [], "flagged": [], "distinct": [], "reviewed": 0,
+            }
+        return {"status": "error", "error": f"failed to fetch graph: {exc}",
+                "error_code": f"http_{exc.code}",
+                "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
     except Exception as exc:  # noqa: BLE001 - surface as error
         return {"status": "error", "error": f"failed to fetch graph: {exc}",
                 "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
@@ -1992,6 +2043,14 @@ def execute_merge_candidate(
     merge_operation_id = f"merge-{uuid.uuid4().hex[:12]}"
     try:
         graph = _req("GET", f"/sketches/{sketch_id}/graph")
+    except urllib.error.HTTPError as exc:
+        code = (
+            "investigation_access_denied" if exc.code == 403
+            else f"http_{exc.code}"
+        )
+        return {"status": "failed", "merge_operation_id": merge_operation_id,
+                "error_code": code,
+                "warnings": [f"failed to fetch graph: {exc}"]}
     except Exception as exc:  # noqa: BLE001
         return {"status": "failed", "merge_operation_id": merge_operation_id,
                 "warnings": [f"failed to fetch graph: {exc}"]}

@@ -22,6 +22,7 @@ from app.api.routes import evidence
 from app.api.routes import investigation_records
 from app.api.routes import relationship_classifications
 from app.api.routes import activity
+from app.api.routes import exclusions
 from app.api.routes import commands
 from app.api.routes import obsidian_export
 from app.api.routes import media
@@ -91,6 +92,11 @@ app.include_router(
     activity.router,
     prefix="/api/sketches",
     tags=["activity"],
+)
+app.include_router(
+    exclusions.router,
+    prefix="/api/sketches",
+    tags=["exclusions"],
 )
 app.include_router(
     commands.router,

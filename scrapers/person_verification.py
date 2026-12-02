@@ -1,24 +1,42 @@
 """Person-identity verification gate for people-search enrichers.
 
 People-search sources (AnyWho, That's Them, IDCrawl, FamilyTreeNow,
-Nuwber, TruePeopleSearch) return same-name candidates. Picking the
-best-scoring card by name + city alone fans the WRONG person's data
-into the investigation graph — namesakes in the same state are
-common. This module is the deterministic gate every people-search
-selection must pass before any person data is written:
+Nuwber, TruePeopleSearch, FastPeopleSearch) return same-name
+candidates. Picking the best-scoring card by name + age alone fans
+the WRONG person's data into the investigation graph — the Farrah
+Johnson failure (2026-12-02) matched a Madison, WI namesake to a
+Terre Haute subject because the seed's street address, prior city,
+and employment were stored as prose the gate never read, the
+middle-initial conflict (L vs E) was ignored, and one weak
+corroborator (age ±1) sufficed. This module is the deterministic
+gate every people-search selection must pass before any person
+data is written:
 
-* Name agreement is REQUIRED: normalized first+last equality
-  (middle names/initials ignored), nickname/formal equivalence, or
-  an alias match. A shared surname alone never counts.
-* At least ONE corroborator beyond the name is REQUIRED: age or
-  birth-year agreement, a known-city match, partial/full identifier
-  corroboration, a known-relative overlap, or a street-address
-  overlap. A state match alone is not corroboration.
-* Hard rejects: no name agreement, or an age/birth-year conflict
-  (people-search ages are usually within a year or two; a gap of
-  4+ years means a different person).
+* Investigator seed facts are structured ANCHORS (see
+  :func:`seed_anchors`): middle name, birth date/age, known street
+  addresses, prior cities, employment, descriptors, identifiers,
+  relatives. The gate checks candidates against ALL of them.
+* Name agreement is REQUIRED and is judged on the PRIMARY names.
+  A middle-name conflict (seed middle known, candidate middle
+  known, incompatible) hard-rejects — candidate aliases never
+  explain it away. Alias-only agreement is the weakest tier and
+  needs strong corroboration.
+* Corroboration is tiered. STRONG: street-address match, exact
+  birth year/month, full/strong-partial identifier match,
+  employment match, prior-city match, relative overlap. WEAK:
+  age ±2, city/state match, sex match, weak partials. When the
+  seed carries strong anchors, a candidate matching none of them
+  is a lead, never a verification.
+* Anchor contradictions block verification: middle conflict,
+  birth-year conflict, and a candidate whose address history
+  shares no state with the seed's states.
+* Investigator exclusions ("wrong person") are checked first: an
+  excluded fingerprint can never verify again.
 * Ambiguity blocks selection: when two candidates verify within a
   small score margin, neither is chosen — the investigator decides.
+* Every verdict carries a scorecard (anchors matched /
+  contradicted / unchecked) so rejections are auditable and
+  unverified candidates surface as leads with reasons.
 
 Verification is rule-based; the 0..1 score only ranks verified
 candidates. No LLM is involved.
@@ -30,6 +48,7 @@ on :func:`verify_candidate`.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -79,30 +98,49 @@ class SubjectFacts:
     boundary as JSON). Every field is optional; missing facts simply
     cannot corroborate, which makes verification stricter, never
     looser.
+
+    The anchor fields (``middle_names``, ``addresses``,
+    ``prior_cities``, ``employment``, ``descriptors``) carry the
+    investigator's structured seed facts. ``birth_year_exact`` is
+    True only when the birth year comes from a stated birth date;
+    an age-derived year is approximate and corroborates weakly.
+    ``exclusions`` holds investigator wrong-person fingerprints.
     """
 
     first: str = ""
     last: str = ""
+    middle_names: List[str] = field(default_factory=list)
     aliases: List[str] = field(default_factory=list)
     birth_year: Optional[int] = None
+    birth_month: Optional[int] = None
+    birth_year_exact: bool = False
     age: Optional[int] = None
     cities: List[str] = field(default_factory=list)
     states: List[str] = field(default_factory=list)
     streets: List[str] = field(default_factory=list)
+    addresses: List[Dict[str, Any]] = field(default_factory=list)
+    prior_cities: List[Dict[str, Any]] = field(default_factory=list)
+    employment: List[Dict[str, Any]] = field(default_factory=list)
+    descriptors: Dict[str, Any] = field(default_factory=dict)
     phones: List[str] = field(default_factory=list)
     emails: List[str] = field(default_factory=list)
     partial_phones: List[Dict[str, Any]] = field(default_factory=list)
     partial_emails: List[Dict[str, Any]] = field(default_factory=list)
     relative_names: List[str] = field(default_factory=list)
+    exclusions: List[Dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SubjectFacts":
         """Build facts from a dict, tolerating legacy key spellings.
 
-        Accepts the canonical field names plus the ``known_*``
+        Accepts the canonical field names, the ``known_*``
         identifier keys enrichers already send, ``city``/``state``
-        singulars, and a ``full_name`` when first/last are absent.
-        Unknown keys are ignored; malformed values degrade to empty.
+        singulars, a ``full_name`` when first/last are absent, an
+        ``anchors`` dict (see :func:`seed_anchors`), and raw node
+        props (``current_address``, ``place_of_residence``,
+        ``middle_name``) so a subject node dict can be passed
+        directly. Unknown keys are ignored; malformed values
+        degrade to empty.
         """
         data = data or {}
 
@@ -122,6 +160,9 @@ class SubjectFacts:
                 value = data.get(key)
                 if isinstance(value, list):
                     out.extend(v for v in value if isinstance(v, dict))
+                elif isinstance(value, str) and value.strip():
+                    parsed = _parse_json_list(value)
+                    out.extend(v for v in parsed if isinstance(v, dict))
             return out
 
         def _int_or_none(value: Any) -> Optional[int]:
@@ -130,26 +171,126 @@ class SubjectFacts:
             except (TypeError, ValueError):
                 return None
 
-        first = str(data.get("first") or "").strip()
-        last = str(data.get("last") or "").strip()
-        if not (first and last):
-            full = str(data.get("full_name") or "").strip()
-            tokens = _name_tokens(full)
-            if tokens:
-                first = first or tokens[0].title()
-                last = last or (tokens[-1].title() if len(tokens) > 1 else "")
+        anchors = data.get("anchors")
+        if isinstance(anchors, str):
+            anchors = _parse_json_obj(anchors)
+        if not isinstance(anchors, dict):
+            anchors = {}
+
+        def _anchor(key: str) -> Any:
+            return anchors.get(key, data.get(key))
+
+        first = str(data.get("first") or anchors.get("first") or "").strip()
+        last = str(data.get("last") or anchors.get("last") or "").strip()
+        full = str(
+            data.get("full_name") or anchors.get("full_name") or ""
+        ).strip()
+        tokens = _name_tokens(full)
+        if not (first and last) and tokens:
+            first = first or tokens[0].title()
+            last = last or (tokens[-1].title() if len(tokens) > 1 else "")
+
+        middle_names = _str_list("middle_names", "middle_name", "middle")
+        if not middle_names:
+            raw_mid = anchors.get("middle_names") or anchors.get("middle_name")
+            if isinstance(raw_mid, (list, tuple)):
+                middle_names = [str(v).strip() for v in raw_mid if str(v).strip()]
+            elif isinstance(raw_mid, str) and raw_mid.strip():
+                middle_names = [raw_mid.strip()]
+        if not middle_names and len(tokens) >= 3:
+            middle_names = [t.title() if len(t) > 1 else t.upper()
+                            for t in tokens[1:-1]]
+
+        birth_date = data.get("birth_date") or anchors.get("birth_date")
         birth_year = _int_or_none(data.get("birth_year"))
         if birth_year is None:
-            birth_year = _year_of(data.get("birth_date"))
+            birth_year = _int_or_none(anchors.get("birth_year"))
+        birth_year_exact = bool(
+            data.get("birth_year_exact") or anchors.get("birth_year_exact")
+        )
+        if birth_year is None and birth_date:
+            birth_year = _year_of(birth_date)
+            birth_year_exact = birth_year is not None
+        elif birth_date and _year_of(birth_date) == birth_year:
+            birth_year_exact = True
+        birth_month = _int_or_none(data.get("birth_month"))
+        if birth_month is None:
+            birth_month = _int_or_none(anchors.get("birth_month"))
+        if birth_month is None and birth_date:
+            birth_month = _month_of(birth_date)
+
+        addresses = _dict_list("addresses", "known_addresses")
+        if not addresses:
+            raw_addr = anchors.get("addresses") or anchors.get("known_addresses")
+            if isinstance(raw_addr, list):
+                addresses = [v for v in raw_addr if isinstance(v, dict)]
+        prior_cities = _dict_list("prior_cities")
+        if not prior_cities and isinstance(anchors.get("prior_cities"), list):
+            prior_cities = [
+                v for v in anchors["prior_cities"] if isinstance(v, dict)
+            ]
+        employment = _dict_list("employment")
+        if not employment and isinstance(anchors.get("employment"), list):
+            employment = [v for v in anchors["employment"] if isinstance(v, dict)]
+        descriptors: Dict[str, Any] = {}
+        for source in (anchors.get("descriptors"), data.get("descriptors")):
+            if isinstance(source, dict):
+                descriptors.update(source)
+        for key in ("sex", "gender", "height", "weight", "ethnicity"):
+            if data.get(key) and key not in descriptors:
+                descriptors[key] = data[key]
+
+        # Node-props fallbacks: a raw subject node dict carries its
+        # residence in current_address / place_of_residence.
+        if not addresses:
+            current = data.get("current_address")
+            if isinstance(current, dict) and current:
+                addresses = [{
+                    "street": current.get("address") or current.get("street"),
+                    "city": current.get("city"),
+                    "state": current.get("state"),
+                    "zip": current.get("zip"),
+                    "kind": "current",
+                }]
+            elif isinstance(current, str) and current.strip():
+                addresses = [_parse_place_text(current, kind="current")]
+        residence = data.get("place_of_residence")
+        if isinstance(residence, str) and residence.strip() and not addresses:
+            addresses = [_parse_place_text(residence, kind="current")]
+
+        cities = _str_list("cities", "city")
+        states = _str_list("states", "state")
+        streets = _str_list("streets", "street")
+        for addr in addresses:
+            if addr.get("street"):
+                streets.append(str(addr["street"]))
+            if addr.get("city"):
+                cities.append(str(addr["city"]))
+            if addr.get("state"):
+                states.append(str(addr["state"]))
+        for prior in prior_cities:
+            if prior.get("city"):
+                cities.append(str(prior["city"]))
+            if prior.get("state"):
+                states.append(str(prior["state"]))
+
+        exclusions = _dict_list("exclusions")
         return cls(
             first=first,
             last=last,
+            middle_names=middle_names,
             aliases=_str_list("aliases"),
             birth_year=birth_year,
-            age=_int_or_none(data.get("age")),
-            cities=_str_list("cities", "city"),
-            states=_str_list("states", "state"),
-            streets=_str_list("streets", "street"),
+            birth_month=birth_month,
+            birth_year_exact=birth_year_exact,
+            age=_int_or_none(data.get("age")) or _int_or_none(anchors.get("age")),
+            cities=cities,
+            states=states,
+            streets=streets,
+            addresses=addresses,
+            prior_cities=prior_cities,
+            employment=employment,
+            descriptors=descriptors,
             phones=_str_list("phones", "known_phones"),
             emails=_str_list("emails", "known_emails"),
             partial_phones=_dict_list(
@@ -159,16 +300,22 @@ class SubjectFacts:
                 "partial_emails", "known_partial_emails"
             ),
             relative_names=_str_list("relative_names", "relatives"),
+            exclusions=exclusions,
         )
 
     def subject_names(self) -> List[str]:
         """All name forms the subject is known by (primary + aliases)."""
         names = []
-        primary = f"{self.first} {self.last}".strip()
+        primary = self.primary_name()
         if primary:
             names.append(primary)
         names.extend(a for a in self.aliases if a.strip())
         return names
+
+    def primary_name(self) -> str:
+        """The subject's primary name including middle names."""
+        parts = [self.first] + list(self.middle_names) + [self.last]
+        return " ".join(p for p in parts if p and p.strip()).strip()
 
     def effective_age(self) -> Optional[int]:
         """Age from the age field, else derived from birth_year."""
@@ -177,6 +324,240 @@ class SubjectFacts:
         if self.birth_year is not None:
             return datetime.now(timezone.utc).year - self.birth_year
         return None
+
+    def seed_states(self) -> set:
+        """All states the seed ties the subject to (current + prior)."""
+        states = {_norm_place(s) for s in self.states if _norm_place(s)}
+        for addr in self.addresses:
+            if addr.get("state"):
+                states.add(_norm_place(addr["state"]))
+        for prior in self.prior_cities:
+            if prior.get("state"):
+                states.add(_norm_place(prior["state"]))
+        return {s for s in states if s}
+
+    def has_strong_anchors(self) -> bool:
+        """True when the seed carries anchors a match must hit.
+
+        Strong anchors: a street address with house number (a
+        numberless street name can only ever match weakly), an
+        exact birth year, a full phone/email (or strong partial),
+        employment, a prior city, or known relatives. With strong
+        anchors present, a candidate matching none of them is a
+        lead, never verified.
+        """
+        street_values = [str(a.get("street") or "") for a in self.addresses]
+        street_values += list(self.streets)
+        if any(_street_key(s)[0] for s in street_values if s.strip()):
+            return True
+        if self.birth_year_exact and self.birth_year is not None:
+            return True
+        if self.phones or self.emails:
+            return True
+        if self.employment or self.prior_cities or self.relative_names:
+            return True
+        corr = partial_corroboration(
+            self.partial_phones, self.partial_emails, self
+        )
+        return corr["tier"] == "strong"
+
+
+def _parse_json_obj(value: Any) -> Dict[str, Any]:
+    """Parse a JSON object string, else {}."""
+    try:
+        parsed = json.loads(str(value))
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _parse_json_list(value: Any) -> List[Any]:
+    """Parse a JSON list string, else []."""
+    try:
+        parsed = json.loads(str(value))
+    except (ValueError, TypeError):
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _month_of(value: Any) -> Optional[int]:
+    """Extract a month (1-12) from a YYYY-MM[-DD] value, else None."""
+    m = re.search(r"(?:1[89]\d{2}|20\d{2})[-/](0?[1-9]|1[0-2])\b", str(value or ""))
+    return int(m.group(1)) if m else None
+
+
+def _parse_place_text(text: str, kind: str = "known") -> Dict[str, Any]:
+    """Parse "Street, City, ST ZIP" / "City, ST" into an address dict."""
+    parts = [p.strip() for p in str(text or "").split(",") if p.strip()]
+    street = city = state = zip_code = None
+    for i, part in enumerate(parts):
+        m = re.match(r"^([A-Za-z]{2})\b\s*(\d{5})?", part)
+        if m and len(part) <= 14:
+            state = m.group(1).upper()
+            zip_code = m.group(2)
+            if i > 0:
+                city = parts[i - 1]
+            if i >= 2:
+                street = parts[0]
+            break
+    if city is None and parts:
+        city = parts[0]
+    return {"street": street, "city": city, "state": state,
+            "zip": zip_code, "kind": kind}
+
+
+def seed_anchors(node: Any) -> Dict[str, Any]:
+    """Extract structured seed anchors from a subject node.
+
+    The single extraction point shared by the verification gate and
+    TPS candidate scoring. Reads the ``seed_anchors`` JSON prop when
+    present (written by create_primary_subject / create_node), then
+    falls back to the node's structured fields: name parts,
+    birth_date/age, current_address, place_of_residence, city/state,
+    phones/emails, and relatives. Investigator prose
+    (``investigator_notes``) is deliberately NOT parsed here — seed
+    facts must be structured to be checkable; the chat layer
+    extracts them into anchor props at seed time.
+
+    Args:
+        node: A graph node dict (``{"nodeProperties": {...}}``), a
+            bare props dict, or an Individual-like dict.
+
+    Returns:
+        Anchors dict: first, last, middle_names, full_name,
+        birth_year, birth_month, birth_year_exact, age, addresses,
+        prior_cities, employment, descriptors, phones, emails,
+        relative_names, aliases.
+    """
+    props: Dict[str, Any] = {}
+    if isinstance(node, dict):
+        props = node.get("nodeProperties") or node
+    stored = props.get("seed_anchors")
+    if isinstance(stored, str):
+        stored = _parse_json_obj(stored)
+    stored = stored if isinstance(stored, dict) else {}
+
+    def _pick(key: str) -> Any:
+        return stored.get(key, props.get(key))
+
+    full_name = str(_pick("full_name") or "").strip()
+    tokens = _name_tokens(full_name)
+    first = str(_pick("first") or props.get("first_name") or "").strip()
+    last = str(_pick("last") or props.get("last_name") or "").strip()
+    if tokens:
+        first = first or tokens[0].title()
+        last = last or (tokens[-1].title() if len(tokens) > 1 else "")
+    middles_raw = _pick("middle_names") or props.get("middle_name")
+    middle_names: List[str] = []
+    if isinstance(middles_raw, (list, tuple)):
+        middle_names = [str(v).strip() for v in middles_raw if str(v).strip()]
+    elif isinstance(middles_raw, str) and middles_raw.strip():
+        middle_names = [t.title() if len(t) > 1 else t.upper()
+                        for t in _name_tokens(middles_raw)]
+    if not middle_names and len(tokens) >= 3:
+        middle_names = [t.title() if len(t) > 1 else t.upper()
+                        for t in tokens[1:-1]]
+
+    birth_date = _pick("birth_date")
+    birth_year = _pick("birth_year")
+    try:
+        birth_year = int(birth_year) if birth_year is not None else None
+    except (TypeError, ValueError):
+        birth_year = None
+    birth_year_exact = bool(_pick("birth_year_exact"))
+    if birth_year is None and birth_date:
+        birth_year = _year_of(birth_date)
+        birth_year_exact = birth_year is not None
+    birth_month = _pick("birth_month")
+    try:
+        birth_month = int(birth_month) if birth_month is not None else None
+    except (TypeError, ValueError):
+        birth_month = None
+    if birth_month is None and birth_date:
+        birth_month = _month_of(birth_date)
+
+    addresses: List[Dict[str, Any]] = []
+    raw_addresses = _pick("addresses") or _pick("known_addresses")
+    if isinstance(raw_addresses, str):
+        raw_addresses = _parse_json_list(raw_addresses)
+    if isinstance(raw_addresses, list):
+        addresses = [a for a in raw_addresses if isinstance(a, dict)]
+    if not addresses:
+        current = props.get("current_address")
+        if isinstance(current, dict) and current:
+            addresses = [{
+                "street": current.get("address") or current.get("street"),
+                "city": current.get("city"),
+                "state": current.get("state"),
+                "zip": current.get("zip"),
+                "kind": "current",
+            }]
+        elif isinstance(current, str) and current.strip():
+            addresses = [_parse_place_text(current, kind="current")]
+    residence = props.get("place_of_residence")
+    if isinstance(residence, str) and residence.strip() and not addresses:
+        addresses = [_parse_place_text(residence, kind="current")]
+    if not addresses and (props.get("city") or props.get("state")):
+        addresses = [{
+            "street": None, "city": props.get("city"),
+            "state": props.get("state"), "zip": props.get("zip"),
+            "kind": "current",
+        }]
+
+    prior_cities: List[Dict[str, Any]] = []
+    raw_prior = _pick("prior_cities")
+    if isinstance(raw_prior, str):
+        raw_prior = _parse_json_list(raw_prior)
+    if isinstance(raw_prior, list):
+        prior_cities = [p for p in raw_prior if isinstance(p, dict)]
+
+    employment: List[Dict[str, Any]] = []
+    raw_emp = _pick("employment")
+    if isinstance(raw_emp, str):
+        raw_emp = _parse_json_list(raw_emp)
+    if isinstance(raw_emp, list):
+        employment = [e for e in raw_emp if isinstance(e, dict)]
+
+    descriptors: Dict[str, Any] = {}
+    raw_desc = _pick("descriptors")
+    if isinstance(raw_desc, str):
+        raw_desc = _parse_json_obj(raw_desc)
+    if isinstance(raw_desc, dict):
+        descriptors.update(raw_desc)
+    for key in ("sex", "gender", "height", "weight", "ethnicity"):
+        if props.get(key) and key not in descriptors:
+            descriptors[key] = props[key]
+
+    def _strings(value: Any) -> List[str]:
+        if isinstance(value, (list, tuple)):
+            return [str(v).strip() for v in value if str(v).strip()]
+        if isinstance(value, str) and value.strip():
+            return [value.strip()]
+        return []
+
+    age_raw = _pick("age")
+    try:
+        age = int(age_raw) if age_raw is not None else None
+    except (TypeError, ValueError):
+        age = None
+    return {
+        "first": first,
+        "last": last,
+        "middle_names": middle_names,
+        "full_name": full_name,
+        "birth_year": birth_year,
+        "birth_month": birth_month,
+        "birth_year_exact": birth_year_exact,
+        "age": age,
+        "addresses": addresses,
+        "prior_cities": prior_cities,
+        "employment": employment,
+        "descriptors": descriptors,
+        "phones": _strings(_pick("phones")),
+        "emails": _strings(_pick("emails")),
+        "relative_names": _strings(_pick("relative_names")),
+        "aliases": _strings(_pick("aliases")),
+    }
 
 
 def _year_of(value: Any) -> Optional[int]:
@@ -250,25 +631,233 @@ def _surname_agrees(a: List[str], b: List[str]) -> bool:
     return a[-1] in b or b[-1] in a
 
 
-_AGREEMENT_RANK = {"none": 0, "nickname": 1, "first_last": 2, "exact": 3}
+_AGREEMENT_RANK = {"none": 0, "alias": 1, "nickname": 2, "first_last": 3, "exact": 4}
 
 
-def _pair_agreement(subject_name: str, candidate_name: str) -> str:
-    """Name agreement between one subject name and one candidate name."""
+def _surname_tokens_of(names: Sequence[str]) -> set:
+    """Last-token surnames across a set of name forms."""
+    out = set()
+    for name in names or []:
+        tokens = _name_tokens(name)
+        if tokens:
+            out.add(tokens[-1])
+    return out
+
+
+def _middle_tokens(name: str, surname_tokens: Optional[set] = None) -> List[str]:
+    """Middle-name tokens of one name form.
+
+    Tokens strictly between the first token and the final surname
+    token, excluding tokens that serve as surnames in the person's
+    other name forms (a maiden surname in middle position, e.g.
+    "Farrah E Lott Johnson", is surname-side, not a middle name).
+    """
+    tokens = _name_tokens(name)
+    if len(tokens) < 3:
+        return []
+    exclude = set(surname_tokens or set())
+    exclude.discard(tokens[-1])
+    return [t for t in tokens[1:-1] if t not in exclude]
+
+
+def _middles_compatible(a: str, b: str) -> bool:
+    """True when two middle tokens can be the same middle name."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) == 1 and b.startswith(a):
+        return True
+    if len(b) == 1 and a.startswith(b):
+        return True
+    return False
+
+
+def _middle_conflict(
+    subject_middles: Sequence[str], candidate_middles: Sequence[str]
+) -> bool:
+    """True when known middles on both sides cannot be reconciled.
+
+    A conflict requires middles known on BOTH sides with no
+    compatible pair (initial vs full name compares by initial).
+    An unknown middle on either side is not a conflict.
+    """
+    s = [t for t in subject_middles if t]
+    c = [t for t in candidate_middles if t]
+    if not s or not c:
+        return False
+    return not any(_middles_compatible(sm, cm) for sm in s for cm in c)
+
+
+def _pair_level(
+    subject_name: str,
+    candidate_name: str,
+    subject_middles: Sequence[str],
+    candidate_middles: Sequence[str],
+) -> str:
+    """Agreement level between two primary name forms.
+
+    Returns "exact", "first_last", "nickname", or "none". Middle
+    compatibility is judged by the caller (conflict is a reject,
+    not a level); "exact" requires middles to be present-and-
+    compatible on both sides or absent on both.
+    """
     s_tokens = _name_tokens(subject_name)
     c_tokens = _name_tokens(candidate_name)
     if not s_tokens or not c_tokens:
         return "none"
-    if s_tokens == c_tokens:
-        return "exact"
     s_first, s_surnames = _first_and_surnames(s_tokens)
     c_first, c_surnames = _first_and_surnames(c_tokens)
     if not _surname_agrees(s_surnames, c_surnames):
         return "none"
     if s_first == c_first:
+        s_mid = [t for t in subject_middles if t]
+        c_mid = [t for t in candidate_middles if t]
+        if s_tokens == c_tokens:
+            return "exact"
+        if s_mid and c_mid:
+            return "exact"
+        if not s_mid and not c_mid:
+            return "exact"
         return "first_last"
     if _first_names_equivalent(s_first, c_first):
         return "nickname"
+    return "none"
+
+
+def _name_verdict(
+    facts: SubjectFacts, candidate: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Name agreement + middle-conflict verdict for one candidate.
+
+    Agreement is judged on the PRIMARY names first. Investigator
+    (subject) aliases are authoritative alternate names; candidate
+    aliases are source assertions and can only reach the weak
+    "alias" tier. A primary-name middle conflict rejects outright
+    — no alias agreement overrides it (the Farrah E failure mode:
+    the wrong candidate's alias list contained the subject's name).
+    """
+    cand_primary = str(candidate.get("name") or "")
+    cand_aliases = [str(a) for a in candidate.get("aliases") or [] if str(a).strip()]
+    cand_names = [cand_primary] + cand_aliases
+    subj_primary = facts.primary_name() or (
+        f"{facts.first} {facts.last}".strip()
+    )
+    subj_aliases = [a for a in facts.aliases if a.strip()]
+
+    cand_surnames = _surname_tokens_of(cand_names)
+    cand_middles = _middle_tokens(cand_primary, cand_surnames)
+    extra_middles = candidate.get("middle_names") or []
+    if isinstance(extra_middles, (list, tuple)):
+        for tok in extra_middles:
+            for t in _name_tokens(str(tok)):
+                if t not in cand_middles and t not in cand_surnames:
+                    cand_middles.append(t)
+    subj_surnames = _surname_tokens_of([subj_primary] + subj_aliases)
+    # A maiden surname in middle position ("Jane Public-Smith" for
+    # subject Jane Public) is surname-side, not a middle name: the
+    # subject's surnames are excluded from candidate middles too.
+    cand_middles = [
+        t for t in cand_middles if t not in subj_surnames
+    ]
+    subj_middles = [
+        t for name in facts.middle_names for t in _name_tokens(name)
+    ] or _middle_tokens(subj_primary, subj_surnames)
+
+    conflict = _middle_conflict(subj_middles, cand_middles)
+    level = _pair_level(subj_primary, cand_primary, subj_middles, cand_middles)
+    basis = "primary"
+    if level == "none" and not conflict:
+        # Investigator-known alternate name (e.g. maiden name)
+        # against the candidate's primary name: authoritative.
+        for alias in subj_aliases:
+            alias_middles = _middle_tokens(alias, subj_surnames)
+            pair = _pair_level(alias, cand_primary, alias_middles, cand_middles)
+            if pair != "none" and not _middle_conflict(alias_middles, cand_middles):
+                level = "first_last" if pair == "exact" else pair
+                basis = "subject_alias"
+                break
+    if level == "none" and not conflict:
+        # Candidate-asserted aliases only: weak evidence.
+        for alias in cand_aliases:
+            alias_middles = _middle_tokens(alias, cand_surnames)
+            if _pair_level(subj_primary, alias, subj_middles, alias_middles) != "none":
+                level = "alias"
+                basis = "candidate_alias"
+                break
+        if level == "none":
+            for s_alias in subj_aliases:
+                for c_alias in cand_aliases:
+                    if _pair_level(
+                        s_alias, c_alias,
+                        _middle_tokens(s_alias, subj_surnames),
+                        _middle_tokens(c_alias, cand_surnames),
+                    ) != "none":
+                        level = "alias"
+                        basis = "alias_pair"
+                        break
+                if level != "none":
+                    break
+    return {
+        "level": "none" if conflict else level,
+        "middle_conflict": conflict,
+        "subject_middles": subj_middles,
+        "candidate_middles": cand_middles,
+        "basis": basis,
+    }
+
+
+def name_agreement(
+    subject_names: Sequence[str], candidate_names: Sequence[str]
+) -> str:
+    """Best name agreement across subject/candidate name forms.
+
+    The first entry of each list is the primary name; the rest are
+    aliases. A primary-name middle conflict yields "none" — alias
+    agreement never overrides it.
+
+    Args:
+        subject_names: Subject primary name plus known aliases.
+        candidate_names: Candidate name plus candidate aliases.
+
+    Returns:
+        One of "exact", "first_last", "nickname", "alias", "none".
+    """
+    subject_names = [str(n) for n in subject_names or [] if str(n).strip()]
+    candidate_names = [str(n) for n in candidate_names or [] if str(n).strip()]
+    if not subject_names or not candidate_names:
+        return "none"
+    subj_primary = subject_names[0]
+    cand_primary = candidate_names[0]
+    subj_middles = _middle_tokens(
+        subj_primary, _surname_tokens_of(subject_names)
+    )
+    cand_middles = [
+        t
+        for t in _middle_tokens(
+            cand_primary, _surname_tokens_of(candidate_names)
+        )
+        if t not in _surname_tokens_of(subject_names)
+    ]
+    if _middle_conflict(subj_middles, cand_middles):
+        return "none"
+    level = _pair_level(subj_primary, cand_primary, subj_middles, cand_middles)
+    if level != "none":
+        return level
+    for alias in subject_names[1:]:
+        pair = _pair_level(
+            alias, cand_primary,
+            _middle_tokens(alias, _surname_tokens_of(subject_names)),
+            cand_middles,
+        )
+        if pair != "none":
+            return "first_last" if pair == "exact" else pair
+    for alias in candidate_names[1:]:
+        if _pair_level(
+            subj_primary, alias, subj_middles,
+            _middle_tokens(alias, _surname_tokens_of(candidate_names)),
+        ) != "none":
+            return "alias"
     return "none"
 
 
@@ -407,29 +996,6 @@ def name_match(
         "middle_match": middle_match,
         "score": round(score, 3),
     }
-
-
-def name_agreement(
-    subject_names: Sequence[str], candidate_names: Sequence[str]
-) -> str:
-    """Best name agreement across subject/candidate name forms.
-
-    Args:
-        subject_names: Subject primary name plus known aliases.
-        candidate_names: Candidate name plus candidate aliases.
-
-    Returns:
-        One of "exact", "first_last", "nickname", "none" (best wins).
-    """
-    best = "none"
-    for subject_name in subject_names or []:
-        for candidate_name in candidate_names or []:
-            agreement = _pair_agreement(subject_name, candidate_name)
-            if _AGREEMENT_RANK[agreement] > _AGREEMENT_RANK[best]:
-                best = agreement
-                if best == "exact":
-                    return best
-    return best
 
 
 def _norm_place(value: Any) -> str:
@@ -577,111 +1143,521 @@ def _candidate_age(candidate: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+_EMPLOYER_GENERIC_TOKENS = {
+    "inc", "llc", "corp", "co", "company", "the", "and", "of", "at",
+    "store", "shop", "salon", "cut", "color", "center", "centre",
+    "services", "service", "group", "enterprises", "salons",
+}
+
+_SEX_ALIASES = {
+    "f": "female", "female": "female", "woman": "female", "women": "female",
+    "m": "male", "male": "male", "man": "male", "men": "male",
+}
+
+
+def _norm_sex(value: Any) -> Optional[str]:
+    """Normalize a sex/gender value to "female"/"male", else None."""
+    return _SEX_ALIASES.get(str(value or "").strip().lower())
+
+
+def _employer_tokens(value: Any) -> set:
+    """Distinctive employer-name tokens for overlap comparison."""
+    tokens = re.sub(r"[^a-z0-9\s]", " ", str(value or "").lower()).split()
+    return {t for t in tokens if t not in _EMPLOYER_GENERIC_TOKENS}
+
+
+def _employment_match(
+    subject_employment: Sequence[Dict[str, Any]],
+    candidate_employment: Sequence[Any],
+) -> Optional[str]:
+    """Evidence string when an employer matches, else None.
+
+    A match needs at least two overlapping distinctive tokens (or
+    exact normalized equality), so "Fantastic Sams" matches
+    "Fantastic Sams Cut and Color" but not "Sam's Club".
+    """
+    cand_employers: List[str] = []
+    for item in candidate_employment or []:
+        if isinstance(item, dict):
+            name = item.get("employer") or item.get("name") or ""
+        else:
+            name = str(item or "")
+        if str(name).strip():
+            cand_employers.append(str(name).strip())
+    for subj in subject_employment or []:
+        subj_name = str(subj.get("employer") or subj.get("name") or "").strip()
+        if not subj_name:
+            continue
+        subj_tokens = _employer_tokens(subj_name)
+        for cand_name in cand_employers:
+            cand_tokens = _employer_tokens(cand_name)
+            overlap = subj_tokens & cand_tokens
+            if len(overlap) >= 2 or (
+                subj_tokens and subj_tokens == cand_tokens
+            ):
+                return (
+                    f"employer {cand_name!r} matches known employer "
+                    f"{subj_name!r} (tokens: {', '.join(sorted(overlap))})"
+                )
+    return None
+
+
+def _candidate_places(candidate: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Paired city/state places from a candidate dict.
+
+    Prefers explicit ``places`` / ``addresses`` entries; falls back
+    to zipping nothing (unpaired city/state lists stay unpaired and
+    are handled by the caller as sets).
+    """
+    places: List[Dict[str, Any]] = []
+    for key in ("places", "addresses"):
+        for item in candidate.get(key) or []:
+            if isinstance(item, dict) and (item.get("city") or item.get("state")):
+                places.append({
+                    "city": _norm_place(item.get("city")),
+                    "state": _norm_place(item.get("state")),
+                    "street": item.get("street") or item.get("address"),
+                })
+    return places
+
+
+def _candidate_birth(candidate: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+    """Candidate (birth_year, birth_month) from any birth field."""
+    year = candidate.get("birth_year")
+    try:
+        year = int(year) if year is not None else None
+    except (TypeError, ValueError):
+        year = None
+    month = candidate.get("birth_month")
+    try:
+        month = int(month) if month is not None else None
+    except (TypeError, ValueError):
+        month = None
+    if year is None:
+        for key in ("birth_date", "born", "dob"):
+            if candidate.get(key):
+                year = _year_of(candidate[key])
+                if month is None:
+                    month = _month_of(candidate[key])
+                if year is not None:
+                    break
+    if month is None and candidate.get("born"):
+        month = _month_of(candidate["born"])
+        if month is None:
+            m = re.search(
+                r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+                str(candidate["born"]).lower(),
+            )
+            if m:
+                month = {
+                    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5,
+                    "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10,
+                    "nov": 11, "dec": 12,
+                }[m.group(1)]
+    return year, month
+
+
+def exclusion_fingerprint(
+    name: str,
+    *,
+    birth_year: Optional[int] = None,
+    birth_month: Optional[int] = None,
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Build a wrong-person exclusion fingerprint for a candidate.
+
+    The fingerprint captures enough identity to block the same
+    wrong person on future runs without blocking the real subject:
+    first/last name, middle tokens, birth year/month, and
+    city/state when known.
+    """
+    tokens = _name_tokens(name)
+    return {
+        "name": str(name or "").strip(),
+        "first": tokens[0] if tokens else "",
+        "last": tokens[-1] if len(tokens) > 1 else "",
+        "middles": _middle_tokens(name, _surname_tokens_of([name])),
+        "birth_year": birth_year,
+        "birth_month": birth_month,
+        "city": _norm_place(city),
+        "state": _norm_place(state),
+        "reason": reason,
+    }
+
+
+def _exclusion_matches(
+    fingerprint: Dict[str, Any], candidate: Dict[str, Any]
+) -> bool:
+    """True when a candidate matches an investigator exclusion.
+
+    Name (first + surname) must agree, every comparable fingerprint
+    field must agree (middle compatibility, birth year within 1,
+    state, city), and at least one discriminating field beyond the
+    name must actually compare — a bare same-name candidate with no
+    other data is not excluded on name alone.
+    """
+    cand_name = str(candidate.get("name") or "")
+    c_tokens = _name_tokens(cand_name)
+    if not c_tokens:
+        return False
+    fp_first = str(fingerprint.get("first") or "")
+    fp_last = str(fingerprint.get("last") or "")
+    if not fp_first and fingerprint.get("name"):
+        fp_tokens = _name_tokens(fingerprint["name"])
+        fp_first = fp_tokens[0] if fp_tokens else ""
+        fp_last = fp_tokens[-1] if len(fp_tokens) > 1 else ""
+    c_first, c_surnames = _first_and_surnames(c_tokens)
+    if not _first_names_equivalent(fp_first, c_first):
+        return False
+    if not _surname_agrees(c_surnames, [fp_last] if fp_last else []):
+        return False
+    discriminating = 0
+    fp_middles = [str(m) for m in fingerprint.get("middles") or [] if str(m)]
+    cand_middles = _middle_tokens(
+        cand_name,
+        _surname_tokens_of(
+            [cand_name] + [str(a) for a in candidate.get("aliases") or []]
+        ),
+    )
+    if fp_middles and cand_middles:
+        if _middle_conflict(fp_middles, cand_middles):
+            return False
+        discriminating += 1
+    fp_year = fingerprint.get("birth_year")
+    cand_year, _ = _candidate_birth(candidate)
+    if fp_year is not None and cand_year is not None:
+        if abs(int(fp_year) - cand_year) > 1:
+            return False
+        discriminating += 1
+    fp_state = _norm_place(fingerprint.get("state"))
+    cand_states = {
+        _norm_place(s) for s in candidate.get("states") or [] if _norm_place(s)
+    }
+    cand_states |= {p["state"] for p in _candidate_places(candidate) if p["state"]}
+    if fp_state and cand_states:
+        if fp_state not in cand_states:
+            return False
+        discriminating += 1
+    fp_city = _norm_place(fingerprint.get("city"))
+    cand_cities = {
+        _norm_place(c) for c in candidate.get("cities") or [] if _norm_place(c)
+    }
+    cand_cities |= {p["city"] for p in _candidate_places(candidate) if p["city"]}
+    if fp_city and cand_cities:
+        if fp_city not in cand_cities:
+            return False
+        discriminating += 1
+    return discriminating >= 1
+
+
 def verify_candidate(
     facts: SubjectFacts, candidate: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Verify one candidate against subject facts.
+    """Verify one candidate against subject facts and seed anchors.
 
     Args:
-        facts: Known facts about the subject.
+        facts: Known facts about the subject (see
+            :class:`SubjectFacts`; anchors + exclusions included).
         candidate: Normalized candidate dict with keys ``name``,
-            ``aliases``, ``age``, ``birth_year``, ``cities``,
-            ``states``, ``streets``, ``phones`` (full values),
-            ``emails`` (full values), ``partial_phones``,
-            ``partial_emails``, ``relatives`` (names). Missing keys
-            are treated as unknown, never as agreement.
+            ``aliases``, ``middle_names``, ``age``, ``birth_year``,
+            ``birth_month``, ``cities``, ``states``, ``streets``,
+            ``places`` ([{city, state}]), ``addresses``
+            ([{street, city, state, zip}]), ``phones`` (full
+            values), ``emails`` (full values), ``partial_phones``,
+            ``partial_emails``, ``relatives`` (names),
+            ``employment`` ([{employer}] or [str]), ``sex``.
+            Missing keys are unknown, never agreement.
 
     Returns:
-        Verdict dict: ``verified`` (bool), ``score`` (0..1 ranking
-        score), ``name_agreement`` ("exact"|"first_last"|"nickname"|
-        "none"), ``corroborators`` (labels), ``rejects`` (hard-reject
-        labels), ``reasons`` (human-readable audit lines).
+        Verdict dict: ``verified``, ``score`` (0..1 ranking score),
+        ``name_agreement`` ("exact"|"first_last"|"nickname"|
+        "alias"|"none"), ``tier`` ("strong"|"weak"|"none"),
+        ``strong_count``, ``weak_count``, ``corroborators``
+        (labels), ``anchors_matched`` / ``anchors_contradicted``
+        ([{anchor, tier?, evidence}]), ``anchors_unchecked``
+        ([anchor names]), ``rejects`` (hard-reject labels),
+        ``contradictions`` (blocking-but-not-hard labels),
+        ``reasons`` (human-readable audit lines).
     """
     reasons: List[str] = []
     rejects: List[str] = []
+    contradictions: List[str] = []
     corroborators: List[str] = []
-    score = 0.0
+    matched: List[Dict[str, Any]] = []
+    contradicted: List[Dict[str, Any]] = []
+    unchecked: List[str] = []
 
-    candidate_names = [str(candidate.get("name") or "")] + [
-        str(a) for a in candidate.get("aliases") or []
-    ]
-    agreement = name_agreement(facts.subject_names(), candidate_names)
-    if agreement == "exact":
-        score += 0.45
-        reasons.append("name matches exactly")
+    def _match(anchor: str, tier: str, evidence: str, label: str) -> None:
+        matched.append({"anchor": anchor, "tier": tier, "evidence": evidence})
+        if label not in corroborators:
+            corroborators.append(label)
+        reasons.append(evidence)
+
+    def _contradict(anchor: str, evidence: str, label: str) -> None:
+        contradicted.append({"anchor": anchor, "evidence": evidence})
+        if label not in contradictions:
+            contradictions.append(label)
+        reasons.append(evidence)
+
+    # --- Investigator exclusions first: an excluded wrong person
+    # can never verify again, whatever the source returns.
+    for fingerprint in facts.exclusions or []:
+        if _exclusion_matches(fingerprint, candidate):
+            reason = str(fingerprint.get("reason") or "").strip()
+            rejects.append("excluded_by_investigator")
+            reasons.append(
+                "candidate matches an investigator wrong-person "
+                f"exclusion ({fingerprint.get('name') or 'unnamed'}"
+                + (f": {reason}" if reason else "") + ")"
+            )
+            return {
+                "verified": False,
+                "score": 0.0,
+                "name_agreement": "none",
+                "tier": "none",
+                "strong_count": 0,
+                "weak_count": 0,
+                "corroborators": [],
+                "anchors_matched": [],
+                "anchors_contradicted": [{
+                    "anchor": "exclusion",
+                    "evidence": reasons[-1],
+                }],
+                "anchors_unchecked": [],
+                "rejects": rejects,
+                "contradictions": [],
+                "reasons": reasons,
+            }
+
+    # --- Name agreement on primary names, middle conflict rejects.
+    name_verdict = _name_verdict(facts, candidate)
+    agreement = name_verdict["level"]
+    name_base = {
+        "exact": 0.45, "first_last": 0.42, "nickname": 0.40,
+        "alias": 0.25, "none": 0.0,
+    }[agreement]
+    if name_verdict["middle_conflict"]:
+        rejects.append("middle_name_conflict")
+        _contradict(
+            "middle_name",
+            "middle name conflict: subject middle "
+            f"{name_verdict['subject_middles']} vs candidate middle "
+            f"{name_verdict['candidate_middles']} — different person",
+            "middle_name_conflict",
+        )
+    elif agreement == "exact":
+        reasons.append("name matches exactly (including middle name)")
     elif agreement == "first_last":
-        score += 0.42
         reasons.append("first and last name match")
     elif agreement == "nickname":
-        score += 0.40
         reasons.append("first name is a nickname/formal equivalent")
+    elif agreement == "alias":
+        reasons.append(
+            "name agrees only via a candidate alias (weak name evidence)"
+        )
     else:
         rejects.append("name_mismatch")
         reasons.append(
             f"candidate name {candidate.get('name')!r} does not agree "
-            f"with subject {facts.first} {facts.last}"
+            f"with subject {facts.primary_name()}"
         )
 
-    # Age / birth-year: agreement corroborates, conflict hard-rejects.
-    cand_birth_year = candidate.get("birth_year")
-    try:
-        cand_birth_year = int(cand_birth_year) if cand_birth_year is not None else None
-    except (TypeError, ValueError):
-        cand_birth_year = None
-    if facts.birth_year is not None and cand_birth_year is not None:
-        diff = abs(facts.birth_year - cand_birth_year)
-        if diff == 0:
-            corroborators.append("birth_year")
-            score += 0.25
-            reasons.append(f"birth year {cand_birth_year} matches")
-        elif diff > 2:
-            rejects.append("birth_year_conflict")
-            reasons.append(
-                f"birth year {cand_birth_year} conflicts with known "
-                f"{facts.birth_year}"
-            )
+    # --- Birth / age.
+    cand_year, cand_month = _candidate_birth(candidate)
+    cand_age = _candidate_age(candidate)
+    subject_age = facts.effective_age()
+    birth_checked = False
+    if facts.birth_year is not None and cand_year is not None:
+        birth_checked = True
+        diff = abs(facts.birth_year - cand_year)
+        if facts.birth_year_exact:
+            if diff == 0:
+                if (
+                    facts.birth_month is not None
+                    and cand_month is not None
+                    and facts.birth_month != cand_month
+                ):
+                    _match(
+                        "birth", "weak",
+                        f"birth year {cand_year} matches but birth month "
+                        f"{cand_month} differs from known {facts.birth_month}",
+                        "birth_year",
+                    )
+                else:
+                    _match(
+                        "birth", "strong",
+                        f"birth year {cand_year} matches"
+                        + (" (month agrees)" if cand_month is not None
+                           and facts.birth_month is not None else ""),
+                        "birth_year",
+                    )
+            elif diff <= 2:
+                _match(
+                    "birth", "weak",
+                    f"birth year {cand_year} within {diff} of known "
+                    f"{facts.birth_year}",
+                    "birth_year_near",
+                )
+            else:
+                rejects.append("birth_year_conflict")
+                _contradict(
+                    "birth",
+                    f"birth year {cand_year} conflicts with known "
+                    f"{facts.birth_year}",
+                    "birth_year_conflict",
+                )
         else:
-            reasons.append(
-                f"birth year {cand_birth_year} within {diff} of known "
-                f"{facts.birth_year} (not corroboration)"
-            )
-    else:
-        subject_age = facts.effective_age()
-        cand_age = _candidate_age(candidate)
-        if subject_age is not None and cand_age is not None:
-            diff = abs(subject_age - cand_age)
-            if diff <= 2:
-                corroborators.append("age")
-                score += 0.25
-                reasons.append(f"age {cand_age} agrees with known {subject_age}")
-            elif diff > 3:
-                rejects.append("age_conflict")
-                reasons.append(
-                    f"age {cand_age} conflicts with known {subject_age}"
+            if diff <= 1:
+                _match(
+                    "birth", "weak",
+                    f"birth year {cand_year} agrees with approximate "
+                    f"known {facts.birth_year}",
+                    "age",
+                )
+            elif diff > 2:
+                rejects.append("birth_year_conflict")
+                _contradict(
+                    "birth",
+                    f"birth year {cand_year} conflicts with approximate "
+                    f"known {facts.birth_year} (diff {diff} > 2)",
+                    "birth_year_conflict",
                 )
             else:
                 reasons.append(
-                    f"age {cand_age} is 3 years from known {subject_age} "
-                    "(not corroboration)"
+                    f"birth year {cand_year} is {diff} years from "
+                    f"approximate known {facts.birth_year} (not corroboration)"
                 )
-
-    # City (state alone never corroborates).
-    subject_cities = {_norm_place(c) for c in facts.cities if _norm_place(c)}
-    subject_states = {_norm_place(s) for s in facts.states if _norm_place(s)}
-    cand_cities = {_norm_place(c) for c in candidate.get("cities") or [] if _norm_place(c)}
-    cand_states = {_norm_place(s) for s in candidate.get("states") or [] if _norm_place(s)}
-    city_match = bool(subject_cities & cand_cities)
-    if city_match:
-        if subject_states & cand_states:
-            corroborators.append("city_state")
-            score += 0.20
-            reasons.append("known city and state match")
+    if not birth_checked and subject_age is not None and cand_age is not None:
+        birth_checked = True
+        diff = abs(subject_age - cand_age)
+        if diff <= 2:
+            _match(
+                "birth", "weak",
+                f"age {cand_age} agrees with known {subject_age}",
+                "age",
+            )
+        elif diff > 3:
+            rejects.append("age_conflict")
+            _contradict(
+                "birth",
+                f"age {cand_age} conflicts with known {subject_age}",
+                "age_conflict",
+            )
         else:
-            corroborators.append("city")
-            score += 0.15
-            reasons.append("known city matches")
+            reasons.append(
+                f"age {cand_age} is 3 years from known {subject_age} "
+                "(not corroboration)"
+            )
+    if (facts.birth_year is not None or facts.age is not None) and not birth_checked:
+        unchecked.append("birth")
 
-    # Full identifier equality.
+    # --- Places: city/state, prior cities, state contradiction.
+    cand_places = _candidate_places(candidate)
+    cand_cities = {
+        _norm_place(c) for c in candidate.get("cities") or [] if _norm_place(c)
+    } | {p["city"] for p in cand_places if p["city"]}
+    cand_states = {
+        _norm_place(s) for s in candidate.get("states") or [] if _norm_place(s)
+    } | {p["state"] for p in cand_places if p["state"]}
+    subject_cities = {_norm_place(c) for c in facts.cities if _norm_place(c)}
+    subject_states = facts.seed_states()
+    city_match = bool(subject_cities & cand_cities)
+    state_overlap = bool(subject_states & cand_states)
+    if city_match:
+        if state_overlap:
+            # City and state are separate weak corroborators: a
+            # name+location query (no strong anchors) verifies on
+            # both agreeing, while state alone never corroborates.
+            _match("place", "weak", "known city matches", "city_state")
+            _match("place", "weak", "known state matches", "city_state")
+        else:
+            _match("place", "weak", "known city matches", "city")
+
+    prior_hit = None
+    for prior in facts.prior_cities or []:
+        p_city = _norm_place(prior.get("city"))
+        p_state = _norm_place(prior.get("state"))
+        if not p_city:
+            continue
+        paired = any(
+            p["city"] == p_city and (not p_state or p["state"] == p_state)
+            for p in cand_places
+        )
+        if paired:
+            prior_hit = f"{prior.get('city')}, {prior.get('state') or ''}".strip(", ")
+            break
+        if not cand_places and p_city in cand_cities and (
+            not p_state or p_state in cand_states
+        ):
+            prior_hit = f"{prior.get('city')}, {prior.get('state') or ''}".strip(", ")
+            break
+    if prior_hit:
+        _match(
+            "prior_city", "strong",
+            f"candidate address history includes seed prior city {prior_hit}",
+            "prior_city",
+        )
+    elif facts.prior_cities and not cand_places and not cand_cities:
+        unchecked.append("prior_city")
+
+    cand_streets = [str(s) for s in candidate.get("streets") or [] if str(s).strip()]
+    cand_streets += [
+        str(p["street"]) for p in cand_places if p.get("street")
+    ]
+    history_available = (
+        len(cand_places) > 1
+        or len(cand_states) > 1
+        or bool(cand_streets)
+        or len(candidate.get("addresses") or []) > 1
+    )
+    if subject_states and cand_states and not state_overlap:
+        evidence = (
+            "candidate states "
+            f"{sorted(s.upper() for s in cand_states)} share no state "
+            f"with seed states {sorted(s.upper() for s in subject_states)}"
+        )
+        if history_available:
+            rejects.append("state_mismatch_no_overlap")
+            _contradict("place", evidence + " (address history present)",
+                        "state_mismatch_no_overlap")
+        else:
+            _contradict("place", evidence + " (no address history to check)",
+                        "state_mismatch_unconfirmed")
+
+    # --- Street address.
+    subject_streets = list(facts.streets)
+    street_strong = False
+    for cand_street in cand_streets:
+        c_num, c_core = _street_key(cand_street)
+        if not c_core or not c_num:
+            continue
+        for subj_street in subject_streets:
+            s_num, s_core = _street_key(subj_street)
+            if s_num and s_core == c_core and s_num == c_num:
+                street_strong = True
+                _match(
+                    "street_address", "strong",
+                    f"street address {cand_street!r} matches known "
+                    f"{subj_street!r}",
+                    "street_address",
+                )
+                break
+        if street_strong:
+            break
+    if not street_strong and _streets_overlap(
+        cand_streets, subject_streets, city_match
+    ):
+        _match(
+            "street_address", "weak",
+            "street name overlaps a known address (no house-number match)",
+            "street_name",
+        )
+    if subject_streets and not cand_streets:
+        unchecked.append("street_address")
+
+    # --- Identifiers (full + partial).
     subject_phones = {
         d for d in (pi.normalize_phone_digits(p) for p in facts.phones) if d
     }
@@ -698,52 +1674,144 @@ def verify_candidate(
         for e in candidate.get("emails") or []
         if str(e).strip()
     }
-    if subject_phones & cand_phones or subject_emails & cand_emails:
-        corroborators.append("identifier")
-        score += 0.25
-        reasons.append("a full phone/email matches a known value")
-
-    # Partial identifier corroboration.
+    identifier_strong = bool(
+        subject_phones & cand_phones or subject_emails & cand_emails
+    )
+    if identifier_strong:
+        _match(
+            "identifier", "strong",
+            "a full phone/email matches a known value",
+            "identifier",
+        )
     corr = partial_corroboration(
         candidate.get("partial_phones") or [],
         candidate.get("partial_emails") or [],
         facts,
     )
-    if corr["tier"] in ("weak", "strong"):
-        corroborators.append("partial_identifiers")
-        score += 0.20 if corr["tier"] == "strong" else 0.10
-        reasons.extend(corr["evidence"][:3])
+    if corr["tier"] == "strong":
+        _match(
+            "identifier", "strong",
+            "; ".join(corr["evidence"][:3]) or "strong partial identifier match",
+            "partial_identifiers",
+        )
+    elif corr["tier"] == "weak":
+        _match(
+            "identifier", "weak",
+            "; ".join(corr["evidence"][:3]) or "weak partial identifier match",
+            "partial_identifiers",
+        )
+    if (facts.phones or facts.emails) and not (
+        cand_phones or cand_emails
+        or candidate.get("partial_phones") or candidate.get("partial_emails")
+    ):
+        unchecked.append("identifier")
 
-    # Relative-name overlap.
-    relative_hit = False
+    # --- Relatives.
+    relative_hit = None
     for rel_name in candidate.get("relatives") or []:
         if name_agreement(facts.relative_names, [str(rel_name)]) != "none":
-            relative_hit = True
-            reasons.append(f"relative {rel_name!r} matches a known relative")
+            relative_hit = str(rel_name)
             break
     if relative_hit:
-        corroborators.append("relative_overlap")
-        score += 0.15
+        _match(
+            "relative", "strong",
+            f"relative {relative_hit!r} matches a known relative",
+            "relative_overlap",
+        )
+    elif facts.relative_names and not (candidate.get("relatives") or []):
+        unchecked.append("relative")
 
-    # Street-address overlap.
-    if _streets_overlap(
-        [str(s) for s in candidate.get("streets") or []],
-        facts.streets,
-        city_match,
-    ):
-        corroborators.append("street_overlap")
-        score += 0.15
-        reasons.append("street address overlaps a known address")
+    # --- Employment.
+    cand_employment = candidate.get("employment") or []
+    emp_evidence = _employment_match(facts.employment, cand_employment)
+    if emp_evidence:
+        _match("employment", "strong", emp_evidence, "employment")
+    elif facts.employment:
+        if cand_employment:
+            reasons.append(
+                "candidate employment does not overlap known employment "
+                "(jobs change; not a contradiction)"
+            )
+        else:
+            unchecked.append("employment")
 
-    verified = agreement != "none" and not rejects and bool(corroborators)
-    if agreement != "none" and not corroborators and not rejects:
-        reasons.append("name agrees but no corroborating fact — not verified")
+    # --- Sex descriptor.
+    subj_sex = _norm_sex(
+        facts.descriptors.get("sex") or facts.descriptors.get("gender")
+    )
+    cand_sex = _norm_sex(candidate.get("sex") or candidate.get("gender"))
+    if subj_sex and cand_sex:
+        if subj_sex == cand_sex:
+            _match("descriptor", "weak", f"sex matches ({subj_sex})", "sex")
+        else:
+            _contradict(
+                "descriptor",
+                f"candidate sex {cand_sex} differs from known {subj_sex}",
+                "sex_mismatch",
+            )
+    elif subj_sex and not cand_sex:
+        unchecked.append("descriptor")
+
+    strong_count = sum(1 for m in matched if m["tier"] == "strong")
+    weak_count = sum(1 for m in matched if m["tier"] == "weak")
+    tier = "strong" if strong_count else ("weak" if weak_count else "none")
+
+    # Blocking contradictions (soft): a state mismatch without
+    # history, or a sex mismatch, blocks verification unless a
+    # strong identifier/street match proves identity anyway.
+    hard_proof = identifier_strong or street_strong
+    blocking = [
+        c for c in contradictions
+        if c in ("state_mismatch_unconfirmed", "sex_mismatch")
+    ]
+    if blocking and hard_proof:
+        reasons.append(
+            "soft contradiction(s) "
+            f"{blocking} overridden by strong identifier/street proof"
+        )
+        blocking = []
+
+    if agreement == "alias":
+        corroboration_ok = strong_count >= 1
+        if not corroboration_ok and not rejects:
+            reasons.append(
+                "alias-only name agreement requires a strong corroborator"
+            )
+    elif facts.has_strong_anchors():
+        corroboration_ok = strong_count >= 1
+        if not corroboration_ok and not rejects:
+            reasons.append(
+                "seed carries strong anchors but the candidate matches "
+                "none — lead only, not verified"
+            )
+    else:
+        corroboration_ok = strong_count >= 1 or weak_count >= 2
+        if not corroboration_ok and not rejects and agreement != "none":
+            reasons.append(
+                "name agrees but corroboration is below threshold "
+                f"(strong={strong_count}, weak={weak_count})"
+            )
+
+    verified = (
+        agreement != "none"
+        and not rejects
+        and not blocking
+        and corroboration_ok
+    )
+    score = name_base + 0.15 * strong_count + 0.06 * weak_count
     return {
         "verified": verified,
         "score": round(max(0.0, min(1.0, score)), 3),
         "name_agreement": agreement,
+        "tier": tier,
+        "strong_count": strong_count,
+        "weak_count": weak_count,
         "corroborators": corroborators,
+        "anchors_matched": matched,
+        "anchors_contradicted": contradicted,
+        "anchors_unchecked": unchecked,
         "rejects": rejects,
+        "contradictions": contradictions,
         "reasons": reasons,
     }
 
@@ -763,7 +1831,9 @@ def select_verified(
         ``chosen_index`` (index into ``candidates`` or None),
         ``ambiguous`` (True when two verified candidates score
         within AMBIGUITY_MARGIN), ``verdicts`` (one verdict per
-        candidate, input order), and ``chosen_verdict``.
+        candidate, input order), ``chosen_verdict``, and ``leads``
+        (unverified name-agreeing candidates with their verdicts —
+        investigator review material, never fanned out).
     """
     verdicts = [verify_candidate(facts, cand) for cand in candidates or []]
     verified = [
@@ -771,12 +1841,22 @@ def select_verified(
         for idx, verdict in enumerate(verdicts)
         if verdict["verified"]
     ]
+    leads = [
+        {
+            "index": idx,
+            "name": str((candidates[idx] or {}).get("name") or ""),
+            "verdict": verdict,
+        }
+        for idx, verdict in enumerate(verdicts)
+        if not verdict["verified"] and verdict["name_agreement"] != "none"
+    ]
     result: Dict[str, Any] = {
         "chosen": None,
         "chosen_index": None,
         "ambiguous": False,
         "verdicts": verdicts,
         "chosen_verdict": None,
+        "leads": leads,
     }
     if not verified:
         return result
@@ -801,7 +1881,8 @@ def verification_block(selection: Dict[str, Any]) -> Dict[str, Any]:
 
     Returns:
         JSON-safe dict: ``verified``, ``ambiguous``,
-        ``chosen_verdict`` (or None), ``candidate_verdicts``.
+        ``chosen_verdict`` (or None), ``candidate_verdicts``,
+        ``leads`` (unverified name-agreeing candidates).
     """
     chosen_verdict = selection.get("chosen_verdict")
     return {
@@ -809,6 +1890,7 @@ def verification_block(selection: Dict[str, Any]) -> Dict[str, Any]:
         "ambiguous": bool(selection.get("ambiguous")),
         "chosen_verdict": chosen_verdict,
         "candidate_verdicts": selection.get("verdicts") or [],
+        "leads": selection.get("leads") or [],
     }
 
 
@@ -819,7 +1901,14 @@ def verdict_summary(verdict: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "verified": bool(verdict.get("verified")),
         "score": verdict.get("score"),
         "name_agreement": verdict.get("name_agreement"),
+        "tier": verdict.get("tier"),
+        "strong_count": verdict.get("strong_count"),
+        "weak_count": verdict.get("weak_count"),
         "corroborators": verdict.get("corroborators") or [],
+        "anchors_matched": verdict.get("anchors_matched") or [],
+        "anchors_contradicted": verdict.get("anchors_contradicted") or [],
+        "anchors_unchecked": verdict.get("anchors_unchecked") or [],
         "rejects": verdict.get("rejects") or [],
+        "contradictions": verdict.get("contradictions") or [],
         "reasons": verdict.get("reasons") or [],
     }
