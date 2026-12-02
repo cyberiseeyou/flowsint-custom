@@ -8,6 +8,8 @@
 
 export interface LayoutNode {
   id: string
+  /** Durable Neo4j uuid, used to join backend lineage data. */
+  uuid?: string
   nodeType: string
   nodeLabel?: string
   nodeProperties?: Record<string, unknown>
@@ -30,7 +32,33 @@ export interface NodePosition {
   y: number
 }
 
-export type LayoutKind = 'clusters' | 'family_tree' | 'radial' | 'timeline' | 'grid'
+export type LayoutKind = 'clusters' | 'family_tree' | 'radial' | 'timeline' | 'grid' | 'flow'
+
+/** Lineage entry for one node (from GET /sketches/{id}/lineage). */
+export interface LineageEntry {
+  parent_uuid: string | null
+  depth: number
+  via_enricher: string | null
+  via_job_id: string | null
+  basis: 'recorded' | 'reconstructed' | 'bfs' | 'seed'
+  children: string[]
+  orphan: boolean
+}
+
+export interface LineageResponse {
+  sketch_id: string
+  roots: string[]
+  orphans: string[]
+  nodes: Record<string, LineageEntry>
+  stats: {
+    node_count: number
+    edge_count: number
+    job_count: number
+    max_depth: number
+    orphan_count: number
+    basis_counts: Record<string, number>
+  }
+}
 
 const SPACING = 110
 
@@ -321,10 +349,173 @@ export const layoutTimeline = (nodes: LayoutNode[]): NodePosition[] => {
 export const layoutGrid = (nodes: LayoutNode[]): NodePosition[] =>
   gridBlock([...nodes].sort(byTypeThenLabel), 0, 0)
 
+/**
+ * Flow layout: top-down layered by derivation lineage.
+ *
+ * Depth from the backend lineage computation is the layer
+ * (primary subject depth 0 at the top; nodes created because of
+ * a node sit below it). Within a layer, nodes are ordered by
+ * their parent's position, then refined with two barycenter
+ * passes (down: children toward parents; up: parents toward
+ * children) to reduce edge crossings. Orphans form the final
+ * bottom layer. Nodes missing lineage data fall back to BFS
+ * depth from the earliest-collected node so the layout never
+ * crashes on partial data.
+ */
+export const layoutFlow = (
+  nodes: LayoutNode[],
+  edges: LayoutEdge[],
+  lineage?: LineageResponse | null
+): NodePosition[] => {
+  if (!nodes.length) return []
+
+  const idByUuid = new Map<string, string>()
+  for (const node of nodes) {
+    if (node.uuid) idByUuid.set(node.uuid, node.id)
+  }
+
+  const parentOf = new Map<string, string | null>()
+  const depthOf = new Map<string, number>()
+
+  if (lineage && Object.keys(lineage.nodes).length) {
+    let maxDepth = 0
+    for (const node of nodes) {
+      const entry = node.uuid ? lineage.nodes[node.uuid] : undefined
+      if (!entry) continue
+      parentOf.set(
+        node.id,
+        entry.parent_uuid ? (idByUuid.get(entry.parent_uuid) ?? null) : null
+      )
+      depthOf.set(node.id, entry.depth)
+      maxDepth = Math.max(maxDepth, entry.depth)
+    }
+    for (const node of nodes) {
+      if (!depthOf.has(node.id)) {
+        depthOf.set(node.id, maxDepth + 1)
+        parentOf.set(node.id, null)
+      }
+    }
+  } else {
+    // Fallback: BFS depth from the earliest-collected node.
+    const adjacency = new Map<string, string[]>()
+    for (const node of nodes) adjacency.set(node.id, [])
+    for (const edge of edges) {
+      adjacency.get(edgeEndId(edge.source))?.push(edgeEndId(edge.target))
+      adjacency.get(edgeEndId(edge.target))?.push(edgeEndId(edge.source))
+    }
+    const root = [...nodes].sort((a, b) => {
+      const ca = String(a.nodeProperties?.collected_at ?? '')
+      const cb = String(b.nodeProperties?.collected_at ?? '')
+      return ca.localeCompare(cb) || nodeLabel(a).localeCompare(nodeLabel(b))
+    })[0]
+    const queue: string[] = [root.id]
+    depthOf.set(root.id, 0)
+    parentOf.set(root.id, null)
+    while (queue.length) {
+      const current = queue.shift() as string
+      for (const neighbor of adjacency.get(current) ?? []) {
+        if (!depthOf.has(neighbor)) {
+          depthOf.set(neighbor, (depthOf.get(current) ?? 0) + 1)
+          parentOf.set(neighbor, current)
+          queue.push(neighbor)
+        }
+      }
+    }
+    const maxDepth = Math.max(0, ...depthOf.values())
+    for (const node of nodes) {
+      if (!depthOf.has(node.id)) {
+        depthOf.set(node.id, maxDepth + 1)
+        parentOf.set(node.id, null)
+      }
+    }
+  }
+
+  const layers = new Map<number, LayoutNode[]>()
+  for (const node of nodes) {
+    const depth = depthOf.get(node.id) ?? 0
+    if (!layers.has(depth)) layers.set(depth, [])
+    layers.get(depth)?.push(node)
+  }
+  const depths = [...layers.keys()].sort((a, b) => a - b)
+
+  const ySpacing = SPACING * 1.55
+  const xOf = new Map<string, number>()
+  const typeLabelKey = (node: LayoutNode) =>
+    `${node.nodeType ?? ''} ${nodeLabel(node)}`
+
+  // Initial order: by parent x (once assigned), then type/label.
+  for (const depth of depths) {
+    const layer = layers.get(depth) ?? []
+    layer.sort((a, b) => {
+      const pa = parentOf.get(a.id)
+      const pb = parentOf.get(b.id)
+      const xa = pa ? (xOf.get(pa) ?? 0) : -1
+      const xb = pb ? (xOf.get(pb) ?? 0) : -1
+      if (xa !== xb) return xa - xb
+      return typeLabelKey(a).localeCompare(typeLabelKey(b))
+    })
+    layer.forEach((node, index) => {
+      xOf.set(node.id, (index - (layer.length - 1) / 2) * SPACING)
+    })
+  }
+
+  // Barycenter passes: children toward parents, parents toward
+  // children, keeping each layer centered.
+  const childrenOf = new Map<string, string[]>()
+  for (const node of nodes) {
+    const parent = parentOf.get(node.id)
+    if (parent) {
+      if (!childrenOf.has(parent)) childrenOf.set(parent, [])
+      childrenOf.get(parent)?.push(node.id)
+    }
+  }
+  const barycenter = (
+    layer: LayoutNode[],
+    neighborsOf: (id: string) => (string | null | undefined)[]
+  ) => {
+    const scored = layer.map((node) => {
+      const xs = neighborsOf(node.id)
+        .map((id) => (id ? xOf.get(id) : undefined))
+        .filter((x): x is number => typeof x === 'number')
+      const center = xs.length
+        ? xs.reduce((sum, x) => sum + x, 0) / xs.length
+        : (xOf.get(node.id) ?? 0)
+      return { node, center }
+    })
+    scored.sort(
+      (a, b) =>
+        a.center - b.center ||
+        typeLabelKey(a.node).localeCompare(typeLabelKey(b.node))
+    )
+    scored.forEach(({ node }, index) => {
+      xOf.set(node.id, (index - (scored.length - 1) / 2) * SPACING)
+    })
+  }
+  for (const depth of depths.slice(1)) {
+    barycenter(layers.get(depth) ?? [], (id) => [parentOf.get(id)])
+  }
+  for (const depth of [...depths].reverse().slice(1)) {
+    barycenter(layers.get(depth) ?? [], (id) => childrenOf.get(id) ?? [])
+  }
+
+  const positions: NodePosition[] = []
+  for (const depth of depths) {
+    for (const node of layers.get(depth) ?? []) {
+      positions.push({
+        nodeId: node.id,
+        x: xOf.get(node.id) ?? 0,
+        y: depth * ySpacing
+      })
+    }
+  }
+  return positions
+}
+
 export const computeLayout = (
   kind: LayoutKind,
   nodes: LayoutNode[],
-  edges: LayoutEdge[]
+  edges: LayoutEdge[],
+  lineage?: LineageResponse | null
 ): NodePosition[] => {
   switch (kind) {
     case 'clusters':
@@ -337,5 +528,7 @@ export const computeLayout = (
       return layoutTimeline(nodes)
     case 'grid':
       return layoutGrid(nodes)
+    case 'flow':
+      return layoutFlow(nodes, edges, lineage)
   }
 }

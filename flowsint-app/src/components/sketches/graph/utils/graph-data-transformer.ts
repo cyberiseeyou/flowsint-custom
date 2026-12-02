@@ -7,12 +7,19 @@ interface TransformGraphDataParams {
   nodes: GraphNode[]
   edges: GraphEdge[]
   nodeColors: Record<ItemType, string>
+  /**
+   * Lineage parent map (child uuid -> parent uuid) from the flow
+   * layout; links connecting a node to its lineage parent are
+   * flagged so the renderer can draw them slightly stronger.
+   */
+  lineageParents?: Record<string, string | null>
 }
 
 export const transformGraphData = ({
   nodes,
   edges,
-  nodeColors
+  nodeColors,
+  lineageParents
 }: TransformGraphDataParams): GraphData => {
   const transformedNodes = nodes.map((node) => {
     const type = node.nodeType as ItemType
@@ -55,12 +62,23 @@ export const transformGraphData = ({
     const groupSize = group.length
     const curvature = groupSize > 1 ? (groupIndex - (groupSize - 1) / 2) * 0.2 : 0
 
+    const sourceUuid = nodeMap.get(edge.source)?.uuid
+    const targetUuid = nodeMap.get(edge.target)?.uuid
+    const lineage = !!(
+      lineageParents &&
+      sourceUuid &&
+      targetUuid &&
+      (lineageParents[sourceUuid] === targetUuid ||
+        lineageParents[targetUuid] === sourceUuid)
+    )
+
     return {
       ...edge,
       edgeLabel: edge.label,
       curvature,
       groupIndex,
-      groupSize
+      groupSize,
+      lineage
     }
   })
 

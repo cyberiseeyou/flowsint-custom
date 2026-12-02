@@ -6,7 +6,7 @@ interface UseGraphInitializationParams {
   setActions: (actions: any) => void
   onGraphRef?: (ref: any) => void
   selectedNodeIdsRef: React.RefObject<Set<string>>
-  regenerateLayout: (layoutType: 'force' | 'hierarchy') => void
+  regenerateLayout: (layoutType: 'force' | 'hierarchy' | 'flow') => void
 }
 
 export const useGraphInitialization = ({
@@ -60,7 +60,7 @@ export const useGraphInitialization = ({
           }
         }
       },
-      regenerateLayout: (layoutType: 'force' | 'hierarchy') => {
+      regenerateLayout: (layoutType: 'force' | 'hierarchy' | 'flow') => {
         regenerateLayoutRef.current(layoutType)
       },
       getViewportCenter: () => {

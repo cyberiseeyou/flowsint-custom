@@ -87,6 +87,12 @@ export const renderLink = ({
     strokeStyle = GRAPH_COLORS.LINK_DIMMED
     fillStyle = strokeStyle
     lineWidth = CONSTANTS.LINK_WIDTH * (linkWidth / 5)
+  } else if (link.lineage) {
+    // Flow layout: parent->child derivation edges read slightly
+    // stronger than incidental edges.
+    strokeStyle = autoColorLinksByNodeType ? targetNodeColor : GRAPH_COLORS.LINK_DEFAULT
+    fillStyle = strokeStyle
+    lineWidth = CONSTANTS.LINK_WIDTH * (linkWidth / 4)
   } else {
     strokeStyle = autoColorLinksByNodeType ? targetNodeColor : GRAPH_COLORS.LINK_DEFAULT
     fillStyle = strokeStyle

@@ -446,6 +446,9 @@ def compute_delta(
         "new_nodes": new_nodes,
         "changed_nodes": changed,
         "new_edges": new_edges,
+        "new_edge_ids": [
+            eid for eid in edges_after if eid not in edges_before
+        ],
     }
 
 
@@ -998,6 +1001,9 @@ def review_enrichment_delta(
             "new_nodes": len(delta["new_nodes"]),
             "changed_nodes": len(delta["changed_nodes"]),
             "new_edges": len(delta["new_edges"]),
+            "created_node_ids": list(delta["new_nodes"]),
+            "created_edge_ids": list(delta.get("new_edge_ids") or []),
+            "changed_node_ids": sorted(delta["changed_nodes"].keys()),
         },
         "merge_checks": merge_checks,
         "merge_check_errors": merge_check_errors,
