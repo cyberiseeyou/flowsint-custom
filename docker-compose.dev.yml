@@ -82,6 +82,8 @@ services:
       # Host-captured case imagery (Google Maps satellite/map/
       # Street View), served read-only by the /api/media route.
       - /home/elliot/Projects/OSINT_TOOLS/maltego/tps_project/data/imagery:/app/media/imagery:ro
+      # Hashed evidence captures (HTML + screenshot), same route.
+      - /home/elliot/Projects/OSINT_TOOLS/maltego/tps_project/data/evidence:/app/media/evidence:ro
     environment:
       - DATABASE_URL=postgresql://flowsint:flowsint@postgres:5432/flowsint
       - NEO4J_URI_BOLT=bolt://neo4j:7687
