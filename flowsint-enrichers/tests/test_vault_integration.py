@@ -227,8 +227,15 @@ class TestMissingRequiredVaultSecret:
     """Tests for error handling when required vault secrets are missing."""
 
     @pytest.mark.asyncio
-    async def test_missing_required_secret_raises_exception(self, mock_vault, sketch_id):
-        """Test that missing required secret raises an exception."""
+    async def test_missing_required_secret_raises_exception(
+        self, mock_vault, sketch_id, monkeypatch
+    ):
+        """Missing required secret raises with Settings -> Vault guidance.
+
+        Resolution order is vault, then environment, then default;
+        clear the environment fallback so the raise is deterministic.
+        """
+        monkeypatch.delenv("WHOXY_API_KEY", raising=False)
         # Vault returns None (secret not found)
         mock_vault.get_secret.return_value = None
 
@@ -240,10 +247,13 @@ class TestMissingRequiredVaultSecret:
         with pytest.raises(Exception) as exc_info:
             await enricher.async_init()
 
-        # Verify the exception message contains the secret name
-        assert "WHOXY_API_KEY" in str(exc_info.value)
-        assert "missing" in str(exc_info.value).lower()
-        assert "Vault settings" in str(exc_info.value)
+        # Verify the exception message names the secret and both remedies
+        message = str(exc_info.value)
+        assert "WHOXY_API_KEY" in message
+        assert "missing" in message.lower()
+        assert "Settings" in message
+        assert "Vault" in message
+        assert "environment variable" in message
 
     @pytest.mark.asyncio
     async def test_enricher_with_provided_secret_succeeds(self, mock_vault, sketch_id):

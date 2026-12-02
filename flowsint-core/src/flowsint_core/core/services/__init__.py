@@ -43,6 +43,10 @@ from .relationship_classification_service import (
 )
 from .custom_type_service import CustomTypeService, create_custom_type_service
 from .enricher_service import EnricherService, create_enricher_service
+from .enrichment_authorization import (
+    EnrichmentAuthorizationService,
+    create_enrichment_authorization_service,
+)
 from .enricher_template_service import (
     EnricherTemplateService,
     create_enricher_template_service,
@@ -57,6 +61,16 @@ from .exceptions import (
     ValidationError,
 )
 from .flow_service import FlowService, create_flow_service
+from .flow_execution_service import (
+    FlowExecutionService,
+    FlowStepRecorder,
+    create_flow_execution_service,
+)
+from .enricher_catalog_service import (
+    EnricherCatalogService,
+    create_enricher_catalog_service,
+)
+from .flow_seed_service import FlowSeedService, create_flow_seed_service
 from .investigation_service import InvestigationService, create_investigation_service
 from .key_service import create_key_service, keyService
 from .log_service import LogService, create_log_service
@@ -129,6 +143,13 @@ __all__ = [
     # Services - Phase 4
     "FlowService",
     "create_flow_service",
+    "FlowExecutionService",
+    "FlowStepRecorder",
+    "create_flow_execution_service",
+    "EnricherCatalogService",
+    "create_enricher_catalog_service",
+    "FlowSeedService",
+    "create_flow_seed_service",
     "CustomTypeService",
     "create_custom_type_service",
     "TypeRegistryService",
@@ -136,6 +157,8 @@ __all__ = [
     "local_type_resolver",
     "EnricherService",
     "create_enricher_service",
+    "EnrichmentAuthorizationService",
+    "create_enrichment_authorization_service",
     "EnricherTemplateService",
     "create_enricher_template_service",
     "TemplateGeneratorService",

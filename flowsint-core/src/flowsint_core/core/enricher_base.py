@@ -1,3 +1,4 @@
+import os
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
@@ -176,6 +177,18 @@ class Enricher(ABC):
             )
 
     def resolve_params(self) -> Dict[str, Any]:
+        """Resolve declared params to concrete values.
+
+        ``vaultSecret`` params resolve in order: the job owner's
+        vault (by explicit reference, then by param name), then
+        the process environment variable of the same name (keeps
+        operator-configured deployments working), then the schema
+        default. A required secret missing from both vault and
+        environment raises.
+
+        Returns:
+            Resolved parameter values keyed by param name.
+        """
         resolved = {}
 
         for param in self.params_schema:
@@ -193,14 +206,26 @@ class Enricher(ABC):
                     if secret is None:
                         secret = self.vault.get_secret(param_name)
 
-                    if secret is not None:
-                        resolved[param_name] = secret
-                    elif param.get("required", False):
-                        raise Exception(
-                            f"Required vault secret '{param_name}' is missing. Please go to the Vault settings and create a '{param_name}' key."
-                        )
+                # Environment fallback: an operator-configured
+                # variable of the same name (e.g. EMAILREP_API_KEY
+                # in the compose env) satisfies the secret when the
+                # vault has no entry. Vault always wins.
+                if secret is None:
+                    env_value = os.environ.get(param_name)
+                    if env_value:
+                        secret = env_value
 
-                # If no vault or no secret found, use default if available
+                if secret is not None:
+                    resolved[param_name] = secret
+                elif param.get("required", False):
+                    raise Exception(
+                        f"Required secret '{param_name}' is missing. "
+                        f"Add a '{param_name}' key under Settings → "
+                        "Vault, or set the environment variable of "
+                        "the same name."
+                    )
+
+                # If no vault/env secret found, use default if available
                 if param_name not in resolved and param.get("default") is not None:
                     resolved[param_name] = param["default"]
             else:

@@ -53,6 +53,18 @@ class MockEnricher(Enricher):
         return data
 
 
+@pytest.fixture(autouse=True)
+def clean_secret_env(monkeypatch):
+    """Clear secret env vars so the env fallback stays deterministic.
+
+    ``resolve_params`` falls back to the process environment when
+    the vault has no entry; tests that exercise that fallback set
+    the variables explicitly.
+    """
+    monkeypatch.delenv("TEST_API_KEY", raising=False)
+    monkeypatch.delenv("OPTIONAL_KEY", raising=False)
+
+
 @pytest.fixture
 def mock_vault():
     """Create a mock vault instance."""
@@ -164,16 +176,24 @@ class TestResolveParams:
         assert enricher.params["TEST_API_KEY"] == secret_value
 
     def test_resolve_vault_secret_not_found_required(self, enricher, mock_vault):
-        """Test that missing required vault secret raises exception."""
+        """Missing required secret raises with Settings -> Vault guidance.
+
+        Resolution order is vault, then environment, then default.
+        With the vault empty and no environment fallback (cleared by
+        the autouse fixture), the required secret must raise and
+        point at both remedies.
+        """
         mock_vault.get_secret.return_value = None
 
-        # Should raise an exception for missing required secret
         with pytest.raises(Exception) as exc_info:
             enricher.resolve_params()
 
-        assert "TEST_API_KEY" in str(exc_info.value)
-        assert "missing" in str(exc_info.value).lower()
-        assert "Vault settings" in str(exc_info.value)
+        message = str(exc_info.value)
+        assert "TEST_API_KEY" in message
+        assert "missing" in message.lower()
+        assert "Settings" in message
+        assert "Vault" in message
+        assert "environment variable" in message
 
     @pytest.mark.asyncio
     async def test_resolve_vault_secret_optional_with_default(self, enricher, mock_vault):
@@ -217,7 +237,13 @@ class TestResolveParams:
         assert enricher.params["NON_VAULT_PARAM"] == "test"
 
     def test_resolve_params_no_vault_instance(self, sketch_id):
-        """Test that resolve_params works without vault (uses defaults for optional params)."""
+        """Without a vault or env fallback, a required secret raises.
+
+        The environment is the only remaining source when no vault
+        is attached; a required secret missing from both must fail
+        closed with the Settings -> Vault guidance rather than
+        silently resolving without it.
+        """
         enricher = MockEnricher(
             sketch_id=sketch_id,
             scan_id="scan_123",
@@ -226,17 +252,47 @@ class TestResolveParams:
             params_schema=MockEnricher.get_params_schema(),
         )
 
-        # Without vault, required secrets won't be resolved, optional ones will use defaults
+        with pytest.raises(Exception) as exc_info:
+            enricher.resolve_params()
+
+        message = str(exc_info.value)
+        assert "TEST_API_KEY" in message
+        assert "missing" in message.lower()
+        assert "Settings" in message
+        assert "Vault" in message
+
+    def test_resolve_params_env_fallback_without_vault(
+        self, sketch_id, monkeypatch
+    ):
+        """Environment satisfies secrets when no vault is attached."""
+        monkeypatch.setenv("TEST_API_KEY", "env-api-key")
+        enricher = MockEnricher(
+            sketch_id=sketch_id,
+            scan_id="scan_123",
+            vault=None,  # No vault
+            params={},
+            params_schema=MockEnricher.get_params_schema(),
+        )
+
         resolved = enricher.resolve_params()
 
-        # Optional params should use defaults
-        assert "OPTIONAL_KEY" in resolved
+        assert resolved["TEST_API_KEY"] == "env-api-key"
+        # Optional secret with no vault/env value uses its default.
         assert resolved["OPTIONAL_KEY"] == "default_value"
-        assert "NON_VAULT_PARAM" in resolved
         assert resolved["NON_VAULT_PARAM"] == "test"
 
-        # Required vault secrets won't be in resolved (no exception when vault is None)
-        assert "TEST_API_KEY" not in resolved
+    def test_vault_wins_over_environment(
+        self, enricher, mock_vault, monkeypatch
+    ):
+        """Vault value takes precedence over the environment fallback."""
+        monkeypatch.setenv("TEST_API_KEY", "env-api-key")
+        mock_vault.get_secret.side_effect = lambda key: (
+            "vault-api-key" if key == "TEST_API_KEY" else None
+        )
+
+        resolved = enricher.resolve_params()
+
+        assert resolved["TEST_API_KEY"] == "vault-api-key"
 
 
 class TestGetSecret:

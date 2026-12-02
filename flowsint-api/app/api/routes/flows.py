@@ -9,6 +9,9 @@ from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     NotFoundError,
     PermissionDeniedError,
+    create_flow_execution_service,
+    create_flow_seed_service,
+    create_enrichment_authorization_service,
     create_flow_service,
 )
 from flowsint_core.core.services.type_registry_service import (
@@ -40,7 +43,13 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.api.schemas.flow import FlowCreate, FlowRead, FlowUpdate
+from app.api.schemas.flow import (
+    FlowCreate,
+    FlowExecutionRead,
+    FlowRead,
+    FlowSeedResult,
+    FlowUpdate,
+)
 
 load_all_enrichers()
 
@@ -69,6 +78,29 @@ class launchFlowPayload(BaseModel):
 router = APIRouter()
 
 
+def _flow_list_fields(flow) -> Dict[str, Any]:
+    """Derive list-display fields from a flow's schema."""
+    schema = flow.flow_schema or {}
+    nodes = schema.get("nodes") or []
+    input_type = None
+    step_count = 0
+    for node in nodes:
+        data = node.get("data") or {}
+        if data.get("type") == "type":
+            input_type = (data.get("outputs") or {}).get("type") or data.get(
+                "name"
+            )
+        elif data.get("type") == "enricher":
+            step_count += 1
+    if input_type is None and flow.category:
+        input_type = flow.category[0]
+    return {
+        "input_type": input_type,
+        "step_count": step_count,
+        "seeded": bool(schema.get("seeded")),
+    }
+
+
 @router.get("", response_model=List[FlowRead])
 def get_flows(
     category: Optional[str] = Query(None),
@@ -76,7 +108,89 @@ def get_flows(
     current_user: Profile = Depends(get_current_user),
 ):
     service = create_flow_service(db)
-    return service.get_all_flows(category, current_user.id)
+    flows = service.get_all_flows(category, current_user.id)
+    latest = create_flow_execution_service(db).latest_by_flow(
+        [f.id for f in flows], current_user.id
+    )
+    enriched: List[Dict[str, Any]] = []
+    for flow in flows:
+        fields = _flow_list_fields(flow)
+        enriched.append(
+            {
+                "id": flow.id,
+                "name": flow.name,
+                "description": flow.description,
+                "category": flow.category,
+                "flow_schema": flow.flow_schema,
+                "created_at": flow.created_at,
+                "last_updated_at": flow.last_updated_at,
+                "input_type": fields["input_type"],
+                "step_count": fields["step_count"],
+                "seeded": fields["seeded"],
+                "last_execution": latest.get(str(flow.id)),
+            }
+        )
+    return enriched
+
+
+@router.post("/seed", response_model=List[FlowSeedResult])
+def seed_flows(
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Create the seeded mechanical flows when missing (idempotent)."""
+    service = create_flow_seed_service(db)
+    try:
+        return service.seed_flows()
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/executions/{execution_id}", response_model=FlowExecutionRead)
+def get_flow_execution(
+    execution_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """One flow execution with per-step detail (polled live)."""
+    service = create_flow_execution_service(db)
+    try:
+        return service.get_execution(execution_id, current_user.id)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="Flow execution not found")
+    except PermissionDeniedError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+@router.get(
+    "/sketch/{sketch_id}/executions", response_model=List[FlowExecutionRead]
+)
+def get_sketch_flow_executions(
+    sketch_id: UUID,
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Recent flow executions on one sketch."""
+    service = create_flow_execution_service(db)
+    try:
+        return service.list_for_sketch(sketch_id, current_user.id, limit=limit)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="Sketch not found")
+    except PermissionDeniedError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+@router.get("/{flow_id}/executions", response_model=List[FlowExecutionRead])
+def get_flow_executions(
+    flow_id: UUID,
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Recent executions of one flow visible to the user."""
+    service = create_flow_execution_service(db)
+    return service.list_for_flow(flow_id, current_user.id, limit=limit)
 
 
 @router.get("/raw_materials")
@@ -204,6 +318,16 @@ async def launch_flow(
         flow = service.get_by_id(UUID(flow_id))
         service.get_sketch_for_launch(payload.sketch_id, current_user.id)
 
+        # Launch authorization parity with the chat tools: every
+        # input target must pass the enrichment gate (authorized
+        # subjects; identifiers authorized through their owner).
+        # Downstream flow fan-out remains governed by each
+        # enricher's internal person-verification.
+        authorization = create_enrichment_authorization_service(db)
+        authorization.authorize_launch(
+            UUID(payload.sketch_id), current_user.id, payload.node_ids
+        )
+
         # Retrieve entities from Neo4J by their element IDs
         type_registry = create_type_registry_service(db)
         resolver = type_registry.build_type_resolver(current_user.id)
@@ -228,6 +352,25 @@ async def launch_flow(
         flow_branches = compute_flow_branches(sample_value, nodes, edges)
         serializable_branches = [branch.model_dump() for branch in flow_branches]
 
+        # Create the execution record before dispatch so the UI
+        # can open the execution view and poll it immediately.
+        target_labels = [
+            str(entity.get("nodeLabel") or entity.get("uuid") or "")
+            for entity in entities
+        ]
+        target_uuids = [
+            str(entity.get("uuid") or node_id)
+            for entity, node_id in zip(entities, payload.node_ids)
+        ] or list(payload.node_ids)
+        execution_service = create_flow_execution_service(db)
+        execution = execution_service.create_execution(
+            flow=flow,
+            sketch_id=UUID(payload.sketch_id),
+            target_node_uuids=target_uuids,
+            target_labels=[label for label in target_labels if label],
+            created_by=current_user.id,
+        )
+
         task = celery.send_task(
             "run_flow",
             args=[
@@ -235,14 +378,18 @@ async def launch_flow(
                 entities,
                 payload.sketch_id,
                 str(current_user.id),
+                str(flow.id),
+                flow.name,
+                str(execution.id),
             ],
         )
-        return {"id": task.id}
+        execution_service.attach_task(execution.id, task.id)
+        return {"id": task.id, "execution_id": str(execution.id)}
 
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    except PermissionDeniedError:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    except PermissionDeniedError as e:
+        raise HTTPException(status_code=403, detail=str(e) or "Forbidden")
     except Exception as e:
         print(e)
         raise HTTPException(status_code=500, detail=f"Error launching flow: {str(e)}")

@@ -2,7 +2,8 @@
 API key management service with Vault integration.
 """
 
-from typing import List, Optional
+import os
+from typing import Any, Dict, Iterable, List, Optional
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -11,6 +12,7 @@ from ..models import Key
 from ..repositories import KeyRepository
 from .base import BaseService
 from .exceptions import DatabaseError, NotFoundError
+from .key_providers import build_provider_catalog, key_status, validate_key
 
 
 class keyService(BaseService):
@@ -62,14 +64,88 @@ class keyService(BaseService):
         # for the configured provider (e.g. OPENAI_API_KEY for a local
         # OpenAI-compatible model) counts as an available chat key, so the
         # UI does not demand a vault entry that is not needed.
-        import os
-
         provider = os.environ.get("LLM_PROVIDER", "mistral")
         env_var = {
             "mistral": "MISTRAL_API_KEY",
             "openai": "OPENAI_API_KEY",
         }.get(provider)
         return bool(env_var and os.environ.get(env_var))
+
+    def vault_key_names(self, user_id: UUID) -> List[str]:
+        """Names of keys in the user's vault (never values).
+
+        Args:
+            user_id: Vault owner.
+
+        Returns:
+            Key names present in the vault.
+        """
+        return [key.name for key in self._key_repo.get_by_owner(user_id)]
+
+    def get_provider_catalog(
+        self, user_id: UUID, enricher_metadata: Iterable[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Provider catalog with per-user configured status.
+
+        Derived from the enrichers' declared ``vaultSecret``
+        params; status mirrors runtime resolution (vault first,
+        environment fallback).
+
+        Args:
+            user_id: Vault owner.
+            enricher_metadata: Enricher metadata dicts with
+                ``name`` and ``params_schema``.
+
+        Returns:
+            Catalog entries (see ``key_providers``).
+        """
+        return build_provider_catalog(
+            enricher_metadata, self.vault_key_names(user_id)
+        )
+
+    def test_key(self, user_id: UUID, key_name: str) -> Dict[str, Any]:
+        """Test a configured key against its provider.
+
+        Resolves the value vault-first, then environment — the
+        same order enrichers use — and runs the provider's cheap
+        validation probe when one exists. The value is never
+        logged or returned.
+
+        Args:
+            user_id: Vault owner.
+            key_name: Key name to test.
+
+        Returns:
+            ``{key_name, configured, source, supported, valid,
+            detail}``; ``valid`` is None when the probe is
+            inconclusive or unsupported.
+        """
+        in_vault = (
+            self._key_repo.get_by_name_and_owner(user_id, key_name) is not None
+        )
+        configured, source = key_status(key_name, in_vault)
+        if not configured:
+            return {
+                "key_name": key_name,
+                "configured": False,
+                "source": source,
+                "supported": False,
+                "valid": None,
+                "detail": (
+                    f"No '{key_name}' key is configured in the "
+                    "vault or environment."
+                ),
+            }
+        value = self.get_decrypted_key(key_name, user_id) or os.environ.get(
+            key_name
+        )
+        result = validate_key(key_name, value or "")
+        return {
+            "key_name": key_name,
+            "configured": True,
+            "source": source,
+            **result,
+        }
 
 
 def create_key_service(db: Session) -> keyService:

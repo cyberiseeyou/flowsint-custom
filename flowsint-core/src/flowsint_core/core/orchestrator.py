@@ -1,5 +1,6 @@
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from datetime import datetime
+import re
 import time
 from pydantic import ValidationError
 from .enricher_base import Enricher
@@ -12,9 +13,34 @@ import json
 import os
 
 
+def enricher_name_from_node_id(node_id: str) -> str:
+    """Extract the enricher name from a flow-editor node id.
+
+    Node ids are ``<enricher_name>-<timestamp>``; enricher names
+    are snake_case and never contain hyphens, so stripping the
+    trailing numeric suffix recovers the name exactly.
+
+    Args:
+        node_id: Flow-editor node id.
+
+    Returns:
+        The enricher registry name.
+    """
+    stripped = re.sub(r"-\d+$", "", node_id or "")
+    if ENRICHER_REGISTRY.enricher_exists(stripped):
+        return stripped
+    return (node_id or "").split("-")[0]
+
+
 class FlowOrchestrator(Enricher):
     """
     Orchestrator for running a list of enrichers.
+
+    An optional step recorder (see
+    ``services.flow_execution_service.FlowStepRecorder``)
+    receives lifecycle hooks around every step so flow runs are
+    persisted as queryable executions with per-step jobs.
+    Recorder failures never break the flow.
     """
 
     def __init__(
@@ -23,9 +49,11 @@ class FlowOrchestrator(Enricher):
         scan_id: str,
         enricher_branches: List[FlowBranch],
         vault=None,
+        step_recorder: Optional[Any] = None,
     ):
         super().__init__(sketch_id, scan_id, vault=vault)
         self.enricher_branches = enricher_branches
+        self.step_recorder = step_recorder
         self.enrichers = {}  # Map of nodeId -> enricher instance
         self.execution_log_file = None  # Path to the execution log file
         self._create_execution_log()
@@ -228,8 +256,8 @@ class FlowOrchestrator(Enricher):
         for node in enricher_nodes:
             node_id = node.nodeId
 
-            # Extract enricher name from nodeId (assuming format like "enricher_name-1234567890")
-            enricher_name = node_id.split("-")[0]
+            # Extract enricher name from nodeId ("<name>-<timestamp>")
+            enricher_name = enricher_name_from_node_id(node_id)
 
             if not ENRICHER_REGISTRY.enricher_exists(enricher_name):
                 raise ValueError(f"Enricher '{enricher_name}' not found in registry")
@@ -341,9 +369,88 @@ class FlowOrchestrator(Enricher):
         finally:
             loop.close()
 
+    # -- step recorder hooks (fail-soft) ------------------------
+
+    def _record_step_started(self, branch, step, enricher_name, inputs):
+        """Notify the recorder a step is starting; returns step id."""
+        if self.step_recorder is None:
+            return None
+        try:
+            return self.step_recorder.step_started(
+                branch_id=branch.id,
+                branch_name=branch.name,
+                node_id=step.nodeId,
+                enricher_name=enricher_name,
+                depth=max(int(getattr(step, "depth", 1) or 1) - 1, 0),
+                inputs=inputs,
+            )
+        except Exception as exc:
+            Logger.error(
+                self.sketch_id,
+                {"message": f"Step recording failed (start): {exc}"},
+            )
+            return None
+
+    def _record_step_finished(self, step_id, outputs, enricher, cache_hit=False):
+        if self.step_recorder is None or step_id is None:
+            return
+        try:
+            self.step_recorder.step_finished(
+                step_id, outputs, enricher=enricher, cache_hit=cache_hit
+            )
+        except Exception as exc:
+            Logger.error(
+                self.sketch_id,
+                {"message": f"Step recording failed (finish): {exc}"},
+            )
+
+    def _record_step_failed(self, step_id, error: str):
+        if self.step_recorder is None or step_id is None:
+            return
+        try:
+            self.step_recorder.step_failed(step_id, error)
+        except Exception as exc:
+            Logger.error(
+                self.sketch_id,
+                {"message": f"Step recording failed (fail): {exc}"},
+            )
+
+    def _record_step_skipped(self, branch, step, enricher_name, reason: str):
+        if self.step_recorder is None:
+            return
+        try:
+            self.step_recorder.step_skipped(
+                branch_id=branch.id,
+                branch_name=branch.name,
+                node_id=step.nodeId,
+                enricher_name=enricher_name,
+                depth=max(int(getattr(step, "depth", 1) or 1) - 1, 0),
+                reason=reason,
+            )
+        except Exception as exc:
+            Logger.error(
+                self.sketch_id,
+                {"message": f"Step recording failed (skip): {exc}"},
+            )
+
+    def _stop_requested(self) -> bool:
+        if self.step_recorder is None:
+            return False
+        try:
+            return bool(self.step_recorder.should_stop())
+        except Exception:
+            return False
+
     async def _async_scan(self, values: List[str]) -> Dict[str, Any]:
         """
-        The actual async implementation of the scan logic
+        The actual async implementation of the scan logic.
+
+        Branches run sequentially; within a branch each step's
+        outputs feed the next step. A step failure aborts only
+        its own branch (downstream steps are recorded as
+        skipped) — other branches still run. When the
+        investigator stops AI work on the sketch, every
+        remaining step is skipped.
         """
         # Update execution log to indicate scan has started
         self._update_execution_log(None, "running")
@@ -356,9 +463,6 @@ class FlowOrchestrator(Enricher):
         # Cache for enricher results to avoid recomputation
         enricher_results_cache = {}
 
-        total_steps = sum(len(branch.steps) for branch in self.enricher_branches)
-        completed_steps = 0
-
         # Process each branch
         for branch in self.enricher_branches:
             branch_id = branch.id
@@ -367,6 +471,7 @@ class FlowOrchestrator(Enricher):
 
             # Process each step in the branch
             enricher_inputs = values
+            branch_aborted_reason: Optional[str] = None
             for step in branch.steps:
                 if step.type == "type":
                     continue
@@ -379,6 +484,13 @@ class FlowOrchestrator(Enricher):
                         self.sketch_id,
                         {"message": f"Enricher not found for node {node_id}"},
                     )
+                    self._record_step_skipped(
+                        branch,
+                        step,
+                        enricher_name_from_node_id(node_id),
+                        "Enricher not found in registry",
+                    )
+                    branch_aborted_reason = "Upstream enricher missing"
                     continue
 
                 enricher_name = enricher.name()
@@ -405,24 +517,60 @@ class FlowOrchestrator(Enricher):
                     "execution_time_ms": 0,
                 }
 
-                try:
-                    # Update status for current step
-                    completed_steps += 1
-                    if not enricher_inputs:
-                        error_msg = "No inputs available"
-                        step_result["error"] = error_msg
-                        log_entry["status"] = "error"
-                        log_entry["error"] = error_msg
-                        log_entry["execution_time_ms"] = int(
-                            (time.time() - step_start_time) * 1000
-                        )
-                        self._update_execution_log(log_entry)
-                        branch_results["steps"].append(step_result)
-                        continue
+                # Investigator stop: skip this and every later step.
+                if self._stop_requested():
+                    reason = "AI work stopped by investigator"
+                    step_result["status"] = "skipped"
+                    step_result["error"] = reason
+                    log_entry["status"] = "skipped"
+                    log_entry["error"] = reason
+                    self._record_step_skipped(
+                        branch, step, enricher_name, reason
+                    )
+                    self._update_execution_log(log_entry)
+                    branch_results["steps"].append(step_result)
+                    continue
 
+                # Branch already aborted upstream: skip downstream.
+                if branch_aborted_reason is not None:
+                    step_result["status"] = "skipped"
+                    step_result["error"] = branch_aborted_reason
+                    log_entry["status"] = "skipped"
+                    log_entry["error"] = branch_aborted_reason
+                    self._record_step_skipped(
+                        branch, step, enricher_name, branch_aborted_reason
+                    )
+                    self._update_execution_log(log_entry)
+                    branch_results["steps"].append(step_result)
+                    continue
+
+                # No inputs: upstream produced nothing. This step
+                # and the rest of the branch are skipped, not
+                # failed — nothing malfunctioned.
+                if not enricher_inputs:
+                    reason = "No inputs — upstream step produced nothing"
+                    step_result["status"] = "skipped"
+                    step_result["error"] = reason
+                    log_entry["status"] = "skipped"
+                    log_entry["error"] = reason
+                    log_entry["execution_time_ms"] = int(
+                        (time.time() - step_start_time) * 1000
+                    )
+                    self._record_step_skipped(
+                        branch, step, enricher_name, reason
+                    )
+                    self._update_execution_log(log_entry)
+                    branch_results["steps"].append(step_result)
+                    continue
+
+                step_id = self._record_step_started(
+                    branch, step, enricher_name, enricher_inputs
+                )
+                try:
                     # Check if we already have results for this enricher with these inputs
                     cache_key = f"{node_id}:{str(enricher_inputs)}"
-                    if cache_key in enricher_results_cache:
+                    cache_hit = cache_key in enricher_results_cache
+                    if cache_hit:
                         outputs = enricher_results_cache[cache_key]
                         log_entry["cache_hit"] = True
                     else:
@@ -438,13 +586,24 @@ class FlowOrchestrator(Enricher):
 
                     # Store the outputs in the step result (serialize to avoid JSON issues)
                     step_result["outputs"] = to_json_serializable(outputs)
-                    step_result["status"] = "completed"
+                    outcome = getattr(enricher, "_job_outcome", None)
+                    incomplete = (
+                        isinstance(outcome, dict)
+                        and outcome.get("status") == "incomplete"
+                    )
+                    step_result["status"] = (
+                        "incomplete" if incomplete else "completed"
+                    )
 
                     # Update log entry with success
                     log_entry["outputs"] = to_json_serializable(outputs)
-                    log_entry["status"] = "completed"
+                    log_entry["status"] = step_result["status"]
                     log_entry["execution_time_ms"] = int(
                         (time.time() - step_start_time) * 1000
+                    )
+
+                    self._record_step_finished(
+                        step_id, outputs, enricher, cache_hit=cache_hit
                     )
 
                     # Update the global results mapping with the outputs
@@ -463,8 +622,8 @@ class FlowOrchestrator(Enricher):
                         (time.time() - step_start_time) * 1000
                     )
                     results["results"][node_id] = {"error": error_msg}
-                    self._update_execution_log(log_entry)
-                    return results
+                    self._record_step_failed(step_id, error_msg)
+                    branch_aborted_reason = f"Upstream step failed: {enricher_name}"
 
                 except Exception as e:
                     error_msg = f"Error during scan: {str(e)}"
@@ -476,8 +635,8 @@ class FlowOrchestrator(Enricher):
                         (time.time() - step_start_time) * 1000
                     )
                     results["results"][node_id] = {"error": error_msg}
-                    self._update_execution_log(log_entry)
-                    return results
+                    self._record_step_failed(step_id, error_msg)
+                    branch_aborted_reason = f"Upstream step failed: {enricher_name}"
 
                 # Update execution log with this step
                 self._update_execution_log(log_entry)

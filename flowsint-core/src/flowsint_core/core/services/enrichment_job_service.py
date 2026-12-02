@@ -211,6 +211,79 @@ class EnrichmentJobService(BaseService):
         self._refresh(job)
         return job
 
+    def create_flow_step_job(
+        self,
+        sketch_id: UUID,
+        enricher_name: str,
+        target_labels: Optional[List[str]] = None,
+        created_by: Optional[UUID] = None,
+        flow_execution_id: Optional[UUID] = None,
+        flow_id: Optional[UUID] = None,
+        flow_node_id: Optional[str] = None,
+    ) -> EnrichmentJob:
+        """Create a job for one step of a flow execution.
+
+        Unlike ``create_job`` this never dedupes against an active
+        manual launch (the flow step must own its own delta) and
+        never clears the sketch stop flag (a running flow must not
+        undo an investigator stop). The job carries a
+        ``workflow`` outcome marker identifying its flow execution
+        so post-enrichment follow-ups can tell flow steps apart
+        from manual launches. No queued activity event is
+        recorded; the flow task records flow-level events instead.
+
+        Args:
+            sketch_id: Sketch the step runs on.
+            enricher_name: Registry name of the step's enricher.
+            target_labels: Human-readable labels of step inputs.
+            created_by: User who launched the flow.
+            flow_execution_id: Owning flow execution, if known.
+            flow_id: Saved flow the execution belongs to.
+            flow_node_id: Flow-editor node id of the step.
+
+        Returns:
+            The created job in QUEUED status.
+        """
+        sketch = self._sketch_repo.get_by_id(sketch_id)
+        job = EnrichmentJob(
+            investigation_id=sketch.investigation_id if sketch else None,
+            sketch_id=sketch_id,
+            enricher_name=enricher_name,
+            target_node_uuids=[],
+            target_labels=list(target_labels or []),
+            status=EnrichmentJobStatus.QUEUED,
+            created_by=created_by,
+            outcome={
+                "workflow": {
+                    "flow_step": True,
+                    "flow_execution_id": (
+                        str(flow_execution_id) if flow_execution_id else None
+                    ),
+                    "flow_id": str(flow_id) if flow_id else None,
+                    "flow_node_id": flow_node_id,
+                }
+            },
+        )
+        self._job_repo.add(job)
+        self._commit()
+        self._refresh(job)
+        if self._audit:
+            self._audit.record(
+                action="enrichment.job_created",
+                actor_type=AuditActorType.INVESTIGATOR if created_by else AuditActorType.SYSTEM,
+                actor_id=created_by,
+                sketch_id=sketch_id,
+                target_type="enrichment_job",
+                target_id=str(job.id),
+                details={
+                    "enricher": enricher_name,
+                    "flow_execution_id": (
+                        str(flow_execution_id) if flow_execution_id else None
+                    ),
+                },
+            )
+        return job
+
     def mark_running(self, celery_task_id: str,
                      nodes_before: Optional[int] = None,
                      edges_before: Optional[int] = None) -> Optional[EnrichmentJob]:
@@ -221,23 +294,59 @@ class EnrichmentJobService(BaseService):
         return as "do not run".
         """
         job = self._job_repo.get_by_celery_task(celery_task_id)
-        if job is None or job.status == EnrichmentJobStatus.CANCELLED:
+        if job is None:
+            return None
+        return self._apply_running(job, nodes_before, edges_before, activity=True)
+
+    def mark_running_by_id(
+        self,
+        job_id: UUID,
+        nodes_before: Optional[int] = None,
+        edges_before: Optional[int] = None,
+        activity: bool = True,
+    ) -> Optional[EnrichmentJob]:
+        """Mark a job running by id (flow steps have no celery task).
+
+        Args:
+            job_id: Job to mark running.
+            nodes_before: Graph node count before the run.
+            edges_before: Graph edge count before the run.
+            activity: Record a JOB_RUNNING activity event.
+
+        Returns:
+            The job, or None when missing or cancelled.
+        """
+        job = self._job_repo.get_by_id(job_id)
+        if job is None:
+            return None
+        return self._apply_running(job, nodes_before, edges_before, activity=activity)
+
+    def _apply_running(
+        self,
+        job: EnrichmentJob,
+        nodes_before: Optional[int],
+        edges_before: Optional[int],
+        activity: bool,
+    ) -> Optional[EnrichmentJob]:
+        """Shared RUNNING transition; None when the job is cancelled."""
+        if job.status == EnrichmentJobStatus.CANCELLED:
             return None
         job.status = EnrichmentJobStatus.RUNNING
         job.started_at = datetime.now(timezone.utc)
         job.nodes_before = nodes_before
         job.edges_before = edges_before
         self._commit()
-        _record_job_activity(
-            job,
-            ActivityKind.JOB_RUNNING,
-            ActivityStatus.RUNNING,
-            f"Running {job.enricher_name}",
-            detail=(
-                "Targets: " + ", ".join(job.target_labels or [])
-                if job.target_labels else None
-            ),
-        )
+        if activity:
+            _record_job_activity(
+                job,
+                ActivityKind.JOB_RUNNING,
+                ActivityStatus.RUNNING,
+                f"Running {job.enricher_name}",
+                detail=(
+                    "Targets: " + ", ".join(job.target_labels or [])
+                    if job.target_labels else None
+                ),
+            )
         return job
 
     def mark_cancelled(self, job_id: UUID) -> Optional[EnrichmentJob]:
@@ -283,6 +392,47 @@ class EnrichmentJobService(BaseService):
         job = self._job_repo.get_by_celery_task(celery_task_id)
         if job is None:
             return None
+        return self._apply_succeeded(
+            job, records_returned, nodes_after, edges_after, activity=True
+        )
+
+    def mark_succeeded_by_id(
+        self,
+        job_id: UUID,
+        records_returned: Optional[int] = None,
+        nodes_after: Optional[int] = None,
+        edges_after: Optional[int] = None,
+        activity: bool = True,
+    ) -> Optional[EnrichmentJob]:
+        """Mark a job succeeded by id (flow steps).
+
+        Args:
+            job_id: Job to close as succeeded.
+            records_returned: Records the enricher returned.
+            nodes_after: Graph node count after the run.
+            edges_after: Graph edge count after the run.
+            activity: Record a JOB_SUCCEEDED activity event.
+
+        Returns:
+            The job, or None when missing. A cancelled job is
+            returned unchanged.
+        """
+        job = self._job_repo.get_by_id(job_id)
+        if job is None:
+            return None
+        return self._apply_succeeded(
+            job, records_returned, nodes_after, edges_after, activity=activity
+        )
+
+    def _apply_succeeded(
+        self,
+        job: EnrichmentJob,
+        records_returned: Optional[int],
+        nodes_after: Optional[int],
+        edges_after: Optional[int],
+        activity: bool,
+    ) -> EnrichmentJob:
+        """Shared SUCCEEDED transition (cancelled jobs stay cancelled)."""
         if job.status == EnrichmentJobStatus.CANCELLED:
             # A thread that finished after cancellation must not
             # overwrite the investigator's stop.
@@ -294,22 +444,23 @@ class EnrichmentJobService(BaseService):
         job.completed_at = datetime.now(timezone.utc)
         self._commit()
         self._refresh(job)
-        _record_job_activity(
-            job,
-            ActivityKind.JOB_SUCCEEDED,
-            ActivityStatus.DONE,
-            f"{job.enricher_name} finished",
-            detail=(
-                f"{records_returned} record(s) returned"
-                if records_returned is not None else None
-            ),
-            extra_meta={
-                "nodes_before": job.nodes_before,
-                "nodes_after": nodes_after,
-                "edges_before": job.edges_before,
-                "edges_after": edges_after,
-            },
-        )
+        if activity:
+            _record_job_activity(
+                job,
+                ActivityKind.JOB_SUCCEEDED,
+                ActivityStatus.DONE,
+                f"{job.enricher_name} finished",
+                detail=(
+                    f"{records_returned} record(s) returned"
+                    if records_returned is not None else None
+                ),
+                extra_meta={
+                    "nodes_before": job.nodes_before,
+                    "nodes_after": nodes_after,
+                    "edges_before": job.edges_before,
+                    "edges_after": edges_after,
+                },
+            )
         if self._audit:
             self._audit.record(
                 action="enrichment.job_succeeded",
@@ -355,6 +506,52 @@ class EnrichmentJobService(BaseService):
         job = self._job_repo.get_by_celery_task(celery_task_id)
         if job is None:
             return None
+        return self._apply_incomplete(
+            job, outcome, records_returned, nodes_after, edges_after,
+            activity=True,
+        )
+
+    def mark_incomplete_by_id(
+        self,
+        job_id: UUID,
+        outcome: Dict[str, Any],
+        records_returned: Optional[int] = None,
+        nodes_after: Optional[int] = None,
+        edges_after: Optional[int] = None,
+        activity: bool = True,
+    ) -> Optional[EnrichmentJob]:
+        """Mark a job incomplete by id (flow steps).
+
+        Args:
+            job_id: Job to close as incomplete.
+            outcome: Structured outcome dict from the enricher.
+            records_returned: Records the enricher returned.
+            nodes_after: Graph node count after the run.
+            edges_after: Graph edge count after the run.
+            activity: Record a JOB_INCOMPLETE activity event.
+
+        Returns:
+            The job, or None when missing. A cancelled job is
+            returned unchanged.
+        """
+        job = self._job_repo.get_by_id(job_id)
+        if job is None:
+            return None
+        return self._apply_incomplete(
+            job, outcome, records_returned, nodes_after, edges_after,
+            activity=activity,
+        )
+
+    def _apply_incomplete(
+        self,
+        job: EnrichmentJob,
+        outcome: Dict[str, Any],
+        records_returned: Optional[int],
+        nodes_after: Optional[int],
+        edges_after: Optional[int],
+        activity: bool,
+    ) -> EnrichmentJob:
+        """Shared INCOMPLETE transition (cancelled jobs stay cancelled)."""
         if job.status == EnrichmentJobStatus.CANCELLED:
             return job
         job.status = EnrichmentJobStatus.INCOMPLETE
@@ -371,21 +568,22 @@ class EnrichmentJobService(BaseService):
         job.completed_at = datetime.now(timezone.utc)
         self._commit()
         self._refresh(job)
-        _record_job_activity(
-            job,
-            ActivityKind.JOB_INCOMPLETE,
-            ActivityStatus.DONE,
-            f"{job.enricher_name} incomplete — sources unchecked",
-            detail=str((outcome or {}).get("reason") or "") or None,
-            extra_meta={
-                "suggested_prerequisites": list(
-                    (outcome or {}).get("suggested_prerequisites") or []
-                ),
-                "sources_unchecked": list(
-                    (outcome or {}).get("sources_unchecked") or []
-                ),
-            },
-        )
+        if activity:
+            _record_job_activity(
+                job,
+                ActivityKind.JOB_INCOMPLETE,
+                ActivityStatus.DONE,
+                f"{job.enricher_name} incomplete — sources unchecked",
+                detail=str((outcome or {}).get("reason") or "") or None,
+                extra_meta={
+                    "suggested_prerequisites": list(
+                        (outcome or {}).get("suggested_prerequisites") or []
+                    ),
+                    "sources_unchecked": list(
+                        (outcome or {}).get("sources_unchecked") or []
+                    ),
+                },
+            )
         if self._audit:
             self._audit.record(
                 action="enrichment.job_incomplete",
@@ -409,6 +607,37 @@ class EnrichmentJobService(BaseService):
         job = self._job_repo.get_by_celery_task(celery_task_id)
         if job is None:
             return None
+        return self._apply_failed(job, error, activity=True)
+
+    def mark_failed_by_id(
+        self,
+        job_id: UUID,
+        error: str,
+        activity: bool = True,
+    ) -> Optional[EnrichmentJob]:
+        """Mark a job failed by id (flow steps).
+
+        Args:
+            job_id: Job to close as failed.
+            error: Error text (truncated to 4000 chars).
+            activity: Record a JOB_FAILED activity event.
+
+        Returns:
+            The job, or None when missing. A cancelled job is
+            returned unchanged.
+        """
+        job = self._job_repo.get_by_id(job_id)
+        if job is None:
+            return None
+        return self._apply_failed(job, error, activity=activity)
+
+    def _apply_failed(
+        self,
+        job: EnrichmentJob,
+        error: str,
+        activity: bool,
+    ) -> EnrichmentJob:
+        """Shared FAILED transition (cancelled jobs stay cancelled)."""
         if job.status == EnrichmentJobStatus.CANCELLED:
             return job
         job.status = EnrichmentJobStatus.FAILED
@@ -416,13 +645,14 @@ class EnrichmentJobService(BaseService):
         job.completed_at = datetime.now(timezone.utc)
         self._commit()
         self._refresh(job)
-        _record_job_activity(
-            job,
-            ActivityKind.JOB_FAILED,
-            ActivityStatus.FAILED,
-            f"{job.enricher_name} failed",
-            detail=job.error[:1000] if job.error else None,
-        )
+        if activity:
+            _record_job_activity(
+                job,
+                ActivityKind.JOB_FAILED,
+                ActivityStatus.FAILED,
+                f"{job.enricher_name} failed",
+                detail=job.error[:1000] if job.error else None,
+            )
         if self._audit:
             self._audit.record(
                 action="enrichment.job_failed",

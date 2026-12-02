@@ -9,12 +9,20 @@ from flowsint_core.core.services import (
     NotFoundError,
     create_key_service,
 )
+from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.api.schemas.key import KeyCreate, KeyExists, KeyRead
 
+load_all_enrichers()
+
 router = APIRouter()
+
+
+class KeyTestPayload(BaseModel):
+    name: str
 
 
 @router.get("", response_model=List[KeyRead])
@@ -49,6 +57,34 @@ def chat_key_exists(
     except NotFoundError as e:
         print(e)
         return KeyExists(exists=False)
+
+
+@router.get("/providers")
+def get_key_providers(
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Provider catalog derived from enrichers' declared keys.
+
+    Each entry reports the provider, which enrichers use the
+    key, whether any of them requires it, and the caller's
+    configured status (vault first, environment fallback).
+    Values are never returned.
+    """
+    service = create_key_service(db)
+    metadata = ENRICHER_REGISTRY.list(exclude=["n8n_connector"])
+    return service.get_provider_catalog(current_user.id, metadata)
+
+
+@router.post("/test")
+def test_key(
+    payload: KeyTestPayload,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Run the provider's cheap validation probe for a key."""
+    service = create_key_service(db)
+    return service.test_key(current_user.id, payload.name)
 
 
 @router.get("/{id}", response_model=KeyRead)

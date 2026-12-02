@@ -6,6 +6,10 @@ from flowsint_core.core.graph import create_graph_service
 from flowsint_core.core.models import Profile
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
+    NotFoundError,
+    PermissionDeniedError,
+    create_enrichment_authorization_service,
+    create_enricher_catalog_service,
     create_enrichment_job_service,
     create_enricher_service,
     create_enricher_template_service,
@@ -41,6 +45,39 @@ def get_enrichers(
     )
 
 
+@router.get("/registry")
+def get_enricher_registry(
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Browsable enricher catalog for the registry browser.
+
+    Each entry carries registry metadata plus OPSEC posture,
+    source (host/core/template), required-key status for the
+    current user, and run statistics from enrichment jobs.
+    """
+    catalog_service = create_enricher_catalog_service(db)
+    return catalog_service.build_catalog(current_user.id, ENRICHER_REGISTRY)
+
+
+@router.get("/{enricher_name}/detail")
+def get_enricher_detail(
+    enricher_name: str,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """One catalog entry with recent runs (registry detail view)."""
+    catalog_service = create_enricher_catalog_service(db)
+    try:
+        return catalog_service.get_detail(
+            enricher_name, current_user.id, ENRICHER_REGISTRY
+        )
+    except NotFoundError:
+        raise HTTPException(
+            status_code=404, detail=f"Enricher '{enricher_name}' not found"
+        )
+
+
 @router.post("/{enricher_name}/launch")
 async def launch_enricher(
     enricher_name: str,
@@ -49,6 +86,18 @@ async def launch_enricher(
     db: Session = Depends(get_db),
 ):
     try:
+        # Launch authorization parity with the chat tools: the
+        # caller needs sketch access (update) and every target
+        # must pass the enrichment gate (authorized subjects;
+        # identifiers authorized through their owner). Blocked
+        # targets reject the whole launch, fail-closed.
+        from uuid import UUID as _UUID
+
+        authorization = create_enrichment_authorization_service(db)
+        authorization.authorize_launch(
+            _UUID(payload.sketch_id), current_user.id, payload.node_ids
+        )
+
         # Retrieve nodes from Neo4J by their element IDs
         type_registry = create_type_registry_service(db)
         resolver = type_registry.build_type_resolver(current_user.id)
@@ -80,8 +129,6 @@ async def launch_enricher(
 
         # Record the enrichment job; an identical active launch returns
         # the existing job instead of starting a duplicate run.
-        from uuid import UUID as _UUID
-
         graph_nodes = graph_service.get_nodes_by_ids(payload.node_ids)
         job_service = create_enrichment_job_service(db)
         job = job_service.create_job(
@@ -109,6 +156,10 @@ async def launch_enricher(
 
     except HTTPException:
         raise
+    except PermissionDeniedError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         print(e)
         raise HTTPException(

@@ -228,6 +228,122 @@ class Flow(Base):
     last_updated_at = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class FlowExecution(Base):
+    """One run of a saved flow against sketch nodes.
+
+    Created at launch (before the Celery task starts, so the UI
+    can poll it immediately) and finalized by the flow task with
+    a terminal status derived from its step outcomes. The flow
+    name is snapshotted so history stays readable after the flow
+    is renamed or deleted.
+    """
+
+    __tablename__ = "flow_executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    flow_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("flows.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    flow_name: Mapped[str] = mapped_column(Text, nullable=False)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,
+    )
+    celery_task_id: Mapped[str] = mapped_column(String, nullable=True)
+    # String column (not a native PG enum) so new statuses never
+    # need an ALTER TYPE migration; values are validated against
+    # FlowExecutionStatus in the service layer.
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="queued"
+    )
+    target_node_uuids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    target_labels: Mapped[list] = mapped_column(JSON, nullable=True)
+    # Terminal roll-up: step counts by status, total created
+    # nodes/edges, total duration. Written once at finalize.
+    summary: Mapped[dict] = mapped_column(JSON, nullable=True)
+    error: Mapped[str] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    steps = relationship(
+        "FlowStepExecution",
+        back_populates="execution",
+        cascade="all, delete-orphan",
+        order_by="FlowStepExecution.step_index",
+    )
+
+
+class FlowStepExecution(Base):
+    """One enricher step inside a flow execution.
+
+    Each executed step links to the EnrichmentJob that recorded
+    its graph delta, evidence, and observations, so lineage and
+    the Enrichers tree treat flow steps exactly like manual
+    launches. Cache-hit steps (a shared branch prefix that
+    already ran in this execution) link to the original step's
+    job instead of creating a second one. Skipped steps have no
+    job.
+    """
+
+    __tablename__ = "flow_step_executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    execution_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("flow_executions.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    branch_id: Mapped[str] = mapped_column(String, nullable=False)
+    branch_name: Mapped[str] = mapped_column(Text, nullable=True)
+    # The flow-editor node id ("<enricher_name>-<timestamp>").
+    node_id: Mapped[str] = mapped_column(String, nullable=False)
+    enricher_name: Mapped[str] = mapped_column(String, nullable=False)
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("enrichment_jobs.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # Global order in which steps started (0-based); depth is the
+    # position within the branch (0 = first enricher after the
+    # type node).
+    step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending"
+    )
+    cache_hit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    items_in: Mapped[int] = mapped_column(Integer, nullable=True)
+    items_out: Mapped[int] = mapped_column(Integer, nullable=True)
+    created_node_count: Mapped[int] = mapped_column(Integer, nullable=True)
+    created_edge_count: Mapped[int] = mapped_column(Integer, nullable=True)
+    created_node_ids: Mapped[list] = mapped_column(JSON, nullable=True)
+    # Bounded, JSON-serializable summaries for the execution view
+    # (item labels + first items, truncated) — never raw payloads
+    # of unbounded size.
+    input_summary: Mapped[dict] = mapped_column(JSON, nullable=True)
+    output_summary: Mapped[dict] = mapped_column(JSON, nullable=True)
+    error: Mapped[str] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=True)
+
+    execution = relationship("FlowExecution", back_populates="steps")
+
+
 class Analysis(Base):
     __tablename__ = "analyses"
 

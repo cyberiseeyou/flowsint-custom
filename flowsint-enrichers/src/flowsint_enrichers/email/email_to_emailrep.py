@@ -13,18 +13,18 @@ unauthenticated API — unauthenticated calls return 429 with
 "the unauthenticated API is currently disabled. please use an
 API key". A free key requires registration, which Mat's
 no-registration rule excludes as a requirement, so the key is
-optional: when ``EMAILREP_API_KEY`` is set in the environment
-it is sent as the ``Key`` header; otherwise the enricher closes
-INCOMPLETE with the exact reason instead of fabricating data.
-Rate limiting (429) is handled the same way — polite spacing,
-no retry loop.
+optional: it resolves vault-first (Settings → Vault, key name
+``EMAILREP_API_KEY``) with an environment fallback of the same
+name, and is sent as the ``Key`` header. Without a key the
+enricher closes INCOMPLETE with the exact reason instead of
+fabricating data. Rate limiting (429) is handled the same way —
+polite spacing, no retry loop.
 
 Container-side HTTP (no bot wall on the API itself).
 """
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
@@ -101,8 +101,16 @@ PLATFORM_URLS = {
 }
 
 
-def fetch_emailrep(email: str, timeout: int = 30) -> Dict[str, Any]:
+def fetch_emailrep(
+    email: str, api_key: Optional[str] = None, timeout: int = 30
+) -> Dict[str, Any]:
     """One EmailRep API call.
+
+    Args:
+        email: Address to look up.
+        api_key: Resolved EmailRep key (vault-first, env
+            fallback), or None for a keyless call. Never logged.
+        timeout: HTTP timeout in seconds.
 
     Returns:
         ``{"ok": True, "data": {...}}`` on success, or
@@ -111,9 +119,9 @@ def fetch_emailrep(email: str, timeout: int = 30) -> Dict[str, Any]:
         so the enricher can close incomplete with the real cause.
     """
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
-    api_key = os.environ.get("EMAILREP_API_KEY", "").strip()
-    if api_key:
-        headers["Key"] = api_key
+    key = (api_key or "").strip()
+    if key:
+        headers["Key"] = key
     try:
         response = requests.get(
             f"{API_BASE}/{quote(email, safe='@.')}",
@@ -226,7 +234,20 @@ class EmailToEmailrepEnricher(Enricher):
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:
-        return []
+        return [
+            {
+                "name": "EMAILREP_API_KEY",
+                "type": "vaultSecret",
+                "description": (
+                    "EmailRep API key (optional; without it the "
+                    "enricher closes incomplete because EmailRep "
+                    "disabled its unauthenticated API)"
+                ),
+                "default": None,
+                "required": False,
+                "provider": "EmailRep",
+            }
+        ]
 
     @classmethod
     def name(cls) -> str:
@@ -261,10 +282,11 @@ class EmailToEmailrepEnricher(Enricher):
         enriched: List[OutputType] = []
         self._extracted_data = []
         failures: List[str] = []
+        api_key = self.get_secret("EMAILREP_API_KEY")
         for index, email in enumerate(data):
             if index:
                 time.sleep(REQUEST_SPACING_SECONDS)
-            outcome = fetch_emailrep(email.email)
+            outcome = fetch_emailrep(email.email, api_key=api_key)
             if not outcome["ok"]:
                 status = outcome["status"]
                 reason = outcome["reason"]
@@ -272,7 +294,8 @@ class EmailToEmailrepEnricher(Enricher):
                     failures.append(
                         f"{email.email}: EmailRep unauthenticated API is "
                         "disabled (API key required; free key is "
-                        "registration-gated) — set EMAILREP_API_KEY to enable"
+                        "registration-gated) — add an EMAILREP_API_KEY "
+                        "under Settings → Vault to enable"
                     )
                 elif status == 429:
                     failures.append(
