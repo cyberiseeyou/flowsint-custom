@@ -1,0 +1,950 @@
+"""Sketch-wide batch commands: resolve-all merges, geocode-all,
+imagery-all, and structured export.
+
+These commands operate on a whole sketch at once (backlog T74/T75
+and the 2026-12-02 address-imagery directive). Each is exposed
+three ways — API endpoint, command-palette action, AI chat tool —
+and all three funnel through this service so behavior, permission
+checks, stop-flag handling, and activity reporting stay identical.
+
+Safety invariants:
+
+- Resolve-all is review-first: it asks the host merge engine to
+  run in ``propose_only`` mode, so strong matches become merge
+  candidates for investigator approval and nothing ever merges
+  automatically.
+- Batch launches create one enrichment job per target node (the
+  Activity panel shows each), reuse the job service's duplicate
+  suppression, and check the sketch stop flag between launches.
+  A command is a manual investigator action, so it clears the
+  stop flag once at start; a stop-all issued mid-batch sets it
+  again and halts the remaining launches.
+- Every command writes activity rows (start, per-item, done) so
+  the work is visible while it happens.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import os
+import zipfile
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+from ..enums import MergeCandidateStatus
+from ..graph.types import GraphData, GraphEdge, GraphNode, node_props_dict
+from ..repositories import (
+    InvestigationRepository,
+    MergeCandidateRepository,
+    SketchRepository,
+)
+from .collection_base import SketchScopedService
+from .exceptions import ValidationError
+
+logger = logging.getLogger(__name__)
+
+GEOCODE_ENRICHER = "location_to_geocode"
+IMAGERY_ENRICHER = "location_to_imagery"
+
+#: Imagery kinds a fully-captured address carries.
+IMAGERY_KINDS = ("satellite", "map", "street_view")
+
+#: Roles allowed to anchor enrichment/merge work (authorized-first).
+_AUTHORIZED_ROLES = ("primary_subject", "family_member")
+
+#: Export buckets keyed by canonical (lowercase) node type.
+_EXPORT_BUCKETS: Dict[str, str] = {
+    "individual": "people",
+    "phone": "phones",
+    "email": "emails",
+    "username": "usernames",
+    "location": "locations",
+    "document": "documents",
+    "file": "documents",
+    "image": "images",
+    "courtcase": "court_cases",
+}
+_EXPORT_BUCKET_ORDER = (
+    "people",
+    "phones",
+    "emails",
+    "usernames",
+    "locations",
+    "documents",
+    "images",
+    "court_cases",
+    "other",
+)
+
+
+def record_activity(*args: Any, **kwargs: Any) -> Any:
+    """Record an activity event via activity_service (fail-soft)."""
+    try:
+        from .activity_service import record_activity as _record
+
+        return _record(*args, **kwargs)
+    except Exception:
+        return None
+
+
+def _canonical_type(node_type: Optional[str]) -> str:
+    """Lowercase graph node type for comparisons."""
+    return str(node_type or "").strip().lower()
+
+
+def _props(node: GraphNode) -> Dict[str, Any]:
+    """Return a graph node's properties as a plain dict."""
+    return node_props_dict(node)
+
+
+def _label(node: GraphNode) -> str:
+    """Best display label for a graph node."""
+    props = _props(node)
+    return str(props.get("full_name") or node.nodeLabel or node.id or "")
+
+
+def _already_merged(props: Dict[str, Any]) -> bool:
+    """True when an Individual was already merged into another."""
+    if props.get("merged_into"):
+        return True
+    return str(props.get("status") or "").strip().lower() == "merged"
+
+
+def _enrichment_allowed(value: Any) -> bool:
+    """Interpret an enrichment_allowed property (default True)."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("false", "0", "no")
+
+
+def _individual_order_key(node: GraphNode) -> Tuple[int, int, str]:
+    """Authorized-first ordering for resolve-all.
+
+    Primary subjects resolve first, then family members, then
+    everyone else; within a band, nodes carrying more identifying
+    data go first so their pairs are reviewed with the richest
+    context available.
+    """
+    props = _props(node)
+    role = str(props.get("investigation_role") or "").strip().lower()
+    if role == "primary_subject":
+        band = 0
+    elif role == "family_member":
+        band = 1
+    elif _enrichment_allowed(props.get("enrichment_allowed")):
+        band = 2
+    else:
+        band = 3
+    identifying = sum(
+        1
+        for key in (
+            "birth_date",
+            "age",
+            "phones",
+            "emails",
+            "current_address",
+            "place_of_residence",
+        )
+        if props.get(key)
+    )
+    return (band, -identifying, _label(node).lower())
+
+
+def _pair_key(uuid_a: str, uuid_b: str) -> Tuple[str, str]:
+    """Unordered pair key for two node uuids."""
+    return tuple(sorted((str(uuid_a), str(uuid_b))))  # type: ignore[return-value]
+
+
+def _coordinate(value: Any) -> Optional[float]:
+    """Parse a latitude/longitude property, or None when absent."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _location_geocoded(props: Dict[str, Any]) -> bool:
+    """True when a Location already carries both coordinates."""
+    return (
+        _coordinate(props.get("latitude")) is not None
+        and _coordinate(props.get("longitude")) is not None
+    )
+
+
+def _classify_imagery_kind(text: str) -> Optional[str]:
+    """Classify an image descriptor into an imagery kind, if any."""
+    lowered = str(text or "").lower()
+    if "satellite" in lowered or "aerial" in lowered:
+        return "satellite"
+    if "street" in lowered and ("view" in lowered or "streetview" in lowered):
+        return "street_view"
+    if "streetview" in lowered or "street_view" in lowered:
+        return "street_view"
+    if "map" in lowered:
+        return "map"
+    return None
+
+
+def _location_imagery_kinds(
+    node: GraphNode,
+    edges: List[GraphEdge],
+    nodes_by_id: Dict[str, GraphNode],
+) -> Set[str]:
+    """Imagery kinds already captured for one Location node.
+
+    Checks, in order: explicit kind/source/description markers on
+    HAS_IMAGE-linked Image nodes, then imagery URL properties
+    stored directly on the Location. Defensive by design — the
+    imagery enricher may use either representation.
+    """
+    kinds: Set[str] = set()
+    props = _props(node)
+    for key in (
+        "satellite_image_url",
+        "satellite_url",
+        "map_image_url",
+        "map_url",
+        "streetview_image_url",
+        "street_view_image_url",
+        "streetview_url",
+    ):
+        if props.get(key):
+            kind = _classify_imagery_kind(key)
+            if kind:
+                kinds.add(kind)
+    for edge in edges:
+        if edge.source != node.id or (edge.label or "").upper() != "HAS_IMAGE":
+            continue
+        image = nodes_by_id.get(edge.target)
+        if image is None:
+            continue
+        image_props = _props(image)
+        for key in ("image_kind", "kind", "source", "description"):
+            kind = _classify_imagery_kind(str(image_props.get(key) or ""))
+            if kind:
+                kinds.add(kind)
+                break
+        else:
+            kind = _classify_imagery_kind(
+                f"{image.nodeLabel} {image_props.get('url') or ''}"
+            )
+            if kind:
+                kinds.add(kind)
+    return kinds
+
+
+def _json_safe(value: Any) -> Any:
+    """Return a JSON-serializable copy of a property value."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def _entity_row(node: GraphNode) -> Dict[str, Any]:
+    """One export row for a graph node (fields + provenance)."""
+    props = _props(node)
+    return {
+        "id": node.id,
+        "uuid": node.uuid,
+        "label": _label(node),
+        "type": _canonical_type(node.nodeType),
+        "properties": _json_safe(props),
+        "provenance": {
+            "source": props.get("source"),
+            "collected_at": props.get("collected_at"),
+            "information_classification": props.get(
+                "information_classification"
+            ),
+        },
+    }
+
+
+def _relationship_row(
+    edge: GraphEdge, nodes_by_id: Dict[str, GraphNode]
+) -> Dict[str, Any]:
+    """One export row for a graph relationship."""
+    source = nodes_by_id.get(edge.source)
+    target = nodes_by_id.get(edge.target)
+    return {
+        "id": edge.id,
+        "uuid": edge.uuid,
+        "source_id": edge.source,
+        "source_label": _label(source) if source else None,
+        "target_id": edge.target,
+        "target_label": _label(target) if target else None,
+        "label": edge.label,
+        "properties": _json_safe(dict(edge.properties or {})),
+    }
+
+
+def _csv_bytes(rows: List[Dict[str, Any]]) -> bytes:
+    """Render export rows as CSV bytes (nested values JSON-encoded)."""
+    buffer = io.StringIO()
+    if not rows:
+        buffer.write("")
+        return buffer.getvalue().encode("utf-8")
+    lead = ["id", "uuid", "label", "type", "source_id", "source_label",
+            "target_id", "target_label"]
+    keys: List[str] = []
+    for row in rows:
+        for key in row.keys():
+            if key != "properties" and key not in keys:
+                keys.append(key)
+    prop_keys: List[str] = []
+    for row in rows:
+        for key in (row.get("properties") or {}).keys():
+            if key not in prop_keys:
+                prop_keys.append(key)
+    ordered = [k for k in lead if k in keys]
+    ordered += [k for k in keys if k not in ordered]
+    fieldnames = ordered + sorted(prop_keys)
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        flat: Dict[str, Any] = {}
+        for key in ordered:
+            value = row.get(key)
+            flat[key] = (
+                json.dumps(value, default=str)
+                if isinstance(value, (dict, list))
+                else value
+            )
+        for key, value in (row.get("properties") or {}).items():
+            flat[key] = (
+                json.dumps(value, default=str)
+                if isinstance(value, (dict, list))
+                else value
+            )
+        writer.writerow(flat)
+    return buffer.getvalue().encode("utf-8")
+
+
+class SketchCommandsService(SketchScopedService):
+    """Sketch-wide batch commands with activity reporting.
+
+    The external seams (host merge caller, job launcher, stop
+    flag, activity recorder) are injectable so unit tests can
+    exercise command logic without Neo4j, Celery, or the host
+    API. Production defaults wire the real implementations.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        sketch_repo: SketchRepository,
+        investigation_repo: InvestigationRepository,
+        merge_candidate_repo: Optional[MergeCandidateRepository] = None,
+        graph_service_factory: Optional[Callable[..., Any]] = None,
+        host_merge_caller: Optional[
+            Callable[[str, str], Dict[str, Any]]
+        ] = None,
+        job_launcher: Optional[
+            Callable[[UUID, str, GraphNode, UUID], Dict[str, Any]]
+        ] = None,
+        stop_checker: Optional[Callable[[UUID], bool]] = None,
+        stop_clearer: Optional[Callable[[UUID], None]] = None,
+        activity_recorder: Optional[Callable[..., Any]] = None,
+        enricher_checker: Optional[Callable[[str], bool]] = None,
+        **kwargs: Any,
+    ):
+        super().__init__(
+            db,
+            sketch_repo,
+            investigation_repo,
+            graph_service_factory=graph_service_factory,
+            **kwargs,
+        )
+        self._candidate_repo = merge_candidate_repo or MergeCandidateRepository(db)
+        self._host_merge_caller = host_merge_caller
+        self._job_launcher = job_launcher
+        self._stop_checker = stop_checker
+        self._stop_clearer = stop_clearer
+        self._activity_recorder = activity_recorder
+        self._enricher_checker = enricher_checker
+
+    # -- seams -------------------------------------------------------------
+
+    def _record(
+        self,
+        sketch_id: UUID,
+        title: str,
+        detail: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        status: str = "info",
+        kind: str = "info",
+    ) -> None:
+        """Write one activity row for a command (fail-soft)."""
+        recorder = self._activity_recorder or record_activity
+        try:
+            recorder(
+                sketch_id,
+                kind,
+                "sketch_command",
+                title,
+                detail=detail,
+                meta=meta or {},
+                status=status,
+            )
+        except Exception:  # noqa: BLE001 - activity must never break commands
+            pass
+
+    def _stop_requested(self, sketch_id: UUID) -> bool:
+        """True when the sketch stop flag is currently set."""
+        if self._stop_checker is not None:
+            return bool(self._stop_checker(sketch_id))
+        try:
+            from .activity_service import is_stop_requested
+
+            return is_stop_requested(sketch_id, db=self._db)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _clear_stop(self, sketch_id: UUID) -> None:
+        """Clear the stop flag (a command is manual investigator work)."""
+        if self._stop_clearer is not None:
+            self._stop_clearer(sketch_id)
+            return
+        try:
+            from .activity_service import clear_stop_flag
+
+            clear_stop_flag(sketch_id, db=self._db)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _enricher_available(self, enricher_name: str) -> bool:
+        """True when the enricher exists in the live registry.
+
+        When the registry cannot be imported (unit-test harness),
+        availability is assumed and the injected launcher decides.
+        """
+        if self._enricher_checker is not None:
+            return bool(self._enricher_checker(enricher_name))
+        try:
+            from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
+
+            load_all_enrichers()
+            return bool(ENRICHER_REGISTRY.enricher_exists(enricher_name))
+        except Exception:  # noqa: BLE001 - registry absent in tests
+            return True
+
+    def _call_host_merge(
+        self, sketch_id: str, node_id: str
+    ) -> Dict[str, Any]:
+        """Run host merge resolution for one anchor (propose-only)."""
+        if self._host_merge_caller is not None:
+            return self._host_merge_caller(sketch_id, node_id)
+        import urllib.error
+        import urllib.request
+
+        host_token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
+        if not host_token:
+            return {
+                "status": "error",
+                "error": "TPS_HOST_API_TOKEN is not configured; merge refused",
+            }
+        base = os.environ.get(
+            "HOST_API_BASE_URL", "http://host.docker.internal:8000"
+        )
+        req = urllib.request.Request(
+            base.rstrip("/") + "/trigger-merge",
+            data=json.dumps(
+                {
+                    "sketch_id": sketch_id,
+                    "node_id": node_id,
+                    "use_llm": True,
+                    "propose_only": True,
+                }
+            ).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {host_token}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            return {"status": "error", "error": f"merge service HTTP {exc.code}"}
+        except urllib.error.URLError as exc:
+            return {"status": "error", "error": f"merge service unreachable: {exc.reason}"}
+
+    def _launch_job(
+        self,
+        sketch_id: UUID,
+        enricher_name: str,
+        node: GraphNode,
+        user_id: UUID,
+    ) -> Dict[str, Any]:
+        """Launch one enricher job for one node.
+
+        Returns {"job_id", "duplicate"}; duplicate launches reuse
+        the active job instead of starting a second run.
+        """
+        if self._job_launcher is not None:
+            return self._job_launcher(sketch_id, enricher_name, node, user_id)
+        from ..celery import celery
+        from ..graph import create_graph_service
+        from .enrichment_job_service import create_enrichment_job_service
+        from .type_registry_service import create_type_registry_service
+
+        resolver = create_type_registry_service(self._db).build_type_resolver(
+            user_id
+        )
+        graph_service = create_graph_service(
+            sketch_id=str(sketch_id), type_resolver=resolver
+        )
+        entities = graph_service.get_nodes_by_ids_for_task([str(node.id)])
+        entities = [
+            entity.model_dump(mode="json", serialize_as_any=True)
+            for entity in entities
+        ]
+        if not entities:
+            raise ValidationError(f"node {node.id} could not be loaded")
+        job_service = create_enrichment_job_service(self._db)
+        job = job_service.create_job(
+            sketch_id,
+            enricher_name,
+            [node.uuid] if node.uuid else [],
+            target_labels=[_label(node)],
+            created_by=user_id,
+            clear_stop=False,
+        )
+        if job.celery_task_id:
+            return {"job_id": str(job.id), "duplicate": True}
+        task = celery.send_task(
+            "run_enricher",
+            args=[enricher_name, entities, str(sketch_id), str(user_id)],
+        )
+        job_service.attach_task(job.id, task.id)
+        return {"job_id": str(job.id), "duplicate": False}
+
+    # -- commands ------------------------------------------------------------
+
+    def resolve_all_merges(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Dict[str, Any]:
+        """Run merge resolution for every Individual (review-first).
+
+        Individuals resolve in authorized-first order. The host
+        engine runs propose-only, so matches become merge
+        candidates awaiting investigator approval — this command
+        never merges. The stop flag is honored between
+        individuals.
+
+        Args:
+            sketch_id: Sketch to resolve.
+            user_id: Requesting user (update permission required).
+
+        Returns:
+            Summary with individuals_checked/total,
+            candidates_created/existing, pairs_reviewed, errors,
+            and stopped.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        graph = self._get_graph(sketch_id)
+        nodes_by_id = {n.id: n for n in graph.nodes if n.id}
+        individuals = [
+            n
+            for n in graph.nodes
+            if _canonical_type(n.nodeType) == "individual"
+            and not _already_merged(_props(n))
+        ]
+        individuals.sort(key=_individual_order_key)
+
+        open_pairs: Set[Tuple[str, str]] = set()
+        try:
+            for cand in self._candidate_repo.get_by_sketch(
+                sketch_id, status=MergeCandidateStatus.PROPOSED
+            ):
+                open_pairs.add(_pair_key(cand.node_a_uuid, cand.node_b_uuid))
+        except Exception as exc:  # noqa: BLE001 - counting aid only
+            logger.warning("open candidate snapshot failed: %s", exc)
+
+        self._record(
+            sketch_id,
+            "Resolve all duplicate people — started",
+            detail=(
+                f"Checking {len(individuals)} people for duplicates. "
+                "Matches become merge candidates for your approval; "
+                "nothing merges automatically."
+            ),
+            meta={"command": "resolve_all_merges", "total": len(individuals)},
+            status="running",
+        )
+
+        created = 0
+        existing = 0
+        reviewed = 0
+        checked = 0
+        errors: List[Dict[str, Any]] = []
+        stopped = False
+
+        for node in individuals:
+            if self._stop_requested(sketch_id):
+                stopped = True
+                break
+            checked += 1
+            outcome = self._call_host_merge(str(sketch_id), str(node.id))
+            if not isinstance(outcome, dict) or outcome.get("status") == "error":
+                error_text = (
+                    str(outcome.get("error") or "host merge error")
+                    if isinstance(outcome, dict)
+                    else "host merge returned no outcome"
+                )
+                errors.append(
+                    {"node_id": node.id, "label": _label(node), "error": error_text}
+                )
+                self._record(
+                    sketch_id,
+                    f"Duplicate check failed for {_label(node)}",
+                    detail=error_text,
+                    meta={"command": "resolve_all_merges", "node_id": node.id},
+                    status="failed",
+                )
+                continue
+            reviewed += int(outcome.get("reviewed") or 0)
+            merges = outcome.get("merges") or []
+            if merges:
+                # Defensive: propose_only must prevent this. Surface
+                # loudly instead of pretending review-first held.
+                errors.append(
+                    {
+                        "node_id": node.id,
+                        "label": _label(node),
+                        "error": (
+                            f"host executed {len(merges)} merge(s) despite "
+                            "propose_only; verify host API version"
+                        ),
+                    }
+                )
+            for flagged in outcome.get("flagged") or []:
+                a_uuid = str(flagged.get("a_uuid") or "")
+                b_uuid = str(flagged.get("b_uuid") or "")
+                if not a_uuid and flagged.get("a_id") in nodes_by_id:
+                    a_uuid = str(nodes_by_id[flagged["a_id"]].uuid or "")
+                if not b_uuid and flagged.get("b_id") in nodes_by_id:
+                    b_uuid = str(nodes_by_id[flagged["b_id"]].uuid or "")
+                key = _pair_key(a_uuid, b_uuid) if a_uuid and b_uuid else None
+                is_new = key is not None and key not in open_pairs
+                if key is not None:
+                    open_pairs.add(key)
+                if is_new:
+                    created += 1
+                else:
+                    existing += 1
+                a_label = flagged.get("a_label") or _label(node)
+                b_label = flagged.get("b_label") or ""
+                confidence = flagged.get("confidence")
+                self._record(
+                    sketch_id,
+                    f"Merge candidate: {a_label} ↔ {b_label}".strip(),
+                    detail="; ".join(flagged.get("reasons") or []) or None,
+                    meta={
+                        "command": "resolve_all_merges",
+                        "candidate_id": flagged.get("candidate_id"),
+                        "confidence": confidence,
+                        "new": is_new,
+                    },
+                    status="done",
+                )
+
+        summary = {
+            "individuals_checked": checked,
+            "individuals_total": len(individuals),
+            "candidates_created": created,
+            "candidates_existing": existing,
+            "pairs_reviewed": reviewed,
+            "errors": errors,
+            "stopped": stopped,
+        }
+        self._record(
+            sketch_id,
+            "Resolve all duplicate people — "
+            + ("stopped" if stopped else "finished"),
+            detail=(
+                f"Checked {checked} of {len(individuals)} people: "
+                f"{created} new merge candidate(s), "
+                f"{existing} already open, {len(errors)} error(s)."
+            ),
+            meta={"command": "resolve_all_merges", **summary},
+            status="failed" if errors and not stopped else "done",
+        )
+        return summary
+
+    def _batch_launch(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        enricher_name: str,
+        targets: List[GraphNode],
+        skipped_done: int,
+        command: str,
+        title: str,
+    ) -> Dict[str, Any]:
+        """Launch one enricher job per target node, stop-aware."""
+        if targets and not self._enricher_available(enricher_name):
+            raise ValidationError(
+                f"Enricher '{enricher_name}' is not available yet; "
+                "the batch command cannot run until it is installed."
+            )
+        self._record(
+            sketch_id,
+            f"{title} — started",
+            detail=f"{len(targets)} address(es) queued for {enricher_name}.",
+            meta={"command": command, "targets": len(targets)},
+            status="running",
+        )
+        launched = 0
+        skipped_duplicate = 0
+        job_ids: List[str] = []
+        errors: List[Dict[str, Any]] = []
+        stopped = False
+        for node in targets:
+            if self._stop_requested(sketch_id):
+                stopped = True
+                break
+            try:
+                result = self._launch_job(sketch_id, enricher_name, node, user_id)
+            except Exception as exc:  # noqa: BLE001 - per-item failure
+                errors.append(
+                    {"node_id": node.id, "label": _label(node), "error": str(exc)}
+                )
+                continue
+            if result.get("duplicate"):
+                skipped_duplicate += 1
+            else:
+                launched += 1
+            if result.get("job_id"):
+                job_ids.append(str(result["job_id"]))
+        summary = {
+            "launched": launched,
+            "skipped": skipped_done + skipped_duplicate,
+            "skipped_already_done": skipped_done,
+            "skipped_duplicate": skipped_duplicate,
+            "job_ids": job_ids,
+            "errors": errors,
+            "stopped": stopped,
+        }
+        self._record(
+            sketch_id,
+            f"{title} — " + ("stopped" if stopped else "finished"),
+            detail=(
+                f"Launched {launched} job(s); skipped "
+                f"{summary['skipped']} ({skipped_done} already done, "
+                f"{skipped_duplicate} already running); "
+                f"{len(errors)} error(s)."
+            ),
+            meta={"command": command, **summary},
+            status="failed" if errors and not stopped else "done",
+        )
+        return summary
+
+    def geocode_all(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Dict[str, Any]:
+        """Geocode every Location lacking latitude/longitude.
+
+        Args:
+            sketch_id: Sketch whose addresses are geocoded.
+            user_id: Requesting user (update permission required).
+
+        Returns:
+            Summary with launched/skipped counts and job ids.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        graph = self._get_graph(sketch_id)
+        targets: List[GraphNode] = []
+        skipped_done = 0
+        for node in graph.nodes:
+            if _canonical_type(node.nodeType) != "location":
+                continue
+            if _location_geocoded(_props(node)):
+                skipped_done += 1
+            else:
+                targets.append(node)
+        return self._batch_launch(
+            sketch_id,
+            user_id,
+            GEOCODE_ENRICHER,
+            targets,
+            skipped_done,
+            "geocode_all",
+            "Geocode all addresses",
+        )
+
+    def imagery_all(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Dict[str, Any]:
+        """Capture map imagery for every street-address Location.
+
+        Locations that already carry all three imagery kinds
+        (satellite, map, street view) are skipped; the imagery
+        enricher geocodes first when coordinates are missing.
+
+        Args:
+            sketch_id: Sketch whose addresses get imagery.
+            user_id: Requesting user (update permission required).
+
+        Returns:
+            Summary with launched/skipped counts and job ids.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        graph = self._get_graph(sketch_id)
+        nodes_by_id = {n.id: n for n in graph.nodes if n.id}
+        targets: List[GraphNode] = []
+        skipped_done = 0
+        skipped_no_address = 0
+        for node in graph.nodes:
+            if _canonical_type(node.nodeType) != "location":
+                continue
+            props = _props(node)
+            if not str(props.get("address") or "").strip():
+                skipped_no_address += 1
+                continue
+            kinds = _location_imagery_kinds(node, graph.edges, nodes_by_id)
+            if set(IMAGERY_KINDS) <= kinds:
+                skipped_done += 1
+            else:
+                targets.append(node)
+        summary = self._batch_launch(
+            sketch_id,
+            user_id,
+            IMAGERY_ENRICHER,
+            targets,
+            skipped_done,
+            "imagery_all",
+            "Capture map imagery for all addresses",
+        )
+        summary["skipped_no_address"] = skipped_no_address
+        summary["skipped"] = int(summary["skipped"]) + skipped_no_address
+        return summary
+
+    def build_export(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Dict[str, Any]:
+        """Build the structured sketch export (backlog T74).
+
+        Args:
+            sketch_id: Sketch to export.
+            user_id: Requesting user (read permission required).
+
+        Returns:
+            Export dict: generated_at, sketch/investigation ids,
+            per-type entity buckets with key fields + provenance,
+            and the relationships list.
+        """
+        sketch = self._get_sketch_with_permission(sketch_id, user_id, ["read"])
+        graph = self._get_graph(sketch_id)
+        nodes_by_id = {n.id: n for n in graph.nodes if n.id}
+        entities: Dict[str, List[Dict[str, Any]]] = {
+            bucket: [] for bucket in _EXPORT_BUCKET_ORDER
+        }
+        for node in graph.nodes:
+            bucket = _EXPORT_BUCKETS.get(_canonical_type(node.nodeType), "other")
+            entities[bucket].append(_entity_row(node))
+        for rows in entities.values():
+            rows.sort(key=lambda r: str(r.get("label") or "").lower())
+        relationships = [
+            _relationship_row(edge, nodes_by_id) for edge in graph.edges
+        ]
+        relationships.sort(
+            key=lambda r: (
+                str(r.get("label") or ""),
+                str(r.get("source_label") or ""),
+                str(r.get("target_label") or ""),
+            )
+        )
+        export = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "sketch_id": str(sketch_id),
+            "investigation_id": str(sketch.investigation_id),
+            "counts": {
+                bucket: len(rows) for bucket, rows in entities.items()
+            }
+            | {"relationships": len(relationships)},
+            "entities": entities,
+            "relationships": relationships,
+        }
+        self._record(
+            sketch_id,
+            "Sketch data exported",
+            detail=(
+                f"{len(graph.nodes)} entities and "
+                f"{len(relationships)} relationships exported."
+            ),
+            meta={"command": "export", "counts": export["counts"]},
+            status="done",
+        )
+        return export
+
+    def export_csv_zip(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Tuple[bytes, str]:
+        """Build the CSV export archive (one CSV per entity type).
+
+        Args:
+            sketch_id: Sketch to export.
+            user_id: Requesting user (read permission required).
+
+        Returns:
+            (zip_bytes, filename) with per-type CSVs,
+            relationships.csv, and manifest.json.
+        """
+        export = self.build_export(sketch_id, user_id)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        filename = f"flowsint-export-{sketch_id}-{stamp}.zip"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            manifest = {
+                "generated_at": export["generated_at"],
+                "sketch_id": export["sketch_id"],
+                "investigation_id": export["investigation_id"],
+                "counts": export["counts"],
+            }
+            archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+            for bucket in _EXPORT_BUCKET_ORDER:
+                rows = export["entities"].get(bucket) or []
+                archive.writestr(f"{bucket}.csv", _csv_bytes(rows))
+            archive.writestr(
+                "relationships.csv", _csv_bytes(export["relationships"])
+            )
+        return buffer.getvalue(), filename
+
+    def export_json_filename(self, sketch_id: UUID) -> str:
+        """Timestamped filename for the JSON export download."""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        return f"flowsint-export-{sketch_id}-{stamp}.json"
+
+
+def create_sketch_commands_service(db: Session) -> SketchCommandsService:
+    """Build a SketchCommandsService with its repositories.
+
+    Args:
+        db: SQLAlchemy session.
+
+    Returns:
+        Configured SketchCommandsService.
+    """
+    return SketchCommandsService(
+        db,
+        SketchRepository(db),
+        InvestigationRepository(db),
+        MergeCandidateRepository(db),
+    )

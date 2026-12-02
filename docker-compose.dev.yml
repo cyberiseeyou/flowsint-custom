@@ -79,6 +79,9 @@ services:
       - ./flowsint-types:/app/flowsint-types
       - ./flowsint-enrichers:/app/flowsint-enrichers
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Host-captured case imagery (Google Maps satellite/map/
+      # Street View), served read-only by the /api/media route.
+      - /home/elliot/Projects/OSINT_TOOLS/maltego/tps_project/data/imagery:/app/media/imagery:ro
     environment:
       - DATABASE_URL=postgresql://flowsint:flowsint@postgres:5432/flowsint
       - NEO4J_URI_BOLT=bolt://neo4j:7687
@@ -86,6 +89,7 @@ services:
       - NEO4J_PASSWORD=${NEO4J_PASSWORD}
       - AUTH_SECRET=${AUTH_SECRET}
       - TPS_HOST_API_TOKEN=${TPS_HOST_API_TOKEN:?TPS_HOST_API_TOKEN must be set in .env}
+      - FLOWSINT_MEDIA_ROOT=/app/media
       - MASTER_VAULT_KEY_V1=${MASTER_VAULT_KEY_V1}
       - REDIS_URL=redis://redis:6379/0
       # AI assistant (chat) runs on the local FLM model via its
@@ -142,6 +146,9 @@ services:
       - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
       - AUTH_SECRET=${AUTH_SECRET}
       - TPS_HOST_API_TOKEN=${TPS_HOST_API_TOKEN:?TPS_HOST_API_TOKEN must be set in .env}
+      # Browser-reachable API origin for signed media URLs minted
+      # by enrichers (imagery previews).
+      - FLOWSINT_PUBLIC_API_URL=${VITE_API_URL:-http://localhost:5001}
     healthcheck:
       # Celery has no HTTP server — Dockerfile's curl-based healthcheck always fails.
       # Use celery's own ping primitive instead.

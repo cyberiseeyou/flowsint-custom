@@ -31,6 +31,10 @@ from .merge_execution_service import (
     create_merge_execution_service,
 )
 from .observation_service import ObservationService, create_observation_service
+from .obsidian_export_service import (
+    ObsidianExportService,
+    create_obsidian_export_service,
+)
 from .review_service import ReviewService, create_review_service
 from .subject_service import SubjectService, create_subject_service
 from .relationship_classification_service import (
@@ -60,6 +64,10 @@ from .activity_service import (
     ActivityService,
     create_activity_service,
     record_activity,
+)
+from .sketch_commands_service import (
+    SketchCommandsService,
+    create_sketch_commands_service,
 )
 from .scan_service import ScanService, create_scan_service
 from .sketch_service import SketchService, create_sketch_service
@@ -107,7 +115,11 @@ __all__ = [
     "create_log_service",
     "ActivityService",
     "create_activity_service",
+    "SketchCommandsService",
+    "create_sketch_commands_service",
     "record_activity",
+    "ObsidianExportService",
+    "create_obsidian_export_service",
     # Services - Phase 4
     "FlowService",
     "create_flow_service",

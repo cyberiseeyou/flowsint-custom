@@ -80,6 +80,8 @@ ENTITY_TOOL_ORDER: Dict[str, Tuple[str, ...]] = {
         "username_to_deepfind",
     ),
     "location": (
+        "location_to_geocode",
+        "location_to_imagery",
         "location_to_beacon",
         "location_to_tps",
     ),
@@ -121,6 +123,8 @@ ENRICHER_PURPOSES: Dict[str, str] = {
     "username_to_sherlock": "Sherlock account search",
     "username_to_whatsmyname": "WhatsMyName search",
     "username_to_deepfind": "DeepFind search",
+    "location_to_geocode": "geocode coordinates",
+    "location_to_imagery": "satellite, map & Street View imagery",
     "location_to_beacon": "Beacon property records",
     "location_to_tps": "reverse address lookup",
 }

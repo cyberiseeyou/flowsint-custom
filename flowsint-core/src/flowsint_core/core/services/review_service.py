@@ -3815,13 +3815,35 @@ class ReviewService(SketchScopedService):
                 node.uuid or "", primary_uuids,
                 phasing_nodes, phasing_edges,
             )
-            details = {
-                "location_to_tps": (3,
-                    "Reverse address lookup lists people and "
-                    "numbers reported at this address, judged "
-                    f"against {primary_label}'s tenure there. "
-                    f"{relevance_note}"),
+            details = {}
+            has_coords = (
+                props.get("latitude") is not None
+                and props.get("longitude") is not None
+            )
+            if not has_coords:
+                details["location_to_geocode"] = (2,
+                    "Geocoding pins this address to coordinates — "
+                    "the map view, imagery capture, and distance "
+                    f"checks against {primary_label}'s other "
+                    f"addresses all depend on it. {relevance_note}")
+            imagery_kinds = {
+                str(_node_props(neighbor).get("imagery_kind") or "")
+                for edge_label, neighbor, _edge, _out
+                in adjacency.get(node.id, [])
+                if edge_label == "HAS_IMAGE"
+                and _node_type(neighbor) == "image"
             }
+            if not {"satellite", "map", "streetview"} <= imagery_kinds:
+                details["location_to_imagery"] = (3,
+                    "Satellite, map, and Street View captures "
+                    "show the property itself — structure, "
+                    "vehicles, and condition as of the Street "
+                    f"View capture date. {relevance_note}")
+            details["location_to_tps"] = (3,
+                "Reverse address lookup lists people and "
+                "numbers reported at this address, judged "
+                f"against {primary_label}'s tenure there. "
+                f"{relevance_note}")
             if _is_indiana_location(props):
                 details["location_to_beacon"] = (3,
                     "Beacon property records give parcel "

@@ -1,13 +1,17 @@
 import * as React from 'react'
 import {
   CalendarRange,
+  Camera,
   CircleDot,
   Clock,
+  Download,
   FileText,
   Fingerprint,
   FolderPlus,
+  GitMerge,
   LayoutGrid,
   ListChecks,
+  MapPin,
   Maximize2,
   Palette,
   Play,
@@ -40,6 +44,8 @@ import { sketchService } from '@/api/sketch-service'
 import { enricherService } from '@/api/enricher-service'
 import { collectionService } from '@/api/collection-service'
 import { investigationRecordsService } from '@/api/investigation-records-service'
+import { sketchCommandsService } from '@/api/sketch-commands-service'
+import { obsidianExportService } from '@/api/obsidian-export-service'
 import { type Investigation } from '@/types/investigation'
 import { type Analysis } from '@/types'
 import { useGraphControls } from '@/stores/graph-controls-store'
@@ -284,6 +290,34 @@ export function Command() {
     }
   })
 
+  const exportToObsidian = runAction(async () => {
+    if (!sketchCtx) return
+    const toastId = toast.loading('Exporting sketch to Obsidian notes…')
+    try {
+      const launched = await obsidianExportService.launch(sketchCtx.sketchId, 'zip')
+      const status = await obsidianExportService.waitFor(
+        sketchCtx.sketchId,
+        launched.task_id
+      )
+      if (status.status !== 'success' || !status.summary) {
+        throw new Error(status.error || 'Obsidian export did not finish.')
+      }
+      await obsidianExportService.downloadZip(sketchCtx.sketchId, launched.task_id)
+      toast.success(
+        `Obsidian export downloaded: ${status.summary.notes_written} notes` +
+          (status.summary.collisions
+            ? ` (${status.summary.collisions} filename collisions disambiguated).`
+            : '.'),
+        { id: toastId }
+      )
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : 'Failed to export to Obsidian.',
+        { id: toastId }
+      )
+    }
+  })
+
   const runTopNextSteps = runAction(async () => {
     if (!sketchCtx) return
     const queue = await investigationRecordsService.getReviewQueue(sketchCtx.sketchId)
@@ -372,6 +406,80 @@ export function Command() {
     openPanel()
     setActiveTab('review')
   }
+
+  const openActivity = () => {
+    openPanel()
+    setActiveTab('activity')
+  }
+
+  const resolveAllMerges = runAction(async () => {
+    if (!sketchCtx) return
+    const toastId = toast.loading('Checking every person for duplicates…')
+    try {
+      const result = await sketchCommandsService.resolveAllMerges(sketchCtx.sketchId)
+      openActivity()
+      toast.success(
+        `Checked ${result.individuals_checked} of ${result.individuals_total} people: ` +
+          `${result.candidates_created} new merge candidate(s), ` +
+          `${result.candidates_existing} already open` +
+          (result.errors.length > 0 ? `, ${result.errors.length} error(s)` : '') +
+          (result.stopped ? ' (stopped early)' : '') +
+          '. Approve candidates in the Review tab.',
+        { id: toastId }
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Duplicate check failed.', {
+        id: toastId
+      })
+    }
+  })
+
+  const geocodeAll = runAction(async () => {
+    if (!sketchCtx) return
+    try {
+      const result = await sketchCommandsService.geocodeAll(sketchCtx.sketchId)
+      openActivity()
+      toast.success(
+        result.launched > 0
+          ? `Geocoding ${result.launched} address(es) — watch progress in Activity.`
+          : 'Every address already has coordinates.'
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Geocode failed.')
+    }
+  })
+
+  const imageryAll = runAction(async () => {
+    if (!sketchCtx) return
+    try {
+      const result = await sketchCommandsService.imageryAll(sketchCtx.sketchId)
+      openActivity()
+      toast.success(
+        result.launched > 0
+          ? `Capturing map imagery for ${result.launched} address(es) — watch progress in Activity.`
+          : 'Every address already has satellite, map, and Street View imagery.'
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Imagery capture failed.')
+    }
+  })
+
+  const exportSketchData = (format: 'json' | 'csv') =>
+    runAction(async () => {
+      if (!sketchCtx) return
+      const toastId = toast.loading('Preparing export…')
+      try {
+        const { filename } = await sketchCommandsService.exportStructured(
+          sketchCtx.sketchId,
+          format
+        )
+        toast.success(`Export downloaded: ${filename}`, { id: toastId })
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Export failed.', {
+          id: toastId
+        })
+      }
+    })
 
   // Filter investigations and analyses based on search query
   const filteredData = React.useMemo(() => {
@@ -556,6 +664,16 @@ export function Command() {
                   </div>
                 </CommandItem>
                 <CommandItem
+                  value="export to obsidian vault notes"
+                  keywords={['export', 'obsidian', 'vault', 'markdown', 'notes', 'download']}
+                  onSelect={exportToObsidian}
+                >
+                  <div className="flex items-center gap-2">
+                    <FileText className="h-4 w-4" />
+                    <span>Export to Obsidian</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
                   value="run top next steps enrichers"
                   keywords={['next steps', 'enrich', 'launch', 'review']}
                   onSelect={runTopNextSteps}
@@ -603,6 +721,56 @@ export function Command() {
                   <div className="flex items-center gap-2">
                     <ListChecks className="h-4 w-4" />
                     <span>Open review tab</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="resolve all duplicate people merges"
+                  keywords={['merge', 'duplicates', 'resolve', 'dedupe', 'candidates']}
+                  onSelect={resolveAllMerges}
+                >
+                  <div className="flex items-center gap-2">
+                    <GitMerge className="h-4 w-4" />
+                    <span>Resolve all duplicate people</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="geocode all addresses coordinates"
+                  keywords={['geocode', 'latitude', 'longitude', 'coordinates', 'map', 'addresses']}
+                  onSelect={geocodeAll}
+                >
+                  <div className="flex items-center gap-2">
+                    <MapPin className="h-4 w-4" />
+                    <span>Geocode all addresses</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="capture map imagery all addresses satellite street view"
+                  keywords={['imagery', 'satellite', 'street view', 'map', 'photos', 'addresses']}
+                  onSelect={imageryAll}
+                >
+                  <div className="flex items-center gap-2">
+                    <Camera className="h-4 w-4" />
+                    <span>Capture map imagery for all addresses</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="export sketch data json"
+                  keywords={['export', 'download', 'json', 'data']}
+                  onSelect={exportSketchData('json')}
+                >
+                  <div className="flex items-center gap-2">
+                    <Download className="h-4 w-4" />
+                    <span>Export sketch data (JSON)</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="export sketch data csv"
+                  keywords={['export', 'download', 'csv', 'spreadsheet', 'data']}
+                  onSelect={exportSketchData('csv')}
+                >
+                  <div className="flex items-center gap-2">
+                    <Download className="h-4 w-4" />
+                    <span>Export sketch data (CSV)</span>
                   </div>
                 </CommandItem>
               </CommandGroup>

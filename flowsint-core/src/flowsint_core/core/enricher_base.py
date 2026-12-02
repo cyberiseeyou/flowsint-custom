@@ -464,6 +464,107 @@ class Enricher(ABC):
             return "full_name" in props or "full_name" in item
         return False
 
+    def _primary_field_name(self) -> Optional[str]:
+        """Primary input field name for this enricher's InputType.
+
+        Mirrors preprocess(): the field flagged ``primary`` in its
+        JSON-schema extras, else the first required field, else
+        the first declared field. None when InputType is unset
+        or not a pydantic model.
+        """
+        base_type = self.InputType
+        if base_type is NotImplemented or not (
+            isinstance(base_type, type) and issubclass(base_type, BaseModel)
+        ):
+            return None
+        for name, field in base_type.model_fields.items():
+            if field.json_schema_extra and field.json_schema_extra.get("primary"):
+                return name
+        for name, field in base_type.model_fields.items():
+            if field.is_required():
+                return name
+        return next(iter(base_type.model_fields.keys()), None)
+
+    def _primary_value(self, item: Any) -> Any:
+        """The item's primary-field value (str/dict/object safe).
+
+        Individuals are the one soft spot: ``full_name`` is the
+        primary field but optional, and a node carrying only
+        first/last name parts is still enrichable — synthesize
+        the full name from parts before judging it empty.
+        """
+        if isinstance(item, str):
+            return item
+        field = self._primary_field_name()
+        if field is None:
+            return item
+        value = self._prop(item, field)
+        if self._is_empty_primary(value) and field == "full_name":
+            parts = [
+                str(self._prop(item, part) or "").strip()
+                for part in ("first_name", "middle_name", "last_name")
+            ]
+            joined = " ".join(part for part in parts if part)
+            if joined:
+                return joined
+        return value
+
+    @staticmethod
+    def _is_empty_primary(value: Any) -> bool:
+        """True when a primary value carries nothing to enrich."""
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        if isinstance(value, (list, tuple, set, dict)):
+            return len(value) == 0
+        return False
+
+    def _partition_usable_inputs(
+        self, items: List[Any]
+    ) -> tuple[List[Any], int]:
+        """Split preprocessed inputs into usable vs empty-primary.
+
+        An input whose primary field is empty (a Username node
+        with no ``value``, an Email with no address) gives the
+        enricher nothing to act on. Historically such inputs
+        flowed into scan(), were skipped one by one, and the job
+        closed SUCCEEDED with zero results — a silent no-op the
+        investigator could not distinguish from "checked, found
+        nothing" (live bug, 2026-12-02). They are partitioned
+        out here so execute() can close the job INCOMPLETE with
+        the reason when nothing usable remains.
+
+        Returns:
+            (usable_items, dropped_empty_count).
+        """
+        if self.name() == "enricher_orchestrator":
+            return items, 0
+        if self._primary_field_name() is None:
+            return items, 0
+        usable: List[Any] = []
+        dropped = 0
+        for item in items:
+            if self._is_empty_primary(self._primary_value(item)):
+                dropped += 1
+                label = (
+                    getattr(item, "label", None)
+                    or getattr(item, "nodeLabel", None)
+                    or type(item).__name__
+                )
+                Logger.warn(
+                    self.sketch_id,
+                    {"message": (
+                        f"Enricher {self.name()} skipped '{label}': "
+                        f"empty primary input "
+                        f"('{self._primary_field_name()}'). The node "
+                        "carries no value to enrich."
+                    )},
+                )
+            else:
+                usable.append(item)
+        return usable, dropped
+
     @classmethod
     def _enrichment_blocked(cls, item: Any) -> bool:
         """Investigation-role gate, enforced for every enricher.
@@ -501,14 +602,25 @@ class Enricher(ABC):
         try:
             await self.async_init()
             preprocessed = self.preprocess(values)
+            # Empty-primary guard: inputs with no primary value
+            # (e.g. a Username node whose `value` is blank) can
+            # never produce results. Partition them out before
+            # the role gate so a run of nothing-but-empty inputs
+            # closes INCOMPLETE with the reason instead of
+            # silently succeeding with zero records.
+            preprocessed, dropped_empty = self._partition_usable_inputs(
+                preprocessed
+            )
             # Investigation-role gate: Individual inputs must be
             # explicitly authorized primary subjects (fail-closed);
             # related people are graph evidence, not enrichment
             # targets. Enforced here so it covers every enricher,
             # custom and upstream alike.
             allowed = []
+            gate_blocked = 0
             for item in preprocessed:
                 if self._enrichment_blocked(item):
+                    gate_blocked += 1
                     label = (
                         getattr(item, "label", None)
                         or getattr(item, "full_name", None)
@@ -528,6 +640,41 @@ class Enricher(ABC):
                 else:
                     allowed.append(item)
             preprocessed = allowed
+            if not preprocessed:
+                # Nothing usable reached scan(). That is never a
+                # silent success: close INCOMPLETE and say why.
+                reasons: List[str] = []
+                if not values:
+                    reasons.append("no input nodes were provided")
+                if dropped_empty:
+                    reasons.append(
+                        f"{dropped_empty} input node(s) had an empty "
+                        f"primary value ('{self._primary_field_name()}') "
+                        "— nothing to enrich"
+                    )
+                if gate_blocked:
+                    reasons.append(
+                        f"{gate_blocked} input node(s) blocked by the "
+                        "investigation-role gate (not primary_subject "
+                        "or family_member with enrichment_allowed)"
+                    )
+                if not reasons:
+                    reasons.append(
+                        "no valid input nodes remained after preprocessing"
+                    )
+                reason = (
+                    f"enricher {self.name()} did not run: "
+                    + "; ".join(reasons)
+                )
+                Logger.error(self.sketch_id, {"message": reason})
+                self._job_outcome = {
+                    "status": "incomplete",
+                    "reason": reason,
+                    "sources_checked": [],
+                    "sources_unchecked": [],
+                    "suggested_prerequisites": [],
+                }
+                return []
             results = await self.scan(preprocessed)
             processed = self.postprocess(results, preprocessed)
 
