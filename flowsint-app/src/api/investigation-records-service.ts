@@ -74,6 +74,7 @@ export interface RelationshipSuggestion {
   node_a_label: string
   node_b_label: string
   shared_locations: { type: string; label: string; uuid: string | null }[]
+  shared_identifiers?: { type: string; label: string; uuid: string | null }[]
   evidence: string
   proposed_label: string
 }

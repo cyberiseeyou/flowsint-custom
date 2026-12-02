@@ -186,6 +186,66 @@ def _labels_agree(a_label: str, b_label: str) -> bool:
     return bool(a and b and a == b)
 
 
+def _person_canonical_names(
+    props: Dict[str, Any], label: str
+) -> Set[str]:
+    """Canonical first+last forms of every name a person carries.
+
+    Covers the display label plus full/legal/preferred names and
+    aliases, so a court-record legal name agrees with a nickname
+    display name. Single-token names are dropped: a surname alone
+    never establishes that two nodes are one person.
+    """
+    raw: List[str] = [label or ""]
+    for key in ("full_name", "legal_name", "preferred_name"):
+        value = props.get(key)
+        if value:
+            raw.append(str(value))
+    raw.extend(str(a) for a in _prop_list(props.get("aliases")))
+    names: Set[str] = set()
+    for value in raw:
+        canon = _canonical_name("full_name", value)
+        if canon and " " in canon:
+            names.add(canon)
+    return names
+
+
+def _persons_name_agree(
+    props_a: Dict[str, Any], label_a: str,
+    props_b: Dict[str, Any], label_b: str,
+) -> bool:
+    """Whether two person nodes plausibly name the same person.
+
+    True only on nickname-aware first+last agreement across any
+    of their name fields. Different first names (Roberta vs
+    Britney Labaume) mean two different people even when the
+    surname matches — family, not an identity conflict.
+    """
+    names_a = _person_canonical_names(props_a, label_a)
+    names_b = _person_canonical_names(props_b, label_b)
+    return bool(names_a and names_b and names_a & names_b)
+
+
+def _birth_year_gap(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Optional[int]:
+    """Absolute birth-year difference, or None when unknowable.
+
+    Falls back to reported ages when a birth date is missing
+    (age differences are year differences at collection time).
+    """
+    year_a, _ = _birth_parts(str(props_a.get("birth_date") or ""))
+    year_b, _ = _birth_parts(str(props_b.get("birth_date") or ""))
+    if year_a is not None and year_b is not None:
+        return abs(year_a - year_b)
+    try:
+        age_a = int(props_a.get("age"))
+        age_b = int(props_b.get("age"))
+    except (TypeError, ValueError):
+        return None
+    return abs(age_a - age_b)
+
+
 def _node_props(node) -> Dict[str, Any]:
     props = node_props_dict(node)
     props.setdefault("full_name", node.nodeLabel)
@@ -290,10 +350,14 @@ _REVIEW_SYSTEM_PROMPT = (
     "null). For conflicting_values contradictions, verdict is "
     "accept_value only when the evidence clearly favors one value; "
     "otherwise ambiguous. For identity_conflict contradictions, "
-    "verdict is same_person or different_people only when the "
-    "evidence is strong; otherwise ambiguous. Shared phones, emails, "
-    "or addresses can be household sharing — they do not by "
-    "themselves prove two people are the same person."
+    "the two nodes already name-agree (same or nickname-variant "
+    "name) but their birth data disagrees. verdict is same_person "
+    "when the birth gap is small enough to be a source error, "
+    "different_people when the birth years are far apart "
+    "(namesakes, often parent and child), and ambiguous in "
+    "between. Shared phones, emails, or addresses can be "
+    "household sharing — they do not by themselves prove two "
+    "people are the same person."
 )
 
 
@@ -355,6 +419,20 @@ _ADDRESS_PROPERTIES = frozenset({
     "current_address", "address", "place_of_residence", "residence",
     "location", "home_address", "mailing_address",
 })
+
+# Address components describe one of a person's several addresses
+# (current or past), so on an Individual they accumulate like the
+# addresses themselves and never contradict. On a Location node
+# they describe that one address, where two different non-empty
+# values are a genuine source disagreement.
+_ADDRESS_COMPONENT_PROPERTIES = frozenset({
+    "zip", "zipcode", "postal_code", "city", "state", "county",
+    "street", "street_address", "address_line", "address_line_1",
+    "address_line_2", "unit", "apartment",
+})
+
+# Property names that carry address data on a person node.
+_PERSON_ADDRESS_PROPERTIES = _ADDRESS_PROPERTIES | _ADDRESS_COMPONENT_PROPERTIES
 
 _NAME_PROPERTIES = frozenset({
     "full_name", "name", "first_name", "last_name", "middle_name",
@@ -826,24 +904,40 @@ def _deterministic_verdict(
             "note": _AI_UNAVAILABLE_NOTE,
         }
 
-    flags = []
-    if contradiction.get("birth_conflict"):
-        flags.append("conflicting birth dates")
-    if contradiction.get("name_conflict"):
-        flags.append("different first and last names")
     shared = facts.get("shared_identifiers") or []
     shared_text = ", ".join(
         f"{s.get('type')} {s.get('label')}" for s in shared
     ) or "a shared identifier"
+    gap = contradiction.get("birth_year_gap")
+    if gap is not None and gap >= 10:
+        return {
+            "verdict": "different_people",
+            "recommended_value": None,
+            "confidence": 0.85,
+            "reasoning": (
+                f"The names agree but the birth years are {gap} "
+                "years apart; one person does not have two birth "
+                "years a decade apart. These are namesakes (often "
+                "parent and child) who share "
+                f"{shared_text}."
+            ),
+            "recommended_action": "mark_distinct",
+            "suggested_enricher": None,
+            "note": _AI_UNAVAILABLE_NOTE,
+        }
+    gap_text = (
+        f"birth years {gap} years apart" if gap is not None
+        else "conflicting birth dates"
+    )
     return {
         "verdict": "ambiguous",
         "recommended_value": None,
         "confidence": 0.4,
         "reasoning": (
-            f"The pair shares {shared_text} but shows "
-            f"{' and '.join(flags) if flags else 'identity differences'}. "
-            "Shared identifiers can reflect household sharing, so the "
-            "evidence does not settle same-vs-different person."
+            f"The names agree and the pair shares {shared_text}, "
+            f"but shows {gap_text}. A small birth-date gap can be "
+            "a source error for one person or two same-named "
+            "relatives, so the evidence does not settle it."
         ),
         "recommended_action": "investigator_decision",
         "suggested_enricher": None,
@@ -1113,7 +1207,8 @@ class ReviewService(SketchScopedService):
     # --- Contradictions -------------------------------------------------
 
     def find_contradictions(
-        self, sketch_id: UUID, user_id: UUID
+        self, sketch_id: UUID, user_id: UUID,
+        _auto_review: bool = True,
     ) -> List[Dict[str, Any]]:
         """Conflicting values and identity conflicts needing review.
 
@@ -1124,9 +1219,28 @@ class ReviewService(SketchScopedService):
         ``resolved`` (whether the resolution still matches the
         graph state).
 
+        Detection follows investigator semantics, not raw string
+        comparison: an empty value never contradicts a reported
+        one (missing data is not conflicting data); a person's
+        address fields accumulate across their several addresses
+        and never contradict; and an identity conflict exists
+        only when two nodes plausibly name the SAME person
+        (nickname-aware name agreement) while their birth data
+        disagrees. Two different people who share a phone are a
+        connection (see shared_identifier_items), never a
+        contradiction.
+
+        When ``_auto_review`` is set (the read surfaces Mat
+        sees), contradictions without a current AI verdict are
+        reviewed automatically (bounded), and conclusive
+        different-people verdicts (birth years a decade or more
+        apart) are resolved as distinct without waiting for a
+        click. Internal callers pass False to avoid recursion.
+
         Args:
             sketch_id: Sketch to scan.
             user_id: Requesting user (permission-checked for read).
+            _auto_review: Run bounded automatic AI review.
 
         Returns:
             Contradiction dicts, conflicting values first.
@@ -1134,14 +1248,21 @@ class ReviewService(SketchScopedService):
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         contradictions: List[Dict[str, Any]] = []
 
+        _, _, graph = self._graph_uuid_sets(sketch_id)
+        node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
+
         # 1. Same node+property, genuinely different values from
         # different sources. Comparison is canonical (address/name/
         # phone formats agree), set-valued properties union instead
         # of conflicting, and birth dates compare at their own
-        # precision.
+        # precision. Blank observations are dropped first: a
+        # source that did not report a value does not contradict
+        # one that did.
         observations = self._observation_repo.get_by_sketch(sketch_id, limit=5000)
         grouped: Dict[Tuple[str, str], List] = defaultdict(list)
         for obs in observations:
+            if not (obs.value_text or "").strip():
+                continue
             grouped[(obs.node_uuid, obs.property_name)].append(obs)
         for (node_uuid, prop), rows in grouped.items():
             if prop in MULTI_VALUE_PROPERTIES:
@@ -1149,6 +1270,17 @@ class ReviewService(SketchScopedService):
             if prop in NON_CONTRADICTING_PROPERTIES:
                 continue
             if prop.endswith(".collected_at"):
+                continue
+            node = node_by_uuid.get(node_uuid)
+            if (
+                node is not None
+                and _node_type(node) == "individual"
+                and prop in _PERSON_ADDRESS_PROPERTIES
+            ):
+                # A person has several addresses over time; their
+                # address fields are snapshots of whichever address
+                # a source reported. The Location nodes and their
+                # residence periods carry the real timeline.
                 continue
             if all(_is_json_list(r.value_text or "") for r in rows):
                 continue
@@ -1192,42 +1324,144 @@ class ReviewService(SketchScopedService):
                         "values": values,
                     })
 
-        # 2. Identity conflicts: two Individuals share an identifier
-        # node but their names/birth data say different people.
-        _, _, graph = self._graph_uuid_sets(sketch_id)
+        # 2. Identity conflicts: two Individuals share an
+        # identifier node and plausibly name the same person, but
+        # their birth data disagrees. When the names clearly
+        # differ they are two different people (family sharing a
+        # phone, a prior holder, an associate) — the shared
+        # identifier item covers that connection, and flagging a
+        # "contradiction" would be noise.
         shared = self._shared_identifier_pairs(graph)
-        node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
         for (a_uuid, b_uuid), identifiers in shared.items():
             a = node_by_uuid.get(a_uuid)
             b = node_by_uuid.get(b_uuid)
             if a is None or b is None:
                 continue
             props_a, props_b = _node_props(a), _node_props(b)
+            if not _persons_name_agree(
+                props_a, a.nodeLabel or "", props_b, b.nodeLabel or ""
+            ):
+                continue
             birth_a = str(props_a.get("birth_date") or "")
             birth_b = str(props_b.get("birth_date") or "")
-            name_a = str(props_a.get("full_name") or "").lower()
-            name_b = str(props_b.get("full_name") or "").lower()
-            birth_conflict = _birth_values_conflict([birth_a, birth_b])
-            name_conflict = bool(
-                name_a and name_b
-                and name_a.split()[-1:] != name_b.split()[-1:]
-                and name_a.split()[:1] != name_b.split()[:1]
-            )
-            if birth_conflict or name_conflict:
-                contradictions.append({
-                    "kind": "identity_conflict",
-                    "node_a_uuid": a_uuid,
-                    "node_b_uuid": b_uuid,
-                    "node_a_label": a.nodeLabel,
-                    "node_b_label": b.nodeLabel,
-                    "shared_identifiers": identifiers,
-                    "birth_conflict": birth_conflict,
-                    "name_conflict": name_conflict,
-                })
+            if not _birth_values_conflict([birth_a, birth_b]):
+                continue
+            contradictions.append({
+                "kind": "identity_conflict",
+                "node_a_uuid": a_uuid,
+                "node_b_uuid": b_uuid,
+                "node_a_label": a.nodeLabel,
+                "node_b_label": b.nodeLabel,
+                "shared_identifiers": identifiers,
+                "birth_conflict": True,
+                "name_conflict": False,
+                "birth_year_gap": _birth_year_gap(props_a, props_b),
+            })
         for contradiction in contradictions:
             contradiction["key"] = contradiction_key(contradiction)
         self._annotate_contradictions(sketch_id, contradictions, graph)
+        if _auto_review:
+            self._auto_review_contradictions(
+                sketch_id, user_id, contradictions, graph, observations
+            )
+            self._annotate_contradictions(sketch_id, contradictions, graph)
         return contradictions
+
+    # Birth years this far apart cannot be one person with a
+    # source typo; the pair is namesakes (often parent/child).
+    _DISTINCT_BIRTH_YEAR_GAP = 10
+    _AUTO_REVIEW_LIMIT = 5
+
+    def _auto_review_contradictions(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        contradictions: List[Dict[str, Any]],
+        graph: Any,
+        observations: List[Any],
+    ) -> None:
+        """AI-review unreviewed contradictions; auto-resolve clear cases.
+
+        Runs the same review path as the manual button for
+        contradictions whose persisted verdict is missing or
+        computed from stale facts (bounded per call), so the
+        Review tab shows the AI's take without a click. An
+        identity conflict whose verdict is different_people with
+        birth years at least a decade apart is conclusive —
+        one person does not have two birth years ten years
+        apart — and is resolved mark_distinct automatically
+        (audited as an AI action; the pair remains visible as
+        resolved). Everything else stays for the investigator,
+        verdict attached. Never raises: a failed auto-review
+        leaves the contradiction exactly as it was.
+        """
+        if self._contradiction_review_repo is None:
+            return
+        try:
+            self._get_sketch_with_permission(
+                sketch_id, user_id, ["update"]
+            )
+        except Exception:  # noqa: BLE001 - read-only users skip auto-review
+            return
+        rows = self._review_rows_by_key(sketch_id)
+        reviewed = 0
+        for contradiction in contradictions:
+            if contradiction.get("resolved"):
+                continue
+            try:
+                facts = self._contradiction_facts(
+                    sketch_id, contradiction,
+                    graph=graph, observations=observations,
+                )
+                row = rows.get(contradiction["key"])
+                existing_hash = (
+                    (row.verdict or {}).get("facts_hash") if row else None
+                )
+                if existing_hash != _facts_hash(facts):
+                    if reviewed >= self._AUTO_REVIEW_LIMIT:
+                        continue
+                    self.review_contradiction(
+                        sketch_id, user_id, contradiction["key"]
+                    )
+                    reviewed += 1
+                    rows = self._review_rows_by_key(sketch_id)
+                    row = rows.get(contradiction["key"])
+                self._maybe_auto_resolve(
+                    sketch_id, user_id, contradiction, row
+                )
+            except Exception as exc:  # noqa: BLE001 - auto-review is best-effort
+                print(f"[contradiction-review] auto-review skipped: {exc}")
+
+    def _maybe_auto_resolve(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        contradiction: Dict[str, Any],
+        row: Any,
+    ) -> None:
+        """Resolve a conclusive different-people identity conflict.
+
+        Args:
+            sketch_id: Sketch being reviewed.
+            user_id: Acting user (audit actor is the AI assistant).
+            contradiction: The identity-conflict dict.
+            row: Persisted review row carrying the verdict.
+        """
+        if contradiction.get("kind") != "identity_conflict":
+            return
+        verdict = (row.verdict or {}) if row else {}
+        if verdict.get("verdict") != "different_people":
+            return
+        gap = contradiction.get("birth_year_gap")
+        if gap is None or gap < self._DISTINCT_BIRTH_YEAR_GAP:
+            return
+        self.resolve_contradiction(
+            sketch_id,
+            user_id,
+            contradiction["key"],
+            "mark_distinct",
+            actor_type=AuditActorType.AI_ASSISTANT,
+        )
 
     # --- Contradiction AI review -----------------------------------------
 
@@ -1583,7 +1817,9 @@ class ReviewService(SketchScopedService):
             NotFoundError: When no current contradiction has the
                 key (it may have resolved itself).
         """
-        for contradiction in self.find_contradictions(sketch_id, user_id):
+        for contradiction in self.find_contradictions(
+            sketch_id, user_id, _auto_review=False
+        ):
             if contradiction["key"] == key:
                 return contradiction
         raise NotFoundError(
@@ -1702,7 +1938,9 @@ class ReviewService(SketchScopedService):
             total contradiction count.
         """
         self._get_sketch_with_permission(sketch_id, user_id, ["update"])
-        contradictions = self.find_contradictions(sketch_id, user_id)
+        contradictions = self.find_contradictions(
+            sketch_id, user_id, _auto_review=False
+        )
         _, _, graph = self._graph_uuid_sets(sketch_id)
         observations = self._observation_repo.get_by_sketch(
             sketch_id, limit=5000
@@ -2343,13 +2581,22 @@ class ReviewService(SketchScopedService):
     def suggest_relationships(
         self, sketch_id: UUID, user_id: UUID
     ) -> List[Dict[str, Any]]:
-        """Proposed relationships from co-residence at a shared address.
+        """Proposed relationships from co-residence or family evidence.
 
-        Only shared Locations propose a direct relationship, and
-        only when the residence periods overlap or their timing is
-        unknown. Proven-disjoint co-residence proposes nothing
-        (sequential occupancy). Shared phones/emails never appear
-        here — see shared_identifier_items.
+        Two evidence kinds propose a direct relationship:
+
+        - Co-residence: a shared Location whose residence periods
+          overlap or whose timing is unknown. Proven-disjoint
+          co-residence alone proposes nothing (sequential
+          occupancy).
+        - Family evidence: a shared phone/email/username PLUS a
+          matching surname. A shared identifier by itself never
+          proposes an edge (see shared_identifier_items), but
+          the same surname on both holders is kinship evidence
+          an investigator would act on; the evidence text cites
+          the identifier, the reported-date verdict, the age
+          gap (a gap of 15+ years reads as possible
+          parent/child), and any shared city.
 
         Args:
             sketch_id: Sketch to analyze.
@@ -2358,7 +2605,7 @@ class ReviewService(SketchScopedService):
         Returns:
             Suggestion dicts with a stable key, proposed label
             (RELATED_TO when surnames match, else ASSOCIATED_WITH),
-            and period evidence. Dismissed suggestions are hidden.
+            and cited evidence. Dismissed suggestions are hidden.
         """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         _, _, graph = self._graph_uuid_sets(sketch_id)
@@ -2367,24 +2614,74 @@ class ReviewService(SketchScopedService):
         node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
 
         pair_locations: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        pair_identifiers: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        person_cities: Dict[str, Set[Tuple[str, str]]] = defaultdict(set)
         for entry in self._identifier_holders(graph).values():
-            location = entry["node"]
-            if _node_type(location) != "location":
-                continue
+            identifier = entry["node"]
             holders = entry["holders"]
+            if _node_type(identifier) == "location":
+                loc_props = _node_props(identifier)
+                city = (
+                    str(loc_props.get("city") or "").strip().lower(),
+                    str(loc_props.get("state") or "").strip().lower(),
+                )
+                for holder in holders:
+                    if city[0]:
+                        person_cities[holder["node"].uuid].add(city)
+                    for other in holders:
+                        if other["node"].uuid <= holder["node"].uuid:
+                            continue
+                        pair = tuple(sorted([
+                            holder["node"].uuid, other["node"].uuid
+                        ]))
+                        a_period = _edge_period(
+                            dict(holder["edge"].properties or {})
+                        )
+                        b_period = _edge_period(
+                            dict(other["edge"].properties or {})
+                        )
+                        pair_locations[pair].append({
+                            "uuid": identifier.uuid,
+                            "label": identifier.nodeLabel,
+                            "verdict": _periods_verdict(a_period, b_period),
+                            "a_period": a_period,
+                            "b_period": b_period,
+                            "a_uuid": holder["node"].uuid,
+                        })
+                continue
             for i in range(len(holders)):
                 for j in range(i + 1, len(holders)):
                     a, b = holders[i], holders[j]
                     pair = tuple(sorted([a["node"].uuid, b["node"].uuid]))
-                    a_period = _edge_period(dict(a["edge"].properties or {}))
-                    b_period = _edge_period(dict(b["edge"].properties or {}))
-                    pair_locations[pair].append({
-                        "uuid": location.uuid,
-                        "label": location.nodeLabel,
-                        "verdict": _periods_verdict(a_period, b_period),
-                        "a_period": a_period,
-                        "b_period": b_period,
+                    a_last = str(
+                        (a["edge"].properties or {}).get("last_reported") or ""
+                    )
+                    b_last = str(
+                        (b["edge"].properties or {}).get("last_reported") or ""
+                    )
+                    # Prefer the enricher's stored temporal verdict
+                    # (it weighs residence overlap too) so this
+                    # evidence agrees with the shared-identifier
+                    # item for the same phone.
+                    stored = (
+                        str((a["edge"].properties or {}).get(
+                            "temporal_relevance") or "")
+                        or str((b["edge"].properties or {}).get(
+                            "temporal_relevance") or "")
+                    )
+                    verdict = (
+                        "overlap" if stored == "temporal_overlap"
+                        else "no_overlap" if stored == "non_overlapping"
+                        else _phone_tenure_verdict(a_last, b_last)
+                    )
+                    pair_identifiers[pair].append({
+                        "uuid": identifier.uuid,
+                        "type": _node_type(identifier),
+                        "label": identifier.nodeLabel,
                         "a_uuid": a["node"].uuid,
+                        "a_last_reported": a_last,
+                        "b_last_reported": b_last,
+                        "verdict": verdict,
                     })
 
         def period_text(period: Tuple[Optional[int], Optional[int]]) -> str:
@@ -2393,30 +2690,53 @@ class ReviewService(SketchScopedService):
                 return "dates unreported"
             return f"{_month_label(start) or '?'} to {_month_label(end) or 'present'}"
 
+        def age_text(props: Dict[str, Any]) -> str:
+            year, _month = _birth_parts(str(props.get("birth_date") or ""))
+            if year is not None:
+                return f"born {year}"
+            age = props.get("age")
+            return f"age {age}" if age not in (None, "") else "age unknown"
+
         suggestions: List[Dict[str, Any]] = []
-        for (a_uuid, b_uuid), locations in pair_locations.items():
+        all_pairs = sorted(set(pair_locations) | set(pair_identifiers))
+        for a_uuid, b_uuid in all_pairs:
             if (a_uuid, b_uuid) in direct:
-                continue
-            if all(loc["verdict"] == "no_overlap" for loc in locations):
                 continue
             a, b = node_by_uuid.get(a_uuid), node_by_uuid.get(b_uuid)
             if a is None or b is None:
                 continue
+            props_a, props_b = _node_props(a), _node_props(b)
             # Name-agreeing pairs are duplicate nodes of one person
             # (merge review), never a relationship suggestion.
-            if _labels_agree(a.nodeLabel or "", b.nodeLabel or ""):
+            if _persons_name_agree(
+                props_a, a.nodeLabel or "", props_b, b.nodeLabel or ""
+            ):
                 continue
-            key = suggestion_key(
-                "relationship", a_uuid, b_uuid,
-                ",".join(sorted(str(loc["uuid"]) for loc in locations)),
-            )
-            decision = decisions.get(key)
-            if decision is not None and decision.status == "dismissed":
-                continue
+            locations = pair_locations.get((a_uuid, b_uuid), [])
+            identifiers = pair_identifiers.get((a_uuid, b_uuid), [])
             same_surname = (
                 _surname(a.nodeLabel or "") != ""
                 and _surname(a.nodeLabel or "") == _surname(b.nodeLabel or "")
             )
+            coresidence_qualifies = any(
+                loc["verdict"] != "no_overlap" for loc in locations
+            )
+            family_qualifies = bool(identifiers) and same_surname
+            if not coresidence_qualifies and not family_qualifies:
+                continue
+            if locations:
+                key = suggestion_key(
+                    "relationship", a_uuid, b_uuid,
+                    ",".join(sorted(str(loc["uuid"]) for loc in locations)),
+                )
+            else:
+                key = suggestion_key(
+                    "relationship", a_uuid, b_uuid,
+                    ",".join(sorted(str(i["uuid"]) for i in identifiers)),
+                )
+            decision = decisions.get(key)
+            if decision is not None and decision.status == "dismissed":
+                continue
             evidence_parts = []
             for loc in locations:
                 a_p = loc["a_period"] if loc["a_uuid"] == a_uuid else loc["b_period"]
@@ -2433,6 +2753,68 @@ class ReviewService(SketchScopedService):
                     f"{period_text(a_p)}; {b.nodeLabel}: "
                     f"{period_text(b_p)} ({timing})"
                 )
+            if evidence_parts:
+                evidence_parts[0] = "Co-residence: " + evidence_parts[0]
+            if family_qualifies:
+                family_bits = []
+                for ident in identifiers:
+                    a_last = (
+                        ident["a_last_reported"]
+                        if ident["a_uuid"] == a_uuid
+                        else ident["b_last_reported"]
+                    )
+                    b_last = (
+                        ident["b_last_reported"]
+                        if ident["a_uuid"] == a_uuid
+                        else ident["a_last_reported"]
+                    )
+                    reported = "; ".join(
+                        part for part in (
+                            f"{a.nodeLabel} reported {a_last}" if a_last else "",
+                            f"{b.nodeLabel} reported {b_last}" if b_last else "",
+                        ) if part
+                    )
+                    timing = (
+                        "timelines overlap"
+                        if ident["verdict"] == "overlap"
+                        else "reported dates do not overlap"
+                        if ident["verdict"] == "no_overlap"
+                        else "timing unknown"
+                    )
+                    detail = f" ({reported}; {timing})" if reported else f" ({timing})"
+                    family_bits.append(
+                        f"share {ident['type']} {ident['label']}{detail}"
+                    )
+                family_bits.append(
+                    f"same surname ({_surname(a.nodeLabel or '').title()})"
+                )
+                gap = _birth_year_gap(props_a, props_b)
+                if gap is not None:
+                    relation = (
+                        "consistent with parent/child — the older "
+                        "could be the younger's parent"
+                        if gap >= 15
+                        else "same generation (siblings or other kin)"
+                    )
+                    family_bits.append(
+                        f"{a.nodeLabel} {age_text(props_a)}, "
+                        f"{b.nodeLabel} {age_text(props_b)} — "
+                        f"{gap}-year gap, {relation}"
+                    )
+                shared_cities = (
+                    person_cities.get(a_uuid, set())
+                    & person_cities.get(b_uuid, set())
+                )
+                if shared_cities:
+                    city_text = ", ".join(
+                        f"{city.title()}, {state.upper()}" if state
+                        else city.title()
+                        for city, state in sorted(shared_cities)
+                    )
+                    family_bits.append(f"both associated with {city_text}")
+                evidence_parts.append(
+                    "Family evidence: " + "; ".join(family_bits)
+                )
             suggestions.append({
                 "key": key,
                 "kind": "relationship",
@@ -2444,7 +2826,15 @@ class ReviewService(SketchScopedService):
                     {"type": "Location", "label": loc["label"], "uuid": loc["uuid"]}
                     for loc in locations
                 ],
-                "evidence": "Co-residence: " + "; ".join(evidence_parts),
+                "shared_identifiers": [
+                    {
+                        "type": ident["type"].title(),
+                        "label": ident["label"],
+                        "uuid": ident["uuid"],
+                    }
+                    for ident in identifiers
+                ],
+                "evidence": "; ".join(evidence_parts),
                 "proposed_label": "RELATED_TO" if same_surname else "ASSOCIATED_WITH",
             })
         suggestions.sort(key=lambda s: (s["node_a_label"] or "", s["node_b_label"] or ""))
