@@ -68,8 +68,24 @@ async def stream_events(
                     await asyncio.sleep(0.1)
                     continue
 
-                if isinstance(data, dict) and data.get("type") == "enricher_complete":
-                    yield json.dumps({"event": "enricher_complete", "data": data})
+                # Redis payloads arrive as JSON strings. Activity
+                # events ({"type": "activity", "event": {...}}) and
+                # enricher completions get their own SSE event names
+                # so the UI can route them without parsing log text.
+                parsed = None
+                if isinstance(data, str):
+                    try:
+                        parsed = json.loads(data)
+                    except (ValueError, TypeError):
+                        parsed = None
+                elif isinstance(data, dict):
+                    parsed = data
+                if isinstance(parsed, dict) and parsed.get("type") == "activity":
+                    yield json.dumps(
+                        {"event": "activity", "data": parsed.get("event")}
+                    )
+                elif isinstance(parsed, dict) and parsed.get("type") == "enricher_complete":
+                    yield json.dumps({"event": "enricher_complete", "data": parsed})
                 else:
                     yield json.dumps({"event": "log", "data": data})
                 await asyncio.sleep(0.1)

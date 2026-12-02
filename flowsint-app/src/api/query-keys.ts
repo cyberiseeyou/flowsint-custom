@@ -62,6 +62,11 @@ export const queryKeys = {
     bySketch: (sketchId: string) => [sketchId, 'logs']
   },
 
+  // AI activity feed
+  activity: {
+    bySketch: (sketchId: string) => [sketchId, 'activity']
+  },
+
   // Action Items
   actionItems: ['actionItems'],
 
@@ -87,6 +92,7 @@ export const flowKeys = queryKeys.flows
 export const chatKeys = queryKeys.chats
 export const keyKeys = queryKeys.keys
 export const logKeys = queryKeys.logs
+export const activityKeys = queryKeys.activity
 export const actionItemKeys = queryKeys.actionItems
 export const scanKeys = queryKeys.scans
 export const enricherKeys = queryKeys.enrichers

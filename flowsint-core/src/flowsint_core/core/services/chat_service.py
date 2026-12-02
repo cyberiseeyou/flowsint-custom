@@ -159,6 +159,65 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
 
 MAX_TOOL_ROUNDS = 12
 
+_MAX_REASONING_CHARS = 1200
+
+
+def _executor_sketch_id(tool_executor: ChatToolExecutor) -> Optional[str]:
+    """Resolve the executor's sketch id, or None (fail-soft)."""
+    try:
+        return tool_executor.resolve_sketch()
+    except Exception:
+        return None
+
+
+def _clear_stop_for_executor(tool_executor: ChatToolExecutor) -> None:
+    """Clear the sketch stop flag for a new chat message (fail-soft)."""
+    sketch_id = _executor_sketch_id(tool_executor)
+    if not sketch_id:
+        return
+    from .activity_service import clear_stop_flag
+
+    clear_stop_flag(sketch_id)
+
+
+def _stop_requested_for_executor(tool_executor: ChatToolExecutor) -> bool:
+    """True when AI work was stopped on the executor's sketch."""
+    sketch_id = _executor_sketch_id(tool_executor)
+    if not sketch_id:
+        return False
+    from .activity_service import is_stop_requested
+
+    return is_stop_requested(sketch_id)
+
+
+def _record_reasoning(
+    tool_executor: ChatToolExecutor, narration: str, round_number: int
+) -> None:
+    """Mirror assistant narration to the activity feed (fail-soft).
+
+    Args:
+        tool_executor: Executor owning the active sketch.
+        narration: Assistant text emitted alongside tool calls.
+        round_number: 1-based tool-loop round.
+    """
+    sketch_id = _executor_sketch_id(tool_executor)
+    if not sketch_id:
+        return
+    from .activity_service import record_activity
+
+    text = narration.strip()
+    if len(text) > _MAX_REASONING_CHARS:
+        text = text[:_MAX_REASONING_CHARS] + "..."
+    record_activity(
+        sketch_id,
+        "ai_reasoning",
+        "ai_assistant",
+        "AI reasoning",
+        detail=text,
+        meta={"round": round_number},
+        status="info",
+    )
+
 
 class ChatService(BaseService):
     """
@@ -377,8 +436,22 @@ class ChatService(BaseService):
         if complete_with_tools is None:
             raise AttributeError("provider does not support tool calling")
 
+        # A new chat message is a manual start: clear any stop flag
+        # left by an earlier "stop all AI work" so this conversation
+        # can work. The loop re-checks the flag every round, so a
+        # stop pressed mid-conversation still halts it.
+        await asyncio.to_thread(_clear_stop_for_executor, tool_executor)
+
         final_text: Optional[str] = None
         for _round in range(MAX_TOOL_ROUNDS):
+            if await asyncio.to_thread(_stop_requested_for_executor, tool_executor):
+                final_text = (
+                    "Stopped: AI work on this sketch was halted from "
+                    "the Activity panel, so I stopped before running "
+                    "more tools. Send a new message when you want me "
+                    "to continue."
+                )
+                break
             try:
                 result = await complete_with_tools(tool_messages, CHAT_TOOL_SCHEMAS)
             except Exception as exc:  # noqa: BLE001 - FLM NPU flakiness: retry once
@@ -391,6 +464,14 @@ class ChatService(BaseService):
                 final_text = result.get("content") or ""
                 break
 
+            # The model's between-round narration is its visible
+            # reasoning: mirror it to the activity feed so the
+            # investigator can follow what it is doing and why.
+            narration = str(result.get("content") or "").strip()
+            if narration:
+                await asyncio.to_thread(
+                    _record_reasoning, tool_executor, narration, _round + 1
+                )
             tool_messages.append(
                 LLMChatMessage(
                     role=MessageRole.ASSISTANT,

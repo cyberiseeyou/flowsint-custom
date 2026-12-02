@@ -21,8 +21,38 @@ from ..core.services import (
     create_observation_service,
     create_vault_service,
 )
+from ..core.enums import ActivityKind, ActivityStatus, EnrichmentJobStatus
 from ..core.template_enricher import TemplateEnricher
 from ..templates.types import Template
+
+
+def record_activity(*args, **kwargs):
+    """Record an activity event via activity_service (fail-soft).
+
+    Imported lazily so this task module stays loadable where the
+    activity services are stubbed; recording must never break
+    enrichment.
+    """
+    try:
+        from ..core.services.activity_service import (
+            record_activity as _record,
+        )
+
+        return _record(*args, **kwargs)
+    except Exception:
+        return None
+
+
+def is_stop_requested(*args, **kwargs):
+    """True when AI work was stopped on the sketch (fail-soft)."""
+    try:
+        from ..core.services.activity_service import (
+            is_stop_requested as _check,
+        )
+
+        return bool(_check(*args, **kwargs))
+    except Exception:
+        return False
 
 # Auto-discover and register all enrichers
 load_all_enrichers()
@@ -61,6 +91,21 @@ def _graph_snapshot(sketch_id: str | None):
     except Exception as exc:
         Logger.error(sketch_id, {"message": f"Graph snapshot failed: {exc}"})
         return {}, 0, 0, {}
+
+
+def _job_was_cancelled(session, task_id: str) -> bool:
+    """True when the job for this celery task was cancelled pre-run."""
+    try:
+        from ..core.repositories import EnrichmentJobRepository
+
+        job = EnrichmentJobRepository(session).get_by_celery_task(task_id)
+        return bool(
+            job is not None
+            and str(getattr(job.status, "value", job.status))
+            == EnrichmentJobStatus.CANCELLED.value
+        )
+    except Exception:
+        return False
 
 
 def _finalize_job(session, task_id: str, sketch_id, owner_id,
@@ -123,6 +168,40 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
         evidence_id=evidence.id if evidence else None,
     )
 
+    # Investigator stop controls: a cancelled job (or a sketch-wide
+    # stop) still records its provenance above — data already
+    # collected counts — but launches no follow-up work.
+    job_status = str(getattr(job.status, "value", job.status) or "")
+    if job_status == EnrichmentJobStatus.CANCELLED.value:
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            enricher_name,
+            f"{enricher_name} was cancelled — follow-ups skipped",
+            detail=(
+                "The run finished after cancellation; collected data "
+                "was recorded but no prerequisite workflow or AI "
+                "review was launched."
+            ),
+            job_id=job.id,
+            status=ActivityStatus.DONE,
+        )
+        return
+    if is_stop_requested(sketch_id, db=session):
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            enricher_name,
+            f"{enricher_name} finished — follow-ups paused (AI stopped)",
+            detail=(
+                "AI work was stopped on this sketch, so the "
+                "prerequisite workflow and AI review were skipped."
+            ),
+            job_id=job.id,
+            status=ActivityStatus.DONE,
+        )
+        return
+
     # Automatic follow-ups: prerequisite workflow for incomplete
     # jobs, then AI review of the graph delta. Neither may fail
     # the job; failures are logged and recorded on the outcome.
@@ -179,6 +258,13 @@ def run_enricher(
         session.commit()
 
         before, nodes_before, edges_before, edge_map_before = _graph_snapshot(sketch_id)
+        if _job_was_cancelled(session, self.request.id):
+            # Revoke raced task pickup: the investigator stopped
+            # this job before it started, so it never executes.
+            scan.status = EventLevel.FAILED
+            scan.error = "Cancelled by investigator before execution"
+            session.commit()
+            return {"result": "cancelled"}
         create_enrichment_job_service(session).mark_running(
             self.request.id, nodes_before=nodes_before, edges_before=edges_before
         )
@@ -273,6 +359,11 @@ def run_template_enricher(
         session.commit()
 
         before, nodes_before, edges_before, edge_map_before = _graph_snapshot(sketch_id)
+        if _job_was_cancelled(session, self.request.id):
+            scan.status = EventLevel.FAILED
+            scan.error = "Cancelled by investigator before execution"
+            session.commit()
+            return {"result": "cancelled"}
         create_enrichment_job_service(session).mark_running(
             self.request.id, nodes_before=nodes_before, edges_before=edges_before
         )

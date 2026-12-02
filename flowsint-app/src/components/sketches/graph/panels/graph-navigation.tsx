@@ -1,10 +1,11 @@
 import { useGraphStore } from '@/stores/graph-store'
 import NodesPanel from './nodes-panel'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Folder, ListChecks, UserPlus, Users } from 'lucide-react'
+import { Activity, Folder, ListChecks, UserPlus, Users } from 'lucide-react'
 import { ItemsPanel } from './items-panel'
 import { CollectionsSidebar } from '@/components/sketches/collections/collections-sidebar'
 import { ReviewPanel } from '@/components/sketches/review/review-panel'
+import { ActivityPanel } from '@/components/sketches/activity/activity-panel'
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 import { useLayoutStore } from '@/stores/layout-store'
 import SelectedItemsPanel from './selected-items-panel'
@@ -34,6 +35,9 @@ const GraphNavigation = () => {
           </TabsTrigger>
           <TabsTrigger value="review">
             <ListChecks className="h-3 w-3 opacity-60" /> Review
+          </TabsTrigger>
+          <TabsTrigger value="activity">
+            <Activity className="h-3 w-3 opacity-60" /> Activity
           </TabsTrigger>
           {canEdit && (
             <TabsTrigger value="items">
@@ -84,6 +88,12 @@ const GraphNavigation = () => {
           className="grow flex flex-col min-h-0 min-w-0 overflow-hidden"
         >
           <ReviewPanel />
+        </TabsContent>
+        <TabsContent
+          value="activity"
+          className="grow flex flex-col min-h-0 min-w-0 overflow-hidden"
+        >
+          <ActivityPanel />
         </TabsContent>
         {canEdit && (
           <TabsContent value="items" className="my-0 grow h-full overflow-hidden min-h-0">

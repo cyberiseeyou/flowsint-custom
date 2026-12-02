@@ -39,6 +39,18 @@ from ..repositories import (
 )
 from .audit_service import AuditService
 from .collection_base import SketchScopedService
+from .enrichment_phasing import (
+    ENTITY_TOOL_ORDER,
+    MIN_FACTS_FOR_SYNTHESIS,
+    PERSON_TOOL_ORDER,
+    PROMOTION_LINK_THRESHOLD,
+    address_relevance,
+    enrich_title,
+    link_strength,
+    phase_label,
+    rank_people,
+    tool_order_index,
+)
 from .exceptions import NotFoundError, ValidationError
 
 _IDENTIFIER_TYPES = {"phone", "email", "location", "username", "website"}
@@ -261,17 +273,8 @@ _MAX_NEXT_STEPS = 40
 _MAX_FAILED_JOB_STEPS = 5
 _OLDER_BIRTH_YEAR = 1975
 
-# Human titles for prerequisite enrichers named by incomplete jobs.
-_PREREQUISITE_TITLES = {
-    "individual_to_tps": "Find contact details for {label}",
-    "individual_to_thatsthem": "Search That's Them for {label}",
-    "individual_to_email_permutations": (
-        "Generate likely email addresses for {label}"
-    ),
-    "individual_to_idcrawl": "Find usernames for {label}",
-    "individual_to_findagrave": "Search Find a Grave for {label}",
-    "individual_to_legacy": "Search obituaries for {label}",
-}
+# Step titles use the entity-centric "Enrich {entity} — {purpose}"
+# frame from enrichment_phasing.enrich_title (Mat, 2026-12-02).
 
 
 def _step_id(kind: str, key: str, enricher: Optional[str]) -> str:
@@ -1144,6 +1147,34 @@ def _is_indiana_location(props: Dict[str, Any]) -> bool:
         True when ``state`` is IN or Indiana (any case).
     """
     return str(props.get("state") or "").strip().lower() in ("in", "indiana")
+
+
+def _person_in_indiana(props: Dict[str, Any], locations: List[Any]) -> bool:
+    """Whether a person has an Indiana tie for court/license tools.
+
+    Args:
+        props: Person node properties dict.
+        locations: The person's Location neighbor nodes.
+
+    Returns:
+        True when any linked Location is in Indiana, or the
+        residence/current-address text names Indiana (state code
+        as a standalone token, or the word Indiana).
+    """
+    if any(_is_indiana_location(_node_props(loc)) for loc in locations):
+        return True
+    for key in ("place_of_residence", "current_address", "residence"):
+        value = props.get(key)
+        if isinstance(value, dict):
+            if _is_indiana_location(value):
+                return True
+            value = " ".join(str(v) for v in value.values())
+        text = str(value or "")
+        if re.search(r"\bIndiana\b", text, re.IGNORECASE):
+            return True
+        if re.search(r",\s*IN\b", text):
+            return True
+    return False
 
 
 def _document_title(node: Any) -> str:
@@ -3028,29 +3059,37 @@ class ReviewService(SketchScopedService):
     def suggest_next_steps(
         self, sketch_id: UUID, user_id: UUID
     ) -> List[Dict[str, Any]]:
-        """Gap-based, actionable investigative next steps.
+        """Phased, actionable investigative next steps.
 
-        Authorized Individuals (primary subjects and family members)
-        are checked for missing phones, emails, addresses, family
-        structure, photo, birth date, court records, and
-        dossier/timeline documents; Phone, Email, Username, and
-        Location nodes are checked for enrichers that have not yet
-        run on them. An enricher that already succeeded (or is
+        Follows Mat's phasing doctrine (2026-12-02; see
+        ``enrichment_phasing``): Phase 1 fully enriches each
+        primary target (people-search engines, MyCase early for
+        Indiana primaries, marriage licenses, email discovery,
+        photos, memorials when applicable); Phase 2 enriches
+        family members in link-strength order against the primary
+        (most-linked first, evidence cited); Phase 3 deepens
+        Phone/Email/Username/Location entities tied to the
+        primary or the current Phase-2 target, stale addresses
+        last. Restricted people earn only a promotion step, and
+        only at link strength >= 4; zero-link people earn nothing.
+        Every enricher step is titled "Enrich {entity} —
+        {purpose}". An enricher that already succeeded (or is
         queued/running) on a node is not re-suggested; incomplete
-        jobs stay open and contribute their suggested prerequisite
-        enrichers as steps. Failed jobs,
-        pending merge candidates, contradictions, and promotable
-        related people are included as review steps.
+        jobs contribute their suggested prerequisites; AI-review
+        recommendations merge in under the same phasing rules.
+        Failed jobs, merge candidates, and contradictions ride
+        along as decision steps (phase 0).
 
         Args:
             sketch_id: Sketch to analyze.
             user_id: Requesting user (permission-checked for read).
 
         Returns:
-            Up to 40 step dicts sorted by (priority, label). Every
-            step carries id, kind, title, detail, priority,
-            enricher, node_id, node_uuid, label, job_id, count, and
-            an action payload the UI turns into a button.
+            Up to 40 step dicts ordered by (phase, person rank,
+            relevance, tool order). Every step carries id, kind,
+            title, detail, priority, enricher, node_id, node_uuid,
+            label, job_id, count, action, phase, phase_label,
+            link_strength, and link_evidence.
         """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         _, _, graph = self._graph_uuid_sets(sketch_id)
@@ -3059,16 +3098,134 @@ class ReviewService(SketchScopedService):
 
         node_by_id = {n.id: n for n in graph.nodes if n.id}
         node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
-        adjacency: Dict[str, List[Tuple[str, Any]]] = defaultdict(list)
+        adjacency: Dict[str, List[Tuple[str, Any, Any, bool]]] = defaultdict(list)
         for edge in graph.edges:
             src = node_by_id.get(edge.source)
             tgt = node_by_id.get(edge.target)
             if src is None or tgt is None:
                 continue
             edge_label = (edge.label or "").upper()
-            adjacency[edge.source].append((edge_label, tgt))
-            adjacency[edge.target].append((edge_label, src))
+            adjacency[edge.source].append((edge_label, tgt, edge, True))
+            adjacency[edge.target].append((edge_label, src, edge, False))
         documents = [n for n in graph.nodes if _node_type(n) == "document"]
+
+        # Roles: subject rows are authoritative; node props are
+        # the fallback for people without a designation row.
+        roles: Dict[str, str] = {}
+        for subject in subjects:
+            if subject.node_uuid:
+                roles[subject.node_uuid] = _enum_value(subject.role)
+        for node in graph.nodes:
+            if node.uuid and node.uuid not in roles:
+                role = str(
+                    _node_props(node).get("investigation_role") or ""
+                ).strip()
+                if role:
+                    roles[node.uuid] = role
+        primary_uuids = [
+            u for u, r in roles.items() if r == "primary_subject"
+        ]
+        primary_labels = {
+            u: str(_node_props(node_by_uuid[u]).get("full_name")
+                   or node_by_uuid[u].nodeLabel or "the primary target")
+            for u in primary_uuids if u in node_by_uuid
+        }
+
+        # Phasing graph (uuid-keyed plain dicts for the shared
+        # doctrine helpers).
+        phasing_nodes: Dict[str, Dict[str, Any]] = {
+            n.uuid: {
+                "label": n.nodeLabel or "",
+                "type": _node_type(n),
+                "props": _node_props(n),
+            }
+            for n in graph.nodes if n.uuid
+        }
+        phasing_edges: List[Dict[str, Any]] = []
+        for edge in graph.edges:
+            src = node_by_id.get(edge.source)
+            tgt = node_by_id.get(edge.target)
+            if src is None or tgt is None or not src.uuid or not tgt.uuid:
+                continue
+            phasing_edges.append({
+                "source": src.uuid,
+                "target": tgt.uuid,
+                "label": (edge.label or "").upper(),
+                "props": dict(getattr(edge, "properties", None) or {}),
+            })
+
+        # Link strength for every non-primary Individual.
+        people_uuids = [
+            n.uuid for n in graph.nodes
+            if n.uuid and _node_type(n) == "individual"
+            and n.uuid not in primary_uuids
+        ]
+        ranked = rank_people(
+            people_uuids, primary_uuids, phasing_nodes, phasing_edges
+        )
+        link_info: Dict[str, Tuple[int, List[str], Optional[str]]] = {
+            uuid_: (score, evidence, primary_uuid)
+            for uuid_, score, evidence, primary_uuid in ranked
+        }
+        family_ranked = [
+            entry for entry in ranked
+            if roles.get(entry[0]) == "family_member" and entry[1] > 0
+        ]
+        family_rank: Dict[str, int] = {
+            entry[0]: index for index, entry in enumerate(family_ranked)
+        }
+        current_target_uuid = (
+            family_ranked[0][0] if family_ranked else None
+        )
+
+        def phase_for(node: Any) -> Optional[Tuple[int, str, Optional[int], List[str], int, int]]:
+            """(phase, label, link_strength, evidence, person_rank, relevance).
+
+            Returns None when the node earns no enrichment steps
+            under the doctrine (restricted or zero-link people,
+            entities unlinked to the primary/current target).
+            """
+            node_type = _node_type(node)
+            uuid_ = node.uuid or ""
+            if uuid_ in primary_uuids:
+                return (1, phase_label(1), None, [], 0, 0)
+            if node_type == "individual":
+                if roles.get(uuid_) != "family_member":
+                    return None
+                score, evidence, _primary = link_info.get(
+                    uuid_, (0, [], None)
+                )
+                if score <= 0:
+                    return None
+                label = str(
+                    _node_props(node).get("full_name")
+                    or node.nodeLabel or "this person"
+                )
+                return (
+                    2, phase_label(2, label), score, evidence,
+                    family_rank.get(uuid_, 99), 0,
+                )
+            if node_type in ENTITY_TOOL_ORDER:
+                neighbors = {
+                    n.uuid for _l, n, _e, _o in adjacency.get(node.id, [])
+                    if n.uuid
+                }
+                linked_primary = bool(neighbors & set(primary_uuids))
+                linked_target = (
+                    current_target_uuid is not None
+                    and current_target_uuid in neighbors
+                )
+                if primary_uuids and not (linked_primary or linked_target):
+                    return None
+                owner_rank = 0 if linked_primary else 1
+                relevance = owner_rank
+                if node_type == "location":
+                    tier, _note = address_relevance(
+                        uuid_, primary_uuids, phasing_nodes, phasing_edges
+                    )
+                    relevance = tier
+                return (3, phase_label(3), None, [], owner_rank, relevance)
+            return None
 
         # (enricher, node_uuid) pairs that must not be re-suggested.
         settled: Set[Tuple[str, str]] = set()
@@ -3083,47 +3240,86 @@ class ReviewService(SketchScopedService):
         def add_reason(
             enricher: str,
             node: Any,
+            order: int,
             priority: int,
             title: str,
             detail: str,
         ) -> None:
-            """Queue one gap reason, merging duplicates per node."""
+            """Queue one step reason, merging duplicates per node."""
             if node.uuid and (enricher, node.uuid) in settled:
                 return
             key = (enricher, node.uuid or node.id or "")
             entry = pending.setdefault(key, {"node": node, "reasons": []})
-            entry["reasons"].append((priority, title, detail))
+            entry["reasons"].append((order, priority, title, detail))
 
-        # Authorized Individuals: gap analysis.
-        for subject in subjects:
-            if _enum_value(subject.role) not in _AUTHORIZED_ROLES:
-                continue
-            node = node_by_uuid.get(subject.node_uuid)
+        # Phase 1: fully enrich each primary target.
+        for primary_uuid in primary_uuids:
+            node = node_by_uuid.get(primary_uuid)
             if node is None:
                 continue
-            for enricher, priority, title, detail in self._individual_reasons(
-                node, adjacency, documents
+            for enricher, order, priority, title, detail in (
+                self._person_tool_reasons(
+                    node, adjacency, documents,
+                    primary_label=primary_labels.get(primary_uuid, ""),
+                    link_suffix="",
+                )
             ):
-                add_reason(enricher, node, priority, title, detail)
+                add_reason(enricher, node, order, priority, title, detail)
 
-        # Identifier nodes: enrichers that have not run on them.
+        # Phase 2: most-linked family members first.
+        for person_uuid, score, evidence, primary_uuid in family_ranked:
+            node = node_by_uuid.get(person_uuid)
+            if node is None:
+                continue
+            primary_label = primary_labels.get(
+                primary_uuid or "", "the primary target"
+            )
+            label = str(
+                _node_props(node).get("full_name")
+                or node.nodeLabel or "this person"
+            )
+            link_suffix = (
+                f" Why now: {score} link(s) to {primary_label} — "
+                f"{'; '.join(evidence)}. Enriching {label} typically "
+                f"surfaces more links back to {primary_label}."
+            )
+            for enricher, order, priority, title, detail in (
+                self._person_tool_reasons(
+                    node, adjacency, documents,
+                    primary_label=primary_label,
+                    link_suffix=link_suffix,
+                )
+            ):
+                add_reason(enricher, node, order, priority, title, detail)
+
+        # Phase 3: deepen entities tied to the primary/current target.
         for node in graph.nodes:
-            for enricher, priority, title, detail in self._identifier_reasons(node):
-                add_reason(enricher, node, priority, title, detail)
+            info = phase_for(node)
+            if info is None or info[0] != 3:
+                continue
+            for enricher, order, priority, title, detail in (
+                self._entity_reasons(
+                    node, adjacency, primary_uuids, primary_labels,
+                    phasing_nodes, phasing_edges,
+                )
+            ):
+                add_reason(enricher, node, order, priority, title, detail)
 
-        # Incomplete jobs: their suggested prerequisites become
-        # steps (deduped against gap reasons by add_reason), so a
-        # photo run that could not check Gravatar yet surfaces the
-        # email-discovery work that unlocks it.
+        # Incomplete jobs: suggested prerequisites become steps
+        # under the target's phase.
         for enricher, node, priority, title, detail in (
             self._incomplete_prerequisites(jobs, node_by_uuid)
         ):
-            add_reason(enricher, node, priority, title, detail)
+            if phase_for(node) is None:
+                continue
+            add_reason(
+                enricher, node, tool_order_index(enricher),
+                priority, title, detail,
+            )
 
-        # Post-enrichment AI reviews: tool recommendations from
-        # the automatic delta review after each enricher run.
-        # Deduped against gap reasons by add_reason; the AI reason
-        # rides along so the investigator sees why it is suggested.
+        # Post-enrichment AI reviews: recommendations merge in
+        # under the same phasing rules — a suggestion targeting a
+        # restricted or zero-link person earns no step.
         ai_seen: Set[Tuple[str, str]] = set()
         for job in jobs:
             outcome = getattr(job, "outcome", None) or {}
@@ -3139,6 +3335,8 @@ class ReviewService(SketchScopedService):
                 if (enricher, target_uuid) in ai_seen:
                     continue
                 ai_seen.add((enricher, target_uuid))
+                if phase_for(node) is None:
+                    continue
                 label = str(
                     _node_props(node).get("full_name")
                     or node.nodeLabel or "this node"
@@ -3150,25 +3348,30 @@ class ReviewService(SketchScopedService):
                 add_reason(
                     enricher,
                     node,
+                    tool_order_index(enricher),
                     max(1, min(3, priority)),
-                    _PREREQUISITE_TITLES.get(
-                        enricher, "Run {enricher} for {label}"
-                    ).format(enricher=enricher, label=label),
+                    enrich_title(enricher, label),
                     f"AI review after {job.enricher_name}: "
                     f"{str(rec.get('reason') or '').strip()}"[:300],
                 )
 
         steps: List[Dict[str, Any]] = []
+        sort_keys: Dict[str, Tuple[Any, ...]] = {}
         for (enricher, _key), entry in pending.items():
             node = entry["node"]
-            reasons: List[Tuple[int, str, str]] = entry["reasons"]
-            priority = min(r[0] for r in reasons)
-            title = next(r[1] for r in reasons if r[0] == priority)
+            info = phase_for(node)
+            if info is None:
+                continue
+            phase, label_text, score, evidence, person_rank, relevance = info
+            reasons: List[Tuple[int, int, str, str]] = entry["reasons"]
+            order = min(r[0] for r in reasons)
+            priority = min(r[1] for r in reasons)
+            title = next(r[2] for r in reasons if r[0] == order)
             details: List[str] = []
-            for _p, _t, text in sorted(reasons, key=lambda r: r[0]):
+            for _o, _p, _t, text in sorted(reasons, key=lambda r: r[0]):
                 if text not in details:
                     details.append(text)
-            steps.append({
+            step = {
                 "id": _step_id(
                     "run_enricher", node.uuid or node.id or "", enricher
                 ),
@@ -3187,39 +3390,121 @@ class ReviewService(SketchScopedService):
                     "enricher": enricher,
                     "node_id": node.id,
                 },
-            })
+                "phase": phase,
+                "phase_label": label_text,
+                "link_strength": score,
+                "link_evidence": evidence,
+            }
+            steps.append(step)
+            sort_keys[step["id"]] = (
+                phase, person_rank, relevance, order, priority,
+                (node.nodeLabel or "").lower(), title,
+            )
 
-        steps.extend(
-            self._review_steps(sketch_id, user_id, subjects, jobs, node_by_uuid)
+        # Phase 2 promotions: restricted people strongly linked
+        # to the primary earn a promotion step, never enrichment.
+        for person_uuid, score, evidence, primary_uuid in ranked:
+            if roles.get(person_uuid) == "family_member":
+                continue
+            if score < PROMOTION_LINK_THRESHOLD:
+                continue
+            node = node_by_uuid.get(person_uuid)
+            if node is None:
+                continue
+            label = str(
+                _node_props(node).get("full_name")
+                or node.nodeLabel or "this person"
+            )
+            primary_label = primary_labels.get(
+                primary_uuid or "", "the primary target"
+            )
+            step = {
+                "id": _step_id("consider_promotion", person_uuid, None),
+                "kind": "consider_promotion",
+                "title": f"Promote {label} to family member",
+                "detail": (
+                    f"{label} has {score} link(s) to {primary_label} — "
+                    f"{'; '.join(evidence)}. Promote to family member "
+                    "to unlock enrichment; enriching them typically "
+                    f"surfaces more links back to {primary_label}."
+                ),
+                "priority": 2,
+                "enricher": None,
+                "node_id": node.id,
+                "node_uuid": person_uuid,
+                "label": label,
+                "job_id": None,
+                "count": None,
+                "action": {
+                    "type": "promote",
+                    "node_uuid": person_uuid,
+                    "roles": ["family_member", "primary_subject"],
+                },
+                "phase": 2,
+                "phase_label": phase_label(2, label),
+                "link_strength": score,
+                "link_evidence": evidence,
+            }
+            steps.append(step)
+            sort_keys[step["id"]] = (
+                2, -score, 0, -1, 2, label.lower(), step["title"],
+            )
+
+        phase_lookup = {
+            n.uuid: phase_for(n) for n in graph.nodes if n.uuid
+        }
+        review_steps = self._review_steps(
+            sketch_id, user_id, subjects, jobs, node_by_uuid,
+            has_primaries=bool(primary_uuids),
+            phase_lookup=phase_lookup,
         )
-        steps.sort(
-            key=lambda s: (s["priority"], (s["label"] or "").lower(), s["title"])
-        )
+        for step in review_steps:
+            steps.append(step)
+            sort_keys[step["id"]] = (
+                step["phase"], 0, 0, -2, step["priority"],
+                (step["label"] or "").lower(), step["title"],
+            )
+
+        steps.sort(key=lambda s: sort_keys[s["id"]])
         return steps[:_MAX_NEXT_STEPS]
 
-    def _individual_reasons(
+    def _person_tool_reasons(
         self,
         node: Any,
-        adjacency: Dict[str, List[Tuple[str, Any]]],
+        adjacency: Dict[str, List[Tuple[str, Any, Any, bool]]],
         documents: List[Any],
-    ) -> List[Tuple[str, int, str, str]]:
-        """Gap reasons for one authorized Individual.
+        primary_label: str,
+        link_suffix: str,
+    ) -> List[Tuple[str, int, int, str, str]]:
+        """Doctrine-ordered tool steps for one authorized person.
+
+        Every tool runnable on the person is suggested (settled
+        jobs suppress repeats in the caller); applicability gates
+        keep Indiana-only tools off non-Indiana people, memorial
+        tools on the deceased/older, and synthesis tools behind
+        a minimum of collected data.
 
         Args:
             node: The Individual graph node.
-            adjacency: Node element id -> (edge label, neighbor) pairs.
+            adjacency: Node element id -> (label, neighbor, edge,
+                is_outgoing) tuples.
             documents: All Document nodes in the sketch.
+            primary_label: The primary target this person's work
+                serves (the person themself in Phase 1).
+            link_suffix: Phase-2 "why now" evidence sentence, or
+                "" for the primary.
 
         Returns:
-            (enricher, priority, title, detail) tuples, one per gap
-            reason; duplicates per enricher are merged by the caller.
+            (enricher, order, priority, title, detail) tuples in
+            PERSON_TOOL_ORDER.
         """
         props = _node_props(node)
         label = str(props.get("full_name") or node.nodeLabel or "this person")
         neighbors = adjacency.get(node.id, [])
-        neighbor_types = {_node_type(n) for _lbl, n in neighbors}
-        edge_labels = {lbl for lbl, _n in neighbors}
-        locations = [n for _lbl, n in neighbors if _node_type(n) == "location"]
+        neighbor_pairs = [(lbl, n) for lbl, n, _e, _o in neighbors]
+        neighbor_types = {_node_type(n) for _lbl, n in neighbor_pairs}
+        edge_labels = {lbl for lbl, _n in neighbor_pairs}
+        locations = [n for _lbl, n in neighbor_pairs if _node_type(n) == "location"]
 
         has_phones = (
             "phone" in neighbor_types
@@ -3233,7 +3518,6 @@ class ReviewService(SketchScopedService):
             or _has_text(props.get("emails"))
             or _has_text(props.get("email"))
         )
-        has_family = "RELATED_TO" in edge_labels
         has_photo = (
             _has_text(props.get("photo_url"))
             or _has_text(props.get("photo_urls"))
@@ -3247,227 +3531,317 @@ class ReviewService(SketchScopedService):
             or _has_text(props.get("usernames"))
             or _has_text(props.get("username"))
         )
+        relatives_exist = any(
+            _node_type(n) == "individual"
+            and lbl in (
+                "RELATED_TO", "PARENT_OF", "CHILD_OF", "SPOUSE_OF",
+                "SIBLING_OF", "MARRIED_TO",
+            )
+            for lbl, n in neighbor_pairs
+        )
         birth_year = _birth_year(props)
         birth_missing = birth_year is None and not _has_text(
             props.get("birth_date")
         )
-        markers = self._document_markers(label, neighbors, documents)
+        markers = self._document_markers(label, neighbor_pairs, documents)
+        indiana = _person_in_indiana(props, locations)
+        memorial_applicable = (
+            _is_deceased(props)
+            or _is_older(props, birth_year)
+            or bool(edge_labels & {"HAS_MEMORIAL", "HAS_OBITUARY"})
+            or any(
+                str(_node_props(n).get("doc_type") or "") in (
+                    "Memorial", "Obituary",
+                )
+                for _lbl, n in neighbor_pairs
+                if _node_type(n) == "document"
+            )
+        )
+        data_count = len({n.id for _lbl, n in neighbor_pairs}) + sum(
+            1
+            for key in (
+                "birth_date", "death_date", "age", "photo_url",
+                "current_address", "place_of_residence", "phones",
+                "emails", "usernames",
+            )
+            if _has_text(props.get(key))
+        )
 
-        reasons: List[Tuple[str, int, str, str]] = []
+        reasons: List[Tuple[str, int, int, str, str]] = []
 
+        def add(enricher: str, priority: int, detail: str) -> None:
+            reasons.append((
+                enricher,
+                tool_order_index(enricher),
+                priority,
+                enrich_title(enricher, label),
+                detail + link_suffix,
+            ))
+
+        gaps: List[str] = []
         if not has_phones:
-            reasons.append((
-                "individual_to_tps", 1,
-                f"Find phone numbers for {label}",
-                f"No phone numbers are linked to {label} yet; "
-                "TruePeopleSearch returns numbers, addresses, and "
-                "relatives in one pass.",
-            ))
-            reasons.append((
-                "individual_to_thatsthem", 2,
-                f"Find more phone numbers for {label}",
-                f"That's Them is a second people-search source for "
-                f"{label}; its masked numbers still partially verify "
-                "candidates.",
-            ))
-            reasons.append((
-                "individual_to_anywho", 3,
-                f"Search AnyWho for {label}",
-                f"AnyWho is another people-search source for "
-                f"{label}'s numbers and addresses.",
-            ))
-
+            gaps.append("no phone numbers")
+        if not relatives_exist:
+            gaps.append("no family relationships")
+        if not locations:
+            gaps.append("no addresses")
+        tps_detail = (
+            "TruePeopleSearch returns phones, address history, and "
+            f"relatives in one pass — the fastest way to fill "
+            f"{label}'s contact and family picture."
+        )
+        if gaps:
+            tps_detail += (
+                f" Currently missing: {', '.join(gaps)}."
+            )
         partials = _uncompleted_phone_partials(props)
         if partials:
             masks = ", ".join(_partial_display(p) for p in partials[:4])
-            reasons.append((
-                "individual_to_tps", 2,
-                f"Complete masked phone numbers for {label}",
-                f"Masked numbers on file ({masks}) are not completed "
-                "yet; a full-number source can resolve them.",
-            ))
+            tps_detail += (
+                f" Masked numbers on file ({masks}) are not "
+                "completed yet; a full-number source can resolve them."
+            )
+        add("individual_to_tps", 1, tps_detail)
 
-        if not has_family:
-            reasons.append((
-                "individual_to_tps", 1,
-                f"Find family members for {label}",
-                f"No family relationships are recorded for {label} "
-                "yet; TruePeopleSearch lists relatives and associates.",
-            ))
-            reasons.append((
-                "individual_to_thatsthem", 2,
-                f"Find relatives for {label}",
-                f"That's Them lists relatives and associates for "
-                f"{label}.",
-            ))
-            reasons.append((
-                "individual_to_family_graph", 3,
-                f"Build family graph for {label}",
-                f"No family graph exists for {label} yet; it "
-                "organizes the relatives and shared identifiers "
-                "already collected.",
-            ))
-            older = _is_older(props, birth_year)
-            if older or _is_deceased(props):
-                evidence = (
-                    f"{label} was born in {birth_year}"
-                    if birth_year is not None
-                    else f"{label} is recorded as deceased"
-                )
-                reasons.append((
-                    "individual_to_legacy", 2,
-                    f"Search obituaries for {label}",
-                    f"{evidence}; obituaries name surviving family "
-                    "and maiden names.",
-                ))
-                reasons.append((
-                    "individual_to_findagrave", 2,
-                    f"Search Find a Grave for {label}",
-                    f"{evidence}; grave records often link spouses, "
-                    "parents, and children.",
-                ))
+        if indiana:
+            add(
+                "individual_to_mycase", 1,
+                "Indiana court records carry dated addresses, "
+                "marriages, divorces, and children named in "
+                f"dissolutions — builds {label}'s timeline and "
+                "surfaces family links no people-search engine has.",
+            )
+            add(
+                "individual_to_imll", 2,
+                "Marriage licenses name spouses and officiants and "
+                f"set the legal name — confirms marriages and "
+                f"maiden names for {label}.",
+            )
 
-        if birth_missing:
-            reasons.append((
-                "individual_to_thatsthem", 2,
-                f"Find birth date for {label}",
-                f"No birth date is recorded for {label}; That's "
-                "Them records often include one.",
-            ))
-
-        if not has_photo:
-            if not has_emails and not has_usernames:
-                # Photo sources cannot be checked yet: Gravatar
-                # needs an email and social photos need accounts.
-                # Keep the step visible but behind discovery work.
-                reasons.append((
-                    "individual_to_photos", 3,
-                    f"Find a photo of {label}",
-                    f"No photo is on file for {label}. Run after "
-                    "email/username discovery so Gravatar and "
-                    "social photos can be checked.",
-                ))
-            else:
-                reasons.append((
-                    "individual_to_photos", 2,
-                    f"Find a photo of {label}",
-                    f"No photo is on file for {label}.",
-                ))
-
-        if not has_emails:
-            reasons.append((
-                "individual_to_email_permutations", 3,
-                f"Generate likely email addresses for {label}",
-                f"No email addresses are linked to {label} yet; "
-                "permutations produce candidates to verify.",
-            ))
-
-        if not locations:
-            reasons.append((
-                "individual_to_tps", 1,
-                f"Find addresses for {label}",
-                f"No addresses are linked to {label} yet; "
-                "TruePeopleSearch returns address history.",
-            ))
-            reasons.append((
-                "individual_to_anywho", 2,
-                f"Find address history for {label}",
-                f"AnyWho lists address history for {label}.",
-            ))
-
-        indiana = any(
-            _is_indiana_location(_node_props(loc)) for loc in locations
+        thatsthem_detail = (
+            "A second people-search source; its masked numbers "
+            f"still partially verify candidates for {label}."
         )
-        if indiana and "courtcase" not in neighbor_types:
-            reasons.append((
-                "individual_to_mycase", 3,
-                f"Search Indiana court records for {label}",
-                f"{label} has an Indiana address and no court "
-                "cases on file.",
-            ))
+        if birth_missing:
+            thatsthem_detail += (
+                f" No birth date is recorded for {label}; That's "
+                "Them records often include one."
+            )
+        add("individual_to_thatsthem", 2, thatsthem_detail)
+        add(
+            "individual_to_anywho", 2,
+            f"Another people-search source for {label}'s numbers "
+            "and address history; cross-checks TruePeopleSearch.",
+        )
+        add(
+            "individual_to_idcrawl", 2,
+            f"Finds usernames and accounts tied to {label}, "
+            "unlocking account-level photo and profile checks.",
+        )
+        add(
+            "individual_to_email_permutations", 3,
+            f"Generates likely email addresses for {label} to "
+            "verify — emails unlock Gravatar, account discovery, "
+            "and reverse lookups.",
+        )
 
+        if has_photo:
+            add(
+                "individual_to_photos", 2,
+                f"A photo of {label} is on file; collection "
+                "verifies every source and files Image nodes.",
+            )
+        elif not has_emails and not has_usernames:
+            add(
+                "individual_to_photos", 3,
+                f"No photo is on file for {label}. The photo "
+                "workflow runs email/username discovery first so "
+                "Gravatar and social photos can be checked.",
+            )
+        else:
+            add(
+                "individual_to_photos", 2,
+                f"No photo is on file for {label}; collection "
+                "checks Gravatar, accounts, and memorials.",
+            )
+
+        if memorial_applicable:
+            evidence = (
+                f"{label} was born in {birth_year}"
+                if birth_year is not None
+                else f"{label} is recorded as deceased"
+            )
+            add(
+                "individual_to_findagrave", 2,
+                f"{evidence}; memorials link spouses, parents, "
+                "and children and often carry obituary text and "
+                "photos — family structure from the grave record.",
+            )
+            add(
+                "individual_to_legacy", 2,
+                f"{evidence}; obituaries name surviving family, "
+                "maiden names, and service details — family "
+                "structure in the family's own words.",
+            )
+
+        if relatives_exist:
+            add(
+                "individual_to_family_graph", 3,
+                f"Organizes {label}'s relatives and shared "
+                "identifiers into the family structure the "
+                "primary picture hangs on.",
+            )
         if locations and "coresidence" not in markers:
-            reasons.append((
+            add(
                 "individual_to_coresidence", 3,
-                f"Find who else lived with {label}",
-                f"{label} has known addresses but no co-residence "
-                "analysis yet.",
-            ))
-
-        if "dossier" not in markers:
-            reasons.append((
-                "individual_to_dossier", 4,
-                f"Build dossier for {label}",
-                f"No dossier document exists for {label} yet.",
-            ))
-        if "timeline" not in markers:
-            reasons.append((
-                "individual_to_timeline", 4,
-                f"Build timeline for {label}",
-                f"No timeline document exists for {label} yet.",
-            ))
+                f"Maps who shared {label}'s addresses and when — "
+                f"household links are judged against {label}'s "
+                "reported tenure, so brief stale overlaps rank low.",
+            )
+        if data_count >= MIN_FACTS_FOR_SYNTHESIS:
+            if "dossier" not in markers:
+                add(
+                    "individual_to_dossier", 4,
+                    f"Assembles everything collected on {label} "
+                    "into one cited profile.",
+                )
+            if "timeline" not in markers:
+                add(
+                    "individual_to_timeline", 4,
+                    f"Builds {label}'s dated timeline from "
+                    "addresses, records, and family events.",
+                )
         return reasons
 
-    def _identifier_reasons(
-        self, node: Any
-    ) -> List[Tuple[str, int, str, str]]:
-        """Enricher reasons for a Phone/Email/Username/Location node.
+    def _entity_reasons(
+        self,
+        node: Any,
+        adjacency: Dict[str, List[Tuple[str, Any, Any, bool]]],
+        primary_uuids: List[str],
+        primary_labels: Dict[str, str],
+        phasing_nodes: Dict[str, Dict[str, Any]],
+        phasing_edges: List[Dict[str, Any]],
+    ) -> List[Tuple[str, int, int, str, str]]:
+        """Deepening steps for one Phone/Email/Username/Location.
 
         Args:
-            node: Graph node of any type.
+            node: The entity graph node.
+            adjacency: Node element id -> (label, neighbor, edge,
+                is_outgoing) tuples.
+            primary_uuids: Primary-subject uuids.
+            primary_labels: Primary uuid -> display label.
+            phasing_nodes: uuid-keyed phasing graph nodes.
+            phasing_edges: uuid-keyed phasing graph edges.
 
         Returns:
-            (enricher, priority, title, detail) tuples; empty for
-            node types with no identifier enrichers. Enrichers that
-            already ran on the node are filtered by the caller.
+            (enricher, order, priority, title, detail) tuples;
+            empty for node types with no entity enrichers.
+            Enrichers that already ran are filtered by the caller.
         """
         node_type = _node_type(node)
+        tools = ENTITY_TOOL_ORDER.get(node_type)
+        if not tools:
+            return []
         props = _node_props(node)
         label = str(props.get("value") or node.nodeLabel or node_type)
+        owners = [
+            n for _lbl, n, _e, _o in adjacency.get(node.id, [])
+            if _node_type(n) == "individual"
+        ]
+        owner_label = "the primary target"
+        for owner in owners:
+            if owner.uuid in primary_uuids:
+                owner_label = primary_labels.get(owner.uuid, owner_label)
+                break
+        else:
+            if owners:
+                owner_label = str(
+                    _node_props(owners[0]).get("full_name")
+                    or owners[0].nodeLabel or owner_label
+                )
+        primary_label = next(
+            iter(primary_labels.values()), "the primary target"
+        )
+
+        details: Dict[str, Tuple[int, str]] = {}
         if node_type == "phone":
-            return [
-                ("phone_to_tps", 2, f"Reverse-lookup {label}",
-                 "This number has not been reverse-looked-up yet; "
-                 "TruePeopleSearch can identify its owner."),
-                ("phone_to_validator", 3, f"Validate {label}",
-                 "Carrier and line-type validation has not run on "
-                 "this number."),
-                ("phone_to_prior_holder", 3,
-                 f"Find prior holders of {label}",
-                 "Prior holders of this number have not been "
-                 "checked; a prior holder at a subject's address "
-                 "is a lead."),
-            ]
-        if node_type == "email":
-            return [
-                ("email_to_zehef", 2, f"Find accounts for {label}",
-                 "This email has not been checked for linked "
-                 "accounts and photos (Zehef)."),
-                ("email_to_behindtheemail", 3,
-                 f"Check {label} with Behind the Email",
-                 "Behind the Email has not run on this address."),
-                ("email_to_holehe", 3, f"Find registrations for {label}",
-                 "Holehe checks where this email is registered; "
-                 "it has not run yet."),
-            ]
-        if node_type == "username":
-            return [
-                ("username_to_whatsmyname", 3,
-                 f"Find accounts for username {label}",
-                 "WhatsMyName has not searched this username "
-                 "across sites yet."),
-                ("username_to_deepfind", 3,
-                 f"Deep-search username {label}",
-                 "DeepFind has not run on this username."),
-            ]
-        if node_type == "location" and _is_indiana_location(props):
-            return [
-                ("location_to_beacon", 3,
-                 f"Property records for {label}",
-                 "This Indiana address has no Beacon "
-                 "property-record lookup yet."),
-            ]
-        return []
+            details = {
+                "phone_to_tps": (2,
+                    "Reverse lookup identifies who holds this "
+                    f"number — confirms whether it really connects "
+                    f"{owner_label} to {primary_label}."),
+                "phone_to_validator": (3,
+                    "Carrier and line-type validation tells "
+                    "whether this number can still reach anyone."),
+                "phone_to_prior_holder": (3,
+                    "Prior holders are judged against reported-date "
+                    f"timelines — a holder whose tenure never "
+                    f"overlaps {primary_label}'s is noted, not "
+                    "enriched."),
+                "phone_to_variants": (3,
+                    "Searches number variants for additional "
+                    "records on this line."),
+            }
+        elif node_type == "email":
+            details = {
+                "email_to_zehef": (2,
+                    "Zehef finds accounts and photos registered "
+                    f"to this email — account links back to "
+                    f"{primary_label}."),
+                "email_to_tps": (2,
+                    "Reverse lookup ties this email to "
+                    "people-search records and their holders."),
+                "email_to_holehe": (3,
+                    "Holehe checks where this email is registered "
+                    "across sites."),
+                "email_to_behindtheemail": (3,
+                    "Behind the Email profiles the person behind "
+                    "this address."),
+            }
+        elif node_type == "username":
+            details = {
+                "username_to_sherlock": (2,
+                    f"Sherlock searches this username across "
+                    f"sites for accounts belonging to {owner_label}."),
+                "username_to_whatsmyname": (3,
+                    "WhatsMyName searches this username across "
+                    "sites for matching accounts."),
+                "username_to_deepfind": (3,
+                    "DeepFind deep-searches this username for "
+                    "profiles and mentions."),
+            }
+        elif node_type == "location":
+            _tier, relevance_note = address_relevance(
+                node.uuid or "", primary_uuids,
+                phasing_nodes, phasing_edges,
+            )
+            details = {
+                "location_to_tps": (3,
+                    "Reverse address lookup lists people and "
+                    "numbers reported at this address, judged "
+                    f"against {primary_label}'s tenure there. "
+                    f"{relevance_note}"),
+            }
+            if _is_indiana_location(props):
+                details["location_to_beacon"] = (3,
+                    "Beacon property records give parcel "
+                    "ownership and sale history for this address "
+                    f"— who owned the home {primary_label} lived "
+                    f"in, and when. {relevance_note}")
+
+        reasons: List[Tuple[str, int, int, str, str]] = []
+        for enricher in tools:
+            if enricher not in details:
+                continue
+            priority, detail = details[enricher]
+            reasons.append((
+                enricher,
+                tool_order_index(enricher),
+                priority,
+                enrich_title(enricher, label),
+                detail,
+            ))
+        return reasons
 
     def _incomplete_prerequisites(
         self,
@@ -3519,9 +3893,7 @@ class ReviewService(SketchScopedService):
                     if key in seen:
                         continue
                     seen.add(key)
-                    title = _PREREQUISITE_TITLES.get(
-                        str(enricher), "Run {enricher} for {label}"
-                    ).format(enricher=enricher, label=label)
+                    title = enrich_title(str(enricher), label)
                     detail = f"Prerequisite for {goal}."
                     if outcome_reason:
                         detail = f"{detail} {outcome_reason}"
@@ -3572,8 +3944,17 @@ class ReviewService(SketchScopedService):
         subjects: List[Any],
         jobs: List[Any],
         node_by_uuid: Dict[str, Any],
+        has_primaries: bool = True,
+        phase_lookup: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Non-enricher steps: retries, merges, contradictions, promotions.
+        """Non-enricher steps: retries, merges, contradictions.
+
+        Merge/contradiction steps are investigator decisions
+        (phase 0). Retries inherit their target's phase. The
+        legacy identifier-based promotion suggestion survives
+        only when the sketch has no primary subject to rank
+        links against; with a primary, promotions come from the
+        link-strength rule in ``suggest_next_steps``.
 
         Args:
             sketch_id: Sketch being reviewed.
@@ -3581,11 +3962,30 @@ class ReviewService(SketchScopedService):
             subjects: Subject rows for the sketch.
             jobs: Enrichment jobs for the sketch (newest first).
             node_by_uuid: Graph nodes indexed by durable uuid.
+            has_primaries: Whether any primary_subject exists.
+            phase_lookup: uuid -> phase info tuple (or None).
 
         Returns:
             Step dicts in the shared next-step contract.
         """
         steps: List[Dict[str, Any]] = []
+        phase_lookup = phase_lookup or {}
+
+        def phase_fields(node_uuid: Optional[str]) -> Dict[str, Any]:
+            info = phase_lookup.get(node_uuid or "")
+            if info is None:
+                return {
+                    "phase": 0,
+                    "phase_label": phase_label(0),
+                    "link_strength": None,
+                    "link_evidence": [],
+                }
+            return {
+                "phase": info[0],
+                "phase_label": info[1],
+                "link_strength": info[2],
+                "link_evidence": info[3],
+            }
 
         failed = [j for j in jobs if _enum_value(j.status) == "failed"]
         for job in failed[:_MAX_FAILED_JOB_STEPS]:
@@ -3609,6 +4009,7 @@ class ReviewService(SketchScopedService):
                 "job_id": str(job.id),
                 "count": None,
                 "action": {"type": "retry_job", "job_id": str(job.id)},
+                **phase_fields(targets[0] if targets else None),
             })
 
         pending_candidates = self._candidate_repo.get_by_sketch(
@@ -3632,6 +4033,7 @@ class ReviewService(SketchScopedService):
                 "job_id": None,
                 "count": count,
                 "action": {"type": "open_review", "section": "merges"},
+                **phase_fields(None),
             })
 
         contradictions = [
@@ -3659,49 +4061,54 @@ class ReviewService(SketchScopedService):
                     "type": "open_review",
                     "section": "contradictions",
                 },
+                **phase_fields(None),
             })
 
-        for subject in subjects:
-            if _enum_value(subject.role) in _AUTHORIZED_ROLES:
-                continue
-            node = node_by_uuid.get(subject.node_uuid)
-            if node is None:
-                continue
-            props = _node_props(node)
-            found = [
-                name
-                for name, keys in (
-                    ("phone", ("phone", "phones")),
-                    ("email", ("email", "emails")),
-                    ("birth_date", ("birth_date",)),
-                )
-                if any(_has_text(props.get(k)) for k in keys)
-            ]
-            if not found:
-                continue
-            label = subject.node_label or node.nodeLabel
-            steps.append({
-                "id": _step_id("consider_promotion", subject.node_uuid, None),
-                "kind": "consider_promotion",
-                "title": f"Consider promoting {label}",
-                "detail": (
-                    f"{label} is a restricted related person "
-                    f"carrying {', '.join(found)}; promote to family "
-                    "member or primary subject to unlock enrichment."
-                ),
-                "priority": 3,
-                "enricher": None,
-                "node_id": node.id,
-                "node_uuid": subject.node_uuid,
-                "label": label,
-                "job_id": None,
-                "count": None,
-                "action": {
-                    "type": "promote",
+        if not has_primaries:
+            # No primary to rank links against: keep the legacy
+            # identifier-based promotion suggestion.
+            for subject in subjects:
+                if _enum_value(subject.role) in _AUTHORIZED_ROLES:
+                    continue
+                node = node_by_uuid.get(subject.node_uuid)
+                if node is None:
+                    continue
+                props = _node_props(node)
+                found = [
+                    name
+                    for name, keys in (
+                        ("phone", ("phone", "phones")),
+                        ("email", ("email", "emails")),
+                        ("birth_date", ("birth_date",)),
+                    )
+                    if any(_has_text(props.get(k)) for k in keys)
+                ]
+                if not found:
+                    continue
+                label = subject.node_label or node.nodeLabel
+                steps.append({
+                    "id": _step_id("consider_promotion", subject.node_uuid, None),
+                    "kind": "consider_promotion",
+                    "title": f"Consider promoting {label}",
+                    "detail": (
+                        f"{label} is a restricted related person "
+                        f"carrying {', '.join(found)}; promote to family "
+                        "member or primary subject to unlock enrichment."
+                    ),
+                    "priority": 3,
+                    "enricher": None,
+                    "node_id": node.id,
                     "node_uuid": subject.node_uuid,
-                    "roles": ["family_member", "primary_subject"],
-                },
-            })
+                    "label": label,
+                    "job_id": None,
+                    "count": None,
+                    "action": {
+                        "type": "promote",
+                        "node_uuid": subject.node_uuid,
+                        "roles": ["family_member", "primary_subject"],
+                    },
+                    **phase_fields(subject.node_uuid),
+                })
         return steps
 
     # --- Review queue -----------------------------------------------------

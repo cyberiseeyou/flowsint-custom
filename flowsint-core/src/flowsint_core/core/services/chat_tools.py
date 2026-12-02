@@ -157,6 +157,48 @@ def _truncate(text: str, limit: int) -> str:
     return text
 
 
+def _summarize_tool_args(args: Dict[str, Any]) -> str:
+    """Compact one-line summary of tool arguments for the activity feed.
+
+    Args:
+        args: Parsed tool-call arguments.
+
+    Returns:
+        ``key=value`` pairs with long values truncated, or an empty
+        string when the call takes no arguments.
+    """
+    parts: List[str] = []
+    for key, value in list((args or {}).items())[:6]:
+        if isinstance(value, (dict, list)):
+            rendered = _truncate(json.dumps(value, default=str), 80)
+        else:
+            rendered = _truncate(str(value), 80)
+        parts.append(f"{key}={rendered}")
+    return ", ".join(parts)
+
+
+def _summarize_tool_result(result: Dict[str, Any], ok: bool) -> str:
+    """Compact outcome summary of a tool result for the activity feed.
+
+    Args:
+        result: The tool's result dict.
+        ok: Whether the tool succeeded.
+
+    Returns:
+        Short human-readable outcome (error text on failure).
+    """
+    if not ok:
+        return _truncate(str(result.get("error") or "tool failed"), 300)
+    bits: List[str] = []
+    for key in ("status", "count", "job_id", "message", "summary"):
+        value = result.get(key)
+        if value not in (None, "", [], {}):
+            bits.append(f"{key}: {_truncate(str(value), 160)}")
+    if not bits:
+        bits.append(_truncate(json.dumps(result, default=str), 300))
+    return " · ".join(bits)
+
+
 # -- display palettes (mirror flowsint-app node-display-settings) ----------
 
 # Fixed cluster/row order for layouts; other types follow alphabetically.
@@ -3666,11 +3708,47 @@ class ChatToolExecutor:
             "relationships": listing,
         }
 
+    def _record_tool_activity(
+        self,
+        kind: str,
+        name: str,
+        title: str,
+        detail: Optional[str],
+        meta: Dict[str, Any],
+        status: str,
+    ) -> None:
+        """Record one tool-call activity event (fail-soft).
+
+        Skipped when no sketch is resolved yet (e.g. the call that
+        creates the sketch); the result event after such a call
+        resolves the new sketch and records normally.
+        """
+        try:
+            sketch_id = self.resolve_sketch()
+            if not sketch_id:
+                return
+            from .activity_service import record_activity
+
+            record_activity(
+                sketch_id,
+                kind,
+                "ai_assistant",
+                title,
+                detail=detail,
+                meta=meta,
+                status=status,
+            )
+        except Exception:
+            pass
+
     def execute(self, name: str, arguments: str) -> str:
         """Run one tool call and return its result as a JSON string.
 
         Never raises: failures are returned as {"error": ...} so the model
-        can react to them instead of the whole chat breaking.
+        can react to them instead of the whole chat breaking. Every
+        call is mirrored to the sketch activity feed (tool_call
+        before execution, tool_result after) so the investigator
+        can watch the assistant work live.
         """
         try:
             args = json.loads(arguments) if arguments else {}
@@ -3678,6 +3756,15 @@ class ChatToolExecutor:
             result: Dict[str, Any] = {"error": "tool arguments were not valid JSON"}
             self._log_call(name, arguments, result, ok=False)
             return _truncate(json.dumps(result), MAX_TOOL_RESULT_CHARS)
+        args_summary = _summarize_tool_args(args if isinstance(args, dict) else {})
+        self._record_tool_activity(
+            "tool_call",
+            name,
+            f"AI tool call: {name}",
+            args_summary or None,
+            {"tool": name, "args_summary": args_summary},
+            "running",
+        )
         # Attribute graph writes made by tools to the AI assistant in
         # the observation record.
         try:
@@ -3836,6 +3923,19 @@ class ChatToolExecutor:
         if ok:
             self._audit_tool(name, result)
         self._log_call(name, arguments, result, ok=ok)
+        self._record_tool_activity(
+            "tool_result",
+            name,
+            f"AI tool result: {name}" + ("" if ok else " (failed)"),
+            _summarize_tool_result(result, ok),
+            {
+                "tool": name,
+                "ok": ok,
+                "args_summary": args_summary,
+                "job_id": result.get("job_id"),
+            },
+            "done" if ok else "failed",
+        )
         return _serialize_tool_result(result)
 
     def _log_call(

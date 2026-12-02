@@ -319,6 +319,23 @@ const NextStepCard = memo(
         {step.detail && (
           <p className="text-[11px] text-muted-foreground leading-relaxed">{step.detail}</p>
         )}
+        {step.phase === 2 && step.link_strength != null && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+              <Link2 className="h-3 w-3 mr-1" />
+              {step.link_strength} link{step.link_strength === 1 ? '' : 's'} to primary
+            </Badge>
+            {(step.link_evidence ?? []).map((evidence) => (
+              <Badge
+                key={evidence}
+                variant="outline"
+                className="text-[10px] px-1.5 py-0 font-normal"
+              >
+                {evidence}
+              </Badge>
+            ))}
+          </div>
+        )}
         {launchEnricher && launchNodeId && (
           <Button
             size="sm"
@@ -1341,18 +1358,54 @@ export const ReviewPanel = memo(function ReviewPanel() {
             title="Next steps"
             count={queue?.next_steps.length ?? 0}
           />
-          {(queue?.next_steps ?? []).map((s, i) => (
-            <NextStepCard
-              key={stepKey(s, i)}
-              step={s}
-              busy={busy || !!busySteps[stepKey(s, i)]}
-              canEdit={canEdit}
-              onLaunch={(step) => launchStep(step, i)}
-              onPromote={(step, role) => promoteStep(step, i, role)}
-              onRetryJob={retryJob}
-              onOpenReview={scrollToSection}
-            />
-          ))}
+          {(() => {
+            const steps = queue?.next_steps ?? []
+            const groups: { label: string; steps: NextStep[] }[] = []
+            for (const step of steps) {
+              const label =
+                step.phase_label ??
+                (step.phase === 1
+                  ? 'Phase 1 — Enrich primary target'
+                  : step.phase === 2
+                    ? 'Phase 2 — Next target'
+                    : step.phase === 3
+                      ? 'Phase 3 — Deepen linked entities'
+                      : 'Needs your decision')
+              const last = groups[groups.length - 1]
+              if (last && last.label === label) {
+                last.steps.push(step)
+              } else {
+                groups.push({ label, steps: [step] })
+              }
+            }
+            return groups.map((group) => (
+              <div key={group.label} className="space-y-2">
+                <div className="flex items-center gap-1.5 pt-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {group.label}
+                  </span>
+                  <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                    {group.steps.length}
+                  </Badge>
+                </div>
+                {group.steps.map((s) => {
+                  const i = steps.indexOf(s)
+                  return (
+                    <NextStepCard
+                      key={stepKey(s, i)}
+                      step={s}
+                      busy={busy || !!busySteps[stepKey(s, i)]}
+                      canEdit={canEdit}
+                      onLaunch={(step) => launchStep(step, i)}
+                      onPromote={(step, role) => promoteStep(step, i, role)}
+                      onRetryJob={retryJob}
+                      onOpenReview={scrollToSection}
+                    />
+                  )
+                })}
+              </div>
+            ))
+          })()}
           {queue && queue.next_steps.length === 0 && (
             <p className="text-[11px] text-muted-foreground">Nothing outstanding.</p>
           )}

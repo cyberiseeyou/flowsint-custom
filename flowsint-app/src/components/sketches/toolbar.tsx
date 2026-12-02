@@ -35,6 +35,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { sketchService } from '@/api/sketch-service'
+import { AiWorkingIndicator } from './activity/ai-working-indicator'
 import { useParams } from '@tanstack/react-router'
 import { exportToPNG } from './graph/utils/export-to-png'
 import { PathFinder } from './graph/actions/path-finder'
@@ -372,6 +373,7 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
 
       {/* Top right: Status, Export, Reload */}
       <FloatingBar className="top-3 right-3">
+        <AiWorkingIndicator sketchId={sketchId} />
         <SaveStatusIndicator />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
