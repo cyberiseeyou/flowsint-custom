@@ -2,7 +2,8 @@
 
 Compares Individual nodes in a sketch, decides which ones are the same
 person, and merges them — without ever deleting data. A merged-away
-duplicate is kept with a ``merged_into`` annotation and a MERGED_INTO
+duplicate is removed by core merge execution (soft delete +
+    snapshot) after all information transfers to the canonical node; a MERGED_INTO
 edge to the canonical node, per Mat's data-retention rule.
 
 Two stages (Option D, hybrid):
@@ -1476,6 +1477,7 @@ def resolve_individuals(
     *,
     use_llm: bool = True,
     authorized_ids: Optional[set] = None,
+    propose_only: bool = False,
 ) -> Dict[str, Any]:
     """Resolve duplicates among a list of Individual property dicts.
 
@@ -1491,6 +1493,11 @@ def resolve_individuals(
         use_llm: Whether to send MEDIUM pairs to the LLM. If False,
             MEDIUM pairs are flagged for human review instead.
         authorized_ids: Element ids allowed to anchor a merge.
+        propose_only: When True, merge verdicts (deterministic or
+            LLM) are flagged as review candidates instead of
+            merging, regardless of the OSINT_ENTITY_AUTO_MERGE
+            setting. Used by the sketch-wide resolve-all command,
+            which must never merge without investigator approval.
 
     Returns:
         {"merges": [{"canonical_id", "duplicate_id", "merged_props",
@@ -1499,6 +1506,7 @@ def resolve_individuals(
          "distinct": [{"a_id", "b_id", "reasons"}],
          "reviewed": int}
     """
+    auto_merge = AUTO_MERGE_ENABLED and not propose_only
     merges: List[Dict[str, Any]] = []
     flagged: List[Dict[str, Any]] = []
     distinct: List[Dict[str, Any]] = []
@@ -1530,7 +1538,7 @@ def resolve_individuals(
             reviewed += 1
             result = score_pair(a, b)
             verdict = result["verdict"]
-            if verdict == "merge" and not AUTO_MERGE_ENABLED:
+            if verdict == "merge" and not auto_merge:
                 flagged.append({
                     "a_id": a_id,
                     "b_id": b_id,
@@ -1570,7 +1578,7 @@ def resolve_individuals(
                     llm = llm_review_pair(a, b, result["reasons"])
                     same = llm["same_person"]
                     conf = llm["confidence"]
-                    if same is True and conf >= 0.7 and not AUTO_MERGE_ENABLED:
+                    if same is True and conf >= 0.7 and not auto_merge:
                         flagged.append({
                             "a_id": a_id,
                             "b_id": b_id,
@@ -1651,17 +1659,18 @@ def resolve_sketch(
     auth_token: str,
     *,
     use_llm: bool = True,
+    propose_only: bool = False,
 ) -> Dict[str, Any]:
     """Run entity resolution on a sketch via the Flowsint REST API.
 
     Fetches the sketch graph, resolves Individual duplicates (anchored
     on ``anchor_id`` when given, otherwise all pairs), and writes the
-    results back: canonical nodes get merged properties, duplicates get
-    ``merged_into`` + ``status="merged"``, a MERGED_INTO edge links
-    them, flagged pairs get ``needs_review`` + a NEEDS_REVIEW edge, and
-    distinct pairs are recorded in ``distinct_from`` so they are not
-    re-reviewed. The canonical node inherits copies of the duplicate's
-    edges (the duplicate keeps its originals — nothing is deleted).
+    results back: merges execute through the core merge endpoint
+    (properties, relationships with their properties, observations,
+    subjects, and collections transfer; the duplicate node is then
+    removed via soft delete with a stored snapshot), flagged pairs
+    get ``needs_review`` + a NEEDS_REVIEW edge, and distinct pairs
+    are recorded in ``distinct_from`` so they are not re-reviewed.
 
     Args:
         sketch_id: Flowsint sketch UUID.
@@ -1669,6 +1678,8 @@ def resolve_sketch(
         api_base: Flowsint API base URL (e.g. http://127.0.0.1:5001/api).
         auth_token: JWT for the Flowsint API.
         use_llm: Whether to send MEDIUM pairs to the LLM.
+        propose_only: When True, no merge executes — every match
+            becomes a review candidate (see resolve_individuals).
 
     Returns:
         {"status", "merges": [...], "flagged": [...], "distinct": [...],
@@ -1717,11 +1728,13 @@ def resolve_sketch(
         # Resolve the anchor against every other Individual.
         pairs = [anchor] + [p for p in individuals if p["element_id"] != anchor_id]
         outcome = resolve_individuals(
-            pairs, use_llm=use_llm, authorized_ids=authorized_ids
+            pairs, use_llm=use_llm, authorized_ids=authorized_ids,
+            propose_only=propose_only,
         )
     else:
         outcome = resolve_individuals(
-            individuals, use_llm=use_llm, authorized_ids=authorized_ids
+            individuals, use_llm=use_llm, authorized_ids=authorized_ids,
+            propose_only=propose_only,
         )
 
     # --- Apply the merges ---
@@ -1735,82 +1748,34 @@ def resolve_sketch(
     # Fields that must never be sent as node updates (identity / internal).
     _strip = {"element_id", "id", "node_type", "nodeType", "nodeLabel",
               "node_label", "sketch_id"}
+    individuals_by_id = {p["element_id"]: p for p in individuals}
     for m in outcome["merges"]:
         canon_id = m["canonical_id"]
         dup_id = m["duplicate_id"]
-        # Sanitize merged props: drop identity fields and nulls so the
-        # update cannot overwrite good data with null or corrupt the id.
-        clean_props = {
-            k: v for k, v in (m.get("merged_props") or {}).items()
-            if k not in _strip and v is not None
-        }
+        canon = individuals_by_id.get(canon_id)
+        dup = individuals_by_id.get(dup_id)
+        if canon is None or dup is None:
+            m["apply_error"] = "merge node not found in fetched graph"
+            operation_warnings.append({
+                "operation": "apply_merge",
+                "node_id": str(dup_id or ""),
+                "error": m["apply_error"],
+            })
+            continue
         try:
-            # 1. Canonical node gets merged properties. Updates must be
-            # nested under "nodeProperties" — the service flattens them
-            # to dotted keys (nodeProperties.full_name, ...). Flat keys
-            # would land as top-level Neo4j properties the graph API
-            # never returns, so the merge would look unapplied.
-            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
-                "nodeId": canon_id, "updates": {"nodeProperties": clean_props},
-            })
-            # 2. Duplicate is annotated, not deleted.
-            _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
-                "nodeId": dup_id, "updates": {"nodeProperties": {
-                    "merged_into": canon_id,
-                    "status": "merged",
-                    "merge_operation_id": merge_operation_id,
-                    "collected_at": _now_iso(),
-                }},
-            })
-            # 3. MERGED_INTO edge duplicate -> canonical. The edge is
-            # best-effort: a failure here must not undo the node updates
-            # above or hide the merge from the report.
-            try:
-                _req("POST", f"/sketches/{sketch_id}/relations/add", {
-                    "source": dup_id, "target": canon_id,
-                    "type": "one-way", "label": "MERGED_INTO",
-                })
-            except Exception as edge_exc:  # noqa: BLE001 - report partial graph mutation
-                operation_warnings.append({
-                    "operation": "create_merged_into_edge",
-                    "node_id": dup_id,
-                    "error": str(edge_exc),
-                })
-            # 4. Canonical inherits copies of the duplicate's edges.
-            for e in edges:
-                src = e.get("source")
-                tgt = e.get("target")
-                etype = _edge_type(e)
-                if src == dup_id and tgt != canon_id:
-                    key = (canon_id, tgt, etype)
-                    if key not in existing_edges:
-                        try:
-                            _req("POST", f"/sketches/{sketch_id}/relations/add", {
-                                "source": canon_id, "target": tgt,
-                                "type": "one-way", "label": etype,
-                            })
-                        except Exception as edge_exc:  # noqa: BLE001
-                            operation_warnings.append({
-                                "operation": "copy_relationship",
-                                "node_id": canon_id,
-                                "error": str(edge_exc),
-                            })
-                        existing_edges.add(key)
-                elif tgt == dup_id and src != canon_id:
-                    key = (src, canon_id, etype)
-                    if key not in existing_edges:
-                        try:
-                            _req("POST", f"/sketches/{sketch_id}/relations/add", {
-                                "source": src, "target": canon_id,
-                                "type": "one-way", "label": etype,
-                            })
-                        except Exception as edge_exc:  # noqa: BLE001
-                            operation_warnings.append({
-                                "operation": "copy_relationship",
-                                "node_id": canon_id,
-                                "error": str(edge_exc),
-                            })
-                        existing_edges.add(key)
+            # Core merge execution transfers properties,
+            # relationships (with properties), observations,
+            # subjects, and collections, then removes the
+            # duplicate node (soft delete + snapshot).
+            merge_warnings = _apply_merge_pair(
+                _req, sketch_id, canon, dup, edges,
+                existing_edges, merge_operation_id,
+            )
+            operation_warnings.extend(merge_warnings)
+            if merge_warnings:
+                m["apply_error"] = "; ".join(
+                    w["error"] for w in merge_warnings
+                )
             applied.append(m)
         except Exception as exc:  # noqa: BLE001 - log and continue
             m["apply_error"] = str(exc)
@@ -1859,10 +1824,17 @@ def resolve_sketch(
                     "collected_at": _now_iso(),
                 }},
             })
-            _req("POST", f"/sketches/{sketch_id}/relations/add", {
-                "source": f["a_id"], "target": f["b_id"],
-                "type": "one-way", "label": "NEEDS_REVIEW",
-            })
+            # One NEEDS_REVIEW edge per pair: repeated anchored
+            # resolve-all runs re-flag the same pair, and parallel
+            # review edges would accumulate without the guard.
+            if (f["a_id"], f["b_id"], "NEEDS_REVIEW") not in existing_edges and (
+                f["b_id"], f["a_id"], "NEEDS_REVIEW"
+            ) not in existing_edges:
+                _req("POST", f"/sketches/{sketch_id}/relations/add", {
+                    "source": f["a_id"], "target": f["b_id"],
+                    "type": "one-way", "label": "NEEDS_REVIEW",
+                })
+                existing_edges.add((f["a_id"], f["b_id"], "NEEDS_REVIEW"))
         except Exception as flag_exc:  # noqa: BLE001
             operation_warnings.append({
                 "operation": "mark_needs_review",
@@ -1934,72 +1906,48 @@ def _apply_merge_pair(
     existing_edges: set,
     merge_operation_id: str,
 ) -> List[Dict[str, str]]:
-    """Apply one merge: canonical props, duplicate annotation, edges.
+    """Apply one merge through the core merge execution endpoint.
 
-    Returns operation warnings (empty on full success). Each step is
-    attempted independently so a failed edge copy reports
-    partial_failure instead of hiding behind a success status.
+    The core service transfers everything before removing the
+    duplicate: merged properties (computed here, where nickname
+    and partial-identifier rules live), relationships with their
+    properties, observations, subject designations, collection
+    memberships, and classifications. The duplicate node is then
+    soft-deleted and snapshotted in the execution report.
+
+    Returns operation warnings (empty on full success).
     """
-    warnings: List[Dict[str, str]] = []
-    canon_id = canon["element_id"]
-    dup_id = dup["element_id"]
     merged_props, _changed = merge_properties(canon, dup)
     clean_props = {
         k: v for k, v in merged_props.items()
         if k not in _STRIP_UPDATE_FIELDS and v is not None
     }
-    req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
-        "nodeId": canon_id, "updates": {"nodeProperties": clean_props},
+    result = req("POST", f"/sketches/{sketch_id}/merge-nodes", {
+        "canonical_uuid": canon.get("node_uuid"),
+        "duplicate_uuid": dup.get("node_uuid"),
+        "merged_properties": clean_props,
     })
-    req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
-        "nodeId": dup_id, "updates": {"nodeProperties": {
-            "merged_into": canon_id,
-            "status": "merged",
-            "merge_operation_id": merge_operation_id,
-            "collected_at": _now_iso(),
-        }},
-    })
-    try:
-        req("POST", f"/sketches/{sketch_id}/relations/add", {
-            "source": dup_id, "target": canon_id,
-            "type": "one-way", "label": "MERGED_INTO",
-        })
-        existing_edges.add((dup_id, canon_id, "MERGED_INTO"))
-    except Exception as edge_exc:  # noqa: BLE001
+    warnings: List[Dict[str, str]] = []
+    for warning in (result or {}).get("warnings") or []:
+        if isinstance(warning, dict):
+            warnings.append({
+                "operation": str(warning.get("operation") or "merge"),
+                "node_id": dup.get("element_id") or "",
+                "error": str(warning.get("error") or warning),
+            })
+        else:
+            warnings.append({
+                "operation": "merge",
+                "node_id": dup.get("element_id") or "",
+                "error": str(warning),
+            })
+    status = str((result or {}).get("status") or "")
+    if status == "failed" and not warnings:
         warnings.append({
-            "operation": "create_merged_into_edge",
-            "node_id": dup_id, "error": str(edge_exc),
+            "operation": "merge",
+            "node_id": dup.get("element_id") or "",
+            "error": "core merge execution failed",
         })
-    for e in edges:
-        src, tgt, etype = e.get("source"), e.get("target"), _edge_type(e)
-        if src == dup_id and tgt != canon_id:
-            key = (canon_id, tgt, etype)
-            if key not in existing_edges:
-                try:
-                    req("POST", f"/sketches/{sketch_id}/relations/add", {
-                        "source": canon_id, "target": tgt,
-                        "type": "one-way", "label": etype,
-                    })
-                except Exception as edge_exc:  # noqa: BLE001
-                    warnings.append({
-                        "operation": "copy_relationship",
-                        "node_id": canon_id, "error": str(edge_exc),
-                    })
-                existing_edges.add(key)
-        elif tgt == dup_id and src != canon_id:
-            key = (src, canon_id, etype)
-            if key not in existing_edges:
-                try:
-                    req("POST", f"/sketches/{sketch_id}/relations/add", {
-                        "source": src, "target": canon_id,
-                        "type": "one-way", "label": etype,
-                    })
-                except Exception as edge_exc:  # noqa: BLE001
-                    warnings.append({
-                        "operation": "copy_relationship",
-                        "node_id": canon_id, "error": str(edge_exc),
-                    })
-                existing_edges.add(key)
     return warnings
 
 
@@ -2019,12 +1967,13 @@ def execute_merge_candidate(
 ) -> Dict[str, Any]:
     """Execute one investigator-approved merge candidate.
 
-    Fetches the graph, picks the canonical node (more identifying
-    data wins), applies the merge, then reconciles: re-reads the
-    graph and verifies the duplicate is marked merged, the
-    MERGED_INTO edge exists, and the canonical inherited the
-    duplicate's relationships. Returns a report whose status is
-    "success", "partial_failure", or "failed".
+    Fetches the graph, picks the canonical node (an authorized
+    node survives over a restricted duplicate; otherwise more
+    identifying data wins), applies the merge through the core
+    merge endpoint, then reconciles: re-reads the graph and
+    verifies the duplicate node is gone and the canonical
+    inherited the duplicate's relationships. Returns a report
+    whose status is "success", "partial_failure", or "failed".
     """
     import urllib.error
     import urllib.request
@@ -2062,7 +2011,14 @@ def execute_merge_candidate(
         return {"status": "failed", "merge_operation_id": merge_operation_id,
                 "warnings": ["one candidate node is already merged"]}
 
-    canon, dup = (a, b) if _identifying_score(a) >= _identifying_score(b) else (b, a)
+    # Canonical: an authorized node always survives over a
+    # restricted duplicate; otherwise more identifying data wins.
+    authorized_ids = {
+        p["element_id"] for p in (a, b) if _is_merge_authorized(p)
+    }
+    _canon_id, _dup_id, canon, dup = _pick_canonical(
+        a["element_id"], b["element_id"], a, b, authorized_ids
+    )
     existing_edges = {
         (e.get("source"), e.get("target"), _edge_type(e)) for e in edges
     }
@@ -2083,16 +2039,12 @@ def execute_merge_candidate(
             for n in after.get("nds", []) or []
         }
         after_edges = after.get("rls", []) or []
-        dup_after = after_nodes.get(dup.get("node_uuid")) or {}
-        reconciliation["duplicate_marked_merged"] = (
-            dup_after.get("status") == "merged"
-            and dup_after.get("merged_into") == canon["element_id"]
+        # The duplicate node must be gone from the graph.
+        reconciliation["duplicate_removed"] = (
+            dup.get("node_uuid") not in after_nodes
         )
-        reconciliation["merged_into_edge"] = any(
-            e.get("source") == dup["element_id"]
-            and e.get("target") == canon["element_id"]
-            and _edge_type(e) == "MERGED_INTO"
-            for e in after_edges
+        reconciliation["canonical_present"] = (
+            canon.get("node_uuid") in after_nodes
         )
         canon_edge_keys = {
             (e.get("source"), e.get("target"), _edge_type(e)) for e in after_edges
@@ -2100,6 +2052,8 @@ def execute_merge_candidate(
         missing = []
         for e in edges:
             src, tgt, etype = e.get("source"), e.get("target"), _edge_type(e)
+            if etype in ("MERGED_INTO", "NEEDS_REVIEW"):
+                continue
             if src == dup["element_id"] and tgt != canon["element_id"]:
                 if (canon["element_id"], tgt, etype) not in canon_edge_keys:
                     missing.append(etype)
@@ -2107,8 +2061,8 @@ def execute_merge_candidate(
                 if (src, canon["element_id"], etype) not in canon_edge_keys:
                     missing.append(etype)
         reconciliation["inherited_edges_missing"] = missing
-        if missing or not reconciliation["duplicate_marked_merged"] \
-                or not reconciliation["merged_into_edge"]:
+        if missing or not reconciliation["duplicate_removed"] \
+                or not reconciliation["canonical_present"]:
             warnings.append({
                 "operation": "reconciliation",
                 "node_id": dup["element_id"],

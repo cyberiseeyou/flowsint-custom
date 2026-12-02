@@ -1016,7 +1016,7 @@ class PhasingTests(unittest.TestCase):
         )
 
     def test_entity_of_noncurrent_target_waits(self) -> None:
-        _primary, mother, aunt, nodes, edges, subjects = (
+        primary, mother, aunt, nodes, edges, subjects = (
             self._primary_with_family()
         )
         aunt_phone = make_node("Phone", "+18125550100")
@@ -1026,7 +1026,19 @@ class PhasingTests(unittest.TestCase):
             make_edge(aunt, aunt_phone, "HAS_PHONE"),
             make_edge(mother, mother_phone, "HAS_PHONE"),
         ]
-        service = build_service(nodes, edges, subjects)
+        # Wave 3.5 grew the person sweep; mark the early tools as
+        # already run so the 40-step cap does not starve Phase 3 —
+        # this test asserts phase gating, not the cap.
+        people = [primary.uuid, mother.uuid, aunt.uuid]
+        jobs = [
+            make_job(enricher, people)
+            for enricher in (
+                "individual_to_tps", "individual_to_mycase",
+                "individual_to_imll", "individual_to_thatsthem",
+                "individual_to_anywho",
+            )
+        ]
+        service = build_service(nodes, edges, subjects, jobs=jobs)
         steps = steps_for(service)
         # Mother is the current Phase-2 target: her phone deepens;
         # the aunt's phone waits until she becomes the target.
@@ -1092,6 +1104,96 @@ class PhasingTests(unittest.TestCase):
         # Phase 1 still leads with the primary's remaining tools.
         self.assertEqual(steps[0]["phase"], 1)
         self.assertEqual(steps[0]["node_uuid"], primary.uuid)
+
+    def test_location_geocode_then_imagery_steps(self) -> None:
+        primary = make_node(
+            "Individual", "Jane Doe",
+            {"full_name": "Jane Doe", "birth_date": "1991-10-16"},
+        )
+        home = make_node(
+            "Location", "403 W Logan St",
+            {"address": "403 W Logan St", "state": "IN", "city": "Brazil"},
+        )
+        edges = [
+            make_edge(primary, home, "LIVES_AT", {"is_current": True}),
+        ]
+        service = build_service(
+            [primary, home], edges, [make_subject(primary)]
+        )
+        steps = steps_for(service)
+        location_steps = [
+            s for s in steps if s["node_uuid"] == home.uuid
+        ]
+        enrichers = [s["enricher"] for s in location_steps]
+        # Geocode first, then imagery, then records tools.
+        self.assertEqual(
+            enrichers[:2], ["location_to_geocode", "location_to_imagery"]
+        )
+        self.assertIn("location_to_beacon", enrichers)
+        self.assertIn("location_to_tps", enrichers)
+        geocode = by_enricher(steps, "location_to_geocode")[0]
+        self.assertEqual(geocode["phase"], 3)
+        self.assertEqual(
+            geocode["title"],
+            "Enrich 403 W Logan St — geocode coordinates",
+        )
+        imagery = by_enricher(steps, "location_to_imagery")[0]
+        self.assertEqual(
+            imagery["title"],
+            "Enrich 403 W Logan St — satellite, map & Street View imagery",
+        )
+
+    def test_geocoded_location_skips_geocode_step(self) -> None:
+        primary = make_node(
+            "Individual", "Jane Doe",
+            {"full_name": "Jane Doe", "birth_date": "1991-10-16"},
+        )
+        home = make_node(
+            "Location", "403 W Logan St",
+            {
+                "address": "403 W Logan St", "state": "IN",
+                "city": "Brazil", "latitude": 39.5281,
+                "longitude": -87.132,
+            },
+        )
+        edges = [
+            make_edge(primary, home, "LIVES_AT", {"is_current": True}),
+        ]
+        service = build_service(
+            [primary, home], edges, [make_subject(primary)]
+        )
+        steps = steps_for(service)
+        self.assertEqual(by_enricher(steps, "location_to_geocode"), [])
+        self.assertEqual(
+            len(by_enricher(steps, "location_to_imagery")), 1
+        )
+
+    def test_imagery_complete_location_skips_imagery_step(self) -> None:
+        primary = make_node(
+            "Individual", "Jane Doe",
+            {"full_name": "Jane Doe", "birth_date": "1991-10-16"},
+        )
+        home = make_node(
+            "Location", "403 W Logan St",
+            {
+                "address": "403 W Logan St", "state": "IN",
+                "city": "Brazil", "latitude": 39.5281,
+                "longitude": -87.132,
+            },
+        )
+        images = [
+            make_node(
+                "Image", f"{kind} view", {"imagery_kind": kind}
+            )
+            for kind in ("satellite", "map", "streetview")
+        ]
+        edges = [make_edge(primary, home, "LIVES_AT", {"is_current": True})]
+        edges += [make_edge(home, img, "HAS_IMAGE") for img in images]
+        service = build_service(
+            [primary, home] + images, edges, [make_subject(primary)]
+        )
+        steps = steps_for(service)
+        self.assertEqual(by_enricher(steps, "location_to_imagery"), [])
 
 
 if __name__ == "__main__":

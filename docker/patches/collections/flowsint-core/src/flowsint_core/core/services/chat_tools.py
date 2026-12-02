@@ -1208,6 +1208,83 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "resolve_all_merges",
+            "description": (
+                "Sketch-wide duplicate check: run merge resolution "
+                "for EVERY person in the active sketch (authorized "
+                "subjects and family first). Matches become merge "
+                "candidates for the investigator to approve in the "
+                "Review tab — this tool never merges or deletes "
+                "anything itself. Use it when the user asks to find "
+                "or clean up duplicates across the whole sketch, or "
+                "after a large enrichment fan-out. Returns counts "
+                "of people checked and candidates created/existing."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "geocode_all_addresses",
+            "description": (
+                "Sketch-wide: launch geocoding for every Location "
+                "node that lacks latitude/longitude, adding "
+                "coordinates (with precision and source) to each "
+                "address. Addresses that already have coordinates "
+                "are skipped. Returns launched/skipped counts; the "
+                "jobs run in the background and appear in the "
+                "Activity panel."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_imagery_all",
+            "description": (
+                "Sketch-wide: capture map imagery (satellite "
+                "overhead, map overhead, and Street View) for "
+                "every Location with a street address, stored as "
+                "Image nodes linked to the address. Addresses that "
+                "already have all three imagery kinds are skipped; "
+                "missing coordinates are geocoded first. Returns "
+                "launched/skipped counts; jobs run in the "
+                "background."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "export_sketch",
+            "description": (
+                "Produce a structured export of the active sketch: "
+                "entities grouped by type (people, phones, "
+                "emails, usernames, locations, documents, images, "
+                "court cases) with key fields and provenance, "
+                "plus all relationships. Returns per-type counts "
+                "and a download URL the investigator can open to "
+                "save the file (JSON, or a CSV zip with one CSV "
+                "per type when format=csv)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "description": "'json' (default) or 'csv' (zip of per-type CSVs)",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_enricher",
             "description": (
                 "Run a named enricher on a node immediately (no "
@@ -1633,6 +1710,45 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                         "type": "string",
                         "description": "Optional analysis title",
                     }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "export_to_obsidian",
+            "description": (
+                "Export this sketch to Obsidian vault-format notes "
+                "(one Markdown note per entity with provenance, "
+                "wikilinked relationships, plus an index note). "
+                "One-way export; re-exporting preserves hand-written "
+                "note content outside the flowsint markers. Use it "
+                "when the user asks to export to Obsidian or wants "
+                "the investigation as vault notes. Returns notes "
+                "written, filename collisions, and either a zip "
+                "download path (mode=zip) or the server folder "
+                "(mode=path)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["zip", "path"],
+                        "description": (
+                            "zip = downloadable archive (default); "
+                            "path = write under the server exports root"
+                        ),
+                    },
+                    "subdir": {
+                        "type": "string",
+                        "description": (
+                            "Optional exports-root subdirectory for "
+                            "path mode (defaults to the sketch name)"
+                        ),
+                    },
                 },
                 "required": [],
             },
@@ -2686,6 +2802,84 @@ class ChatToolExecutor:
             raise ValueError(f"merge failed: {result.get('error')}")
         return result
 
+    def _commands_service(self):
+        from flowsint_core.core.services import create_sketch_commands_service
+
+        return create_sketch_commands_service(self._db)
+
+    def resolve_all_merges(self) -> Dict[str, Any]:
+        """Check every person in the sketch for duplicates.
+
+        Review-first: matches become merge candidates for the
+        investigator; nothing merges automatically.
+
+        Returns:
+            The command summary (checked/created/existing/errors).
+        """
+        sketch_id = self._require_sketch()
+        summary = self._commands_service().resolve_all_merges(
+            UUID(sketch_id), self._user_id
+        )
+        summary["note"] = (
+            "Merge candidates await investigator approval in the "
+            "Review tab; no nodes were merged or deleted."
+        )
+        return summary
+
+    def geocode_all_addresses(self) -> Dict[str, Any]:
+        """Geocode every address missing coordinates.
+
+        Returns:
+            The command summary (launched/skipped/job ids).
+        """
+        sketch_id = self._require_sketch()
+        return self._commands_service().geocode_all(
+            UUID(sketch_id), self._user_id
+        )
+
+    def capture_imagery_all(self) -> Dict[str, Any]:
+        """Capture map imagery for every street address.
+
+        Returns:
+            The command summary (launched/skipped/job ids).
+        """
+        sketch_id = self._require_sketch()
+        return self._commands_service().imagery_all(
+            UUID(sketch_id), self._user_id
+        )
+
+    def export_sketch(
+        self, export_format: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Build the structured sketch export summary + download URL.
+
+        Args:
+            export_format: "json" (default) or "csv".
+
+        Returns:
+            Per-type counts and the download path for the file.
+        """
+        sketch_id = self._require_sketch()
+        fmt = (export_format or "json").strip().lower()
+        if fmt not in ("json", "csv"):
+            raise ValueError("format must be 'json' or 'csv'")
+        export = self._commands_service().build_export(
+            UUID(sketch_id), self._user_id
+        )
+        return {
+            "format": fmt,
+            "generated_at": export["generated_at"],
+            "counts": export["counts"],
+            "download_url": (
+                f"/api/sketches/{sketch_id}/export/structured"
+                f"?format={fmt}"
+            ),
+            "note": (
+                "Give the investigator the download_url to save "
+                "the export file."
+            ),
+        }
+
     def _individual_neighbors(
         self, node_id: str
     ) -> List[Tuple[str, bool]]:
@@ -3571,6 +3765,62 @@ class ChatToolExecutor:
             "title": analysis.title,
         }
 
+    def export_to_obsidian(
+        self, mode: str = "zip", subdir: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Export the sketch to Obsidian vault-format notes.
+
+        Launches the export job and waits for it (bounded), so the
+        investigator gets the outcome in this conversation. The
+        export is one-way and non-destructive; hand-written note
+        content outside the flowsint markers survives re-export.
+
+        Args:
+            mode: ``"zip"`` for a downloadable archive, ``"path"``
+                to write under the server exports root.
+            subdir: Optional exports-root subdirectory (path mode).
+
+        Returns:
+            Export summary: notes_written, collisions, and either
+            ``download_path`` (zip mode) or ``target`` (path mode).
+            When the job outlives the wait bound, returns
+            ``{"status": "running", "task_id": ...}`` instead.
+
+        Raises:
+            ValueError: Invalid mode or no sketch in context.
+        """
+        if mode not in ("zip", "path"):
+            raise ValueError("mode must be 'zip' or 'path'")
+        sketch_id = self._require_sketch()
+        from flowsint_core.core.services.obsidian_export_service import (
+            create_obsidian_export_service,
+        )
+
+        service = create_obsidian_export_service(self._db)
+        launched = service.launch_export(
+            UUID(sketch_id), self._user_id, mode=mode, subdir=subdir
+        )
+        task_id = launched["task_id"]
+        import time
+
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            status = service.export_status(UUID(sketch_id), self._user_id, task_id)
+            if status["status"] == "success":
+                summary = dict(status.get("summary") or {})
+                summary["status"] = "exported"
+                summary["task_id"] = task_id
+                if mode == "zip":
+                    summary["download_path"] = (
+                        f"/api/sketches/{sketch_id}/export/obsidian/"
+                        f"{task_id}/download"
+                    )
+                return summary
+            if status["status"] == "failure":
+                return {"error": f"obsidian export failed: {status.get('error')}"}
+            time.sleep(2)
+        return {"status": "running", "task_id": task_id, "mode": mode}
+
     # -- removal tools (the only two-step tools) ----------------------------
 
     def delete_nodes(
@@ -3838,6 +4088,16 @@ class ChatToolExecutor:
             elif name == "merge_nodes":
                 node_id = args.get("node_id")
                 result = self.merge_nodes(str(node_id) if node_id else None)
+            elif name == "resolve_all_merges":
+                result = self.resolve_all_merges()
+            elif name == "geocode_all_addresses":
+                result = self.geocode_all_addresses()
+            elif name == "capture_imagery_all":
+                result = self.capture_imagery_all()
+            elif name == "export_sketch":
+                result = self.export_sketch(
+                    str(args["format"]) if args.get("format") else None
+                )
             elif name == "set_investigation_role":
                 result = self.set_investigation_role(
                     str(args["node_id"]),
@@ -3898,6 +4158,11 @@ class ChatToolExecutor:
             elif name == "create_analysis":
                 result = self.create_analysis(
                     str(args["title"]) if args.get("title") else None
+                )
+            elif name == "export_to_obsidian":
+                result = self.export_to_obsidian(
+                    str(args.get("mode") or "zip"),
+                    str(args["subdir"]) if args.get("subdir") else None,
                 )
             elif name == "delete_nodes":
                 result = self.delete_nodes(

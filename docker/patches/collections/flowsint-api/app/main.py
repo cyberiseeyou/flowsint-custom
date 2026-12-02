@@ -22,6 +22,9 @@ from app.api.routes import evidence
 from app.api.routes import investigation_records
 from app.api.routes import relationship_classifications
 from app.api.routes import activity
+from app.api.routes import commands
+from app.api.routes import obsidian_export
+from app.api.routes import media
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
 # Falls back to localhost dev origin when unset. Never use "*" with allow_credentials=True.
@@ -88,4 +91,19 @@ app.include_router(
     activity.router,
     prefix="/api/sketches",
     tags=["activity"],
+)
+app.include_router(
+    commands.router,
+    prefix="/api/sketches",
+    tags=["sketch-commands"],
+)
+app.include_router(
+    obsidian_export.router,
+    prefix="/api/sketches",
+    tags=["obsidian-export"],
+)
+app.include_router(
+    media.router,
+    prefix="/api/media",
+    tags=["media"],
 )

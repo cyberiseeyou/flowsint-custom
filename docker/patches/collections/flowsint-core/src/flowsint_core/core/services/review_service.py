@@ -3618,6 +3618,18 @@ class ReviewService(SketchScopedService):
                 f"maiden names for {label}.",
             )
 
+        judy_detail = (
+            "Multi-state court-case discovery (JudyRecords, free "
+            f"first page) — surfaces cases for {label} outside "
+            "Indiana that MyCase cannot see; only corroborated "
+            "cases are graphed."
+        )
+        if indiana:
+            judy_detail += (
+                " Indiana detail stays authoritative in MyCase."
+            )
+        add("individual_to_judyrecords", 2, judy_detail)
+
         thatsthem_detail = (
             "A second people-search source; its masked numbers "
             f"still partially verify candidates for {label}."
@@ -3638,6 +3650,19 @@ class ReviewService(SketchScopedService):
             f"Finds usernames and accounts tied to {label}, "
             "unlocking account-level photo and profile checks.",
         )
+        fps_detail = (
+            "Fast People Search corroborates the other engines "
+            "and often retains data removed elsewhere — full "
+            "phones and emails with first/last-reported dates, "
+            f"dated addresses, property facts, and relatives for "
+            f"{label}, behind the same verification gate."
+        )
+        if partials:
+            fps_detail += (
+                " Its unmasked numbers can complete the masked "
+                "partials on file."
+            )
+        add("individual_to_fastpeoplesearch", 2, fps_detail)
         add(
             "individual_to_email_permutations", 3,
             f"Generates likely email addresses for {label} to "
@@ -3683,6 +3708,15 @@ class ReviewService(SketchScopedService):
                 "maiden names, and service details — family "
                 "structure in the family's own words.",
             )
+
+        add(
+            "individual_to_registries", 3,
+            "Gift registries (The Knot, The Bump) name partners "
+            f"and wedding/baby event dates for {label} — a "
+            "partner and maiden-name lead no people-search "
+            "engine carries; only corroborated registries fan "
+            "out, namesakes stay review leads.",
+        )
 
         if relatives_exist:
             add(
@@ -3782,6 +3816,17 @@ class ReviewService(SketchScopedService):
                     "Searches number variants for additional "
                     "records on this line."),
             }
+            if not props.get("cnam_name"):
+                details["phone_to_cnam"] = (3,
+                    "The caller-ID name (CNAM) registered for "
+                    "this number — a holder signal independent "
+                    "of people-search records.")
+            if not props.get("historic_listing_years"):
+                details["phone_to_oldphonebook"] = (3,
+                    "Historic phone-book listings (1994–2014) "
+                    "date who held this landline and where — "
+                    "temporal evidence judged against "
+                    f"{primary_label}'s tenure.")
         elif node_type == "email":
             details = {
                 "email_to_zehef": (2,
@@ -3798,6 +3843,11 @@ class ReviewService(SketchScopedService):
                     "Behind the Email profiles the person behind "
                     "this address."),
             }
+            if not (props.get("reputation") or props.get("emailrep")):
+                details["email_to_emailrep"] = (3,
+                    "EmailRep reputation and first/last-seen "
+                    "dates — an account-age and risk signal for "
+                    "this address.")
         elif node_type == "username":
             details = {
                 "username_to_sherlock": (2,
@@ -3815,19 +3865,72 @@ class ReviewService(SketchScopedService):
                 node.uuid or "", primary_uuids,
                 phasing_nodes, phasing_edges,
             )
-            details = {
-                "location_to_tps": (3,
-                    "Reverse address lookup lists people and "
-                    "numbers reported at this address, judged "
-                    f"against {primary_label}'s tenure there. "
-                    f"{relevance_note}"),
+            details = {}
+            has_coords = (
+                props.get("latitude") is not None
+                and props.get("longitude") is not None
+            )
+            if not has_coords:
+                details["location_to_geocode"] = (2,
+                    "Geocoding pins this address to coordinates — "
+                    "the map view, imagery capture, and distance "
+                    f"checks against {primary_label}'s other "
+                    f"addresses all depend on it. {relevance_note}")
+            imagery_kinds = {
+                str(_node_props(neighbor).get("imagery_kind") or "")
+                for edge_label, neighbor, _edge, _out
+                in adjacency.get(node.id, [])
+                if edge_label == "HAS_IMAGE"
+                and _node_type(neighbor) == "image"
             }
+            if not {"satellite", "map", "streetview"} <= imagery_kinds:
+                details["location_to_imagery"] = (3,
+                    "Satellite, map, and Street View captures "
+                    "show the property itself — structure, "
+                    "vehicles, and condition as of the Street "
+                    f"View capture date. {relevance_note}")
+            if "birdseye" not in imagery_kinds:
+                details["location_to_birdseye"] = (3,
+                    "Bing Bird's Eye oblique imagery shows the "
+                    "property from four compass angles — "
+                    "facades, outbuildings, and lot layout a "
+                    f"top-down view misses. {relevance_note}")
+            if not any("historic" in kind for kind in imagery_kinds):
+                details["location_to_historic_imagery"] = (3,
+                    "Historic satellite vintages show how this "
+                    "property changed over the years — structures "
+                    "added or removed across the investigation "
+                    f"window. {relevance_note}")
+            details["location_to_tps"] = (3,
+                "Reverse address lookup lists people and "
+                "numbers reported at this address, judged "
+                f"against {primary_label}'s tenure there. "
+                f"{relevance_note}")
             if _is_indiana_location(props):
                 details["location_to_beacon"] = (3,
                     "Beacon property records give parcel "
                     "ownership and sale history for this address "
                     f"— who owned the home {primary_label} lived "
                     f"in, and when. {relevance_note}")
+        elif node_type == "image":
+            sources = props.get("sources") or []
+            if not any("yandex" in str(s).lower() for s in sources):
+                details["image_to_yandex"] = (3,
+                    "Yandex reverse image search finds other "
+                    "copies and contexts of this photo — "
+                    "profiles and pages using the same image "
+                    f"tie back to {primary_label}.")
+        elif node_type == "website":
+            sources = props.get("sources") or []
+            if not (
+                props.get("archived_at")
+                or any("evidence" in str(s).lower() for s in sources)
+            ):
+                details["website_to_evidence"] = (3,
+                    "Hashed evidence capture preserves this "
+                    "page exactly as seen — court-defensible "
+                    "bytes with capture metadata, before the "
+                    "page changes or disappears.")
 
         reasons: List[Tuple[str, int, int, str, str]] = []
         for enricher in tools:

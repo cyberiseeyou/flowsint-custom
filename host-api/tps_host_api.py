@@ -21,13 +21,22 @@ Endpoints:
     POST /trigger-ftn             -> person search (FamilyTreeNow, structured)
     POST /trigger-findagrave      -> Find a Grave memorial + family (findagrave.py)
     POST /trigger-phone-validate  -> phone validation (phone_tools.py)
+    POST /trigger-cnam            -> CNAM caller-ID name (cnam_tools.py)
+    POST /trigger-oldphonebook    -> historic landline holders (oldphonebook.py)
     POST /trigger-phone-variants  -> phone format-variant search (phone_tools.py)
     POST /trigger-obituary-parse  -> obituary survivor parsing (obituary_parser.py)
     POST /trigger-behindtheemail  -> reverse email profile (behindtheemail.py)
     POST /trigger-zehef           -> email profile aggregation (zehef.py)
     POST /trigger-whatsmyname     -> username search (whatsmyname.py)
     POST /trigger-thatsthem       -> people search (thatsthem.py)
+    POST /trigger-fastpeoplesearch -> people search (fastpeoplesearch.py)
+    POST /trigger-registries      -> gift registries (registries.py)
+    POST /trigger-judyrecords     -> court cases (judyrecords.py)
     POST /trigger-photo-collect   -> photo download/hash/dedupe (photo_collector.py)
+    POST /trigger-maps-imagery    -> Maps satellite/map/Street View capture (maps_imagery.py)
+    POST /trigger-historic-imagery -> Esri Wayback historic satellite (maps_imagery.py)
+    POST /trigger-yandex-reverse  -> Yandex reverse image search (yandex_reverse.py)
+    POST /trigger-evidence-capture -> hashed page evidence capture (evidence_capture.py)
     POST /trigger-anywho          -> people search (anywho.py)
     POST /trigger-idcrawl         -> people/username search (idcrawl.py)
     POST /trigger-nuwber          -> people search (nuwber.py)
@@ -137,6 +146,9 @@ _BROWSER_ENDPOINTS = {
     "/trigger-anywho", "/trigger-idcrawl", "/trigger-nuwber",
     "/trigger-deepfind", "/trigger-social-profile", "/trigger-legacy",
     "/trigger-hibp", "/trigger-dorks", "/trigger-reverse-image",
+    "/trigger-maps-imagery", "/trigger-yandex-reverse",
+    "/trigger-evidence-capture", "/trigger-fastpeoplesearch",
+    "/trigger-registries", "/trigger-judyrecords",
 }
 
 # Source-network restriction: only loopback, Docker bridge networks, and
@@ -888,6 +900,67 @@ def _run_phone_validate(body: Dict[str, Any]) -> Dict[str, Any]:
     return phone_tools.validate_phone(phone)
 
 
+def _run_cnam(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T159 CNAM lookup (FreeCNAM dip + VeriRoute second opinion).
+
+    The VeriRoute leg is browser-backed and serialized under the
+    browser lock; the FreeCNAM dip is plain HTTP and runs first
+    so the lock is only taken when a second opinion is needed.
+    """
+    import cnam_tools
+
+    phone = str(body.get("phone") or "").strip()
+    if not phone:
+        return {"cnam_name": None, "cnam_kind": "empty", "errors": ["phone required"]}
+    outcome = cnam_tools.lookup_cnam(phone, use_veriroute=False)
+    if outcome.get("cnam_kind") != cnam_tools.KIND_NAME and len(
+        cnam_tools.digits10(phone)
+    ) == 10:
+        try:
+            with _browser_slot():
+                vr = cnam_tools.veriroute_cnam(cnam_tools.digits10(phone))
+        except TimeoutError:
+            vr = {"cnam": None, "carrier": None, "line_type": None,
+                  "error": "browser queue busy; veriroute skipped"}
+        outcome["sources_checked"].append("veriroute")
+        outcome["source_results"]["veriroute"] = vr
+        if vr.get("carrier"):
+            outcome["carrier"] = vr["carrier"]
+        if vr.get("line_type"):
+            outcome["line_type"] = vr["line_type"]
+        if vr.get("error"):
+            outcome["errors"].append(vr["error"])
+        vr_classified = cnam_tools.classify_cnam(vr.get("cnam"))
+        if vr_classified["kind"] == cnam_tools.KIND_NAME:
+            outcome.update(
+                cnam_name=vr_classified["name"],
+                cnam_kind=cnam_tools.KIND_NAME,
+                cnam_source="veriroute",
+            )
+        elif vr_classified["kind"] == cnam_tools.KIND_CITY_STATE and not outcome.get("cnam_city"):
+            outcome.update(
+                cnam_kind=cnam_tools.KIND_CITY_STATE,
+                cnam_city=vr_classified["city"],
+                cnam_state=vr_classified["state"],
+                cnam_source="veriroute",
+            )
+    return outcome
+
+
+def _run_oldphonebook(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T161 historic landline holders (Wayback + LOC + archive.org)."""
+    import oldphonebook
+
+    phone = str(body.get("phone") or "").strip()
+    if not phone:
+        return {"listings": [], "sources_checked": [], "errors": ["phone required"]}
+    return oldphonebook.lookup_oldphonebook(
+        phone,
+        city_hint=str(body.get("city") or "").strip(),
+        state_hint=str(body.get("state") or "").strip(),
+    )
+
+
 def _run_phone_variants(body: Dict[str, Any]) -> Dict[str, Any]:
     """T11 phone format-variant search."""
     import phone_tools
@@ -1025,6 +1098,62 @@ def _run_thatsthem(body: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+def _run_fastpeoplesearch(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T152 Fast People Search corroboration sweep."""
+    import fastpeoplesearch
+
+    first = str(body.get("first") or "").strip()
+    last = str(body.get("last") or "").strip()
+    if not (first and last):
+        return {"candidates": [], "chosen": None, "error": "first and last required"}
+    birth_year = body.get("birth_year")
+    age = body.get("age")
+    return fastpeoplesearch.search_person(
+        first,
+        last,
+        birth_year=int(birth_year) if birth_year else None,
+        age=int(age) if age is not None else None,
+        city=str(body.get("city") or "") or None,
+        state=str(body.get("state") or "") or None,
+        subject_facts=_subject_facts(body),
+        **_known_identifiers(body),
+    )
+
+
+def _run_registries(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T155 The Knot + The Bump gift-registry search."""
+    import registries
+
+    first = str(body.get("first") or "").strip()
+    last = str(body.get("last") or "").strip()
+    if not (first and last):
+        return {"registries": [], "error": "first and last required"}
+    return registries.search_registries(
+        first,
+        last,
+        city=str(body.get("city") or "") or None,
+        state=str(body.get("state") or "") or None,
+        subject_facts=_subject_facts(body),
+    )
+
+
+def _run_judyrecords(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T175 JudyRecords court-case search (free first page)."""
+    import judyrecords
+
+    first = str(body.get("first") or "").strip()
+    last = str(body.get("last") or "").strip()
+    if not (first and last):
+        return {"cases": [], "error": "first and last required"}
+    return judyrecords.search_cases(
+        first,
+        last,
+        city=str(body.get("city") or "") or None,
+        state=str(body.get("state") or "") or None,
+        subject_facts=_subject_facts(body),
+    )
+
+
 def _run_photo_collect(body: Dict[str, Any]) -> Dict[str, Any]:
     """T148 photo download/hash/dedupe."""
     import photo_collector
@@ -1034,6 +1163,89 @@ def _run_photo_collect(body: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(candidates, list):
         return {"photos": [], "duplicates": [], "failures": [{"url": None, "error": "candidates must be a list"}]}
     return photo_collector.collect_photos(person_name, candidates)
+
+
+def _run_maps_imagery(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Google Maps satellite/map/Street View capture for one address.
+
+    Optional ``kinds`` narrows the capture set (subset of
+    satellite/map/streetview/birdseye; birdseye = Bing 3D).
+    """
+    import maps_imagery
+
+    try:
+        lat = float(body.get("lat"))
+        lon = float(body.get("lon"))
+    except (TypeError, ValueError):
+        return {"status": "error", "images": [], "failures": [],
+                "error": "lat and lon are required numbers"}
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return {"status": "error", "images": [], "failures": [],
+                "error": "lat/lon out of range"}
+    kinds_raw = body.get("kinds")
+    kinds = (
+        [str(k) for k in kinds_raw]
+        if isinstance(kinds_raw, list) and kinds_raw else None
+    )
+    return maps_imagery.capture_imagery(
+        lat,
+        lon,
+        address=str(body.get("address") or ""),
+        sketch_id=str(body.get("sketch_id") or ""),
+        location_uuid=str(body.get("location_uuid") or ""),
+        kinds=kinds,
+    )
+
+
+def _run_historic_imagery(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Esri Wayback historic satellite vintages for one address."""
+    import maps_imagery
+
+    try:
+        lat = float(body.get("lat"))
+        lon = float(body.get("lon"))
+    except (TypeError, ValueError):
+        return {"status": "error", "images": [], "failures": [],
+                "error": "lat and lon are required numbers"}
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return {"status": "error", "images": [], "failures": [],
+                "error": "lat/lon out of range"}
+    try:
+        max_captures = int(body.get("max_captures") or 4)
+    except (TypeError, ValueError):
+        max_captures = 4
+    return maps_imagery.capture_historic(
+        lat,
+        lon,
+        address=str(body.get("address") or ""),
+        sketch_id=str(body.get("sketch_id") or ""),
+        location_uuid=str(body.get("location_uuid") or ""),
+        max_captures=max(1, min(max_captures, 4)),
+    )
+
+
+def _run_yandex_reverse(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T168 Yandex reverse image search (URL or local upload)."""
+    import yandex_reverse
+
+    return yandex_reverse.search_yandex(
+        image_url=str(body.get("image_url") or "") or None,
+        image_path=str(body.get("image_path") or "") or None,
+    )
+
+
+def _run_evidence_capture(body: Dict[str, Any]) -> Dict[str, Any]:
+    """T182 hashed evidence capture of one page."""
+    import evidence_capture
+
+    url = str(body.get("url") or "").strip()
+    if not url:
+        return {"status": "error", "error": "url is required"}
+    return evidence_capture.capture_evidence(
+        url,
+        sketch_id=str(body.get("sketch_id") or ""),
+        node_uuid=str(body.get("node_uuid") or ""),
+    )
 
 
 def _person_search_args(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1514,6 +1726,10 @@ class _Handler(BaseHTTPRequestHandler):
                     result = self._handle_findagrave(body)
                 elif path == "/trigger-phone-validate":
                     result = self._handle_phone_validate(body)
+                elif path == "/trigger-cnam":
+                    result = self._handle_cnam(body)
+                elif path == "/trigger-oldphonebook":
+                    result = self._handle_oldphonebook(body)
                 elif path == "/trigger-phone-variants":
                     result = self._handle_phone_variants(body)
                 elif path == "/trigger-behindtheemail":
@@ -1524,8 +1740,22 @@ class _Handler(BaseHTTPRequestHandler):
                     result = self._handle_whatsmyname(body)
                 elif path == "/trigger-thatsthem":
                     result = self._handle_thatsthem(body)
+                elif path == "/trigger-fastpeoplesearch":
+                    result = self._handle_fastpeoplesearch(body)
+                elif path == "/trigger-registries":
+                    result = self._handle_registries(body)
+                elif path == "/trigger-judyrecords":
+                    result = self._handle_judyrecords(body)
                 elif path == "/trigger-photo-collect":
                     result = self._handle_photo_collect(body)
+                elif path == "/trigger-maps-imagery":
+                    result = self._handle_maps_imagery(body)
+                elif path == "/trigger-historic-imagery":
+                    result = self._handle_historic_imagery(body)
+                elif path == "/trigger-yandex-reverse":
+                    result = self._handle_yandex_reverse(body)
+                elif path == "/trigger-evidence-capture":
+                    result = self._handle_evidence_capture(body)
                 elif path == "/trigger-obituary-parse":
                     result = self._handle_obituary_parse(body)
                 elif path == "/trigger-anywho":
@@ -1713,6 +1943,16 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_phone_validate(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return _run_phone_validate(body)
 
+    def _handle_cnam(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        phone = str(body.get("phone") or "").strip()
+        logger.info("CNAM lookup: %s", phone)
+        return _run_cnam(body)
+
+    def _handle_oldphonebook(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        phone = str(body.get("phone") or "").strip()
+        logger.info("OldPhoneBook lookup: %s", phone)
+        return _run_oldphonebook(body)
+
     def _handle_phone_variants(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return _run_phone_variants(body)
 
@@ -1728,8 +1968,29 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_thatsthem(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return _run_thatsthem(body)
 
+    def _handle_fastpeoplesearch(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_fastpeoplesearch(body)
+
+    def _handle_registries(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_registries(body)
+
+    def _handle_judyrecords(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_judyrecords(body)
+
     def _handle_photo_collect(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return _run_photo_collect(body)
+
+    def _handle_maps_imagery(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_maps_imagery(body)
+
+    def _handle_historic_imagery(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_historic_imagery(body)
+
+    def _handle_yandex_reverse(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_yandex_reverse(body)
+
+    def _handle_evidence_capture(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return _run_evidence_capture(body)
 
     def _handle_obituary_parse(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return _run_obituary_parse(body)
@@ -1815,9 +2076,12 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_merge(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """Resolve duplicate Individual nodes in a sketch.
 
-        POST {"sketch_id": str, "node_id": str|None, "use_llm": bool}.
+        POST {"sketch_id": str, "node_id": str|None, "use_llm": bool,
+        "propose_only": bool}.
         node_id anchors the resolution on one Individual; omit it (or
         pass null) to resolve all Individual pairs in the sketch.
+        propose_only forces review-first behavior: every match
+        becomes a merge candidate and no merge executes.
         Runs the deterministic scorer, sends MEDIUM pairs to the local
         LLM, merges STRONG matches, flags ambiguous ones for review,
         and records distinct pairs so they are not re-reviewed.
@@ -1833,8 +2097,11 @@ class _Handler(BaseHTTPRequestHandler):
         use_llm = body.get("use_llm", True)
         if not isinstance(use_llm, bool):
             use_llm = str(use_llm).lower() not in ("false", "0", "no")
-        logger.info("Merge resolution: sketch=%s node=%s llm=%s",
-                    sketch_id, node_id, use_llm)
+        propose_only = body.get("propose_only", False)
+        if not isinstance(propose_only, bool):
+            propose_only = str(propose_only).lower() in ("true", "1", "yes")
+        logger.info("Merge resolution: sketch=%s node=%s llm=%s propose_only=%s",
+                    sketch_id, node_id, use_llm, propose_only)
         try:
             import entity_resolution
         except ImportError as exc:
@@ -1845,7 +2112,8 @@ class _Handler(BaseHTTPRequestHandler):
             return {"status": "error", "error": f"failed to mint Flowsint token: {exc}"}
         try:
             return entity_resolution.resolve_sketch(
-                sketch_id, node_id, FLOWSINT_API_BASE, token, use_llm=use_llm
+                sketch_id, node_id, FLOWSINT_API_BASE, token,
+                use_llm=use_llm, propose_only=propose_only,
             )
         except Exception as exc:  # noqa: BLE001 - return the failure, never crash
             logger.exception("Merge resolution failed")
