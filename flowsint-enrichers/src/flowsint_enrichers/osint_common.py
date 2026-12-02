@@ -450,6 +450,79 @@ def _parse_residence(text: str) -> Tuple[Optional[str], Optional[str], Optional[
     return street, city, state
 
 
+def _json_prop(value: Any, kind: type) -> Any:
+    """Parse a JSON-string prop into ``kind`` (dict/list), else empty."""
+    if isinstance(value, kind):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return kind()
+        return parsed if isinstance(parsed, kind) else kind()
+    return kind()
+
+
+def _seed_anchor_props(individual: Any) -> Dict[str, Any]:
+    """Structured seed anchors stored on an Individual.
+
+    Reads the ``seed_anchors`` JSON prop (written by
+    create_primary_subject / create_node from the investigator's
+    stated facts), falling back to the individual structured
+    props (middle_name, known_addresses, prior_cities,
+    employment, descriptors). Investigator prose is never parsed
+    here — anchors must be structured to be checkable.
+    """
+    stored = _json_prop(_get_prop(individual, "seed_anchors"), dict)
+
+    def _pick(key: str) -> Any:
+        value = stored.get(key)
+        return value if value not in (None, "", []) else _get_prop(individual, key)
+
+    middle_names: List[str] = []
+    raw_middles = _pick("middle_names") or _get_prop(individual, "middle_name")
+    if isinstance(raw_middles, (list, tuple)):
+        middle_names = [str(v).strip() for v in raw_middles if str(v).strip()]
+    elif isinstance(raw_middles, str) and raw_middles.strip():
+        middle_names = [raw_middles.strip()]
+
+    addresses = _json_prop(_pick("addresses") or _pick("known_addresses"), list)
+    prior_cities = _json_prop(_pick("prior_cities"), list)
+    employment = _json_prop(_pick("employment"), list)
+    descriptors = _json_prop(_pick("descriptors"), dict)
+    for key in ("sex", "gender", "height", "weight", "ethnicity"):
+        value = _get_prop(individual, key)
+        if value and key not in descriptors:
+            descriptors[key] = value
+    return {
+        "middle_names": middle_names,
+        "addresses": [a for a in addresses if isinstance(a, dict)],
+        "prior_cities": [p for p in prior_cities if isinstance(p, dict)],
+        "employment": [e for e in employment if isinstance(e, dict)],
+        "descriptors": descriptors,
+    }
+
+
+def _sketch_exclusions(sketch_id: Optional[str]) -> List[Dict[str, Any]]:
+    """Active wrong-person exclusion fingerprints for a sketch.
+
+    Fail-soft: any failure (service unavailable, no DB) returns
+    [] and is logged — exclusions are an additional guard, and
+    their absence must not break enrichment.
+    """
+    if not sketch_id or sketch_id == "system":
+        return []
+    try:
+        from flowsint_core.core.services.exclusion_service import (
+            active_exclusion_fingerprints,
+        )
+
+        return active_exclusion_fingerprints(sketch_id)
+    except Exception as exc:  # noqa: BLE001 - fail-soft guard
+        logger.warning("exclusion lookup failed for %s: %s", sketch_id, exc)
+        return []
+
+
 def subject_facts(
     individual: Any,
     nodes: Optional[List[Dict[str, Any]]] = None,
@@ -473,6 +546,12 @@ def subject_facts(
     Graph-derived facts are best-effort: without nodes/edges (or
     when the subject is not in the graph yet) the Individual's
     own fields still apply.
+
+    Seed anchors (middle names, known addresses, prior cities,
+    employment, descriptors) and sketch exclusions ride along so
+    the gate can use ALL investigator-stated facts: a candidate
+    matching none of the strong anchors is a lead, never a match
+    (Farrah E wrong-match, 2026-12-02).
     """
     parts = name_parts_for(individual)
     first = parts["first"]
@@ -483,13 +562,28 @@ def subject_facts(
     for variant in parts["variants"]:
         if variant not in aliases:
             aliases.append(variant)
+    anchor_props = _seed_anchor_props(individual)
+    middle_names = anchor_props["middle_names"] or [
+        str(m) for m in parts.get("middles") or []
+    ]
     birth_year: Optional[int] = None
-    for raw in (_get_prop(individual, "birth_date"), _get_prop(individual, "birth_year")):
+    birth_month: Optional[int] = None
+    birth_year_exact = False
+    birth_date_raw = _get_prop(individual, "birth_date")
+    if birth_date_raw:
+        m = re.search(r"(\d{4})", str(birth_date_raw))
+        if m:
+            birth_year = int(m.group(1))
+            birth_year_exact = True
+        mm = re.search(r"\d{4}[-/](0?[1-9]|1[0-2])\b", str(birth_date_raw))
+        if mm:
+            birth_month = int(mm.group(1))
+    if birth_year is None:
+        raw = _get_prop(individual, "birth_year")
         if raw:
             m = re.search(r"(\d{4})", str(raw))
             if m:
                 birth_year = int(m.group(1))
-                break
     age_raw = _get_prop(individual, "age")
     try:
         age = int(age_raw) if age_raw is not None else None
@@ -517,6 +611,10 @@ def subject_facts(
         _add_place(current.get("street"), current.get("city"), current.get("state"))
     elif current:
         _add_place(*_parse_residence(str(current)))
+    for addr in anchor_props["addresses"]:
+        _add_place(addr.get("street"), addr.get("city"), addr.get("state"))
+    for prior in anchor_props["prior_cities"]:
+        _add_place(None, prior.get("city"), prior.get("state"))
 
     known = known_identifiers(individual)
     phones = list(known["known_phones"])
@@ -581,8 +679,11 @@ def subject_facts(
     return {
         "first": first,
         "last": last,
+        "middle_names": middle_names,
         "aliases": _dedupe(aliases),
         "birth_year": birth_year,
+        "birth_month": birth_month,
+        "birth_year_exact": birth_year_exact,
         "age": age,
         "cities": _dedupe(cities),
         "states": _dedupe(states),
@@ -592,6 +693,13 @@ def subject_facts(
         "partial_phones": known["known_partial_phones"],
         "partial_emails": known["known_partial_emails"],
         "relative_names": _dedupe(relative_names),
+        "anchors": {
+            "middle_names": middle_names,
+            "addresses": anchor_props["addresses"],
+            "prior_cities": anchor_props["prior_cities"],
+            "employment": anchor_props["employment"],
+            "descriptors": anchor_props["descriptors"],
+        },
     }
 
 
@@ -612,7 +720,11 @@ def graph_subject_facts(enricher: Any, individual: Any) -> Dict[str, Any]:
             nodes, edges = normalize_graph(graph_service.get_sketch_graph())
         except Exception as exc:  # noqa: BLE001 - degrade to node-only facts
             logger.warning("graph_subject_facts graph read failed: %s", exc)
-    return subject_facts(individual, nodes, edges)
+    facts = subject_facts(individual, nodes, edges)
+    facts["exclusions"] = _sketch_exclusions(
+        getattr(enricher, "sketch_id", None)
+    )
+    return facts
 
 
 def verification_ok(result: Dict[str, Any]) -> bool:
@@ -633,9 +745,150 @@ def verification_summary(verification: Optional[Dict[str, Any]]) -> Dict[str, An
         "verified": bool(verification.get("verified")),
         "ambiguous": bool(verification.get("ambiguous")),
         "name_agreement": chosen.get("name_agreement"),
+        "tier": chosen.get("tier"),
         "corroborators": chosen.get("corroborators") or [],
+        "anchors_matched": chosen.get("anchors_matched") or [],
+        "anchors_contradicted": chosen.get("anchors_contradicted") or [],
+        "anchors_unchecked": chosen.get("anchors_unchecked") or [],
+        "rejects": chosen.get("rejects") or [],
         "score": chosen.get("score"),
         "reasons": chosen.get("reasons") or [],
+        "leads": [
+            {
+                "name": lead.get("name"),
+                "age": lead.get("age"),
+                "city": lead.get("city"),
+                "state": lead.get("state"),
+                "verdict": {
+                    "name_agreement": (lead.get("verdict") or {}).get("name_agreement"),
+                    "tier": (lead.get("verdict") or {}).get("tier"),
+                    "rejects": (lead.get("verdict") or {}).get("rejects") or [],
+                    "anchors_matched": (lead.get("verdict") or {}).get("anchors_matched") or [],
+                    "anchors_contradicted": (lead.get("verdict") or {}).get("anchors_contradicted") or [],
+                    "reasons": (lead.get("verdict") or {}).get("reasons") or [],
+                },
+            }
+            for lead in verification.get("leads") or []
+            if isinstance(lead, dict)
+        ],
+    }
+
+
+def write_leads_document(
+    enricher: Any,
+    individual: Any,
+    source_label: str,
+    source: str,
+    verification: Optional[Dict[str, Any]],
+) -> bool:
+    """Write a candidate-leads Document for an unverified search.
+
+    When the gate verifies no candidate, the name-agreeing
+    candidates are investigator leads: their scorecards (anchors
+    matched/contradicted/unchecked, reject reasons) are recorded
+    on a Document linked to the subject, and nothing fans out.
+    Returns True when a Document was written.
+    """
+    verification = verification or {}
+    leads = verification.get("leads") or []
+    verdicts = verification.get("candidate_verdicts") or []
+    if not leads and not verdicts:
+        return False
+    try:
+        from flowsint_types import Document
+    except Exception:  # noqa: BLE001 - types unavailable in unit tests
+        return False
+    subject_name = str(_get_prop(individual, "full_name") or "subject")
+    lead_rows = []
+    for lead in leads:
+        if not isinstance(lead, dict):
+            continue
+        verdict = lead.get("verdict") or {}
+        lead_rows.append({
+            "name": lead.get("name"),
+            "age": lead.get("age"),
+            "city": lead.get("city"),
+            "state": lead.get("state"),
+            "name_agreement": verdict.get("name_agreement"),
+            "tier": verdict.get("tier"),
+            "score": verdict.get("score"),
+            "anchors_matched": verdict.get("anchors_matched") or [],
+            "anchors_contradicted": verdict.get("anchors_contradicted") or [],
+            "anchors_unchecked": verdict.get("anchors_unchecked") or [],
+            "rejects": verdict.get("rejects") or [],
+            "reasons": verdict.get("reasons") or [],
+        })
+    rejected_rows = [
+        {
+            "name_agreement": v.get("name_agreement"),
+            "rejects": v.get("rejects") or [],
+            "reasons": v.get("reasons") or [],
+        }
+        for v in verdicts
+        if isinstance(v, dict) and v.get("rejects")
+    ]
+    doc = Document(
+        title=f"{source_label} candidate leads: {subject_name}",
+        description=json.dumps({
+            "identity_verification": verification_summary(verification),
+            "leads": lead_rows,
+            "rejected_candidates": rejected_rows,
+            "note": (
+                "No candidate passed the person-verification gate; "
+                "these candidates are leads only and were not fanned out."
+            ),
+        }, indent=1, default=str)[:12000],
+        doc_type="People Search Leads",
+        created_date=datetime.now(timezone.utc).isoformat(),
+        author=source,
+    )
+    enricher.create_node(stamp(doc, source=source))
+    enricher.create_relationship(
+        individual, doc, "HAS_RECORD", properties=provenance(source)
+    )
+    return True
+
+
+def unverified_outcome(
+    source_label: str,
+    subject_name: str,
+    verification: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Job outcome for a people-search run with no verified match."""
+    verification = verification or {}
+    leads = verification.get("leads") or []
+    if verification.get("ambiguous"):
+        reason = (
+            f"{source_label}: multiple verified candidates for "
+            f"{subject_name} within the ambiguity margin — "
+            "investigator must disambiguate"
+        )
+    elif leads:
+        reason = (
+            f"{source_label}: no candidate passed the verification "
+            f"gate for {subject_name}; {len(leads)} lead(s) recorded "
+            "with scorecards"
+        )
+    else:
+        reason = (
+            f"{source_label}: no name-agreeing candidate for {subject_name}"
+        )
+    return {
+        "status": "incomplete",
+        "reason": reason,
+        "sources_checked": [source_label],
+        "sources_unchecked": [],
+        "suggested_prerequisites": [],
+        "leads": [
+            {
+                "name": lead.get("name"),
+                "age": lead.get("age"),
+                "city": lead.get("city"),
+                "state": lead.get("state"),
+            }
+            for lead in leads
+            if isinstance(lead, dict)
+        ],
     }
 
 

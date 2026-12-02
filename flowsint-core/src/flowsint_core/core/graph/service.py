@@ -85,6 +85,180 @@ class GraphService:
             return self.observation_source
         return observation_source_context.get()
 
+    # Identity fields an enricher write may never overwrite on an
+    # investigator-seeded node. The investigator's stated identity
+    # is authoritative; conflicting enricher values are recorded
+    # as observations + a seed_conflicts entry instead (Farrah E
+    # overwrite of the Farrah L seed node, 2026-12-02).
+    _SEED_IDENTITY_FIELDS = (
+        "full_name",
+        "first_name",
+        "middle_name",
+        "last_name",
+        "birth_date",
+        "place_of_residence",
+    )
+    _SEED_IDENTITY_PREFIXES = ("current_address",)
+
+    def _protect_seed_identity(
+        self,
+        neo4j_dict: Dict[str, Any],
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Restore investigator-seeded identity fields before a write.
+
+        When the node being written already exists with
+        ``investigator_seed`` provenance and the incoming write is
+        not itself investigator-seeded, identity fields keep their
+        seed values. Conflicting incoming values are preserved as
+        observations (so contradiction review surfaces them) and
+        appended to the node's ``seed_conflicts`` JSON prop.
+        Best-effort: any failure leaves the write unchanged.
+        """
+        import json as _json
+        from datetime import datetime, timezone
+
+        try:
+            node_type = neo4j_dict.get("nodeType")
+            node_label = neo4j_dict.get("nodeLabel")
+            if not node_type or not node_label:
+                return
+            lookup = getattr(
+                self._repository, "get_node_by_type_label", None
+            )
+            if lookup is None:
+                return
+            existing = lookup(node_type, node_label, self._sketch_id)
+            if not existing:
+                return
+
+            def _sources_of(props: Dict[str, Any]) -> List[str]:
+                out: List[str] = []
+                raw = props.get("nodeProperties.sources")
+                if isinstance(raw, (list, tuple)):
+                    out.extend(str(s) for s in raw if s)
+                single = props.get("nodeProperties.source")
+                if single:
+                    out.append(str(single))
+                return out
+
+            existing_sources = _sources_of(existing)
+            if "investigator_seed" not in existing_sources:
+                return
+            incoming_source = str(
+                neo4j_dict.get("nodeProperties.source") or ""
+            )
+            if incoming_source == "investigator_seed":
+                return
+
+            now = datetime.now(timezone.utc).isoformat()
+            conflicts: List[Dict[str, Any]] = []
+            for field in self._SEED_IDENTITY_FIELDS:
+                key = f"nodeProperties.{field}"
+                seed_value = existing.get(key)
+                incoming_value = neo4j_dict.get(key)
+                if seed_value in (None, "") or incoming_value in (None, ""):
+                    continue
+                if str(seed_value) == str(incoming_value):
+                    continue
+                neo4j_dict[key] = seed_value
+                conflicts.append({
+                    "field": field,
+                    "seed_value": str(seed_value),
+                    "incoming_value": str(incoming_value),
+                    "source": incoming_source or "unknown",
+                    "at": now,
+                })
+                if entity is not None and hasattr(entity, field):
+                    try:
+                        setattr(entity, field, seed_value)
+                    except Exception:
+                        pass
+            for prefix in self._SEED_IDENTITY_PREFIXES:
+                flat_prefix = f"nodeProperties.{prefix}"
+                seed_group = {
+                    k: v for k, v in existing.items()
+                    if k == flat_prefix or k.startswith(flat_prefix + ".")
+                }
+                incoming_group = {
+                    k: v for k, v in neo4j_dict.items()
+                    if k == flat_prefix or k.startswith(flat_prefix + ".")
+                }
+                if not seed_group or not incoming_group:
+                    continue
+                if seed_group == incoming_group:
+                    continue
+                for key in list(neo4j_dict.keys()):
+                    if key == flat_prefix or key.startswith(flat_prefix + "."):
+                        del neo4j_dict[key]
+                neo4j_dict.update(seed_group)
+                conflicts.append({
+                    "field": prefix,
+                    "seed_value": _json.dumps(seed_group, default=str)[:500],
+                    "incoming_value": _json.dumps(
+                        incoming_group, default=str
+                    )[:500],
+                    "source": incoming_source or "unknown",
+                    "at": now,
+                })
+
+            # Provenance union: a write must never drop the
+            # investigator_seed marker from sources.
+            merged_sources = sorted(
+                set(existing_sources) | set(_sources_of(neo4j_dict))
+            )
+            if merged_sources:
+                neo4j_dict["nodeProperties.sources"] = merged_sources
+                if entity is not None and hasattr(entity, "sources"):
+                    try:
+                        entity.sources = merged_sources
+                    except Exception:
+                        pass
+
+            if not conflicts:
+                return
+            prior_conflicts: List[Dict[str, Any]] = []
+            raw_prior = existing.get("nodeProperties.seed_conflicts")
+            if isinstance(raw_prior, str) and raw_prior.strip():
+                try:
+                    parsed = _json.loads(raw_prior)
+                    if isinstance(parsed, list):
+                        prior_conflicts = [
+                            c for c in parsed if isinstance(c, dict)
+                        ]
+                except ValueError:
+                    prior_conflicts = []
+            neo4j_dict["nodeProperties.seed_conflicts"] = _json.dumps(
+                (prior_conflicts + conflicts)[-50:], default=str
+            )
+            node_uuid = existing.get("uuid")
+            if node_uuid and self.record_observations:
+                try:
+                    from flowsint_core.core.services.observation_service import (
+                        record_node_write_observations,
+                    )
+
+                    observation_props: Dict[str, Any] = {
+                        c["field"]: c["incoming_value"] for c in conflicts
+                    }
+                    observation_props["source"] = (
+                        incoming_source
+                        or self._effective_observation_source()
+                    )
+                    observation_props["collected_at"] = now
+                    record_node_write_observations(
+                        self._sketch_id,
+                        str(node_uuid),
+                        observation_props,
+                        default_source=observation_props["source"],
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            # Seed protection is best-effort provenance safety; it
+            # must never fail the graph write itself.
+            return
+
     def _after_node_write(self, element_id: Optional[str]) -> None:
         """Best-effort provenance recording after a non-batched write.
 
@@ -205,6 +379,7 @@ class GraphService:
             )
 
         neo4j_node_dict: GraphDict = GraphSerializer.graph_node_to_neo4j_dict(node_obj)
+        self._protect_seed_identity(neo4j_node_dict)
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -239,6 +414,7 @@ class GraphService:
         neo4j_node_dict: GraphDict = GraphSerializer.flowsint_type_to_neo4j_dict(
             node_obj
         )
+        self._protect_seed_identity(neo4j_node_dict, entity=node_obj)
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -364,6 +540,22 @@ class GraphService:
         return self._repository.delete_relationships(
             relationship_ids=relationship_ids,
             sketch_id=self._sketch_id,
+        )
+
+    def restore_nodes(self, node_ids: List[str]) -> int:
+        """Undo a soft delete of nodes (clear deleted_at)."""
+        restore = getattr(self._repository, "restore_nodes", None)
+        if restore is None:
+            return 0
+        return restore(node_ids=node_ids, sketch_id=self._sketch_id)
+
+    def restore_relationships(self, relationship_ids: List[str]) -> int:
+        """Undo a soft delete of relationships (clear deleted_at)."""
+        restore = getattr(self._repository, "restore_relationships", None)
+        if restore is None:
+            return 0
+        return restore(
+            relationship_ids=relationship_ids, sketch_id=self._sketch_id
         )
 
     def delete_all_sketch_nodes(self) -> int:

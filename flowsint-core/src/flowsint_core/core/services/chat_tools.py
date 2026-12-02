@@ -157,6 +157,148 @@ def _truncate(text: str, limit: int) -> str:
     return text
 
 
+_ANCHOR_ADDRESS_KEYS = ("street", "city", "state", "zip", "period", "kind")
+_ANCHOR_PRIOR_KEYS = ("city", "state", "period")
+_ANCHOR_EMPLOYMENT_KEYS = ("employer", "role", "city", "state", "period")
+_ANCHOR_DESCRIPTOR_KEYS = ("sex", "gender", "height", "weight", "ethnicity")
+
+
+def _clean_anchor_entries(
+    value: Any, keys: Tuple[str, ...], label: str
+) -> List[Dict[str, Any]]:
+    """Validate a list of anchor entry dicts, keeping known keys only.
+
+    Args:
+        value: Raw tool argument (list of dicts, or None).
+        keys: Allowed string keys per entry.
+        label: Argument name for error messages.
+
+    Returns:
+        Cleaned entries (empty entries dropped).
+
+    Raises:
+        ValueError: The argument is not a list of objects.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list of objects")
+    entries: List[Dict[str, Any]] = []
+    for item in value[:10]:
+        if not isinstance(item, dict):
+            raise ValueError(f"{label} entries must be objects")
+        entry = {
+            key: _truncate(str(item[key]).strip(), 200)
+            for key in keys
+            if item.get(key) not in (None, "")
+        }
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def _clean_descriptors(value: Any) -> Dict[str, Any]:
+    """Validate a descriptors dict (sex/height/weight/ethnicity)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("descriptors must be an object")
+    return {
+        key: _truncate(str(value[key]).strip(), 100)
+        for key in _ANCHOR_DESCRIPTOR_KEYS
+        if value.get(key) not in (None, "")
+    }
+
+
+def _build_seed_anchors(
+    *,
+    middle_names: List[str],
+    known_addresses: List[Dict[str, Any]],
+    prior_cities: List[Dict[str, Any]],
+    employment: List[Dict[str, Any]],
+    descriptors: Dict[str, Any],
+    birth_date: Optional[str] = None,
+    age: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Assemble the structured seed-anchors dict for a subject.
+
+    Seed anchors are the investigator-stated facts the
+    person-verification gate checks candidates against (street
+    addresses, prior cities, employment, descriptors, middle
+    names). They persist as the ``seed_anchors`` JSON prop plus
+    individual structured props, with source investigator_seed —
+    prose notes alone are not checkable (Farrah E wrong-match,
+    2026-12-02).
+    """
+    anchors: Dict[str, Any] = {
+        "middle_names": middle_names,
+        "addresses": known_addresses,
+        "prior_cities": prior_cities,
+        "employment": employment,
+        "descriptors": descriptors,
+    }
+    if birth_date:
+        anchors["birth_date"] = birth_date
+        year_match = re.search(r"(\d{4})", birth_date)
+        if year_match:
+            anchors["birth_year"] = int(year_match.group(1))
+            anchors["birth_year_exact"] = True
+        month_match = re.search(r"\d{4}[-/](0?[1-9]|1[0-2])\b", birth_date)
+        if month_match:
+            anchors["birth_month"] = int(month_match.group(1))
+    if age is not None:
+        anchors["age"] = age
+    return anchors
+
+
+def _anchor_props(anchors: Dict[str, Any]) -> Dict[str, Any]:
+    """Node props persisting seed anchors (JSON + structured fields)."""
+    props: Dict[str, Any] = {
+        "seed_anchors": _truncate(
+            json.dumps(anchors, default=str), _MAX_STRING_VALUE
+        ),
+    }
+    middles = anchors.get("middle_names") or []
+    if middles:
+        props["middle_name"] = " ".join(middles)
+    addresses = anchors.get("addresses") or []
+    if addresses:
+        props["known_addresses"] = _truncate(
+            json.dumps(addresses, default=str), _MAX_STRING_VALUE
+        )
+        first = addresses[0]
+        street = str(first.get("street") or "").strip()
+        city = str(first.get("city") or "").strip()
+        state = str(first.get("state") or "").strip()
+        zip_code = str(first.get("zip") or "").strip()
+        formatted = ", ".join(p for p in (street, city) if p)
+        if state:
+            formatted = f"{formatted}, {state}" if formatted else state
+        if zip_code:
+            formatted = f"{formatted} {zip_code}".strip()
+        if formatted:
+            props["current_address"] = formatted
+    if anchors.get("prior_cities"):
+        props["prior_cities"] = _truncate(
+            json.dumps(anchors["prior_cities"], default=str),
+            _MAX_STRING_VALUE,
+        )
+    if anchors.get("employment"):
+        props["employment"] = _truncate(
+            json.dumps(anchors["employment"], default=str),
+            _MAX_STRING_VALUE,
+        )
+    if anchors.get("descriptors"):
+        props["descriptors"] = _truncate(
+            json.dumps(anchors["descriptors"], default=str),
+            _MAX_STRING_VALUE,
+        )
+        for key in ("sex", "height", "weight", "ethnicity"):
+            if anchors["descriptors"].get(key):
+                props[key] = anchors["descriptors"][key]
+    return props
+
+
 def _summarize_tool_args(args: Dict[str, Any]) -> str:
     """Compact one-line summary of tool arguments for the activity feed.
 
@@ -977,6 +1119,13 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "node yet. Seed values must come ONLY from what the "
                 "user stated — never invent a residence, age, phone, "
                 "or email. If the user gave no residence, omit it. "
+                "Extract EVERY identifying fact the user stated into "
+                "the structured anchor arguments (middle_name, "
+                "known_addresses, prior_cities, employment, "
+                "descriptors, birth_date/age, phone, email): the "
+                "verification gate checks candidates against these "
+                "anchors, and facts left only in notes cannot "
+                "prevent a wrong-person match. "
                 "Returns the new node_id and suggested people-search "
                 "enrichers to run next with run_enrichers. If a person "
                 "with the same name already exists, that node is "
@@ -1019,7 +1168,60 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                     "notes": {
                         "type": "string",
-                        "description": "Investigator context from the user's request",
+                        "description": "Investigator context from the user's request (keep the prose here too)",
+                    },
+                    "middle_name": {
+                        "type": "string",
+                        "description": "Middle name or initial if stated (e.g. 'L' or 'Lynn'); a wrong middle initial rejects a candidate",
+                    },
+                    "known_addresses": {
+                        "type": "array",
+                        "description": "Every street address the user stated for the subject, most recent first",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "street": {"type": "string"},
+                                "city": {"type": "string"},
+                                "state": {"type": "string"},
+                                "zip": {"type": "string"},
+                                "period": {"type": "string", "description": "When they lived there, as stated"},
+                            },
+                        },
+                    },
+                    "prior_cities": {
+                        "type": "array",
+                        "description": "Cities/states the user said the subject previously lived in",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "state": {"type": "string"},
+                                "period": {"type": "string"},
+                            },
+                        },
+                    },
+                    "employment": {
+                        "type": "array",
+                        "description": "Employers the user stated for the subject",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "employer": {"type": "string"},
+                                "role": {"type": "string"},
+                                "city": {"type": "string"},
+                                "period": {"type": "string", "description": "Employment dates as stated"},
+                            },
+                        },
+                    },
+                    "descriptors": {
+                        "type": "object",
+                        "description": "Physical descriptors the user stated",
+                        "properties": {
+                            "sex": {"type": "string"},
+                            "height": {"type": "string"},
+                            "weight": {"type": "string"},
+                            "ethnicity": {"type": "string"},
+                        },
                     },
                 },
                 "required": ["full_name"],
@@ -1097,6 +1299,38 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                 },
                 "required": ["source_node_id", "target_node_id", "label"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exclude_candidate",
+            "description": (
+                "Exclude a wrong-person candidate: when the user "
+                "says a matched person is NOT the subject (wrong "
+                "individual, namesake, wrong city/person), call "
+                "this with that person's node_id. It records a "
+                "fingerprint so the verification gate blocks that "
+                "person permanently, and soft-deletes the "
+                "candidate plus nodes sourced only from its "
+                "fan-out (restorable). Never exclude the primary "
+                "subject. After excluding, re-run people-search "
+                "enrichers on the subject."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the wrong-person Individual",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why this is the wrong person, in the user's terms",
+                    },
+                },
+                "required": ["node_id", "reason"],
             },
         },
     },
@@ -2402,16 +2636,27 @@ class ChatToolExecutor:
         phone: Optional[str] = None,
         email: Optional[str] = None,
         notes: Optional[str] = None,
+        middle_name: Optional[str] = None,
+        known_addresses: Optional[List[Dict[str, Any]]] = None,
+        prior_cities: Optional[List[Dict[str, Any]]] = None,
+        employment: Optional[List[Dict[str, Any]]] = None,
+        descriptors: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Seed the investigation subject and designate primary_subject.
 
         Seed facts come only from the structured arguments (what the
-        investigator stated); nothing is inferred. The node is
-        designated through the subject service (PostgreSQL record +
-        audit) exactly like set_investigation_role, so enrichment is
-        allowed immediately. An existing Individual with the same
-        normalized name is reused and designated instead of creating
-        a duplicate.
+        investigator stated); nothing is inferred. Every stated
+        identifying fact must be passed as a structured anchor
+        (known_addresses, prior_cities, employment, descriptors,
+        middle_name) — the person-verification gate checks
+        candidates against these anchors, and facts left only in
+        notes prose cannot prevent a wrong-person match. The node
+        is designated through the subject service (PostgreSQL
+        record + audit) exactly like set_investigation_role, so
+        enrichment is allowed immediately. An existing Individual
+        with the same normalized name is reused and designated
+        instead of creating a duplicate; newly stated anchors are
+        merged onto it.
 
         Returns:
             Creation outcome with node_id, uuid, role, the seed
@@ -2463,8 +2708,41 @@ class ChatToolExecutor:
             email_v = str(email).strip()
             if "@" not in email_v:
                 raise ValueError("email must contain '@'")
+        addresses_v = _clean_anchor_entries(
+            known_addresses, _ANCHOR_ADDRESS_KEYS, "known_addresses"
+        )
+        priors_v = _clean_anchor_entries(
+            prior_cities, _ANCHOR_PRIOR_KEYS, "prior_cities"
+        )
+        employment_v = _clean_anchor_entries(
+            employment, _ANCHOR_EMPLOYMENT_KEYS, "employment"
+        )
+        descriptors_v = _clean_descriptors(descriptors)
 
         tokens = name.split(" ")
+        middle_names: List[str] = []
+        if middle_name:
+            middle_names = [
+                t for t in re.split(r"\s+", str(middle_name).strip()) if t
+            ]
+        elif len(tokens) >= 3:
+            middle_names = tokens[1:-1]
+        anchors = _build_seed_anchors(
+            middle_names=middle_names,
+            known_addresses=addresses_v,
+            prior_cities=priors_v,
+            employment=employment_v,
+            descriptors=descriptors_v,
+            birth_date=birth_v,
+            age=age_v,
+        )
+        if addresses_v:
+            first_addr = addresses_v[0]
+            city_v = city_v or (str(first_addr["city"]) if first_addr.get("city") else None)
+            state_v = state_v or (str(first_addr["state"]) if first_addr.get("state") else None)
+            if not residence and city_v and state_v:
+                residence = f"{city_v}, {state_v}"
+
         props: Dict[str, Any] = {
             "full_name": name,
             "first_name": tokens[0],
@@ -2475,6 +2753,7 @@ class ChatToolExecutor:
         }
         if len(tokens) > 1:
             props["last_name"] = tokens[-1]
+        props.update(_anchor_props(anchors))
         if residence:
             props["place_of_residence"] = residence
         if city_v:
@@ -2501,6 +2780,27 @@ class ChatToolExecutor:
         existing = self._find_node_by_type_label("individual", name)
         if existing:
             node_id = str(existing.get("id"))
+            # Merge newly stated seed anchors onto the existing
+            # node (investigator facts from this request carry the
+            # same trust as creation; source marks them seed).
+            existing_props = existing.get("nodeProperties") or {}
+            anchor_update = {
+                key: value
+                for key, value in props.items()
+                if key not in ("full_name", "first_name", "last_name",
+                               "preferred_name")
+                and existing_props.get(key) != value
+            }
+            if anchor_update:
+                anchor_update["collected_at"] = _now_iso()
+                anchor_update["source"] = "investigator_seed"
+                sketch_id = self._require_sketch()
+                self._sketch_service().update_node(
+                    UUID(sketch_id),
+                    self._user_id,
+                    node_id,
+                    {"nodeProperties": anchor_update},
+                )
             role_result = self.set_investigation_role(
                 node_id, "primary_subject"
             )
@@ -2512,6 +2812,7 @@ class ChatToolExecutor:
                 "node_type": "individual",
                 "investigation_role": role_result["investigation_role"],
                 "enrichment_allowed": role_result["enrichment_allowed"],
+                "anchors_set": sorted(anchor_update.keys()),
                 "suggested_enrichers": suggested,
                 "note": (
                     "Existing person node reused and designated "
@@ -2587,6 +2888,65 @@ class ChatToolExecutor:
         cleaned = self._clean_creation_properties(props_in)
         cleaned["collected_at"] = _now_iso()
         cleaned.setdefault("source", "ai_assistant")
+        if canonical == "individual":
+            # Investigator-stated identifying facts become seed
+            # anchors so the verification gate can check
+            # candidates against them (never prose-only).
+            middle_raw = props_in.get("middle_name") or props_in.get(
+                "middle_names"
+            )
+            if isinstance(middle_raw, (list, tuple)):
+                node_middles = [str(v) for v in middle_raw if str(v).strip()]
+            elif middle_raw:
+                node_middles = [
+                    t for t in re.split(r"\s+", str(middle_raw).strip()) if t
+                ]
+            else:
+                label_tokens = label_v.split(" ")
+                node_middles = (
+                    label_tokens[1:-1] if len(label_tokens) >= 3 else []
+                )
+            node_anchors = _build_seed_anchors(
+                middle_names=node_middles,
+                known_addresses=_clean_anchor_entries(
+                    props_in.get("known_addresses") or props_in.get("addresses"),
+                    _ANCHOR_ADDRESS_KEYS, "known_addresses",
+                ),
+                prior_cities=_clean_anchor_entries(
+                    props_in.get("prior_cities"),
+                    _ANCHOR_PRIOR_KEYS, "prior_cities",
+                ),
+                employment=_clean_anchor_entries(
+                    props_in.get("employment"),
+                    _ANCHOR_EMPLOYMENT_KEYS, "employment",
+                ),
+                descriptors=_clean_descriptors(props_in.get("descriptors")),
+                birth_date=(
+                    str(props_in["birth_date"])
+                    if props_in.get("birth_date")
+                    else None
+                ),
+                age=(
+                    int(props_in["age"])
+                    if isinstance(props_in.get("age"), int)
+                    else None
+                ),
+            )
+            has_anchor_facts = bool(
+                node_anchors["addresses"]
+                or node_anchors["prior_cities"]
+                or node_anchors["employment"]
+                or node_anchors["descriptors"]
+                or node_anchors["middle_names"]
+            )
+            if has_anchor_facts:
+                cleaned.update(_anchor_props(node_anchors))
+                # Only investigator-designated people (a role was
+                # given, or the caller marked the seed source)
+                # get seed-field protection; tool-established
+                # facts stay ai_assistant-sourced.
+                if role_v or props_in.get("source") == "investigator_seed":
+                    cleaned["source"] = "investigator_seed"
 
         existing = self._find_node_by_type_label(canonical, label_v)
         if existing:
@@ -2679,6 +3039,70 @@ class ChatToolExecutor:
             "target": target.get("nodeLabel"),
             "label": label_v,
             "edge": _truncate(json.dumps(edge_value, default=str), 300),
+        }
+
+    def exclude_candidate(
+        self,
+        node_id: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Exclude a wrong-person candidate and remediate its fan-out.
+
+        Call this when the investigator says a matched person is
+        the wrong individual. The candidate's fingerprint is
+        recorded so the verification gate blocks that person
+        forever, and the candidate node plus nodes sourced only
+        from its fan-out are soft-deleted (snapshot retained;
+        revoking the exclusion restores them). The seed subject
+        and corroborated nodes are never deleted.
+
+        Args:
+            node_id: Element id of the wrong-person Individual.
+            reason: Why this is the wrong person (investigator's
+                words).
+
+        Returns:
+            Exclusion record with deleted-node summary.
+
+        Raises:
+            ValueError: Node missing/not an individual, or the
+                node is the primary subject.
+        """
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        props = node.get("nodeProperties") or {}
+        if str(props.get("investigation_role") or "") == "primary_subject":
+            raise ValueError(
+                "the primary subject cannot be excluded; correct the "
+                "seed anchors instead"
+            )
+        reason_v = _truncate(str(reason or "").strip(), 1000)
+        if not reason_v:
+            raise ValueError("reason is required for an exclusion")
+        from .exclusion_service import create_exclusion_service
+
+        sketch_id = self._require_sketch()
+        result = create_exclusion_service(self._db).create_exclusion(
+            UUID(sketch_id),
+            self._user_id,
+            node_id=str(node_id),
+            reason=reason_v,
+        )
+        return {
+            "status": "excluded",
+            "exclusion_id": result["id"],
+            "fingerprint": result["fingerprint"],
+            "deleted_node_count": result["deleted_node_count"],
+            "deleted_edge_count": result["deleted_edge_count"],
+            "deleted_nodes": result.get("deleted_nodes") or [],
+            "wrong_sources": result.get("wrong_sources") or [],
+            "note": (
+                "Wrong-person fan-out soft-deleted and the "
+                "fingerprint now blocks this candidate in the "
+                "verification gate. Re-run people-search enrichers "
+                "on the subject to find the correct person."
+            ),
         }
 
     def create_sketch(
@@ -4056,6 +4480,29 @@ class ChatToolExecutor:
                     phone=str(args["phone"]) if args.get("phone") else None,
                     email=str(args["email"]) if args.get("email") else None,
                     notes=str(args["notes"]) if args.get("notes") else None,
+                    middle_name=(
+                        str(args["middle_name"]) if args.get("middle_name") else None
+                    ),
+                    known_addresses=(
+                        list(args["known_addresses"])
+                        if isinstance(args.get("known_addresses"), list)
+                        else None
+                    ),
+                    prior_cities=(
+                        list(args["prior_cities"])
+                        if isinstance(args.get("prior_cities"), list)
+                        else None
+                    ),
+                    employment=(
+                        list(args["employment"])
+                        if isinstance(args.get("employment"), list)
+                        else None
+                    ),
+                    descriptors=(
+                        dict(args["descriptors"])
+                        if isinstance(args.get("descriptors"), dict)
+                        else None
+                    ),
                 )
             elif name == "create_node":
                 result = self.create_node(
@@ -4073,6 +4520,11 @@ class ChatToolExecutor:
                     str(args["source_node_id"]),
                     str(args["target_node_id"]),
                     str(args["label"]),
+                )
+            elif name == "exclude_candidate":
+                result = self.exclude_candidate(
+                    str(args["node_id"]),
+                    str(args["reason"]),
                 )
             elif name == "create_sketch":
                 result = self.create_sketch(

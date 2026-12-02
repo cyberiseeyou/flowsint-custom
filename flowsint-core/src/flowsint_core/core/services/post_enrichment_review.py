@@ -459,8 +459,19 @@ def _node_summary(props: Dict[str, Any]) -> Dict[str, Any]:
     return {k: props[k] for k in keep if props.get(k) not in (None, "")}
 
 
-def _host_merge_check(sketch_id: str, element_id: str) -> Optional[Dict[str, Any]]:
-    """Ask the host API to resolve one new person against the graph."""
+def _host_merge_check(
+    sketch_id: str,
+    element_id: str,
+    requester_email: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Ask the host API to resolve one new person against the graph.
+
+    The requester email (job owner) lets the host retry graph
+    reads with a token the investigation accepts: the host's
+    service account lacks access to investigations it was never
+    added to, which silently errored every merge check on the
+    Farrah sketch (2026-12-02).
+    """
     import urllib.request
 
     token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
@@ -468,11 +479,14 @@ def _host_merge_check(sketch_id: str, element_id: str) -> Optional[Dict[str, Any
     if token:
         headers["Authorization"] = f"Bearer {token}"
     # Anchor on the new node: host resolves it against everyone.
-    body = json.dumps({
+    body_dict: Dict[str, Any] = {
         "sketch_id": sketch_id,
         "node_id": element_id,
         "use_llm": False,
-    }).encode()
+    }
+    if requester_email:
+        body_dict["requester_email"] = requester_email
+    body = json.dumps(body_dict).encode()
     request = urllib.request.Request(
         f"{_HOST_API_BASE}/trigger-merge", data=body, method="POST",
         headers=headers,
@@ -860,19 +874,49 @@ def review_enrichment_delta(
         u for u in delta["new_nodes"]
         if node_types.get(u, "").lower() == "individual"
     ]
+    requester_email: Optional[str] = None
+    if getattr(job, "created_by", None):
+        try:
+            from ..models import Profile
+
+            profile = session.get(Profile, job.created_by)
+            if profile is not None:
+                requester_email = getattr(profile, "email", None)
+        except Exception:  # noqa: BLE001 - merge check still runs
+            requester_email = None
     for node_uuid in new_people[:MAX_MERGE_CHECKS]:
         try:
             result = _host_merge_check(
-                sketch_id, element_by_uuid[node_uuid]
+                sketch_id, element_by_uuid[node_uuid],
+                requester_email=requester_email,
             ) or {}
-            merge_checks.append({
+            check: Dict[str, Any] = {
                 "node_uuid": node_uuid,
                 "flagged": len(result.get("flagged") or []),
                 "merged": len(result.get("merges") or []),
                 "status": result.get("status"),
-            })
+            }
+            # Host errors must surface, never collapse to a bare
+            # status: a silent "error" hid a 403 for a whole
+            # investigation (Farrah, 2026-12-02).
+            if result.get("status") == "error" or result.get("error"):
+                check["error"] = str(
+                    result.get("error") or "host merge check failed"
+                )[:300]
+                if result.get("error_code"):
+                    check["error_code"] = str(result["error_code"])[:80]
+            merge_checks.append(check)
         except Exception as exc:  # noqa: BLE001
             merge_checks.append({"node_uuid": node_uuid, "error": str(exc)[:200]})
+    merge_check_errors = [
+        {
+            "node_uuid": c["node_uuid"],
+            "error": c["error"],
+            "error_code": c.get("error_code"),
+        }
+        for c in merge_checks
+        if c.get("error")
+    ]
 
     # LLM review over the delta + subject context.
     subjects = [
@@ -956,6 +1000,7 @@ def review_enrichment_delta(
             "new_edges": len(delta["new_edges"]),
         },
         "merge_checks": merge_checks,
+        "merge_check_errors": merge_check_errors,
         "inferences": review["inferences"],
         "next_tools": review["next_tools"],
         "dropped_next_tools": review.get("dropped_next_tools") or [],
@@ -1012,6 +1057,12 @@ def review_enrichment_delta(
         for t in review["next_tools"][:3]
     ]
     flagged = sum(1 for c in merge_checks if c.get("flagged"))
+    merge_error_note = ""
+    if merge_check_errors:
+        merge_error_note = (
+            f" Duplicate checks FAILED for {len(merge_check_errors)} "
+            f"person(s): {merge_check_errors[0]['error']}"
+        )
     record_activity(
         job.sketch_id,
         ActivityKind.AI_REVIEW,
@@ -1021,6 +1072,7 @@ def review_enrichment_delta(
             f"{len(review['inferences'])} assumption(s), "
             f"{len(review['next_tools'])} next tool(s) recommended"
             + (f", {flagged} possible duplicate(s) flagged" if flagged else "")
+            + merge_error_note
             + (". Next: " + " | ".join(top_tools) if top_tools else ".")
         ),
         meta={
@@ -1033,10 +1085,13 @@ def review_enrichment_delta(
             ],
             "merge_checks": len(merge_checks),
             "merge_flagged": flagged,
+            "merge_check_errors": merge_check_errors,
             "analysis_id": record.get("analysis_id"),
             "delta": record["delta"],
         },
         job_id=job.id,
-        status=ActivityStatus.DONE,
+        status=(
+            ActivityStatus.FAILED if merge_check_errors else ActivityStatus.DONE
+        ),
     )
     return record

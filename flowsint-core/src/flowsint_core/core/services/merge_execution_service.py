@@ -73,6 +73,24 @@ _ROLE_RANK = {
     "organization_contact": 1,
 }
 
+# Identity fields where an investigator-seeded side always wins a
+# merge conflict, regardless of collected_at (seed facts are
+# authoritative; enricher data never overwrites them).
+_SEED_IDENTITY_FIELDS = {
+    "full_name", "first_name", "middle_name", "last_name",
+    "birth_date", "current_address", "place_of_residence",
+    "seed_anchors", "known_addresses", "prior_cities",
+    "employment", "descriptors",
+}
+
+
+def _is_investigator_seeded(props: Dict[str, Any]) -> bool:
+    """True when a node's provenance includes investigator_seed."""
+    sources = props.get("sources")
+    if isinstance(sources, (list, tuple)) and "investigator_seed" in sources:
+        return True
+    return str(props.get("source") or "") == "investigator_seed"
+
 
 def _now_iso() -> str:
     """Current UTC time as an ISO-8601 string."""
@@ -123,10 +141,12 @@ def merge_node_properties(
     """Losslessly merge duplicate properties into canonical ones.
 
     Non-empty values win; conflicts go to the later
-    ``collected_at``; list and JSON-list fields union; aliases
-    union with both full names. The losing value of a scalar
-    conflict remains available in the duplicate's observations,
-    which re-point to the canonical node.
+    ``collected_at`` — except identity fields, where an
+    investigator-seeded side always wins regardless of timestamps
+    (seed facts are authoritative). List and JSON-list fields
+    union; aliases union with both full names. The losing value
+    of a scalar conflict remains available in the duplicate's
+    observations, which re-point to the canonical node.
 
     Args:
         canonical: Canonical node's properties.
@@ -139,6 +159,8 @@ def merge_node_properties(
     changed: List[str] = []
     canon_ts = _parse_ts(canonical.get("collected_at"))
     dup_ts = _parse_ts(duplicate.get("collected_at"))
+    canon_seeded = _is_investigator_seeded(canonical)
+    dup_seeded = _is_investigator_seeded(duplicate)
     for key, dup_val in duplicate.items():
         if key in _IDENTITY_FIELDS or key in _BOOKKEEPING_FIELDS:
             continue
@@ -163,6 +185,12 @@ def merge_node_properties(
                 merged[key] = dup_val
                 changed.append(key)
         elif dup_val not in (None, "", []) and str(canon_val) != str(dup_val):
+            if key in _SEED_IDENTITY_FIELDS and canon_seeded != dup_seeded:
+                # Seeded side wins identity conflicts outright.
+                if dup_seeded:
+                    merged[key] = dup_val
+                    changed.append(key)
+                continue
             if dup_ts > canon_ts:
                 merged[key] = dup_val
                 changed.append(key)

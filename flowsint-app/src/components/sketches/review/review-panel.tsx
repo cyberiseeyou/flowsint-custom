@@ -29,6 +29,7 @@ import { useGraphControls } from '@/stores/graph-controls-store'
 import { usePermissions } from '@/hooks/use-can'
 import { enricherService } from '@/api/enricher-service'
 import { sketchService } from '@/api/sketch-service'
+import { ExcludeWrongPersonButton } from '../exclude-wrong-person'
 import {
   investigationRecordsService,
   type Contradiction,
@@ -77,14 +78,18 @@ const CandidateCard = memo(
     candidate,
     busy,
     canEdit,
+    sketchId,
     onDecide,
-    onRetry
+    onRetry,
+    onExcluded
   }: {
     candidate: MergeCandidate
     busy: boolean
     canEdit: boolean
+    sketchId: string | null
     onDecide: (id: string, approve: boolean) => void
     onRetry: (id: string) => void
+    onExcluded: () => void
   }) => {
     const failed = candidate.status === 'failed' || candidate.status === 'partial_failure'
     return (
@@ -152,6 +157,24 @@ const CandidateCard = memo(
           >
             <RotateCcw className="h-3 w-3 mr-1" /> Retry merge
           </Button>
+        )}
+        {canEdit && sketchId && candidate.status === 'proposed' && (
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            <ExcludeWrongPersonButton
+              sketchId={sketchId}
+              nodeId={candidate.node_a_uuid}
+              personLabel={candidate.node_a_label ?? 'Person A'}
+              onExcluded={onExcluded}
+              compact
+            />
+            <ExcludeWrongPersonButton
+              sketchId={sketchId}
+              nodeId={candidate.node_b_uuid}
+              personLabel={candidate.node_b_label ?? 'Person B'}
+              onExcluded={onExcluded}
+              compact
+            />
+          </div>
         )}
       </div>
     )
@@ -1241,8 +1264,10 @@ export const ReviewPanel = memo(function ReviewPanel() {
               candidate={c}
               busy={busy}
               canEdit={canEdit}
+              sketchId={sketchId}
               onDecide={decide}
               onRetry={retryCandidate}
+              onExcluded={() => void load()}
             />
           ))}
 

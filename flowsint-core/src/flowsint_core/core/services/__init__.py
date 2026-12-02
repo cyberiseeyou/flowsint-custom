@@ -69,6 +69,11 @@ from .sketch_commands_service import (
     SketchCommandsService,
     create_sketch_commands_service,
 )
+from .exclusion_service import (
+    ExclusionService,
+    active_exclusion_fingerprints,
+    create_exclusion_service,
+)
 from .scan_service import ScanService, create_scan_service
 from .sketch_service import SketchService, create_sketch_service
 from .template_generator_service import (

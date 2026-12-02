@@ -952,6 +952,56 @@ class SketchAiState(Base):
     )
 
 
+class CandidateExclusion(Base):
+    """Investigator wrong-person exclusion for a sketch.
+
+    Records that a matched candidate is NOT the subject (Farrah E
+    matched for Farrah L, 2026-12-02). The fingerprint (name
+    parts, middles, birth year/month, city/state) is checked by
+    the person-verification gate before any other logic, so the
+    same wrong person can never fan out again. Creating an
+    exclusion soft-deletes the candidate node and its
+    fan-out-only nodes; the pre-deletion snapshot is retained
+    here so a revoke can restore them.
+    """
+
+    __tablename__ = "candidate_exclusions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, primary_key=True, default=uuid.uuid4
+    )
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    fingerprint = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="active"
+    )
+    node_uuid: Mapped[str] = mapped_column(String(64), nullable=True)
+    snapshot = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
+    excluded_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_candidate_exclusions_sketch_id", "sketch_id"),
+        Index("idx_candidate_exclusions_status", "status"),
+    )
+
+
 class Observation(Base):
     """One source-attributed value collected about a graph node.
 
