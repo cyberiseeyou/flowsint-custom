@@ -342,6 +342,81 @@ class CoResidenceTests(unittest.TestCase):
         self.assertEqual(service.suggest_relationships(SKETCH_ID, USER_ID), [])
 
 
+class FamilyEvidenceTests(unittest.TestCase):
+    """Shared identifier + same surname proposes kinship.
+
+    Mat's live case (2026-12-01): Roberta L Labaume (57) and
+    Britney Labaume (24) share a phone; the 33-year gap reads
+    as mother/daughter. A shared phone alone still proposes
+    nothing — the surname match is what makes it family
+    evidence, and the suggestion cites every leg of it.
+    """
+
+    def _labaume_setup(self) -> Any:
+        roberta = make_node("Individual", "Roberta L Labaume", {
+            "birth_date": "1969-09", "age": 57,
+        })
+        britney = make_node("Individual", "Britney Labaume", {
+            "birth_date": "2001-12", "age": 24,
+        })
+        phone = make_node("Phone", "+18126914605", {})
+        home = make_node("Location", "E Oak St, Brazil, IN", {
+            "city": "Brazil", "state": "IN",
+        })
+        edges = [
+            edge_with_props(roberta, phone, "HAS_PHONE",
+                            {"last_reported": "2021-04"}),
+            edge_with_props(britney, phone, "HAS_PHONE",
+                            {"last_reported": "2025-12"}),
+            edge_with_props(britney, home, "LIVES_AT",
+                            {"valid_from": "2023-01", "is_current": True}),
+            edge_with_props(roberta, home, "LIVED_AT",
+                            {"valid_from": "2015-01", "valid_until": "2020-06"}),
+        ]
+        return roberta, britney, phone, home, edges
+
+    def test_family_suggestion_with_parent_child_evidence(self) -> None:
+        roberta, britney, phone, home, edges = self._labaume_setup()
+        service = build(
+            [roberta, britney, phone, home], edges,
+            subjects=[subject_row(britney, "primary_subject")],
+        )
+        suggestions = service.suggest_relationships(SKETCH_ID, USER_ID)
+        self.assertEqual(len(suggestions), 1)
+        suggestion = suggestions[0]
+        self.assertEqual(suggestion["proposed_label"], "RELATED_TO")
+        evidence = suggestion["evidence"]
+        self.assertIn("Family evidence", evidence)
+        self.assertIn("+18126914605", evidence)
+        self.assertIn("same surname", evidence)
+        self.assertIn("32-year gap", evidence)
+        self.assertIn("parent/child", evidence)
+        self.assertIn("Brazil", evidence)
+        self.assertEqual(
+            suggestion["shared_identifiers"][0]["label"], "+18126914605"
+        )
+
+    def test_shared_phone_without_surname_match_suggests_nothing(self) -> None:
+        a = make_node("Individual", "Roberta L Labaume", {"age": 57})
+        b = make_node("Individual", "Britney Smith", {"age": 24})
+        phone = make_node("Phone", "+18126914605", {})
+        edges = [
+            edge_with_props(a, phone, "HAS_PHONE", {"last_reported": "2021-04"}),
+            edge_with_props(b, phone, "HAS_PHONE", {"last_reported": "2025-12"}),
+        ]
+        service = build([a, b, phone], edges)
+        self.assertEqual(service.suggest_relationships(SKETCH_ID, USER_ID), [])
+
+    def test_family_suggestion_dismissible(self) -> None:
+        roberta, britney, phone, home, edges = self._labaume_setup()
+        service = build([roberta, britney, phone, home], edges)
+        suggestion = service.suggest_relationships(SKETCH_ID, USER_ID)[0]
+        service.dismiss_suggestion(
+            SKETCH_ID, USER_ID, suggestion["key"], "relationship",
+        )
+        self.assertEqual(service.suggest_relationships(SKETCH_ID, USER_ID), [])
+
+
 class TemporalHelperTests(unittest.TestCase):
     """Month-precision period helpers."""
 

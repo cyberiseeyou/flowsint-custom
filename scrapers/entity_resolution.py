@@ -479,6 +479,69 @@ def _name_parts(normalized: str) -> Tuple[str, str, str]:
     return (tokens[0], " ".join(tokens[1:-1]), tokens[-1])
 
 
+def _middles_compatible(middle_a: str, middle_b: str) -> bool:
+    """Whether two middle-name strings can belong to one person.
+
+    Compatible when either is absent, they are equal, or one is
+    an initial (or initial sequence) of the other: "L" and
+    "Lee" agree; "A" and "B" do not. A generational suffix in
+    the middle slot (normalized names keep "jr" as a token)
+    must match exactly — Jr. is never silently the senior.
+    """
+    a = (middle_a or "").strip()
+    b = (middle_b or "").strip()
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    suffixes = {"jr", "sr", "ii", "iii", "iv"}
+    if a in suffixes or b in suffixes:
+        return False
+    return a[0] == b[0]
+
+
+def _reference_year(props: Dict[str, Any]) -> int:
+    """Year an age was reported, from collected_at when known."""
+    raw = str(props.get("collected_at") or "")
+    match = re.match(r"^(\d{4})", raw)
+    if match:
+        return int(match.group(1))
+    return datetime.now().year
+
+
+def _age_birth_consistent(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Tuple[bool, str]:
+    """Whether one side's age agrees with the other's birth year.
+
+    People-search records often carry an age on one node and a
+    birth month/year on its duplicate. Age 57 reported in 2026
+    and birth 1969-09 describe the same person; treating that
+    as no corroboration strands obvious duplicates in review.
+    Consistency allows one year of slack (the birthday may not
+    have occurred yet in the collection year).
+
+    Returns:
+        (consistent, evidence) — evidence cites the agreeing
+        pair, or "" when no age/birth pairing exists.
+    """
+    pairs = (
+        (_get_age(props_a), birth_key(props_b), _reference_year(props_a)),
+        (_get_age(props_b), birth_key(props_a), _reference_year(props_b)),
+    )
+    for age, birth, ref_year in pairs:
+        if age is None or not birth:
+            continue
+        birth_year = int(birth[:4])
+        implied = ref_year - age
+        if abs(implied - birth_year) <= 1:
+            return True, (
+                f"age {age} (reported {ref_year}) agrees with "
+                f"birth {birth}"
+            )
+    return False, ""
+
+
 def _is_nickname_variant(name_a: str, name_b: str) -> bool:
     """Check whether two normalized names differ only by nickname.
 
@@ -709,13 +772,22 @@ def _score_pair_verdict(
     same_city = bool(city_a and city_a == city_b)
     same_age = age_a is not None and age_a == age_b
 
-    fa, _ma, la = _name_parts(name_a)
-    fb, _mb, lb = _name_parts(name_b)
+    fa, ma, la = _name_parts(name_a)
+    fb, mb, lb = _name_parts(name_b)
     same_last = bool(la and la == lb)
     same_first_initial = bool(fa and fb and fa[0] == fb[0])
     # First+last agreement ignoring middle names/initials:
     # "Mathew Conder" vs "Mathew Logan Conder" agree on identity name.
     name_agree = bool(fa and fb and fa == fb and same_last)
+    # "Roberta L Labaume" vs "Roberta Lee Labaume": the middle
+    # initial expands to the middle name, so the full names
+    # agree too. Conflicting middle initials (James A vs
+    # James B) stay name_agree-only.
+    if name_agree and _middles_compatible(ma, mb):
+        same_name = True
+    age_birth_ok, age_birth_evidence = _age_birth_consistent(
+        props_a, props_b
+    )
 
     # Legal/preferred names: a court-sourced legal name matching
     # any of the other side's names (display, legal, preferred,
@@ -865,6 +937,19 @@ def _score_pair_verdict(
         )
         matched += ["full_name", "birth_date", "partial_identifier"]
         return {"verdict": "merge", "confidence": 0.85, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if (same_name or name_agree) and age_birth_ok:
+        # One record carries an age, the duplicate a birth
+        # month/year, and they agree: corroboration at the same
+        # strength as a shared birth year.
+        reasons.append(
+            f"name agrees ({name_a} vs {name_b}) and "
+            f"{age_birth_evidence}"
+        )
+        matched += ["full_name", "birth_date", "age"]
+        return {"verdict": "merge",
+                "confidence": 0.9,
+                "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
     if (same_name or name_agree) and partial_tier == "weak":
         reasons.append(
@@ -1292,15 +1377,25 @@ def _node_props(node: Dict[str, Any]) -> Dict[str, Any]:
     return props
 
 
-def _is_individual(props: Dict[str, Any]) -> bool:
+def _is_individual_type(props: Dict[str, Any]) -> bool:
     """Check whether a node is an Individual (either label case)."""
     label = (props.get("nodeLabel") or props.get("node_type") or "").lower()
     ntype = (props.get("nodeType") or props.get("node_type") or "").lower()
-    is_individual = "individual" in label or "individual" in ntype
+    return "individual" in label or "individual" in ntype
+
+
+def _is_merge_authorized(props: Dict[str, Any]) -> bool:
+    """Whether a person may anchor a merge (authorized roles only).
+
+    Relatives are unrestricted (Mat, 2026-12-01): family members
+    anchor merges alongside primary subjects. A restricted node
+    (associate, related_person, ...) never anchors — but it can
+    still be merged INTO an authorized duplicate: resolving a
+    restricted duplicate of an authorized person does not
+    enrich the restricted person, it removes the duplicate.
+    Pairs with no authorized side are never considered.
+    """
     role = str(props.get("investigation_role") or "").strip().lower()
-    # Relatives are unrestricted (Mat, 2026-12-01): family members are
-    # merge candidates alongside primary subjects. Associates and other
-    # restricted roles never are.
     restricted_roles = {
         "related_person", "candidate_subject", "associate", "witness", "organization_contact",
         "secondary_subject",
@@ -1312,11 +1407,15 @@ def _is_individual(props: Dict[str, Any]) -> bool:
         or (allowed == 1 and not isinstance(allowed, bool))
     )
     return (
-        is_individual
-        and role in {"primary_subject", "family_member"}
+        role in {"primary_subject", "family_member"}
         and allowed_ok
         and role not in restricted_roles
     )
+
+
+def _is_individual(props: Dict[str, Any]) -> bool:
+    """Authorized Individual (type + merge-authorized role)."""
+    return _is_individual_type(props) and _is_merge_authorized(props)
 
 
 def _already_merged(props: Dict[str, Any]) -> bool:
@@ -1337,20 +1436,61 @@ def _was_reviewed_distinct(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return b_id in a_distinct or a_id in b_distinct
 
 
+def _pick_canonical(
+    a_id: str,
+    b_id: str,
+    a: Dict[str, Any],
+    b: Dict[str, Any],
+    authorized_ids: Optional[set],
+) -> Tuple[str, str, Dict[str, Any], Dict[str, Any]]:
+    """Choose the canonical side of a merge pair.
+
+    An authorized node always wins over a restricted duplicate
+    (the merged person keeps the authorized role and edges);
+    otherwise the side with more identifying data wins, ties
+    keeping the earlier node.
+
+    Returns:
+        (canonical_id, duplicate_id, canonical, duplicate).
+    """
+    if authorized_ids is not None:
+        a_auth = a_id in authorized_ids
+        b_auth = b_id in authorized_ids
+        if a_auth != b_auth:
+            return (a_id, b_id, a, b) if a_auth else (b_id, a_id, b, a)
+    score_a = sum(
+        1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
+        if a.get(k)
+    )
+    score_b = sum(
+        1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
+        if b.get(k)
+    )
+    if score_b > score_a:
+        return b_id, a_id, b, a
+    return a_id, b_id, a, b
+
+
 def resolve_individuals(
     individuals: List[Dict[str, Any]],
     *,
     use_llm: bool = True,
+    authorized_ids: Optional[set] = None,
 ) -> Dict[str, Any]:
     """Resolve duplicates among a list of Individual property dicts.
 
     Each dict must carry ``element_id``. Already-merged nodes are
     skipped. Pairs already reviewed as distinct are skipped.
+    When ``authorized_ids`` is given, a pair is considered only
+    when at least one side is authorized — a restricted
+    duplicate of an authorized person resolves into them, but
+    two restricted people are never merged with each other.
 
     Args:
         individuals: List of Individual property dicts.
         use_llm: Whether to send MEDIUM pairs to the LLM. If False,
             MEDIUM pairs are flagged for human review instead.
+        authorized_ids: Element ids allowed to anchor a merge.
 
     Returns:
         {"merges": [{"canonical_id", "duplicate_id", "merged_props",
@@ -1381,6 +1521,10 @@ def resolve_individuals(
             b = working[b_id]
             if _already_merged(a) or _already_merged(b):
                 continue
+            if authorized_ids is not None and not (
+                a_id in authorized_ids or b_id in authorized_ids
+            ):
+                continue
             if _was_reviewed_distinct(a, b):
                 continue
             reviewed += 1
@@ -1403,17 +1547,12 @@ def resolve_individuals(
                 })
                 continue
             if verdict == "merge":
-                # Canonical = the one with more identifying data; tie
-                # goes to the earlier-created node.
-                score_a = sum(1 for k in ("birth_date", "phone", "email",
-                                          "place_of_residence", "age")
-                              if a.get(k))
-                score_b = sum(1 for k in ("birth_date", "phone", "email",
-                                          "place_of_residence", "age")
-                              if b.get(k))
-                if score_b > score_a:
-                    a, b = b, a
-                    a_id, b_id = b_id, a_id
+                # Canonical: an authorized node always wins over a
+                # restricted duplicate; otherwise the one with more
+                # identifying data (tie: earlier-created node).
+                a_id, b_id, a, b = _pick_canonical(
+                    a_id, b_id, a, b, authorized_ids
+                )
                 merged_props, changed = merge_properties(a, b)
                 working[a_id] = merged_props
                 merged_away.add(b_id)
@@ -1447,15 +1586,9 @@ def resolve_individuals(
                             "decision_source": "local_llm",
                         })
                     elif same is True and conf >= 0.7:
-                        score_a = sum(1 for k in ("birth_date", "phone", "email",
-                                                  "place_of_residence", "age")
-                                      if a.get(k))
-                        score_b = sum(1 for k in ("birth_date", "phone", "email",
-                                                  "place_of_residence", "age")
-                                      if b.get(k))
-                        if score_b > score_a:
-                            a, b = b, a
-                            a_id, b_id = b_id, a_id
+                        a_id, b_id, a, b = _pick_canonical(
+                            a_id, b_id, a, b, authorized_ids
+                        )
                         merged_props, changed = merge_properties(a, b)
                         working[a_id] = merged_props
                         merged_away.add(b_id)
@@ -1567,8 +1700,11 @@ def resolve_sketch(
     individuals: List[Dict[str, Any]] = []
     for node in nodes:
         props = _node_props(node)
-        if _is_individual(props) and not _already_merged(props):
+        if _is_individual_type(props) and not _already_merged(props):
             individuals.append(props)
+    authorized_ids = {
+        p["element_id"] for p in individuals if _is_merge_authorized(p)
+    }
 
     if anchor_id:
         anchor = next(
@@ -1580,9 +1716,13 @@ def resolve_sketch(
                     "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
         # Resolve the anchor against every other Individual.
         pairs = [anchor] + [p for p in individuals if p["element_id"] != anchor_id]
-        outcome = resolve_individuals(pairs, use_llm=use_llm)
+        outcome = resolve_individuals(
+            pairs, use_llm=use_llm, authorized_ids=authorized_ids
+        )
     else:
-        outcome = resolve_individuals(individuals, use_llm=use_llm)
+        outcome = resolve_individuals(
+            individuals, use_llm=use_llm, authorized_ids=authorized_ids
+        )
 
     # --- Apply the merges ---
     applied: List[Dict[str, Any]] = []

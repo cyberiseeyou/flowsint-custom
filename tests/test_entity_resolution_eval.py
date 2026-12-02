@@ -224,6 +224,136 @@ class EntityResolutionEvalTests(unittest.TestCase):
             f"birth conflict not reported: {result}",
         )
 
+    def test_age_agrees_with_birth_year_corroborates(self) -> None:
+        # Mat's live case: "Roberta Lee Labaume" (age 57, no
+        # DOB) vs "Roberta L Labaume" (born 1969-09). The
+        # middle initial expands to Lee, and age 57 reported
+        # in 2026 agrees with birth 1969 — a merge candidate,
+        # not a shrug.
+        a = person(
+            full_name="Roberta Lee Labaume", first_name="Roberta",
+            last_name="Labaume", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        b = person(
+            full_name="Roberta L Labaume", first_name="Roberta",
+            last_name="L Labaume", birth_date="1969-09", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        result = er.score_pair(a, b)
+        self.assertEqual(result["verdict"], "merge", result)
+        self.assertTrue(
+            any("age 57" in r for r in result["reasons"]), result
+        )
+
+    def test_age_birth_disagreement_does_not_corroborate(self) -> None:
+        a = person(
+            full_name="Roberta Lee Labaume", first_name="Roberta",
+            last_name="Labaume", age=40,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        b = person(
+            full_name="Roberta L Labaume", first_name="Roberta",
+            last_name="L Labaume", birth_date="1969-09",
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        result = er.score_pair(a, b)
+        self.assertNotEqual(result["verdict"], "merge", result)
+
+    def test_conflicting_middle_initials_not_same_name(self) -> None:
+        a = person(
+            full_name="James A Smith", first_name="James",
+            last_name="Smith", age=40,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        b = person(
+            full_name="James B Smith", first_name="James",
+            last_name="Smith", birth_date="1986-03",
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        result = er.score_pair(a, b)
+        # Middles conflict (A vs B), so the full names do not
+        # count as the same name; age/birth agreement still
+        # surfaces the pair for review rather than dropping it.
+        self.assertIn(result["verdict"], ("merge", "review"), result)
+        self.assertFalse(
+            er._middles_compatible("a", "b")
+        )
+        self.assertTrue(er._middles_compatible("l", "lee"))
+
+
+class AuthorizedPairTests(unittest.TestCase):
+    """Restricted duplicates resolve into authorized people.
+
+    A related_person node duplicating a family_member must be
+    mergeable (the merge removes the duplicate; it does not
+    enrich the restricted person), while two restricted nodes
+    are never merged with each other.
+    """
+
+    def _individual(self, element_id: str, **kw: Any) -> Dict[str, Any]:
+        props = person(**kw)
+        props["element_id"] = element_id
+        props["node_uuid"] = f"uuid-{element_id}"
+        props["node_label"] = props["full_name"]
+        return props
+
+    def test_restricted_duplicate_of_authorized_is_flagged(self) -> None:
+        authorized = self._individual(
+            "a1", full_name="Roberta Lee Labaume", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        restricted = self._individual(
+            "b1", full_name="Roberta L Labaume",
+            birth_date="1969-09", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        outcome = er.resolve_individuals(
+            [authorized, restricted], use_llm=False,
+            authorized_ids={"a1"},
+        )
+        flagged = outcome["flagged"] + outcome["merges"]
+        self.assertEqual(len(flagged), 1, outcome)
+        entry = flagged[0]
+        self.assertEqual(
+            {entry.get("a_id"), entry.get("b_id")} - {None},
+            {"a1", "b1"},
+        )
+
+    def test_two_restricted_never_merged(self) -> None:
+        a = self._individual(
+            "a1", full_name="Roberta Lee Labaume", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        b = self._individual(
+            "b1", full_name="Roberta L Labaume",
+            birth_date="1969-09", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        outcome = er.resolve_individuals(
+            [a, b], use_llm=False, authorized_ids=set(),
+        )
+        self.assertEqual(outcome["flagged"], [])
+        self.assertEqual(outcome["merges"], [])
+        self.assertEqual(outcome["reviewed"], 0)
+
+    def test_authorized_side_is_canonical(self) -> None:
+        authorized = self._individual(
+            "a1", full_name="Roberta Lee Labaume", age=57,
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        restricted = self._individual(
+            "b1", full_name="Roberta L Labaume",
+            birth_date="1969-09", age=57,
+            phones=["8126914605"],
+            collected_at="2026-12-01T00:00:00+00:00",
+        )
+        canon_id, dup_id, _c, _d = er._pick_canonical(
+            "b1", "a1", restricted, authorized, {"a1"},
+        )
+        self.assertEqual(canon_id, "a1")
+        self.assertEqual(dup_id, "b1")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

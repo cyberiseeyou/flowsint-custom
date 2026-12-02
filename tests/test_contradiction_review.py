@@ -317,14 +317,19 @@ def value_conflict_setup() -> Any:
 
 
 def identity_conflict_setup() -> Any:
-    """Two Individuals sharing a phone, with conflicting births."""
+    """Two same-named Individuals sharing a phone, births apart.
+
+    Name agreement + birth conflict is the only identity
+    contradiction shape: the nodes plausibly name one person
+    (or namesakes), so a human/AI decision is genuinely needed.
+    """
     a = make_node(
         "Individual", "Mathew Conder",
         {"full_name": "Mathew Conder", "birth_date": "1991-10-16"},
     )
     b = make_node(
-        "Individual", "Michael Conder",
-        {"full_name": "Michael Conder", "birth_date": "1990-01-01"},
+        "Individual", "Mathew Conder",
+        {"full_name": "Mathew Conder", "birth_date": "1985-03-01"},
     )
     phone = make_node("Phone", "8122516879", {"phone": "8122516879"})
     edges = [
@@ -531,7 +536,7 @@ class FactsTests(unittest.TestCase):
         )[0]
         facts = service._contradiction_facts(uuid.uuid4(), contradiction)
         self.assertTrue(facts["name_similarity"]["same_last_name"])
-        self.assertFalse(facts["name_similarity"]["same_first_name"])
+        self.assertTrue(facts["name_similarity"]["same_first_name"])
         self.assertEqual(facts["person_a"]["linked"]["phones"]["count"], 1)
         self.assertEqual(len(facts["shared_identifiers"]), 1)
 
@@ -548,7 +553,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.sketch_id = uuid.uuid4()
         self.user_id = uuid.uuid4()
         self.contradiction = self.service.find_contradictions(
-            self.sketch_id, self.user_id
+            self.sketch_id, self.user_id, _auto_review=False
         )[0]
 
     def test_find_contradictions_annotates_key_and_state(self) -> None:
@@ -729,11 +734,56 @@ class NormalizationTests(unittest.TestCase):
         ])
         self.assertEqual(result, [])
 
-    def test_different_addresses_still_conflict(self) -> None:
+    def test_person_addresses_accumulate_not_conflict(self) -> None:
+        # Mat (2026-12-01): a person has multiple addresses over
+        # time; two different reported addresses are a past and a
+        # current address, not a contradiction. Location nodes
+        # with residence periods carry the timeline.
         result = self._contradictions("current_address", [
             ('{"street": "2125 N 26th St", "city": "Terre Haute", "state": "IN", "zip": "47804"}', "tps"),
             ('{"street": "897 Michigan Ave", "city": "Battle Creek", "state": "MI", "zip": "49014"}', "anywho"),
         ])
+        self.assertEqual(result, [])
+
+    def test_person_zip_components_do_not_conflict(self) -> None:
+        result = self._contradictions("zip", [
+            ("47804", "tps"),
+            ("49014", "anywho"),
+        ])
+        self.assertEqual(result, [])
+
+    def test_empty_value_never_conflicts(self) -> None:
+        # A source that did not report a ZIP does not contradict
+        # one that did (live case: '' vs '17401' on one Location).
+        location = make_node("Location", "Oak Ln, York, US", {"zip": ""})
+        observations = [
+            make_observation(location.uuid, "zip", "", "anywho"),
+            make_observation(location.uuid, "zip", "17401", "tps"),
+        ]
+        service = build_service([location], [], observations)
+        result = [
+            c for c in service.find_contradictions(
+                uuid.uuid4(), uuid.uuid4(), _auto_review=False
+            )
+            if c.get("property") == "zip"
+        ]
+        self.assertEqual(result, [])
+
+    def test_location_zip_conflict_still_raised(self) -> None:
+        # Same address node, two different reported ZIPs: a real
+        # source disagreement worth review.
+        location = make_node("Location", "Oak Ln, York, US", {"zip": "17401"})
+        observations = [
+            make_observation(location.uuid, "zip", "17401", "tps"),
+            make_observation(location.uuid, "zip", "17402", "anywho"),
+        ]
+        service = build_service([location], [], observations)
+        result = [
+            c for c in service.find_contradictions(
+                uuid.uuid4(), uuid.uuid4(), _auto_review=False
+            )
+            if c.get("property") == "zip"
+        ]
         self.assertEqual(len(result), 1)
 
     def test_aliases_union_not_conflict(self) -> None:
@@ -791,3 +841,85 @@ class NormalizationTests(unittest.TestCase):
             ("(812) 841-4949", "anywho"),
         ])
         self.assertEqual(result, [])
+
+
+class DifferentPeopleTests(unittest.TestCase):
+    """Two different people sharing a phone: no contradiction.
+
+    Mat's live case (2026-12-01): Roberta L Labaume (57) vs
+    Britney Labaume (24) share +18126914605. Different first
+    names + different birth dates = two people (likely mother
+    and daughter), connected through the phone node — not an
+    identity conflict cluttering the review box.
+    """
+
+    def _pair_service(self, a_birth: str, b_birth: str, repo: Any = None) -> Any:
+        a = make_node(
+            "Individual", "Roberta L Labaume",
+            {"full_name": "Roberta L Labaume", "birth_date": a_birth, "age": 57},
+        )
+        b = make_node(
+            "Individual", "Britney Labaume",
+            {"full_name": "Britney Labaume", "birth_date": b_birth, "age": 24},
+        )
+        phone = make_node("Phone", "+18126914605", {"phone": "+18126914605"})
+        edges = [
+            make_edge(a, phone, "HAS_PHONE"),
+            make_edge(b, phone, "HAS_PHONE"),
+        ]
+        return build_service([a, b, phone], edges, [], repo)
+
+    def test_different_people_no_identity_conflict(self) -> None:
+        service = self._pair_service("1969-09", "2001-12")
+        result = service.find_contradictions(
+            uuid.uuid4(), uuid.uuid4(), _auto_review=False
+        )
+        self.assertEqual(
+            [c for c in result if c["kind"] == "identity_conflict"], []
+        )
+
+    def test_namesakes_far_apart_auto_resolved_distinct(self) -> None:
+        # Same name, birth years 32 apart: AI review runs on
+        # fetch and the conclusive different-people verdict
+        # resolves without a click.
+        a = make_node(
+            "Individual", "James Labaume",
+            {"full_name": "James Labaume", "birth_date": "1954-01"},
+        )
+        b = make_node(
+            "Individual", "James Labaume",
+            {"full_name": "James Labaume", "birth_date": "1986-05"},
+        )
+        phone = make_node("Phone", "+18126914605", {"phone": "+18126914605"})
+        edges = [
+            make_edge(a, phone, "HAS_PHONE"),
+            make_edge(b, phone, "HAS_PHONE"),
+        ]
+        repo = FakeContradictionReviewRepo()
+        service = build_service([a, b, phone], edges, [], repo)
+        install_fake_services(service._test_graph)
+        service._llm_verdict = lambda c, f: None  # type: ignore[method-assign]
+        result = service.find_contradictions(uuid.uuid4(), uuid.uuid4())
+        conflicts = [c for c in result if c["kind"] == "identity_conflict"]
+        self.assertEqual(len(conflicts), 1)
+        self.assertIsNotNone(conflicts[0]["ai_review"])
+        self.assertEqual(
+            conflicts[0]["ai_review"]["verdict"], "different_people"
+        )
+        self.assertTrue(conflicts[0]["resolved"])
+        self.assertEqual(
+            conflicts[0]["resolution"]["action"], "mark_distinct"
+        )
+
+    def test_small_gap_stays_for_investigator(self) -> None:
+        # Same name, 6-year gap: verdict attaches, no auto-resolve.
+        a, b, phone, edges = identity_conflict_setup()
+        repo = FakeContradictionReviewRepo()
+        service = build_service([a, b, phone], edges, [], repo)
+        install_fake_services(service._test_graph)
+        service._llm_verdict = lambda c, f: None  # type: ignore[method-assign]
+        result = service.find_contradictions(uuid.uuid4(), uuid.uuid4())
+        conflicts = [c for c in result if c["kind"] == "identity_conflict"]
+        self.assertEqual(len(conflicts), 1)
+        self.assertIsNotNone(conflicts[0]["ai_review"])
+        self.assertFalse(conflicts[0]["resolved"])

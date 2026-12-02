@@ -20,7 +20,7 @@ never as success.
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
@@ -174,8 +174,15 @@ class IndividualToMergeEnricher(Enricher):
 
     def _run_on_host(
         self, sketch_id: str, node_id: Optional[str]
-    ) -> Optional[Dict[str, Any]]:
-        """Call the host API merge endpoint for this sketch."""
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Call the host API merge endpoint for this sketch.
+
+        Returns:
+            (outcome, error): the resolution outcome on success,
+            or (None, error text) when the host could not run —
+            the caller must surface that as an incomplete job,
+            never a silent success.
+        """
         Logger.info(
             self.sketch_id,
             {"message": f"[Merge] Resolving duplicates in sketch {sketch_id}..."},
@@ -187,22 +194,25 @@ class IndividualToMergeEnricher(Enricher):
         )
         if status == 200:
             if data.get("status") == "error":
+                error = str(data.get("error") or "host merge error")
                 Logger.error(
                     self.sketch_id,
-                    {"message": f"[Merge] API returned error: {data.get('error')}"},
+                    {"message": f"[Merge] API returned error: {error}"},
                 )
-                return None
-            return data
+                return None, error
+            return data, None
+        error = f"host API status {status}: {data.get('error', '')}"
         Logger.error(
             self.sketch_id,
-            {"message": f"[Merge] API request failed with status {status}: {data.get('error', '')}"},
+            {"message": f"[Merge] API request failed: {error}"},
         )
-        return None
+        return None, error
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Resolve duplicates for the input Individual(s)."""
         enriched: List[OutputType] = []
         self._extracted_data = []
+        errors: List[str] = []
 
         seen_anchors: set = set()
         for ind in data:
@@ -211,7 +221,10 @@ class IndividualToMergeEnricher(Enricher):
                 continue
             if anchor_id:
                 seen_anchors.add(anchor_id)
-            outcome = self._run_on_host(self.sketch_id, anchor_id)
+            outcome, error = self._run_on_host(self.sketch_id, anchor_id)
+            if error:
+                errors.append(error)
+                continue
             if not outcome:
                 continue
             self._extracted_data.append(outcome)
@@ -231,6 +244,19 @@ class IndividualToMergeEnricher(Enricher):
                     collected_at=datetime.now(timezone.utc).isoformat(),
                 ))
 
+        if errors:
+            # A failed host run means duplicates were NOT checked;
+            # report incomplete instead of a silent success.
+            self._job_outcome = {
+                "status": "incomplete",
+                "reason": (
+                    "merge resolution did not run: "
+                    + "; ".join(errors)
+                ),
+                "suggested_prerequisites": [],
+                "sources_checked": [],
+                "sources_unchecked": ["entity_resolution"],
+            }
         return enriched
 
     def postprocess(

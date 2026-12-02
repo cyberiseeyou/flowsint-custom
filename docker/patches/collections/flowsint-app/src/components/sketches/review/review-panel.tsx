@@ -750,6 +750,14 @@ const RelationshipSuggestionCard = memo(
         <p className="text-sm font-medium leading-snug">
           {suggestion.node_a_label} ↔ {suggestion.node_b_label}
         </p>
+        {(suggestion.shared_identifiers?.length ?? 0) > 0 && (
+          <p className="text-[11px] text-muted-foreground">
+            Shared:{' '}
+            {suggestion.shared_identifiers
+              ?.map((i) => `${i.type.toLowerCase()} ${i.label}`)
+              .join(', ')}
+          </p>
+        )}
         <p className="text-[11px] text-muted-foreground leading-relaxed">{suggestion.evidence}</p>
         {canEdit && (
           <div className="flex items-center gap-2">
