@@ -14,6 +14,18 @@ export interface EnricherParamSchemaItem {
   description: string
   default: string
   required: boolean
+  provider?: string
+}
+
+// Per-user key status attached by GET /enrichers (Track C).
+// The registry catalog below carries its own RequiredKey shape
+// from GET /enrichers/registry.
+export interface EnricherRequiredKey {
+  name: string
+  provider: string
+  required: boolean
+  configured: boolean
+  source: 'vault' | 'env' | 'missing'
 }
 
 export interface Enricher {
@@ -30,6 +42,7 @@ export interface Enricher {
   required_params: boolean
   params: Record<string, string>
   params_schema: EnricherParamSchemaItem[]
+  required_keys?: EnricherRequiredKey[]
   settings?: Record<string, string>
   icon: string | null
   wobblyType?: boolean
@@ -91,4 +104,73 @@ export interface EnricherData {
 export interface EnricherItemProps {
   enricher: Enricher
   category: string
+}
+
+// ================================
+// REGISTRY CATALOG (GET /enrichers/registry)
+// ================================
+
+export type EnricherPosture = 'passive' | 'standard' | 'active'
+export type EnricherSource = 'host' | 'core' | 'template'
+export type EnricherKeyStatus = 'ready' | 'missing_key' | 'no_key_needed'
+
+export interface RequiredKey {
+  name: string
+  description: string | null
+  required: boolean
+  configured: boolean
+  configured_via: 'vault' | 'env' | null
+}
+
+export interface EnricherRunStats {
+  runs: number
+  succeeded: number
+  incomplete: number
+  failed: number
+  cancelled: number
+  success_rate: number | null
+  avg_created_nodes: number | null
+  avg_duration_seconds: number | null
+  last_run_at: string | null
+  last_status: string | null
+}
+
+export interface RegistryEntry {
+  name: string
+  class_name: string | null
+  module: string | null
+  description: string | null
+  documentation: string | null
+  category: string | null
+  inputs: EnricherIO | null
+  outputs: EnricherIO | null
+  params_schema: EnricherParamSchemaItem[]
+  required_params: boolean | null
+  icon: string | null
+  source: EnricherSource
+  posture: EnricherPosture
+  posture_rationale: string
+  posture_reviewed: boolean
+  required_keys: RequiredKey[]
+  key_status: EnricherKeyStatus
+  stats: EnricherRunStats
+}
+
+export interface EnricherRecentRun {
+  job_id: string
+  sketch_id: string | null
+  investigation_id: string | null
+  status: string
+  records_returned: number | null
+  created_nodes: number | null
+  duration_seconds: number | null
+  target_labels: string[]
+  error: string | null
+  started_at: string | null
+  completed_at: string | null
+  created_at: string | null
+}
+
+export interface EnricherDetail extends RegistryEntry {
+  recent_runs: EnricherRecentRun[]
 }

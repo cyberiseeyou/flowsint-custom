@@ -31,6 +31,10 @@ export default function RootLayout({ children }: LayoutProps) {
   const currentNode = useGraphStore((s) => s.getCurrentNode())
   const currentEdge = useGraphStore((s) => s.getCurrentEdge())
   const { id, type } = useParams({ strict: false })
+  // Sketch graph pages render the dockable workspace, which owns the
+  // left tab-stack, details inspector, and console as dock panels.
+  // The fixed slots below serve every other route.
+  const isGraphWorkspace = type === 'graph' && !!id
 
   // Set up keyboard shortcut for chat panel
   useKeyboardShortcut({
@@ -130,7 +134,7 @@ export default function RootLayout({ children }: LayoutProps) {
   // Memoize the entire layout content to prevent unnecessary re-renders
   const layoutContent = useMemo(
     () => (
-      <div className="flex flex-col h-screen w-screen overflow-hidden">
+      <div className="flex flex-col h-screen w-screen overflow-clip">
         {/* Top navbar */}
         <TopNavbar />
         {/* Main layout */}
@@ -155,7 +159,7 @@ export default function RootLayout({ children }: LayoutProps) {
                     autoSaveId="conditional3"
                     className="h-full"
                   >
-                    {isOpenPanel && (
+                    {isOpenPanel && !isGraphWorkspace && (
                       <>
                         <ResizablePanel
                           id="sidebar"
@@ -179,7 +183,7 @@ export default function RootLayout({ children }: LayoutProps) {
                     <ResizablePanel className="h-full w-full" id="children" order={3}>
                       <>{children}</>
                     </ResizablePanel>
-                    {detailsPanelSection}
+                    {!isGraphWorkspace && detailsPanelSection}
                   </ResizablePanelGroup>
                 </ResizablePanel>
 
@@ -196,6 +200,7 @@ export default function RootLayout({ children }: LayoutProps) {
       isOpenPanel,
       isOpenAnalysis,
       isOpenDetails,
+      isGraphWorkspace,
       id,
       children,
       detailsPanelSection,

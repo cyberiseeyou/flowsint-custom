@@ -132,7 +132,7 @@ export function TemplateEditor({ templateId, initialContent, importedYaml }: Tem
     onSuccess: (data) => {
       toast.success('Template created successfully')
       queryClient.invalidateQueries({ queryKey: ['template', 'enrichers'] })
-      navigate({ to: `/dashboard/enrichers/${data.id}` as string })
+      navigate({ to: `/dashboard/settings/templates/${data.id}` as string })
     },
     onError: (error) => {
       toast.error(`Failed to create: ${error.message}`)
@@ -161,7 +161,7 @@ export function TemplateEditor({ templateId, initialContent, importedYaml }: Tem
     onSuccess: () => {
       toast.success('Template deleted')
       queryClient.invalidateQueries({ queryKey: ['template', 'enrichers'] })
-      navigate({ to: '/dashboard/enrichers' })
+      navigate({ to: '/dashboard/settings/templates' })
     },
     onError: (error) => {
       toast.error(`Failed to delete: ${error.message}`)
@@ -329,7 +329,7 @@ export function TemplateEditor({ templateId, initialContent, importedYaml }: Tem
             setActiveTab('editor')
             setTimeout(() => chatRef.current?.focusInput(), 50)
           }}
-          onNavigateBack={() => navigate({ to: '/dashboard/enrichers' })}
+          onNavigateBack={() => navigate({ to: '/dashboard/settings/templates' })}
         />
 
         {/* Tab Bar */}

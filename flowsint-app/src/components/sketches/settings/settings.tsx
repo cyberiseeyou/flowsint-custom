@@ -777,10 +777,7 @@ function SelectSetting({
   )
 }
 
-export function KeyboardShortcuts() {
-  const keyboardShortcutsOpen = useGraphSettingsStore((s) => s.keyboardShortcutsOpen)
-  const setKeyboardShortcutsOpen = useGraphSettingsStore((s) => s.setKeyboardShortcutsOpen)
-
+export function KeyboardShortcutsContent() {
   const isMac = isMacOS()
   const modKey = isMac ? '⌘' : 'Ctrl'
 
@@ -822,35 +819,92 @@ export function KeyboardShortcuts() {
   ]
 
   return (
+    <div className="space-y-6">
+      {shortcuts.map((category) => (
+        <div key={category.category} className="space-y-3">
+          <h3 className="text-sm font-semibold text-foreground/80 uppercase tracking-wide">
+            {category.category}
+          </h3>
+          <div className="space-y-2">
+            {category.items.map((item) => (
+              <div
+                key={item.key}
+                className="flex items-center justify-between py-2 px-3 rounded-md bg-muted/50"
+              >
+                <span className="text-sm text-muted-foreground">{item.description}</span>
+                <kbd className="inline-flex items-center gap-1 rounded border bg-background px-2 py-1 text-xs font-mono font-medium text-foreground">
+                  {item.key}
+                </kbd>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export function KeyboardShortcuts() {
+  const keyboardShortcutsOpen = useGraphSettingsStore((s) => s.keyboardShortcutsOpen)
+  const setKeyboardShortcutsOpen = useGraphSettingsStore((s) => s.setKeyboardShortcutsOpen)
+
+  return (
     <Sheet open={keyboardShortcutsOpen} onOpenChange={setKeyboardShortcutsOpen}>
       <SheetContent className="w-full sm:max-w-lg overflow-y-auto py-3">
         <SheetHeader>
           <SheetTitle>Keyboard Shortcuts</SheetTitle>
           <SheetDescription>Here is the list of all available keyboard shortcuts.</SheetDescription>
         </SheetHeader>
-        <div className="space-y-6 mt-6  p-4">
-          {shortcuts.map((category) => (
-            <div key={category.category} className="space-y-3">
-              <h3 className="text-sm font-semibold text-foreground/80 uppercase tracking-wide">
-                {category.category}
-              </h3>
-              <div className="space-y-2">
-                {category.items.map((item) => (
-                  <div
-                    key={item.key}
-                    className="flex items-center justify-between py-2 px-3 rounded-md bg-muted/50"
-                  >
-                    <span className="text-sm text-muted-foreground">{item.description}</span>
-                    <kbd className="inline-flex items-center gap-1 rounded border bg-background px-2 py-1 text-xs font-mono font-medium text-foreground">
-                      {item.key}
-                    </kbd>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ))}
+        <div className="mt-6 p-4">
+          <KeyboardShortcutsContent />
         </div>
       </SheetContent>
     </Sheet>
+  )
+}
+
+/**
+ * Graph display settings (general + graph categories and node colors),
+ * rendered without the sketch-settings sheet chrome so the Settings →
+ * Display page can embed the same controls as the in-sketch Ctrl+G modal.
+ * The sketch-only "information" section is intentionally excluded.
+ */
+export function GraphDisplaySettings() {
+  const settings = useGraphSettingsStore((s) => s.settings)
+  const [activeSection, setActiveSection] = useState('general')
+
+  const displayCategories = Object.keys(settings).filter((category) => category !== 'information')
+
+  return (
+    <Tabs value={activeSection} onValueChange={setActiveSection} className="flex flex-col">
+      <TabsList className="w-full h-auto flex">
+        {displayCategories.map((category: string) => (
+          <TabsTrigger key={category} value={category} className="capitalize h-9">
+            {category}
+          </TabsTrigger>
+        ))}
+        <TabsTrigger value="nodecolors" className="h-9">
+          Node
+        </TabsTrigger>
+      </TabsList>
+      <div className="py-4">
+        {displayCategories.map((category: string) => (
+          <TabsContent key={category} value={category} className="mt-0">
+            <DynamicSection
+              categoryId={category}
+              // @ts-ignore - category shape comes from the settings store
+              category={settings[category]}
+              // @ts-ignore - title/description are optional on categories
+              title={settings[category]?.title}
+              // @ts-ignore - title/description are optional on categories
+              description={settings[category]?.description}
+            />
+          </TabsContent>
+        ))}
+        <TabsContent value="nodecolors" className="mt-0">
+          <NodeColorsSection />
+        </TabsContent>
+      </div>
+    </Tabs>
   )
 }

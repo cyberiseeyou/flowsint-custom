@@ -12,7 +12,10 @@ import { useMemo } from 'react'
  */
 export const PersistentLogPanel = () => {
   const isOpenConsole = useLayoutStore((s) => s.isOpenConsole)
-  const { id } = useParams({ strict: false })
+  const { id, type } = useParams({ strict: false })
+  // On sketch graph pages the console is a dockable panel inside the
+  // workspace; the shell keeps only the status bar.
+  const isGraphWorkspace = type === 'graph' && !!id
 
   // Create a memoized LogPanel that persists across re-renders
   // This ensures the same instance is used whether console is open or closed
@@ -22,7 +25,7 @@ export const PersistentLogPanel = () => {
   }, [id])
 
   // Don't render anything if there's no id
-  if (!id) {
+  if (!id || isGraphWorkspace) {
     return (
       <div className="h-8 shrink-0 border-t">
         <StatusBar />

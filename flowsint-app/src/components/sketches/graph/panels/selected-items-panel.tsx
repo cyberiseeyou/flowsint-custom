@@ -14,7 +14,6 @@ import { Badge } from '@/components/ui/badge'
 import LaunchFlow from '../../launch-enricher'
 import { TypeBadge } from '@/components/type-badge'
 import { useParams } from '@tanstack/react-router'
-import { useGraphSettingsStore } from '@/stores/graph-settings-store'
 import { usePermissions } from '@/hooks/use-can'
 
 const SelectedItemsPanel = () => {
@@ -84,7 +83,6 @@ const ActionBar = () => {
   const removeNodes = useGraphStore((s) => s.removeNodes)
   const openChat = useLayoutStore((s) => s.openChat)
   const clearSelectedNodes = useGraphStore((s) => s.clearSelectedNodes)
-  const settings = useGraphSettingsStore((s) => s.settings)
 
 
   // Ask AI dialog
@@ -132,7 +130,7 @@ const ActionBar = () => {
   return (
     <div className="flex items-center gap-1">
       <TooltipProvider>
-        {canEdit && Boolean(settings?.general?.showFlow?.value) &&
+        {canEdit &&
           <Tooltip>
             <TooltipTrigger asChild>
               <div>

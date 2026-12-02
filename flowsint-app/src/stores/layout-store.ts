@@ -7,6 +7,7 @@ interface LayoutStore {
   isOpenDetails: boolean
   isOpenChat: boolean
   isOpenAnalysis: boolean
+  isSidebarCollapsed: boolean
   chatWidth: number
   chatHeight: number
   openConsole: () => void
@@ -15,6 +16,7 @@ interface LayoutStore {
   toggleChat: () => void
   toggleDetails: () => void
   toggleAnalysis: () => void
+  toggleSidebar: () => void
   closePanel: () => void
   openPanel: () => void
   closeChat: () => void
@@ -36,6 +38,7 @@ export const useLayoutStore = create<LayoutStore>()(
       isOpenDetails: false,
       isOpenChat: false,
       isOpenAnalysis: false,
+      isSidebarCollapsed: false,
       chatWidth: 500,
       chatHeight: 600,
       activeTab: 'entities',
@@ -46,6 +49,7 @@ export const useLayoutStore = create<LayoutStore>()(
       toggleDetails: () => set((state) => ({ isOpenDetails: !state.isOpenDetails })),
       toggleChat: () => set((state) => ({ isOpenChat: !state.isOpenChat })),
       toggleAnalysis: () => set((state) => ({ isOpenAnalysis: !state.isOpenAnalysis })),
+      toggleSidebar: () => set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
       closePanel: () => set({ isOpenPanel: false }),
       openPanel: () => set({ isOpenPanel: true }),
       closeChat: () => set({ isOpenChat: false }),
@@ -61,6 +65,7 @@ export const useLayoutStore = create<LayoutStore>()(
       name: 'layout-storage',
       partialize: (state) => ({
         isOpenPanel: state.isOpenPanel,
+        isSidebarCollapsed: state.isSidebarCollapsed,
         isOpenAnalysis: state.isOpenAnalysis,
         isOpenDetails: state.isOpenDetails,
         chatWidth: state.chatWidth,

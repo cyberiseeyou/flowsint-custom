@@ -22,8 +22,54 @@ import { flowService } from '@/api/flow-service'
 import { Link, useParams } from '@tanstack/react-router'
 import { capitalizeFirstLetter } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Search, FileCode2, Zap, PlusIcon, GitBranch, FileX, Sparkles } from 'lucide-react'
-import { Enricher, Flow } from '@/types'
+import { Search, FileCode2, Zap, PlusIcon, GitBranch, FileX, Sparkles, KeyRound, TriangleAlert } from 'lucide-react'
+import { Enricher, EnricherRequiredKey, Flow } from '@/types'
+import { Badge } from '@/components/ui/badge'
+
+function RequiredKeyStatus({ keys }: { keys?: EnricherRequiredKey[] }) {
+  if (!keys || keys.length === 0) return null
+  return (
+    <div className="flex flex-col gap-1.5 pl-7">
+      {keys.map((key) =>
+        key.configured ? (
+          <div key={key.name} className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <KeyRound className="h-3 w-3" />
+            <span>
+              {key.provider} key configured ({key.source === 'vault' ? 'Vault' : 'Environment'})
+            </span>
+          </div>
+        ) : key.required ? (
+          <div key={key.name} className="flex items-center gap-2 text-xs">
+            <Badge variant="outline" className="border-amber-500/50 text-amber-600 dark:text-amber-400">
+              <TriangleAlert className="h-3 w-3 mr-1" />
+              Needs {key.provider} key
+            </Badge>
+            <Link
+              to="/dashboard/settings/vault"
+              className="text-primary underline-offset-2 hover:underline"
+              onClick={(e) => e.stopPropagation()}
+            >
+              Configure
+            </Link>
+          </div>
+        ) : (
+          <div key={key.name} className="flex items-center gap-2 text-xs text-muted-foreground">
+            <KeyRound className="h-3 w-3" />
+            <span>Optional {key.provider} key not configured — runs keyless where supported.</span>
+            <Link
+              to="/dashboard/settings/vault"
+              className="text-primary underline-offset-2 hover:underline"
+              onClick={(e) => e.stopPropagation()}
+            >
+              Configure
+            </Link>
+          </div>
+        )
+      )}
+    </div>
+  )
+}
+import { FlowExecutionDialog } from '@/components/flows/flow-execution-dialog'
 
 const LaunchEnricherOrFlowPanel = memo(
   ({ values, type, children, disabled }: { values: string[]; type: string; children?: React.ReactNode, disabled?: boolean }) => {
@@ -35,6 +81,10 @@ const LaunchEnricherOrFlowPanel = memo(
     const [activeTab, setActiveTab] = useState('enrichers')
     const [enrichersSearchQuery, setEnrichersSearchQuery] = useState('')
     const [flowsSearchQuery, setFlowsSearchQuery] = useState('')
+    const [launchedExecution, setLaunchedExecution] = useState<{
+      executionId: string
+      flowName: string
+    } | null>(null)
 
     const { data: enrichers, isLoading: isLoadingEnrichers } = useQuery({
       queryKey: ['enrichers', type],
@@ -72,19 +122,28 @@ const LaunchEnricherOrFlowPanel = memo(
       setSelectedEnricher(enricher)
     }, [])
 
-    const handleLaunchPanel = useCallback(() => {
+    const handleLaunchPanel = useCallback(async () => {
       if (selectedEnricher) {
         // Check if it's an Enricher or Flow based on the active tab
         if (activeTab === 'enrichers') {
           // For enrichers, use name
           launchEnricher(values, (selectedEnricher as Enricher).name, sketch_id)
+          handleCloseModal()
         } else {
-          // For flows, use id
-          launchFlow(values, (selectedEnricher as Flow).id, sketch_id)
+          // For flows, use id; open the live execution view so
+          // the investigator watches steps run.
+          const flow = selectedEnricher as Flow
+          const result = await launchFlow(values, flow.id, sketch_id)
+          handleCloseModal()
+          if (result?.execution_id) {
+            setLaunchedExecution({
+              executionId: result.execution_id,
+              flowName: flow.name
+            })
+          }
         }
-        handleCloseModal()
       }
-    }, [selectedEnricher, activeTab, launchEnricher, launchFlow, values, sketch_id])
+    }, [selectedEnricher, activeTab, launchEnricher, launchFlow, values, sketch_id, handleCloseModal])
 
     if (disabled) return (
       <>{children}</>
@@ -199,6 +258,8 @@ const LaunchEnricherOrFlowPanel = memo(
                                   {enricher.description || 'No description available'}
                                 </CardDescription>
                               )}
+
+                              <RequiredKeyStatus keys={enricher.required_keys} />
                             </div>
                           </CardHeader>
                         </Card>
@@ -381,6 +442,11 @@ const LaunchEnricherOrFlowPanel = memo(
             </SheetFooter>
           </SheetContent>
         </Sheet>
+        <FlowExecutionDialog
+          executionId={launchedExecution?.executionId ?? null}
+          flowName={launchedExecution?.flowName}
+          onClose={() => setLaunchedExecution(null)}
+        />
       </div>
     )
   }

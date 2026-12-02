@@ -17,17 +17,27 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AuthDashboardRouteImport } from './routes/_auth.dashboard'
 import { Route as AuthDashboardIndexRouteImport } from './routes/_auth.dashboard.index'
 import { Route as AuthDashboardVaultRouteImport } from './routes/_auth.dashboard.vault'
-import { Route as AuthDashboardToolsRouteImport } from './routes/_auth.dashboard.tools'
+import { Route as AuthDashboardSettingsRouteImport } from './routes/_auth.dashboard.settings'
 import { Route as AuthDashboardProfileRouteImport } from './routes/_auth.dashboard.profile'
+import { Route as AuthDashboardSettingsIndexRouteImport } from './routes/_auth.dashboard.settings.index'
 import { Route as AuthDashboardFlowsIndexRouteImport } from './routes/_auth.dashboard.flows.index'
 import { Route as AuthDashboardEnrichersIndexRouteImport } from './routes/_auth.dashboard.enrichers.index'
 import { Route as AuthDashboardCustomTypesIndexRouteImport } from './routes/_auth.dashboard.custom-types.index'
+import { Route as AuthDashboardSettingsVaultRouteImport } from './routes/_auth.dashboard.settings.vault'
+import { Route as AuthDashboardSettingsShortcutsRouteImport } from './routes/_auth.dashboard.settings.shortcuts'
+import { Route as AuthDashboardSettingsProfileRouteImport } from './routes/_auth.dashboard.settings.profile'
+import { Route as AuthDashboardSettingsDisplayRouteImport } from './routes/_auth.dashboard.settings.display'
 import { Route as AuthDashboardInvestigationsInvestigationIdRouteImport } from './routes/_auth.dashboard.investigations.$investigationId'
 import { Route as AuthDashboardFlowsFlowIdRouteImport } from './routes/_auth.dashboard.flows.$flowId'
 import { Route as AuthDashboardEnrichersNewRouteImport } from './routes/_auth.dashboard.enrichers.new'
 import { Route as AuthDashboardEnrichersEnricherIdRouteImport } from './routes/_auth.dashboard.enrichers.$enricherId'
 import { Route as AuthDashboardCustomTypesTypeIdRouteImport } from './routes/_auth.dashboard.custom-types.$typeId'
+import { Route as AuthDashboardSettingsTemplatesIndexRouteImport } from './routes/_auth.dashboard.settings.templates.index'
+import { Route as AuthDashboardSettingsCustomTypesIndexRouteImport } from './routes/_auth.dashboard.settings.custom-types.index'
 import { Route as AuthDashboardInvestigationsInvestigationIdIndexRouteImport } from './routes/_auth.dashboard.investigations.$investigationId.index'
+import { Route as AuthDashboardSettingsTemplatesNewRouteImport } from './routes/_auth.dashboard.settings.templates.new'
+import { Route as AuthDashboardSettingsTemplatesEnricherIdRouteImport } from './routes/_auth.dashboard.settings.templates.$enricherId'
+import { Route as AuthDashboardSettingsCustomTypesTypeIdRouteImport } from './routes/_auth.dashboard.settings.custom-types.$typeId'
 import { Route as AuthDashboardInvestigationsInvestigationIdTypeIdRouteImport } from './routes/_auth.dashboard.investigations.$investigationId.$type.$id'
 
 const RegisterRoute = RegisterRouteImport.update({
@@ -69,9 +79,9 @@ const AuthDashboardVaultRoute = AuthDashboardVaultRouteImport.update({
   path: '/vault',
   getParentRoute: () => AuthDashboardRoute,
 } as any)
-const AuthDashboardToolsRoute = AuthDashboardToolsRouteImport.update({
-  id: '/tools',
-  path: '/tools',
+const AuthDashboardSettingsRoute = AuthDashboardSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
   getParentRoute: () => AuthDashboardRoute,
 } as any)
 const AuthDashboardProfileRoute = AuthDashboardProfileRouteImport.update({
@@ -79,6 +89,12 @@ const AuthDashboardProfileRoute = AuthDashboardProfileRouteImport.update({
   path: '/profile',
   getParentRoute: () => AuthDashboardRoute,
 } as any)
+const AuthDashboardSettingsIndexRoute =
+  AuthDashboardSettingsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
 const AuthDashboardFlowsIndexRoute = AuthDashboardFlowsIndexRouteImport.update({
   id: '/flows/',
   path: '/flows/',
@@ -95,6 +111,30 @@ const AuthDashboardCustomTypesIndexRoute =
     id: '/custom-types/',
     path: '/custom-types/',
     getParentRoute: () => AuthDashboardRoute,
+  } as any)
+const AuthDashboardSettingsVaultRoute =
+  AuthDashboardSettingsVaultRouteImport.update({
+    id: '/vault',
+    path: '/vault',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
+const AuthDashboardSettingsShortcutsRoute =
+  AuthDashboardSettingsShortcutsRouteImport.update({
+    id: '/shortcuts',
+    path: '/shortcuts',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
+const AuthDashboardSettingsProfileRoute =
+  AuthDashboardSettingsProfileRouteImport.update({
+    id: '/profile',
+    path: '/profile',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
+const AuthDashboardSettingsDisplayRoute =
+  AuthDashboardSettingsDisplayRouteImport.update({
+    id: '/display',
+    path: '/display',
+    getParentRoute: () => AuthDashboardSettingsRoute,
   } as any)
 const AuthDashboardInvestigationsInvestigationIdRoute =
   AuthDashboardInvestigationsInvestigationIdRouteImport.update({
@@ -126,11 +166,41 @@ const AuthDashboardCustomTypesTypeIdRoute =
     path: '/custom-types/$typeId',
     getParentRoute: () => AuthDashboardRoute,
   } as any)
+const AuthDashboardSettingsTemplatesIndexRoute =
+  AuthDashboardSettingsTemplatesIndexRouteImport.update({
+    id: '/templates/',
+    path: '/templates/',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
+const AuthDashboardSettingsCustomTypesIndexRoute =
+  AuthDashboardSettingsCustomTypesIndexRouteImport.update({
+    id: '/custom-types/',
+    path: '/custom-types/',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
 const AuthDashboardInvestigationsInvestigationIdIndexRoute =
   AuthDashboardInvestigationsInvestigationIdIndexRouteImport.update({
     id: '/',
     path: '/',
     getParentRoute: () => AuthDashboardInvestigationsInvestigationIdRoute,
+  } as any)
+const AuthDashboardSettingsTemplatesNewRoute =
+  AuthDashboardSettingsTemplatesNewRouteImport.update({
+    id: '/templates/new',
+    path: '/templates/new',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
+const AuthDashboardSettingsTemplatesEnricherIdRoute =
+  AuthDashboardSettingsTemplatesEnricherIdRouteImport.update({
+    id: '/templates/$enricherId',
+    path: '/templates/$enricherId',
+    getParentRoute: () => AuthDashboardSettingsRoute,
+  } as any)
+const AuthDashboardSettingsCustomTypesTypeIdRoute =
+  AuthDashboardSettingsCustomTypesTypeIdRouteImport.update({
+    id: '/custom-types/$typeId',
+    path: '/custom-types/$typeId',
+    getParentRoute: () => AuthDashboardSettingsRoute,
   } as any)
 const AuthDashboardInvestigationsInvestigationIdTypeIdRoute =
   AuthDashboardInvestigationsInvestigationIdTypeIdRouteImport.update({
@@ -146,7 +216,7 @@ export interface FileRoutesByFullPath {
   '/register': typeof RegisterRoute
   '/dashboard': typeof AuthDashboardRouteWithChildren
   '/dashboard/profile': typeof AuthDashboardProfileRoute
-  '/dashboard/tools': typeof AuthDashboardToolsRoute
+  '/dashboard/settings': typeof AuthDashboardSettingsRouteWithChildren
   '/dashboard/vault': typeof AuthDashboardVaultRoute
   '/dashboard/': typeof AuthDashboardIndexRoute
   '/dashboard/custom-types/$typeId': typeof AuthDashboardCustomTypesTypeIdRoute
@@ -154,10 +224,20 @@ export interface FileRoutesByFullPath {
   '/dashboard/enrichers/new': typeof AuthDashboardEnrichersNewRoute
   '/dashboard/flows/$flowId': typeof AuthDashboardFlowsFlowIdRoute
   '/dashboard/investigations/$investigationId': typeof AuthDashboardInvestigationsInvestigationIdRouteWithChildren
+  '/dashboard/settings/display': typeof AuthDashboardSettingsDisplayRoute
+  '/dashboard/settings/profile': typeof AuthDashboardSettingsProfileRoute
+  '/dashboard/settings/shortcuts': typeof AuthDashboardSettingsShortcutsRoute
+  '/dashboard/settings/vault': typeof AuthDashboardSettingsVaultRoute
   '/dashboard/custom-types': typeof AuthDashboardCustomTypesIndexRoute
   '/dashboard/enrichers': typeof AuthDashboardEnrichersIndexRoute
   '/dashboard/flows': typeof AuthDashboardFlowsIndexRoute
+  '/dashboard/settings/': typeof AuthDashboardSettingsIndexRoute
+  '/dashboard/settings/custom-types/$typeId': typeof AuthDashboardSettingsCustomTypesTypeIdRoute
+  '/dashboard/settings/templates/$enricherId': typeof AuthDashboardSettingsTemplatesEnricherIdRoute
+  '/dashboard/settings/templates/new': typeof AuthDashboardSettingsTemplatesNewRoute
   '/dashboard/investigations/$investigationId/': typeof AuthDashboardInvestigationsInvestigationIdIndexRoute
+  '/dashboard/settings/custom-types': typeof AuthDashboardSettingsCustomTypesIndexRoute
+  '/dashboard/settings/templates': typeof AuthDashboardSettingsTemplatesIndexRoute
   '/dashboard/investigations/$investigationId/$type/$id': typeof AuthDashboardInvestigationsInvestigationIdTypeIdRoute
 }
 export interface FileRoutesByTo {
@@ -166,17 +246,26 @@ export interface FileRoutesByTo {
   '/middleware': typeof MiddlewareRoute
   '/register': typeof RegisterRoute
   '/dashboard/profile': typeof AuthDashboardProfileRoute
-  '/dashboard/tools': typeof AuthDashboardToolsRoute
   '/dashboard/vault': typeof AuthDashboardVaultRoute
   '/dashboard': typeof AuthDashboardIndexRoute
   '/dashboard/custom-types/$typeId': typeof AuthDashboardCustomTypesTypeIdRoute
   '/dashboard/enrichers/$enricherId': typeof AuthDashboardEnrichersEnricherIdRoute
   '/dashboard/enrichers/new': typeof AuthDashboardEnrichersNewRoute
   '/dashboard/flows/$flowId': typeof AuthDashboardFlowsFlowIdRoute
+  '/dashboard/settings/display': typeof AuthDashboardSettingsDisplayRoute
+  '/dashboard/settings/profile': typeof AuthDashboardSettingsProfileRoute
+  '/dashboard/settings/shortcuts': typeof AuthDashboardSettingsShortcutsRoute
+  '/dashboard/settings/vault': typeof AuthDashboardSettingsVaultRoute
   '/dashboard/custom-types': typeof AuthDashboardCustomTypesIndexRoute
   '/dashboard/enrichers': typeof AuthDashboardEnrichersIndexRoute
   '/dashboard/flows': typeof AuthDashboardFlowsIndexRoute
+  '/dashboard/settings': typeof AuthDashboardSettingsIndexRoute
+  '/dashboard/settings/custom-types/$typeId': typeof AuthDashboardSettingsCustomTypesTypeIdRoute
+  '/dashboard/settings/templates/$enricherId': typeof AuthDashboardSettingsTemplatesEnricherIdRoute
+  '/dashboard/settings/templates/new': typeof AuthDashboardSettingsTemplatesNewRoute
   '/dashboard/investigations/$investigationId': typeof AuthDashboardInvestigationsInvestigationIdIndexRoute
+  '/dashboard/settings/custom-types': typeof AuthDashboardSettingsCustomTypesIndexRoute
+  '/dashboard/settings/templates': typeof AuthDashboardSettingsTemplatesIndexRoute
   '/dashboard/investigations/$investigationId/$type/$id': typeof AuthDashboardInvestigationsInvestigationIdTypeIdRoute
 }
 export interface FileRoutesById {
@@ -188,7 +277,7 @@ export interface FileRoutesById {
   '/register': typeof RegisterRoute
   '/_auth/dashboard': typeof AuthDashboardRouteWithChildren
   '/_auth/dashboard/profile': typeof AuthDashboardProfileRoute
-  '/_auth/dashboard/tools': typeof AuthDashboardToolsRoute
+  '/_auth/dashboard/settings': typeof AuthDashboardSettingsRouteWithChildren
   '/_auth/dashboard/vault': typeof AuthDashboardVaultRoute
   '/_auth/dashboard/': typeof AuthDashboardIndexRoute
   '/_auth/dashboard/custom-types/$typeId': typeof AuthDashboardCustomTypesTypeIdRoute
@@ -196,10 +285,20 @@ export interface FileRoutesById {
   '/_auth/dashboard/enrichers/new': typeof AuthDashboardEnrichersNewRoute
   '/_auth/dashboard/flows/$flowId': typeof AuthDashboardFlowsFlowIdRoute
   '/_auth/dashboard/investigations/$investigationId': typeof AuthDashboardInvestigationsInvestigationIdRouteWithChildren
+  '/_auth/dashboard/settings/display': typeof AuthDashboardSettingsDisplayRoute
+  '/_auth/dashboard/settings/profile': typeof AuthDashboardSettingsProfileRoute
+  '/_auth/dashboard/settings/shortcuts': typeof AuthDashboardSettingsShortcutsRoute
+  '/_auth/dashboard/settings/vault': typeof AuthDashboardSettingsVaultRoute
   '/_auth/dashboard/custom-types/': typeof AuthDashboardCustomTypesIndexRoute
   '/_auth/dashboard/enrichers/': typeof AuthDashboardEnrichersIndexRoute
   '/_auth/dashboard/flows/': typeof AuthDashboardFlowsIndexRoute
+  '/_auth/dashboard/settings/': typeof AuthDashboardSettingsIndexRoute
+  '/_auth/dashboard/settings/custom-types/$typeId': typeof AuthDashboardSettingsCustomTypesTypeIdRoute
+  '/_auth/dashboard/settings/templates/$enricherId': typeof AuthDashboardSettingsTemplatesEnricherIdRoute
+  '/_auth/dashboard/settings/templates/new': typeof AuthDashboardSettingsTemplatesNewRoute
   '/_auth/dashboard/investigations/$investigationId/': typeof AuthDashboardInvestigationsInvestigationIdIndexRoute
+  '/_auth/dashboard/settings/custom-types/': typeof AuthDashboardSettingsCustomTypesIndexRoute
+  '/_auth/dashboard/settings/templates/': typeof AuthDashboardSettingsTemplatesIndexRoute
   '/_auth/dashboard/investigations/$investigationId/$type/$id': typeof AuthDashboardInvestigationsInvestigationIdTypeIdRoute
 }
 export interface FileRouteTypes {
@@ -211,7 +310,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/dashboard'
     | '/dashboard/profile'
-    | '/dashboard/tools'
+    | '/dashboard/settings'
     | '/dashboard/vault'
     | '/dashboard/'
     | '/dashboard/custom-types/$typeId'
@@ -219,10 +318,20 @@ export interface FileRouteTypes {
     | '/dashboard/enrichers/new'
     | '/dashboard/flows/$flowId'
     | '/dashboard/investigations/$investigationId'
+    | '/dashboard/settings/display'
+    | '/dashboard/settings/profile'
+    | '/dashboard/settings/shortcuts'
+    | '/dashboard/settings/vault'
     | '/dashboard/custom-types'
     | '/dashboard/enrichers'
     | '/dashboard/flows'
+    | '/dashboard/settings/'
+    | '/dashboard/settings/custom-types/$typeId'
+    | '/dashboard/settings/templates/$enricherId'
+    | '/dashboard/settings/templates/new'
     | '/dashboard/investigations/$investigationId/'
+    | '/dashboard/settings/custom-types'
+    | '/dashboard/settings/templates'
     | '/dashboard/investigations/$investigationId/$type/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -231,17 +340,26 @@ export interface FileRouteTypes {
     | '/middleware'
     | '/register'
     | '/dashboard/profile'
-    | '/dashboard/tools'
     | '/dashboard/vault'
     | '/dashboard'
     | '/dashboard/custom-types/$typeId'
     | '/dashboard/enrichers/$enricherId'
     | '/dashboard/enrichers/new'
     | '/dashboard/flows/$flowId'
+    | '/dashboard/settings/display'
+    | '/dashboard/settings/profile'
+    | '/dashboard/settings/shortcuts'
+    | '/dashboard/settings/vault'
     | '/dashboard/custom-types'
     | '/dashboard/enrichers'
     | '/dashboard/flows'
+    | '/dashboard/settings'
+    | '/dashboard/settings/custom-types/$typeId'
+    | '/dashboard/settings/templates/$enricherId'
+    | '/dashboard/settings/templates/new'
     | '/dashboard/investigations/$investigationId'
+    | '/dashboard/settings/custom-types'
+    | '/dashboard/settings/templates'
     | '/dashboard/investigations/$investigationId/$type/$id'
   id:
     | '__root__'
@@ -252,7 +370,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/_auth/dashboard'
     | '/_auth/dashboard/profile'
-    | '/_auth/dashboard/tools'
+    | '/_auth/dashboard/settings'
     | '/_auth/dashboard/vault'
     | '/_auth/dashboard/'
     | '/_auth/dashboard/custom-types/$typeId'
@@ -260,10 +378,20 @@ export interface FileRouteTypes {
     | '/_auth/dashboard/enrichers/new'
     | '/_auth/dashboard/flows/$flowId'
     | '/_auth/dashboard/investigations/$investigationId'
+    | '/_auth/dashboard/settings/display'
+    | '/_auth/dashboard/settings/profile'
+    | '/_auth/dashboard/settings/shortcuts'
+    | '/_auth/dashboard/settings/vault'
     | '/_auth/dashboard/custom-types/'
     | '/_auth/dashboard/enrichers/'
     | '/_auth/dashboard/flows/'
+    | '/_auth/dashboard/settings/'
+    | '/_auth/dashboard/settings/custom-types/$typeId'
+    | '/_auth/dashboard/settings/templates/$enricherId'
+    | '/_auth/dashboard/settings/templates/new'
     | '/_auth/dashboard/investigations/$investigationId/'
+    | '/_auth/dashboard/settings/custom-types/'
+    | '/_auth/dashboard/settings/templates/'
     | '/_auth/dashboard/investigations/$investigationId/$type/$id'
   fileRoutesById: FileRoutesById
 }
@@ -333,11 +461,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthDashboardVaultRouteImport
       parentRoute: typeof AuthDashboardRoute
     }
-    '/_auth/dashboard/tools': {
-      id: '/_auth/dashboard/tools'
-      path: '/tools'
-      fullPath: '/dashboard/tools'
-      preLoaderRoute: typeof AuthDashboardToolsRouteImport
+    '/_auth/dashboard/settings': {
+      id: '/_auth/dashboard/settings'
+      path: '/settings'
+      fullPath: '/dashboard/settings'
+      preLoaderRoute: typeof AuthDashboardSettingsRouteImport
       parentRoute: typeof AuthDashboardRoute
     }
     '/_auth/dashboard/profile': {
@@ -346,6 +474,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/dashboard/profile'
       preLoaderRoute: typeof AuthDashboardProfileRouteImport
       parentRoute: typeof AuthDashboardRoute
+    }
+    '/_auth/dashboard/settings/': {
+      id: '/_auth/dashboard/settings/'
+      path: '/'
+      fullPath: '/dashboard/settings/'
+      preLoaderRoute: typeof AuthDashboardSettingsIndexRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
     }
     '/_auth/dashboard/flows/': {
       id: '/_auth/dashboard/flows/'
@@ -367,6 +502,34 @@ declare module '@tanstack/react-router' {
       fullPath: '/dashboard/custom-types'
       preLoaderRoute: typeof AuthDashboardCustomTypesIndexRouteImport
       parentRoute: typeof AuthDashboardRoute
+    }
+    '/_auth/dashboard/settings/vault': {
+      id: '/_auth/dashboard/settings/vault'
+      path: '/vault'
+      fullPath: '/dashboard/settings/vault'
+      preLoaderRoute: typeof AuthDashboardSettingsVaultRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
+    '/_auth/dashboard/settings/shortcuts': {
+      id: '/_auth/dashboard/settings/shortcuts'
+      path: '/shortcuts'
+      fullPath: '/dashboard/settings/shortcuts'
+      preLoaderRoute: typeof AuthDashboardSettingsShortcutsRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
+    '/_auth/dashboard/settings/profile': {
+      id: '/_auth/dashboard/settings/profile'
+      path: '/profile'
+      fullPath: '/dashboard/settings/profile'
+      preLoaderRoute: typeof AuthDashboardSettingsProfileRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
+    '/_auth/dashboard/settings/display': {
+      id: '/_auth/dashboard/settings/display'
+      path: '/display'
+      fullPath: '/dashboard/settings/display'
+      preLoaderRoute: typeof AuthDashboardSettingsDisplayRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
     }
     '/_auth/dashboard/investigations/$investigationId': {
       id: '/_auth/dashboard/investigations/$investigationId'
@@ -403,12 +566,47 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthDashboardCustomTypesTypeIdRouteImport
       parentRoute: typeof AuthDashboardRoute
     }
+    '/_auth/dashboard/settings/templates/': {
+      id: '/_auth/dashboard/settings/templates/'
+      path: '/templates'
+      fullPath: '/dashboard/settings/templates'
+      preLoaderRoute: typeof AuthDashboardSettingsTemplatesIndexRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
+    '/_auth/dashboard/settings/custom-types/': {
+      id: '/_auth/dashboard/settings/custom-types/'
+      path: '/custom-types'
+      fullPath: '/dashboard/settings/custom-types'
+      preLoaderRoute: typeof AuthDashboardSettingsCustomTypesIndexRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
     '/_auth/dashboard/investigations/$investigationId/': {
       id: '/_auth/dashboard/investigations/$investigationId/'
       path: '/'
       fullPath: '/dashboard/investigations/$investigationId/'
       preLoaderRoute: typeof AuthDashboardInvestigationsInvestigationIdIndexRouteImport
       parentRoute: typeof AuthDashboardInvestigationsInvestigationIdRoute
+    }
+    '/_auth/dashboard/settings/templates/new': {
+      id: '/_auth/dashboard/settings/templates/new'
+      path: '/templates/new'
+      fullPath: '/dashboard/settings/templates/new'
+      preLoaderRoute: typeof AuthDashboardSettingsTemplatesNewRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
+    '/_auth/dashboard/settings/templates/$enricherId': {
+      id: '/_auth/dashboard/settings/templates/$enricherId'
+      path: '/templates/$enricherId'
+      fullPath: '/dashboard/settings/templates/$enricherId'
+      preLoaderRoute: typeof AuthDashboardSettingsTemplatesEnricherIdRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
+    }
+    '/_auth/dashboard/settings/custom-types/$typeId': {
+      id: '/_auth/dashboard/settings/custom-types/$typeId'
+      path: '/custom-types/$typeId'
+      fullPath: '/dashboard/settings/custom-types/$typeId'
+      preLoaderRoute: typeof AuthDashboardSettingsCustomTypesTypeIdRouteImport
+      parentRoute: typeof AuthDashboardSettingsRoute
     }
     '/_auth/dashboard/investigations/$investigationId/$type/$id': {
       id: '/_auth/dashboard/investigations/$investigationId/$type/$id'
@@ -419,6 +617,42 @@ declare module '@tanstack/react-router' {
     }
   }
 }
+
+interface AuthDashboardSettingsRouteChildren {
+  AuthDashboardSettingsDisplayRoute: typeof AuthDashboardSettingsDisplayRoute
+  AuthDashboardSettingsProfileRoute: typeof AuthDashboardSettingsProfileRoute
+  AuthDashboardSettingsShortcutsRoute: typeof AuthDashboardSettingsShortcutsRoute
+  AuthDashboardSettingsVaultRoute: typeof AuthDashboardSettingsVaultRoute
+  AuthDashboardSettingsIndexRoute: typeof AuthDashboardSettingsIndexRoute
+  AuthDashboardSettingsCustomTypesTypeIdRoute: typeof AuthDashboardSettingsCustomTypesTypeIdRoute
+  AuthDashboardSettingsTemplatesEnricherIdRoute: typeof AuthDashboardSettingsTemplatesEnricherIdRoute
+  AuthDashboardSettingsTemplatesNewRoute: typeof AuthDashboardSettingsTemplatesNewRoute
+  AuthDashboardSettingsCustomTypesIndexRoute: typeof AuthDashboardSettingsCustomTypesIndexRoute
+  AuthDashboardSettingsTemplatesIndexRoute: typeof AuthDashboardSettingsTemplatesIndexRoute
+}
+
+const AuthDashboardSettingsRouteChildren: AuthDashboardSettingsRouteChildren = {
+  AuthDashboardSettingsDisplayRoute: AuthDashboardSettingsDisplayRoute,
+  AuthDashboardSettingsProfileRoute: AuthDashboardSettingsProfileRoute,
+  AuthDashboardSettingsShortcutsRoute: AuthDashboardSettingsShortcutsRoute,
+  AuthDashboardSettingsVaultRoute: AuthDashboardSettingsVaultRoute,
+  AuthDashboardSettingsIndexRoute: AuthDashboardSettingsIndexRoute,
+  AuthDashboardSettingsCustomTypesTypeIdRoute:
+    AuthDashboardSettingsCustomTypesTypeIdRoute,
+  AuthDashboardSettingsTemplatesEnricherIdRoute:
+    AuthDashboardSettingsTemplatesEnricherIdRoute,
+  AuthDashboardSettingsTemplatesNewRoute:
+    AuthDashboardSettingsTemplatesNewRoute,
+  AuthDashboardSettingsCustomTypesIndexRoute:
+    AuthDashboardSettingsCustomTypesIndexRoute,
+  AuthDashboardSettingsTemplatesIndexRoute:
+    AuthDashboardSettingsTemplatesIndexRoute,
+}
+
+const AuthDashboardSettingsRouteWithChildren =
+  AuthDashboardSettingsRoute._addFileChildren(
+    AuthDashboardSettingsRouteChildren,
+  )
 
 interface AuthDashboardInvestigationsInvestigationIdRouteChildren {
   AuthDashboardInvestigationsInvestigationIdIndexRoute: typeof AuthDashboardInvestigationsInvestigationIdIndexRoute
@@ -440,7 +674,7 @@ const AuthDashboardInvestigationsInvestigationIdRouteWithChildren =
 
 interface AuthDashboardRouteChildren {
   AuthDashboardProfileRoute: typeof AuthDashboardProfileRoute
-  AuthDashboardToolsRoute: typeof AuthDashboardToolsRoute
+  AuthDashboardSettingsRoute: typeof AuthDashboardSettingsRouteWithChildren
   AuthDashboardVaultRoute: typeof AuthDashboardVaultRoute
   AuthDashboardIndexRoute: typeof AuthDashboardIndexRoute
   AuthDashboardCustomTypesTypeIdRoute: typeof AuthDashboardCustomTypesTypeIdRoute
@@ -455,7 +689,7 @@ interface AuthDashboardRouteChildren {
 
 const AuthDashboardRouteChildren: AuthDashboardRouteChildren = {
   AuthDashboardProfileRoute: AuthDashboardProfileRoute,
-  AuthDashboardToolsRoute: AuthDashboardToolsRoute,
+  AuthDashboardSettingsRoute: AuthDashboardSettingsRouteWithChildren,
   AuthDashboardVaultRoute: AuthDashboardVaultRoute,
   AuthDashboardIndexRoute: AuthDashboardIndexRoute,
   AuthDashboardCustomTypesTypeIdRoute: AuthDashboardCustomTypesTypeIdRoute,

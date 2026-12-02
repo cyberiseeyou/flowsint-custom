@@ -1,22 +1,8 @@
-import { createFileRoute, useRouterState, redirect } from '@tanstack/react-router'
-import { TemplateEditor } from '@/components/templates/template-editor'
-import { CONFIG } from '@/config'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
+/** Templates moved to Settings → Enricher Templates; keep old links working. */
 export const Route = createFileRoute('/_auth/dashboard/enrichers/new')({
-  beforeLoad: async () => {
-    if (!CONFIG.ENRICHER_TEMPLATES_FEATURE_FLAG) {
-      throw redirect({
-        to: '/'
-      })
-    }
-  },
-  component: NewTemplatePage
+  beforeLoad: () => {
+    throw redirect({ to: '/dashboard/settings/templates/new' })
+  }
 })
-
-function NewTemplatePage() {
-  const routerState = useRouterState()
-  const importedContent = (routerState.location.state as { importedContent?: string })
-    ?.importedContent
-
-  return <TemplateEditor importedYaml={importedContent} />
-}

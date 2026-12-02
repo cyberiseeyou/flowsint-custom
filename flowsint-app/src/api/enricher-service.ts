@@ -7,6 +7,16 @@ export const enricherService = {
       method: 'GET'
     })
   },
+  getRegistry: async (): Promise<any> => {
+    return fetchWithAuth('/api/enrichers/registry', {
+      method: 'GET'
+    })
+  },
+  getDetail: async (enricherName: string): Promise<any> => {
+    return fetchWithAuth(`/api/enrichers/${enricherName}/detail`, {
+      method: 'GET'
+    })
+  },
   getTemplates: async (): Promise<any> => {
     const url = '/api/enrichers/templates'
     return fetchWithAuth(url, {

@@ -1,4 +1,4 @@
-import { LogOut, UserIcon } from 'lucide-react'
+import { Lock, LogOut, Settings, UserIcon } from 'lucide-react'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,6 +15,7 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { UserAvatar } from './ui/avatar'
 import { useAuthStore } from '@/stores/auth-store'
 import { getDisplayName } from '@/lib/user-display'
+import { SETTINGS_ROUTES } from '@/lib/settings-routes'
 
 export function NavUser() {
   const navigate = useNavigate()
@@ -56,9 +57,21 @@ export function NavUser() {
         </div>
         <DropdownMenuSeparator />
         <DropdownMenuItem asChild>
-          <Link to="/dashboard/profile">
+          <Link to={SETTINGS_ROUTES.profile}>
             <UserIcon />
             Profile
+          </Link>
+        </DropdownMenuItem>
+        <DropdownMenuItem asChild>
+          <Link to={SETTINGS_ROUTES.vault}>
+            <Lock />
+            Vault
+          </Link>
+        </DropdownMenuItem>
+        <DropdownMenuItem asChild>
+          <Link to={SETTINGS_ROUTES.display}>
+            <Settings />
+            Settings
           </Link>
         </DropdownMenuItem>
         <DropdownMenuItem onClick={logout}>

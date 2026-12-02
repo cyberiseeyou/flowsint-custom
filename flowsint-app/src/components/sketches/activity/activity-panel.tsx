@@ -31,6 +31,7 @@ import { queryKeys } from '@/api/query-keys'
 import { useActivity } from '@/hooks/use-activity'
 import { usePermissions } from '@/hooks/use-can'
 import { useCollectionStore } from '@/stores/collection-store'
+import { FlowExecutionDialog } from '@/components/flows/flow-execution-dialog'
 
 const KIND_ICONS: Record<ActivityKind, LucideIcon> = {
   job_queued: Clock,
@@ -122,15 +123,23 @@ const RunningJobRow = ({
 const ActivityRow = ({
   event,
   expanded,
-  onToggle
+  onToggle,
+  onViewExecution
 }: {
   event: ActivityEvent
   expanded: boolean
   onToggle: (id: string) => void
+  onViewExecution?: (executionId: string, flowName?: string) => void
 }) => {
   const Icon = KIND_ICONS[event.kind] ?? Info
   const meta = metaText(event.meta ?? {})
   const hasMore = Boolean(event.detail) || Boolean(meta)
+  const flowExecutionId =
+    typeof event.meta?.flow_execution_id === 'string'
+      ? event.meta.flow_execution_id
+      : null
+  const flowName =
+    typeof event.meta?.flow_name === 'string' ? event.meta.flow_name : undefined
   return (
     <div className="rounded-lg border bg-card p-3 space-y-1">
       <div className="flex items-start gap-2">
@@ -155,6 +164,17 @@ const ActivityRow = ({
         <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
           {event.kind}
         </Badge>
+        {flowExecutionId && onViewExecution && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-6 px-2 text-[11px]"
+            onClick={() => onViewExecution(flowExecutionId, flowName)}
+          >
+            <GitBranch className="mr-1 h-3 w-3" />
+            View execution
+          </Button>
+        )}
         {hasMore && (
           <button
             type="button"
@@ -199,6 +219,10 @@ export const ActivityPanel = memo(function ActivityPanel() {
   const { events, runningJobs, aiWorking, stopRequested, isLoading } =
     useActivity(sketchId ?? undefined)
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [openExecution, setOpenExecution] = useState<{
+    executionId: string
+    flowName?: string
+  } | null>(null)
   const [stoppingJobId, setStoppingJobId] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const bottomRef = useRef<HTMLDivElement | null>(null)
@@ -340,11 +364,19 @@ export const ActivityPanel = memo(function ActivityPanel() {
               onToggle={(id) =>
                 setExpandedId((prev) => (prev === id ? null : id))
               }
+              onViewExecution={(executionId, flowName) =>
+                setOpenExecution({ executionId, flowName })
+              }
             />
           ))}
           <div ref={bottomRef} />
         </div>
       </ScrollArea>
+      <FlowExecutionDialog
+        executionId={openExecution?.executionId ?? null}
+        flowName={openExecution?.flowName}
+        onClose={() => setOpenExecution(null)}
+      />
     </div>
   )
 })

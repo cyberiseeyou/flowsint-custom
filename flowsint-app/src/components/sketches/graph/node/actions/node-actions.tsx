@@ -18,7 +18,6 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { useLayoutStore } from '@/stores/layout-store'
 import { GraphNode } from '@/types'
-import { useGraphSettingsStore } from '@/stores/graph-settings-store'
 import { cn } from '@/lib/utils'
 import { usePermissions } from '@/hooks/use-can'
 
@@ -43,8 +42,7 @@ const NodeActions = memo(
     const toggleNodeSelection = useGraphStore((s) => s.toggleNodeSelection)
     const updateNode = useGraphStore((s) => s.updateNode)
     const openChat = useLayoutStore((s) => s.openChat)
-    const settings = useGraphSettingsStore((s) => s.settings)
-
+  
     const [flagValue, setFlagValue] = useState<FlagColor | null>(node.nodeFlag)
 
     useEffect(() => {
@@ -122,12 +120,10 @@ const NodeActions = memo(
             <Plus className="h-3.5 w-3.5 mr-2" />
             Add relation
           </DropdownMenuItem>
-          {Boolean(settings?.general?.showFlow?.value) && (
-            <DropdownMenuItem onClick={handleAskAI}>
-              <Sparkles className="h-3.5 w-3.5 mr-2" />
-              Ask AI
-            </DropdownMenuItem>
-          )}
+          <DropdownMenuItem onClick={handleAskAI}>
+            <Sparkles className="h-3.5 w-3.5 mr-2" />
+            Ask AI
+          </DropdownMenuItem>
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>
               <Flag className={cn('h-3.5 w-3.5 mr-2', flagValue ? flagColors[flagValue] : '')} />

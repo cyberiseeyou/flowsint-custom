@@ -5,12 +5,6 @@ import { persist } from 'zustand/middleware'
 const DEFAULT_SETTINGS = {
   information: {},
   general: {
-    showFlow: {
-      name: 'Show Flow Assistant',
-      type: 'boolean',
-      value: false,
-      description: 'Display Flo, your AI assistant.'
-    },
     autoZoomOnCurrentNode: {
       name: 'Auto-zoom on Node Selection',
       type: 'boolean',
@@ -407,7 +401,7 @@ type GraphGeneralSettingsStore = {
 }
 
 // Storage version - increment this whenever you make breaking changes to DEFAULT_SETTINGS
-const STORAGE_VERSION = 8
+const STORAGE_VERSION = 9
 
 export const useGraphSettingsStore = create<GraphGeneralSettingsStore>()(
   persist(
@@ -594,9 +588,13 @@ export const useGraphSettingsStore = create<GraphGeneralSettingsStore>()(
             return result
           }
 
+          const mergedSettings = deepMerge(persistedState.settings || {}, DEFAULT_SETTINGS)
+          // v9: the "Flo" assistant toggle was removed; drop any persisted copy
+          if (mergedSettings.general) delete mergedSettings.general.showFlow
+
           return {
             ...persistedState,
-            settings: deepMerge(persistedState.settings || {}, DEFAULT_SETTINGS),
+            settings: mergedSettings,
             forceSettings: deepMerge(persistedState.forceSettings || {}, DEFAULT_SETTINGS.graph)
           }
         }

@@ -1,0 +1,44 @@
+/*
+ * Dockview theme mapped onto the app's design tokens so the
+ * workspace follows light/dark mode with the rest of the UI.
+ * Loaded after dockview's stylesheet; same-specificity rules here win.
+ */
+.dockview-theme-flowsint {
+  --dv-background-color: var(--background);
+  --dv-paneview-header-border-color: var(--border);
+  --dv-tabs-and-actions-container-background-color: var(--card);
+  --dv-tabs-and-actions-container-height: 32px;
+  --dv-activegroup-visiblepanel-tab-background-color: var(--background);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--card);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--background);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--card);
+  --dv-tab-divider-color: var(--border);
+  --dv-activegroup-visiblepanel-tab-color: var(--foreground);
+  --dv-activegroup-hiddenpanel-tab-color: var(--muted-foreground);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--foreground);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--muted-foreground);
+  --dv-separator-border: var(--border);
+  --dv-paneview-active-outline-color: var(--ring);
+  --dv-drag-over-background-color: color-mix(in oklab, var(--primary) 18%, transparent);
+  --dv-drag-over-border-color: var(--primary);
+  --dv-floating-box-shadow: 0 8px 32px rgb(0 0 0 / 0.35);
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.dockview-theme-flowsint .dv-tab {
+  font-size: 12.5px;
+}
+
+/*
+ * Dockview scrolls the active tab into view on activation
+ * (scrollIntoView). With overflow:hidden ancestors (resizable
+ * panels), that scrolls the panel itself and shifts the whole
+ * workspace up. overflow:clip clips identically but is not a
+ * scroll container, so the workspace can never be scrolled away.
+ * Inner lists keep their own overflow-auto containers.
+ */
+[data-panel],
+[data-panel-group] {
+  overflow: clip !important;
+}

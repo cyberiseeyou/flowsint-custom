@@ -40,7 +40,10 @@ export const queryKeys = {
   flows: {
     list: ['flows', 'list'],
     detail: (flowId: string) => ['flows', flowId],
-    byInvestigation: (investigationId: string) => [investigationId, 'flows']
+    byInvestigation: (investigationId: string) => [investigationId, 'flows'],
+    executions: (flowId: string) => ['flows', flowId, 'executions'],
+    execution: (executionId: string) => ['flows', 'executions', executionId],
+    sketchExecutions: (sketchId: string) => ['flows', 'sketch', sketchId, 'executions']
   },
 
   // Chats
@@ -54,7 +57,8 @@ export const queryKeys = {
   // API Keys
   keys: {
     list: ['keys'],
-    detail: (keyId: string) => ['keys', keyId]
+    detail: (keyId: string) => ['keys', keyId],
+    providers: ['keys', 'providers']
   },
 
   // Logs/Events
@@ -87,7 +91,9 @@ export const queryKeys = {
   // Enrichers
   enrichers: {
     list: ['enrichers', 'list'],
-    detail: (enricherId: string) => ['enrichers', enricherId]
+    detail: (enricherId: string) => ['enrichers', enricherId],
+    registry: ['enrichers', 'registry'],
+    registryDetail: (enricherName: string) => ['enrichers', 'registry', enricherName]
   }
 }
 

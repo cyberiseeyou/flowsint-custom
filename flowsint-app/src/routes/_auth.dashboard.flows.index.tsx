@@ -1,8 +1,18 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { PlusIcon, FileCode2, Clock, FileX } from 'lucide-react'
+import {
+  ChevronDown,
+  Clock,
+  FileX,
+  GitBranch,
+  History,
+  PlusIcon,
+  Sprout
+} from 'lucide-react'
 import { useNavigate } from '@tanstack/react-router'
+import { toast } from 'sonner'
 import { SkeletonList } from '@/components/shared/skeleton-list'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { formatDistanceToNow } from 'date-fns'
@@ -10,53 +20,151 @@ import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import NewFlow from '@/components/flows/new-flow'
 import { flowService } from '@/api/flow-service'
+import { queryKeys } from '@/api/query-keys'
 import ErrorState from '@/components/shared/error-state'
 import { PageLayout } from '@/components/layout/page-layout'
-
-interface Flow {
-  id: string
-  name: string
-  description?: string
-  category?: string[]
-  created_at: string
-  updated_at?: string
-  flow_schema?: any
-}
+import { ExecutionStatusBadge } from '@/components/flows/flow-execution-view'
+import { FlowExecutionsList } from '@/components/flows/flow-executions-list'
+import { FlowExecutionDialog } from '@/components/flows/flow-execution-dialog'
+import { formatDurationMs } from '@/components/enrichers/enricher-badges'
+import type { FlowExecution, FlowListItem } from '@/types'
 
 export const Route = createFileRoute('/_auth/dashboard/flows/')({
   component: FlowPage
 })
 
-function FlowPage() {
+function FlowCard({
+  flow,
+  onOpenExecution
+}: {
+  flow: FlowListItem
+  onOpenExecution: (execution: FlowExecution) => void
+}) {
   const navigate = useNavigate()
+  const [showRuns, setShowRuns] = useState(false)
+  const last = flow.last_execution
+
+  return (
+    <Card className="group transition-all hover:border-primary/50 hover:shadow-md">
+      <CardHeader
+        className="cursor-pointer pb-2"
+        onClick={() => navigate({ to: `/dashboard/flows/${flow.id}` })}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <CardTitle className="text-lg font-medium transition-colors group-hover:text-primary">
+            {flow.name || '(Unnamed flow)'}
+          </CardTitle>
+          <GitBranch className="h-4 w-4 shrink-0 text-muted-foreground" />
+        </div>
+        <CardDescription className="line-clamp-2 mt-1">
+          {flow.description || 'No description provided'}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {flow.input_type && <Badge variant="secondary">Input: {flow.input_type}</Badge>}
+          {flow.step_count !== null && flow.step_count !== undefined && (
+            <Badge variant="outline">
+              {flow.step_count} step{flow.step_count === 1 ? '' : 's'}
+            </Badge>
+          )}
+          {flow.seeded && (
+            <Badge
+              variant="outline"
+              className="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+            >
+              <Sprout className="mr-1 h-3 w-3" />
+              Starter flow
+            </Badge>
+          )}
+        </div>
+
+        {last ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <ExecutionStatusBadge status={last.status} />
+            <span>
+              Last run{' '}
+              {last.created_at
+                ? formatDistanceToNow(new Date(last.created_at), { addSuffix: true })
+                : ''}
+              {last.duration_ms !== null ? ` · ${formatDurationMs(last.duration_ms)}` : ''}
+              {last.summary ? ` · +${last.summary.created_nodes} nodes` : ''}
+            </span>
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">Never run yet</p>
+        )}
+
+        <div className="flex items-center justify-between">
+          <div className="flex items-center text-xs text-muted-foreground">
+            <Clock className="mr-1 h-3.5 w-3.5" />
+            Updated{' '}
+            {formatDistanceToNow(new Date(flow.last_updated_at || flow.created_at), {
+              addSuffix: true
+            })}
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 px-2 text-xs"
+            onClick={(e) => {
+              e.stopPropagation()
+              setShowRuns((v) => !v)
+            }}
+          >
+            <History className="mr-1 h-3.5 w-3.5" />
+            Runs
+            <ChevronDown
+              className={`ml-1 h-3.5 w-3.5 transition-transform ${showRuns ? 'rotate-180' : ''}`}
+            />
+          </Button>
+        </div>
+
+        {showRuns && (
+          <FlowExecutionsList flowId={flow.id} onSelectExecution={onOpenExecution} />
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function FlowPage() {
+  const queryClient = useQueryClient()
+  const [openExecution, setOpenExecution] = useState<FlowExecution | null>(null)
   const {
     data: flows,
     isLoading,
     error,
     refetch
-  } = useQuery<Flow[]>({
-    queryKey: ['flow'],
+  } = useQuery<FlowListItem[]>({
+    queryKey: queryKeys.flows.list,
     queryFn: () => flowService.get()
   })
 
-  // Get all unique categories
-  const categories =
-    flows?.reduce((acc: string[], flow) => {
-      if (flow.category) {
-        flow.category.forEach((cat) => {
-          if (!acc.includes(cat)) acc.push(cat)
-        })
-      }
-      return acc
-    }, []) || []
+  const seedMutation = useMutation({
+    mutationFn: () => flowService.seed(),
+    onSuccess: (results: { name: string; action: string }[]) => {
+      const created = results.filter((r) => r.action === 'created').length
+      toast.success(
+        created > 0
+          ? `Added ${created} starter flow${created === 1 ? '' : 's'}`
+          : 'Starter flows are already present'
+      )
+      queryClient.invalidateQueries({ queryKey: queryKeys.flows.list })
+    },
+    onError: () => toast.error('Could not seed starter flows')
+  })
 
-  // Add "All" and "Uncategorized" to categories
-  const allCategories = ['All', ...categories, 'Uncategorized']
+  const inputTypes = [
+    ...new Set((flows ?? []).map((f) => f.input_type).filter((t): t is string => Boolean(t)))
+  ].sort()
+  const tabs = ['All', ...inputTypes, 'Uncategorized']
+  const hasSeeded = (flows ?? []).some((f) => f.seeded)
 
   return (
     <PageLayout
       title="Flows"
-      description="Create and manage your flow flows."
+      description="Flows are saved recipes for mechanical chains — fixed enricher sequences you run on sketch nodes when the next steps are obvious. Judgment-heavy investigation stays with you and the assistant; flows handle the repeatable sweeps."
       isLoading={isLoading}
       loadingComponent={
         <div className="p-2">
@@ -73,92 +181,83 @@ function FlowPage() {
         />
       }
       actions={
-        <NewFlow>
-          <Button size="sm" data-tour-id="create-flow">
-            <PlusIcon className="w-4 h-4 mr-2" />
-            New flow
-          </Button>
-        </NewFlow>
+        <div className="flex items-center gap-2">
+          {!hasSeeded && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => seedMutation.mutate()}
+              disabled={seedMutation.isPending}
+            >
+              <Sprout className="mr-2 h-4 w-4" />
+              Add starter flows
+            </Button>
+          )}
+          <NewFlow>
+            <Button size="sm" data-tour-id="create-flow">
+              <PlusIcon className="mr-2 h-4 w-4" />
+              New flow
+            </Button>
+          </NewFlow>
+        </div>
       }
     >
       <div style={{ containerType: 'inline-size' }}>
         {!flows?.length ? (
           <div className="flex flex-col items-center justify-center py-12 text-center">
-            <div className="rounded-full bg-muted/50 p-4 mb-4">
-              <FileX className="w-8 h-8 text-muted-foreground" />
+            <div className="mb-4 rounded-full bg-muted/50 p-4">
+              <FileX className="h-8 w-8 text-muted-foreground" />
             </div>
-            <h3 className="text-xl font-semibold mb-2">No flow yet</h3>
-            <p className="text-muted-foreground mb-6 max-w-md">
-              Get started by creating your first flow. You can use flows to process and manipulate
-              your data in powerful ways.
+            <h3 className="mb-2 text-xl font-semibold">No flows yet</h3>
+            <p className="mb-6 max-w-md text-muted-foreground">
+              Flows are saved recipes for mechanical chains: pick an input type, chain
+              enrichers whose outputs feed the next step, then run the recipe on sketch
+              nodes whenever that sweep is called for. Start with the seeded Domain
+              Recon, Email Recon, and Username Sweep recipes, or build your own.
             </p>
-            <NewFlow>
-              <Button>
-                <PlusIcon className="w-4 h-4 mr-2" />
-                Create your first flow
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={() => seedMutation.mutate()}
+                disabled={seedMutation.isPending}
+              >
+                <Sprout className="mr-2 h-4 w-4" />
+                Add starter flows
               </Button>
-            </NewFlow>
+              <NewFlow>
+                <Button>
+                  <PlusIcon className="mr-2 h-4 w-4" />
+                  Create your first flow
+                </Button>
+              </NewFlow>
+            </div>
           </div>
         ) : (
           <Tabs defaultValue="All" className="space-y-6">
-            <TabsList className="w-full justify-start h-auto p-1 bg-muted/50 overflow-x-auto hide-scrollbar">
-              {allCategories.map((category) => (
-                <TabsTrigger
-                  key={category}
-                  value={category}
-                  className="data-[state=active]:bg-background"
-                >
-                  {category}
+            <TabsList className="hide-scrollbar h-auto w-full justify-start overflow-x-auto bg-muted/50 p-1">
+              {tabs.map((tab) => (
+                <TabsTrigger key={tab} value={tab} className="data-[state=active]:bg-background">
+                  {tab}
                 </TabsTrigger>
               ))}
             </TabsList>
 
-            {allCategories.map((category) => (
-              <TabsContent key={category} value={category} className="mt-0">
-                <div className="grid grid-cols-1 cq-sm:grid-cols-2 cq-md:grid-cols-3 cq-lg:grid-cols-4 cq-xl:grid-cols-5 gap-6" data-tour-id="flow-list">
+            {tabs.map((tab) => (
+              <TabsContent key={tab} value={tab} className="mt-0">
+                <div
+                  className="grid grid-cols-1 gap-6 cq-sm:grid-cols-2 cq-md:grid-cols-3 cq-lg:grid-cols-4"
+                  data-tour-id="flow-list"
+                >
                   {flows
-                    ?.filter((flow) =>
-                      category === 'All'
+                    .filter((flow) =>
+                      tab === 'All'
                         ? true
-                        : category === 'Uncategorized'
-                          ? !flow.category?.length
-                          : flow.category?.includes(category)
+                        : tab === 'Uncategorized'
+                          ? !flow.input_type
+                          : flow.input_type === tab
                     )
                     .map((flow) => (
-                      <Card
-                        key={flow.id}
-                        className="group hover:border-primary/50 hover:shadow-md transition-all cursor-pointer"
-                        onClick={() => navigate({ to: `/dashboard/flows/${flow.id}` })}
-                      >
-                        <CardHeader className="pb-2">
-                          <div className="flex items-start justify-between">
-                            <CardTitle className="text-lg font-medium group-hover:text-primary transition-colors">
-                              {flow.name || '(Unnamed flow)'}
-                            </CardTitle>
-                            <FileCode2 className="w-4 h-4 text-muted-foreground" />
-                          </div>
-                          <CardDescription className="line-clamp-2 mt-1">
-                            {flow.description || 'No description provided'}
-                          </CardDescription>
-                        </CardHeader>
-                        <CardContent>
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center text-sm text-muted-foreground">
-                              <Clock className="w-4 h-4 mr-1" />
-                              {formatDistanceToNow(new Date(flow.updated_at || flow.created_at), {
-                                addSuffix: true
-                              })}
-                            </div>
-                            <div className="flex flex-wrap gap-2 justify-end">
-                              {flow.category?.map((cat) => (
-                                <Badge key={cat} variant="secondary">
-                                  {cat}
-                                </Badge>
-                              ))}
-                            </div>
-                          </div>
-                        </CardContent>
-                      </Card>
+                      <FlowCard key={flow.id} flow={flow} onOpenExecution={setOpenExecution} />
                     ))}
                 </div>
               </TabsContent>
@@ -166,6 +265,12 @@ function FlowPage() {
           </Tabs>
         )}
       </div>
+
+      <FlowExecutionDialog
+        executionId={openExecution?.id ?? null}
+        flowName={openExecution?.flow_name}
+        onClose={() => setOpenExecution(null)}
+      />
     </PageLayout>
   )
 }

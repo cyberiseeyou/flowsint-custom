@@ -41,6 +41,26 @@ export const flowService = {
       body: body
     })
   },
+  seed: async (): Promise<any> => {
+    return fetchWithAuth('/api/flows/seed', {
+      method: 'POST'
+    })
+  },
+  getExecutions: async (flowId: string, limit = 20): Promise<any> => {
+    return fetchWithAuth(`/api/flows/${flowId}/executions?limit=${limit}`, {
+      method: 'GET'
+    })
+  },
+  getExecution: async (executionId: string): Promise<any> => {
+    return fetchWithAuth(`/api/flows/executions/${executionId}`, {
+      method: 'GET'
+    })
+  },
+  getSketchExecutions: async (sketchId: string, limit = 20): Promise<any> => {
+    return fetchWithAuth(`/api/flows/sketch/${sketchId}/executions?limit=${limit}`, {
+      method: 'GET'
+    })
+  },
   getRawMaterial: async (): Promise<any> => {
     return fetchWithAuth(`/api/flows/raw_materials`, {
       method: 'GET'

@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import { KeyRound, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { SETTINGS_ROUTES } from '@/lib/settings-routes'
 
 export default function ChatInactive({ onClose }: { onClose: any }) {
   return (
@@ -22,9 +23,9 @@ export default function ChatInactive({ onClose }: { onClose: any }) {
         <code className="text-xs bg-muted px-1.5! py-0.5! rounded">OPENAI_API_KEY</code> in
         your vault to start using the chat assistant
       </p>
-      <Link to="/dashboard/vault">
+      <Link to={SETTINGS_ROUTES.vault}>
         <Button size="sm" className="h-8 text-xs gap-1.5">
-          Go to Vault
+          Configure in Settings → Vault
         </Button>
       </Link>
     </div>

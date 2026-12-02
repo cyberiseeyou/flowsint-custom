@@ -40,6 +40,8 @@ import { AiWorkingIndicator } from './activity/ai-working-indicator'
 import { useParams } from '@tanstack/react-router'
 import { exportToPNG } from './graph/utils/export-to-png'
 import { PathFinder } from './graph/actions/path-finder'
+import { WorkspaceMenu } from './workspace/workspace-menu'
+import { openPanel } from './workspace/workspace-actions'
 
 // Tooltip wrapper component to avoid repetition
 export const ToolbarButton = memo(function ToolbarButton({
@@ -112,6 +114,15 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
   const { id: sketchId } = useParams({ strict: false })
   const view = useGraphControls((s) => s.view)
   const setView = useGraphControls((s) => s.setView)
+  // View switches open the matching dock panel; the dock keeps the
+  // graph-controls view in sync when panels are activated by tab.
+  const handleSetView = useCallback(
+    (next: 'graph' | 'table' | 'map' | 'relationships') => {
+      setView(next)
+      openPanel(next)
+    },
+    [setView]
+  )
   const zoomToFit = useGraphControls((s) => s.zoomToFit)
   const zoomToSelection = useGraphControls((s) => s.zoomToSelection)
   const zoomIn = useGraphControls((s) => s.zoomIn)
@@ -386,7 +397,7 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
       )}
 
       <FloatingBar className="top-3 left-1/2 -translate-x-1/2">
-        <ViewToggle view={view} setView={setView} />
+        <ViewToggle view={view} setView={handleSetView} />
         <Separator orientation="vertical" className="h-5" />
         <Filters>
           <ToolbarButton
@@ -402,6 +413,7 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
       <FloatingBar className="top-3 right-3">
         <AiWorkingIndicator sketchId={sketchId} />
         <SaveStatusIndicator />
+        {sketchId && <WorkspaceMenu sketchId={sketchId} />}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <div>

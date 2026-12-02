@@ -29,7 +29,9 @@ export function useLaunchEnricher(askUser: boolean = false) {
       loading: 'Loading...',
       success: () =>
         `Enricher ${enricherName} has been launched on ${count} node${count > 1 ? 's' : ''}.`,
-      error: () => `An error occurred launching enricher.`
+      // Surface the API detail (e.g. the enrichment-gate reason
+      // for a restricted target) instead of a generic failure.
+      error: (error: Error) => error?.message || `An error occurred launching enricher.`
     })
     queryClient.invalidateQueries({
       queryKey: queryKeys.scans.list
