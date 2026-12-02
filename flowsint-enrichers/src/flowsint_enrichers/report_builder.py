@@ -697,6 +697,13 @@ def collect_photo_candidates(
             return
         if "api.behindtheemail.com" in url:
             return  # masked BTE previews are not usable photos
+        # Provenance by host beats a stale node-level source stamp.
+        if "images.findagrave.com" in url:
+            source = "findagrave"
+        elif "gravatar.com" in url and source != "gravatar-derived":
+            source = "gravatar"
+        elif "githubusercontent.com" in url:
+            source = "github"
         seen.add(url)
         candidates.append({"url": url, "source": source, "node": node_name})
 
@@ -735,6 +742,11 @@ def collect_photo_candidates(
                 for gh in parsed.get("github") or []:
                     if isinstance(gh, dict):
                         add(gh.get("avatar_url"), "zehef-github", _display_name(other))
+            continue
+        if "individual" in other["type"]:
+            # A relative's photo_url is that relative's photo, never the
+            # subject's. Memorial family sections put thumbnails on the
+            # family nodes; collecting them here misattributes them.
             continue
         from_node(other)
         # Accounts 2 hops out carry profile photos too.

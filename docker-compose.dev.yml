@@ -134,6 +134,12 @@ services:
       - MASTER_VAULT_KEY_V1=${MASTER_VAULT_KEY_V1}
       - REDIS_URL=redis://redis:6379/0
       - SKIP_MIGRATIONS=true
+      # Post-enrichment AI review runs in the worker on the same
+      # local FLM model as the API chat assistant.
+      - LLM_PROVIDER=openai
+      - LLM_MODEL=qwen3.5:9b
+      - OPENAI_API_KEY=flm-local
+      - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
       - AUTH_SECRET=${AUTH_SECRET}
       - TPS_HOST_API_TOKEN=${TPS_HOST_API_TOKEN:?TPS_HOST_API_TOKEN must be set in .env}
     healthcheck:

@@ -731,13 +731,325 @@ def build_family_structure(
     return relationships
 
 
+# Plain-language investigation roles for timeline event context.
+_ROLE_TEXT = {
+    "primary_subject": "primary subject",
+    "family_member": "family member",
+    "related_person": "related person",
+    "associate": "associate",
+    "candidate_subject": "candidate",
+    "secondary_subject": "secondary subject",
+    "witness": "witness",
+    "organization_contact": "organization contact",
+}
+
+# Stated person-to-person relationship labels: (phrase when the
+# person is the edge source, phrase when the person is the edge
+# target, strength). Only recorded edges produce relationship
+# wording; age gaps never assert kinship.
+_STATED_RELATIONSHIPS = {
+    "PARENT_OF": ("parent of", "child of", 2),
+    "MOTHER_OF": ("parent of", "child of", 2),
+    "FATHER_OF": ("parent of", "child of", 2),
+    "CHILD_OF": ("child of", "parent of", 2),
+    "SON_OF": ("child of", "parent of", 2),
+    "DAUGHTER_OF": ("child of", "parent of", 2),
+    "SPOUSE_OF": ("spouse of", "spouse of", 2),
+    "MARRIED_TO": ("spouse of", "spouse of", 2),
+    "WIFE_OF": ("spouse of", "spouse of", 2),
+    "HUSBAND_OF": ("spouse of", "spouse of", 2),
+    "SIBLING_OF": ("sibling of", "sibling of", 2),
+    "BROTHER_OF": ("sibling of", "sibling of", 2),
+    "SISTER_OF": ("sibling of", "sibling of", 2),
+    "RELATED_TO": ("stated relative of", "stated relative of", 1),
+}
+
+
+def _role_text(node: Dict[str, Any]) -> str:
+    """Return an Individual's role in plain language.
+
+    Args:
+        node: An Individual node dict.
+
+    Returns:
+        Plain-language role ("person" when undesignated).
+    """
+    return _ROLE_TEXT.get(_role(node), "person")
+
+
+def _birth_year(node: Dict[str, Any]) -> Optional[int]:
+    """Return an Individual's birth year when recorded.
+
+    Args:
+        node: An Individual node dict.
+
+    Returns:
+        The birth year, or None.
+    """
+    key = _date_key(_birth_text(_props(node)))
+    return key[0] if key else None
+
+
+def _normalized_phone(value: str) -> str:
+    """Normalize a phone string to comparable digits.
+
+    Args:
+        value: Raw phone string.
+
+    Returns:
+        Digits only (leading US country code dropped), or "" when
+        fewer than 7 digits are present.
+    """
+    digits = re.sub(r"\D", "", value or "")
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return digits if len(digits) >= 7 else ""
+
+
+def _identifier_sets(
+    node: Dict[str, Any],
+    neighbor_pairs: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+) -> Tuple[set, set]:
+    """Collect a person's normalized phone/email identifier sets.
+
+    Args:
+        node: The Individual node dict.
+        neighbor_pairs: (edge, neighbor) pairs for this node.
+
+    Returns:
+        (normalized phones, normalized emails).
+    """
+    phones = {
+        p for p in (_normalized_phone(v) for v in _subject_phones(node, neighbor_pairs)) if p
+    }
+    emails = {
+        e.strip().lower()
+        for e in _subject_emails(node, neighbor_pairs)
+        if e and "@" in e
+    }
+    return phones, emails
+
+
+def _anchor_rank(node: Dict[str, Any]) -> int:
+    """Rank a person as a timeline context anchor (lower is nearer).
+
+    Args:
+        node: An Individual node dict.
+
+    Returns:
+        0 for primary subjects, 1 for family members, 2 otherwise.
+    """
+    role = _role(node)
+    if role == "primary_subject":
+        return 0
+    if role == "family_member":
+        return 1
+    return 2
+
+
+def _stated_relationship(
+    person: Dict[str, Any],
+    neighbor_pairs: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+) -> Optional[Tuple[int, str]]:
+    """Find the best stated relationship phrase for a person.
+
+    Only recorded person-to-person edges count; the phrase names
+    the connected person and prefers primary subjects, then family
+    members, then specific kinship labels over generic RELATED_TO.
+
+    Args:
+        person: The Individual node dict.
+        neighbor_pairs: (edge, neighbor) pairs for this node.
+
+    Returns:
+        (anchor_rank, phrase) or None when no stated relationship
+        edge exists.
+    """
+    best: Optional[Tuple[Tuple[int, int, str], int, str]] = None
+    for edge, neighbor in neighbor_pairs:
+        if _type(neighbor).lower() != "individual":
+            continue
+        label = str(edge.get("label") or edge.get("type") or "").upper()
+        spec = _STATED_RELATIONSHIPS.get(label)
+        if spec is None:
+            continue
+        source_phrase, target_phrase, strength = spec
+        phrase_word = (
+            source_phrase if edge.get("source") == person.get("id") else target_phrase
+        )
+        phrase = f"{phrase_word} {_label(neighbor)}"
+        if label == "RELATED_TO":
+            props = _edge_props(edge)
+            basis = (
+                props.get("relationship")
+                or props.get("relationship_basis")
+                or props.get("basis")
+                or ""
+            )
+            if basis:
+                phrase = f"{phrase}, recorded basis: {basis}"
+        rank = _anchor_rank(neighbor)
+        key = (rank, -strength, _label(neighbor).lower())
+        if best is None or key < best[0]:
+            best = (key, rank, phrase)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _shared_identifier_text(
+    person_id: Any,
+    anchors: Sequence[Dict[str, Any]],
+    identifier_sets: Dict[Any, Tuple[set, set]],
+) -> Optional[str]:
+    """Describe an identifier a person shares with an anchor person.
+
+    Args:
+        person_id: Element id of the person.
+        anchors: Primary subjects and family members, nearest first.
+        identifier_sets: Normalized identifier sets by node id.
+
+    Returns:
+        Phrase like "shares a phone number with X", or None.
+    """
+    phones, emails = identifier_sets.get(person_id, (set(), set()))
+    if not phones and not emails:
+        return None
+    for anchor in anchors:
+        if anchor.get("id") == person_id:
+            continue
+        anchor_phones, anchor_emails = identifier_sets.get(
+            anchor.get("id"), (set(), set())
+        )
+        shared_phone = bool(phones & anchor_phones)
+        shared_email = bool(emails & anchor_emails)
+        if shared_phone and shared_email:
+            return (
+                f"shares a phone number and an email address "
+                f"with {_label(anchor)}"
+            )
+        if shared_phone:
+            return f"shares a phone number with {_label(anchor)}"
+        if shared_email:
+            return f"shares an email address with {_label(anchor)}"
+    return None
+
+
+def _age_relationship_text(
+    person: Dict[str, Any],
+    primary_subjects: Sequence[Dict[str, Any]],
+) -> str:
+    """Describe a person's age relationship to the nearest subject.
+
+    Generational wording only: a large gap reads "parent
+    generation" or "child generation" without asserting kinship.
+
+    Args:
+        person: The Individual node dict.
+        primary_subjects: Primary subject node dicts.
+
+    Returns:
+        Age-relationship phrase, or "" when either birth year is
+        unknown or no other primary subject exists.
+    """
+    person_year = _birth_year(person)
+    if person_year is None:
+        return ""
+    candidates = []
+    for subject in primary_subjects:
+        if subject.get("id") == person.get("id"):
+            continue
+        subject_year = _birth_year(subject)
+        if subject_year is None:
+            continue
+        candidates.append(
+            (abs(person_year - subject_year), _label(subject).lower(), subject, subject_year)
+        )
+    if not candidates:
+        return ""
+    _diff, _sort, subject, subject_year = min(candidates)
+    gap = subject_year - person_year  # positive: person is older
+    diff = abs(gap)
+    name = _label(subject)
+    if diff == 0:
+        return f"same birth year as {name} — same generation"
+    direction = "older" if gap > 0 else "younger"
+    unit = "year" if diff == 1 else "years"
+    base = f"{diff} {unit} {direction} than {name}"
+    if diff <= 7:
+        return f"{base} — same generation"
+    if diff >= 15:
+        generation = "parent generation" if gap > 0 else "child generation"
+        return f"{base} — {generation}"
+    return base
+
+
+def _birth_significance(role: str) -> str:
+    """Explain why a birth date matters, tailored by role.
+
+    Args:
+        role: The person's investigation_role.
+
+    Returns:
+        One short significance sentence.
+    """
+    if role == "primary_subject":
+        return (
+            "The birth date anchors identity verification and record "
+            "matching and bounds when the subject's records can exist."
+        )
+    if role == "family_member":
+        return (
+            "The birth date establishes generation and relationship "
+            "plausibility and anchors identity matching."
+        )
+    return (
+        "The birth date aids identity disambiguation and bounds "
+        "when their records can exist."
+    )
+
+
+def _linked_person_text(
+    neighbor_pairs: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+) -> str:
+    """Name the subject a court/document node is linked to.
+
+    Args:
+        neighbor_pairs: (edge, neighbor) pairs for the node.
+
+    Returns:
+        " (linked to X, role)" suffix, or "" when no Individual
+        neighbor exists.
+    """
+    people = [
+        neighbor
+        for _edge, neighbor in neighbor_pairs
+        if _type(neighbor).lower() == "individual"
+    ]
+    if not people:
+        return ""
+    people.sort(key=lambda n: (_anchor_rank(n), _label(n).lower()))
+    person = people[0]
+    role_text = _role_text(person)
+    if role_text == "person":
+        return f" (linked to {_label(person)})"
+    return f" (linked to {_label(person)}, {role_text})"
+
+
 def build_timeline(
     nodes: Sequence[Dict[str, Any]], edges: Sequence[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
     """Build dated timeline events derivable from graph properties.
 
     Sources: birth dates, address year ranges, court-case dates,
-    document dates, and document collection timestamps.
+    document dates, and document collection timestamps. Every
+    person event identifies who the person is (investigation
+    role), how they connect to the subject(s) (stated relationship
+    edges or shared identifiers only — never inferred kinship),
+    and, for births, why the date matters. Births and addresses
+    of people with no stated relationship or shared identifier
+    connecting them to a subject or family member are omitted as
+    noise; court and document events name their linked subject.
 
     Args:
         nodes: Graph node dicts.
@@ -754,10 +1066,67 @@ def build_timeline(
         if key is not None:
             events.append((key, str(value)[:10], text))
 
-    for node in _individuals(nodes):
+    individuals = _individuals(nodes)
+    primary_subjects = [n for n in individuals if _role(n) == "primary_subject"]
+    anchors = sorted(
+        [n for n in individuals if _role(n) in PROFILE_ROLES],
+        key=lambda n: (_anchor_rank(n), _label(n).lower()),
+    )
+    identifier_sets = {
+        n.get("id"): _identifier_sets(n, neighbors.get(n.get("id"), []))
+        for n in individuals
+    }
+
+    def person_context(node: Dict[str, Any]) -> Tuple[bool, str]:
+        """Return (include_in_timeline, relationship phrase)."""
+        stated = _stated_relationship(node, neighbors.get(node.get("id"), []))
+        shared = _shared_identifier_text(
+            node.get("id"), anchors, identifier_sets
+        )
+        connected = (stated is not None and stated[0] <= 1) or shared is not None
+        included = (
+            _role(node) in PROFILE_ROLES or not anchors or connected
+        )
+        if _role(node) == "primary_subject":
+            # The subject is the anchor: only a relationship to
+            # another primary subject adds context.
+            if stated is not None and stated[0] == 0:
+                phrase = stated[1]
+            else:
+                phrase = _shared_identifier_text(
+                    node.get("id"), primary_subjects, identifier_sets
+                ) or ""
+            return included, phrase
+        if stated is not None and stated[0] <= 1:
+            phrase = stated[1]
+        elif shared is not None:
+            phrase = shared
+        elif stated is not None:
+            phrase = stated[1]
+        else:
+            phrase = ""
+        return included, phrase
+
+    for node in individuals:
+        included, relationship = person_context(node)
+        if not included:
+            continue
         birth = _birth_text(_props(node))
         if birth:
-            add(birth, f"{_label(node)} born")
+            parts = [_role_text(node)]
+            if relationship:
+                parts.append(relationship)
+            age_text = _age_relationship_text(node, primary_subjects)
+            if age_text:
+                parts.append(age_text)
+            add(
+                birth,
+                f"{_label(node)} born ({'; '.join(parts)}). "
+                f"{_birth_significance(_role(node))}",
+            )
+        address_context = _role_text(node)
+        if relationship:
+            address_context = f"{address_context}; {relationship}"
         for edge, neighbor in neighbors.get(node.get("id"), []):
             if _type(neighbor).lower() != "location":
                 continue
@@ -772,17 +1141,18 @@ def build_timeline(
             if start is not None:
                 add(
                     start,
-                    f"{_label(node)} recorded at {_label(neighbor)}"
-                    + _year_range(props, edge),
+                    f"{_label(node)} ({address_context}) recorded at "
+                    f"{_label(neighbor)}" + _year_range(props, edge),
                 )
 
     for node in nodes:
         ntype = _type(node).lower()
         props = _props(node)
+        linked = _linked_person_text(neighbors.get(node.get("id"), []))
         if "case" in ntype or "court" in ntype:
             for key in ("filing_date", "case_date", "date", "filed_at"):
                 if props.get(key):
-                    add(props[key], f"Court record: {_label(node)}")
+                    add(props[key], f"Court record: {_label(node)}{linked}")
                     break
         elif ntype == "document":
             dated = None
@@ -791,9 +1161,12 @@ def build_timeline(
                     dated = props[key]
                     break
             if dated is not None:
-                add(dated, f"Document dated: {_label(node)}")
+                add(dated, f"Document dated: {_label(node)}{linked}")
             elif props.get("collected_at"):
-                add(props["collected_at"], f"Document collected: {_label(node)}")
+                add(
+                    props["collected_at"],
+                    f"Document collected: {_label(node)}{linked}",
+                )
 
     events.sort(key=lambda e: (e[0], e[2].lower()))
     return [

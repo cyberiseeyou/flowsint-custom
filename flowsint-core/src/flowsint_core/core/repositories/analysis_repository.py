@@ -17,10 +17,11 @@ class AnalysisRepository(BaseRepository[Analysis]):
         if not inv_ids:
             return []
 
+        # No DISTINCT: the filter cannot duplicate rows, and
+        # DISTINCT over the JSON content column fails on Postgres.
         return (
             self._db.query(Analysis)
             .filter(Analysis.investigation_id.in_(inv_ids))
-            .distinct()
             .all()
         )
 
