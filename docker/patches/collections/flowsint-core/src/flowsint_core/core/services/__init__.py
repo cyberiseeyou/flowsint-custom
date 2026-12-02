@@ -74,6 +74,7 @@ from .exclusion_service import (
     active_exclusion_fingerprints,
     create_exclusion_service,
 )
+from .lineage_service import LineageService, create_lineage_service
 from .scan_service import ScanService, create_scan_service
 from .sketch_service import SketchService, create_sketch_service
 from .template_generator_service import (

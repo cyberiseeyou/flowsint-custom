@@ -26,6 +26,7 @@ from app.api.routes import exclusions
 from app.api.routes import commands
 from app.api.routes import obsidian_export
 from app.api.routes import media
+from app.api.routes import lineage
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
 # Falls back to localhost dev origin when unset. Never use "*" with allow_credentials=True.
@@ -112,4 +113,9 @@ app.include_router(
     media.router,
     prefix="/api/media",
     tags=["media"],
+)
+app.include_router(
+    lineage.router,
+    prefix="/api/sketches",
+    tags=["lineage"],
 )

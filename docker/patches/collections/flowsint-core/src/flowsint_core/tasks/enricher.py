@@ -85,8 +85,9 @@ def _graph_snapshot(sketch_id: str | None):
         for edge in graph.edges:
             src = uuid_by_element.get(edge.source)
             tgt = uuid_by_element.get(edge.target)
-            if src and tgt and edge.id:
-                edges[edge.id] = (src, tgt, (edge.label or "").upper())
+            edge_key = edge.uuid or edge.id
+            if src and tgt and edge_key:
+                edges[edge_key] = (src, tgt, (edge.label or "").upper())
         return snapshot, len(graph.nodes), len(graph.edges), edges
     except Exception as exc:
         Logger.error(sketch_id, {"message": f"Graph snapshot failed: {exc}"})
@@ -147,6 +148,26 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
         )
     if job is None or not sketch_id:
         return
+    # Record the exact graph delta (created node/edge ids) so
+    # lineage attribution for this run is recorded, not
+    # reconstructed from timestamps and source tags.
+    try:
+        job_service.merge_outcome(job.id, {
+            "graph_delta": {
+                "created_node_ids": sorted(set(after) - set(before or {})),
+                "created_edge_ids": sorted(
+                    set(edge_map_after) - set(edges_before or {})
+                ),
+                "changed_node_ids": sorted(
+                    u for u in after
+                    if u in (before or {}) and after[u] != (before or {})[u]
+                ),
+            },
+        })
+    except Exception as exc:
+        Logger.error(
+            sketch_id, {"message": f"Graph delta recording failed: {exc}"}
+        )
     sketch_uuid = uuid.UUID(sketch_id)
     evidence = None
     graph_changed = after != before
@@ -323,9 +344,24 @@ def run_enricher(
             session.commit()
 
         try:
-            create_enrichment_job_service(session).mark_failed(
-                self.request.id, error_logs
-            )
+            job_service = create_enrichment_job_service(session)
+            failed_job = job_service.mark_failed(self.request.id, error_logs)
+            # Partial writes before the failure still count for
+            # lineage: record whatever delta the run produced.
+            if failed_job is not None and sketch_id:
+                after, _na, _ea, edge_map_after = _graph_snapshot(sketch_id)
+                job_service.merge_outcome(failed_job.id, {
+                    "graph_delta": {
+                        "created_node_ids": sorted(set(after) - set(before)),
+                        "created_edge_ids": sorted(
+                            set(edge_map_after) - set(edge_map_before)
+                        ),
+                        "changed_node_ids": sorted(
+                            u for u in after
+                            if u in before and after[u] != before[u]
+                        ),
+                    },
+                })
         except Exception:
             pass
 

@@ -6,6 +6,7 @@ import { useGraphControls } from '@/stores/graph-controls-store'
 import { useGraphStore } from '@/stores/graph-store'
 import {
   FunnelPlus,
+  GitBranch,
   GitFork,
   GitPullRequestArrow,
   Maximize,
@@ -173,6 +174,26 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
     try {
       regenerateLayout('hierarchy')
       toast.success('Hierarchy layout applied successfully')
+    } catch (error) {
+      toast.error(
+        `Failed to apply layout: ${error instanceof Error ? error.message : 'Unknown error'}`
+      )
+    }
+  }, [confirm, regenerateLayout])
+
+  const handleApplyFlowLayout = useCallback(async () => {
+    const confirmed = await confirm({
+      title: 'Apply flow layout?',
+      message:
+        'This will reset all node positions and layer them top-down by derivation lineage: the primary subject at the top, nodes created because of a node below it. Current positions will be lost.'
+    })
+
+    if (!confirmed) {
+      return
+    }
+    try {
+      regenerateLayout('flow')
+      toast.success('Flow layout applied successfully')
     } catch (error) {
       toast.error(
         `Failed to apply layout: ${error instanceof Error ? error.message : 'Unknown error'}`
@@ -353,6 +374,12 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
             icon={<GitFork strokeWidth={1.4} className="h-4 w-4 opacity-70 rotate-180" />}
             tooltip="Hierarchy layout"
             onClick={handleApplyHierarchyLayout}
+            disabled={!canEdit || isLoading || view !== 'graph'}
+          />
+          <ToolbarButton
+            icon={<GitBranch strokeWidth={1.4} className="h-4 w-4 opacity-70" />}
+            tooltip="Flow layout (top-down lineage)"
+            onClick={handleApplyFlowLayout}
             disabled={!canEdit || isLoading || view !== 'graph'}
           />
         </FloatingBar>

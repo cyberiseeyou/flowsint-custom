@@ -67,6 +67,14 @@ export const queryKeys = {
     bySketch: (sketchId: string) => [sketchId, 'activity']
   },
 
+  // Derivation lineage + enricher tree
+  lineage: {
+    bySketch: (sketchId: string) => [sketchId, 'lineage']
+  },
+  enricherTree: {
+    bySketch: (sketchId: string) => [sketchId, 'enricher-tree']
+  },
+
   // Action Items
   actionItems: ['actionItems'],
 

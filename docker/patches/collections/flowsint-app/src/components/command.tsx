@@ -9,6 +9,7 @@ import {
   Fingerprint,
   FolderPlus,
   GitMerge,
+  GitBranch,
   LayoutGrid,
   ListChecks,
   MapPin,
@@ -41,6 +42,7 @@ import { toast } from 'sonner'
 import { investigationService } from '@/api/investigation-service'
 import { analysisService } from '@/api/analysis-service'
 import { sketchService } from '@/api/sketch-service'
+import { lineageService } from '@/api/lineage-service'
 import { enricherService } from '@/api/enricher-service'
 import { collectionService } from '@/api/collection-service'
 import { investigationRecordsService } from '@/api/investigation-records-service'
@@ -181,13 +183,30 @@ export function Command() {
     )
   }
 
+  const setLineageParents = useGraphControls((s) => s.setLineageParents)
+
   const reorganize = (kind: LayoutKind, label: string) =>
     runAction(async () => {
       if (!sketchCtx) return
       const { nodes, edges } = await fetchGraph()
       if (nodes.length === 0) return toast.error('Graph is empty.')
-      const positions = computeLayout(kind, nodes, edges)
+      const lineage =
+        kind === 'flow'
+          ? await lineageService
+              .getLineage(sketchCtx.sketchId)
+              .catch(() => null)
+          : null
+      const positions = computeLayout(kind, nodes, edges, lineage)
       await sketchService.updateNodePositions(sketchCtx.sketchId, positions)
+      if (lineage) {
+        const parents: Record<string, string | null> = {}
+        for (const [uuid, entry] of Object.entries(lineage.nodes)) {
+          parents[uuid] = entry.parent_uuid
+        }
+        setLineageParents(parents)
+      } else if (kind !== 'flow') {
+        setLineageParents({})
+      }
       invalidateGraph()
       toast.success(`Graph reorganized (${label}).`)
     })
@@ -608,6 +627,16 @@ export function Command() {
                   <div className="flex items-center gap-2">
                     <LayoutGrid className="h-4 w-4" />
                     <span>Reorganize: Grid</span>
+                  </div>
+                </CommandItem>
+                <CommandItem
+                  value="reorganize flow top-down lineage layout"
+                  keywords={['layout', 'organize', 'flow', 'lineage', 'top-down', 'hierarchy', 'tree']}
+                  onSelect={reorganize('flow', 'flow (top-down)')}
+                >
+                  <div className="flex items-center gap-2">
+                    <GitBranch className="h-4 w-4" />
+                    <span>Reorganize: Flow (top-down)</span>
                   </div>
                 </CommandItem>
                 <CommandItem

@@ -89,6 +89,7 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
   const customIcons = useNodesDisplaySettings((s) => s.customIcons)
   const setActions = useGraphControls((s) => s.setActions)
   const setCurrentLayoutType = useGraphControls((s) => s.setCurrentLayoutType)
+  const lineageParents = useGraphControls((s) => s.lineageParents)
   const autoColorLinksByNodeType = useGraphSettingsStore((s) =>
     s.getSettingValue('general', 'autoColorLinksByNodeType')
   )
@@ -235,19 +236,20 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
   }, [])
 
   const graphData = useMemo(() => {
-    return transformGraphData({ nodes, edges, nodeColors })
-  }, [nodes, edges, nodeColors])
+    return transformGraphData({ nodes, edges, nodeColors, lineageParents })
+  }, [nodes, edges, nodeColors, lineageParents])
 
   const { isRegeneratingLayout, regenerateLayout } = useGraphLayout({
     forceSettings,
     containerSize,
     saveAllNodePositions,
     graphRef,
-    graphData
+    graphData,
+    sketchId
   })
 
   const wrappedRegenerateLayout = useCallback(
-    (layoutType: 'force' | 'hierarchy') => {
+    (layoutType: 'force' | 'hierarchy' | 'flow') => {
       setCurrentLayoutType(layoutType)
       regenerateLayout(layoutType)
     },
