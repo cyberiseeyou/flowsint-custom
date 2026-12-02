@@ -1,0 +1,9 @@
+# Files removed from the Flowsint tree by CyberISeeYou patches.
+# setup.sh deletes each path (relative to the Flowsint checkout
+# root) after applying the collections overlay, so upstream files
+# we removed do not reappear on a fresh deploy.
+flowsint-app/src/components/tutorial/index.ts
+flowsint-app/src/components/tutorial/tutorial-provider.tsx
+flowsint-app/src/components/tutorial/tutorial-steps.ts
+flowsint-app/src/components/tutorial/use-tutorial.ts
+flowsint-app/src/routes/_auth.dashboard.tools.tsx

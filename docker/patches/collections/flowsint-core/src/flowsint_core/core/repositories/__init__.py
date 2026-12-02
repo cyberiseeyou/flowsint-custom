@@ -9,6 +9,7 @@ from .scan_repository import ScanRepository
 from .log_repository import LogRepository
 from .key_repository import KeyRepository
 from .flow_repository import FlowRepository
+from .flow_execution_repository import FlowExecutionRepository
 from .custom_type_repository import CustomTypeRepository
 from .enricher_template_repository import EnricherTemplateRepository
 from .collection_repository import (
@@ -42,6 +43,7 @@ __all__ = [
     "LogRepository",
     "KeyRepository",
     "FlowRepository",
+    "FlowExecutionRepository",
     "CustomTypeRepository",
     "EnricherTemplateRepository",
     "CollectionRepository",

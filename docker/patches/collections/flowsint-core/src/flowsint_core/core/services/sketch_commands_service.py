@@ -48,6 +48,31 @@ from .exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
 
+
+def _gate_module() -> Any:
+    """Load the shared enrichment-gate module.
+
+    Falls back to loading the sibling file when this module is
+    imported under a stub package (tests).
+    """
+    try:
+        from . import enrichment_gate
+
+        return enrichment_gate
+    except Exception:
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        path = Path(__file__).with_name("enrichment_gate.py")
+        spec = importlib.util.spec_from_file_location("enrichment_gate", path)
+        module = importlib.util.module_from_spec(spec)
+        # Register before exec: dataclasses resolve string
+        # annotations through sys.modules[cls.__module__].
+        sys.modules.setdefault(spec.name, module)
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+        return module
+
 GEOCODE_ENRICHER = "location_to_geocode"
 IMAGERY_ENRICHER = "location_to_imagery"
 
@@ -695,18 +720,63 @@ class SketchCommandsService(SketchScopedService):
         skipped_done: int,
         command: str,
         title: str,
+        graph: Optional[GraphData] = None,
     ) -> Dict[str, Any]:
-        """Launch one enricher job per target node, stop-aware."""
+        """Launch one enricher job per authorized target node.
+
+        Targets failing the shared enrichment gate (e.g. a Location
+        belonging only to restricted people) are skipped with
+        recorded reasons instead of failing the whole batch — the
+        same verdicts the launch endpoints enforce.
+        """
         if targets and not self._enricher_available(enricher_name):
             raise ValidationError(
                 f"Enricher '{enricher_name}' is not available yet; "
                 "the batch command cannot run until it is installed."
             )
+        gate = _gate_module()
+
+        blocked: List[Dict[str, Any]] = []
+        if targets:
+            if graph is None:
+                graph = self._get_graph(sketch_id)
+            views_by_id, edges = gate.views_from_graph(graph)
+            authorized_targets: List[GraphNode] = []
+            for node in targets:
+                view = views_by_id.get(str(node.id or ""))
+                verdict = (
+                    gate.gate_verdict(view, views_by_id, edges)
+                    if view is not None
+                    else None
+                )
+                if verdict is not None and not verdict.allowed:
+                    blocked.append(
+                        {
+                            "node_id": node.id,
+                            "label": _label(node),
+                            "code": verdict.code,
+                            "reason": verdict.reason,
+                        }
+                    )
+                else:
+                    authorized_targets.append(node)
+            targets = authorized_targets
         self._record(
             sketch_id,
             f"{title} — started",
-            detail=f"{len(targets)} address(es) queued for {enricher_name}.",
-            meta={"command": command, "targets": len(targets)},
+            detail=(
+                f"{len(targets)} address(es) queued for {enricher_name}"
+                + (
+                    f"; {len(blocked)} skipped (not authorized)."
+                    if blocked
+                    else "."
+                )
+            ),
+            meta={
+                "command": command,
+                "targets": len(targets),
+                "skipped_unauthorized": len(blocked),
+            },
             status="running",
         )
         launched = 0
@@ -733,9 +803,11 @@ class SketchCommandsService(SketchScopedService):
                 job_ids.append(str(result["job_id"]))
         summary = {
             "launched": launched,
-            "skipped": skipped_done + skipped_duplicate,
+            "skipped": skipped_done + skipped_duplicate + len(blocked),
             "skipped_already_done": skipped_done,
             "skipped_duplicate": skipped_duplicate,
+            "skipped_unauthorized": len(blocked),
+            "unauthorized": blocked,
             "job_ids": job_ids,
             "errors": errors,
             "stopped": stopped,
@@ -746,7 +818,8 @@ class SketchCommandsService(SketchScopedService):
             detail=(
                 f"Launched {launched} job(s); skipped "
                 f"{summary['skipped']} ({skipped_done} already done, "
-                f"{skipped_duplicate} already running); "
+                f"{skipped_duplicate} already running, "
+                f"{len(blocked)} not authorized); "
                 f"{len(errors)} error(s)."
             ),
             meta={"command": command, **summary},
@@ -786,6 +859,7 @@ class SketchCommandsService(SketchScopedService):
             skipped_done,
             "geocode_all",
             "Geocode all addresses",
+            graph=graph,
         )
 
     def imagery_all(
@@ -831,6 +905,7 @@ class SketchCommandsService(SketchScopedService):
             skipped_done,
             "imagery_all",
             "Capture map imagery for all addresses",
+            graph=graph,
         )
         summary["skipped_no_address"] = skipped_no_address
         summary["skipped"] = int(summary["skipped"]) + skipped_no_address

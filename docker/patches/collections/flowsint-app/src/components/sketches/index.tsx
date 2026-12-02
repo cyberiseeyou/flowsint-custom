@@ -1,42 +1,15 @@
 import { useLoaderData } from '@tanstack/react-router'
-import { useEffect, memo, useState, lazy, Suspense } from 'react'
+import { useEffect, memo } from 'react'
 import { useGraphStore } from '@/stores/graph-store'
-import { Toolbar } from './toolbar'
-import { cn } from '@/lib/utils'
-import { ArrowDownToLineIcon } from 'lucide-react'
 import { CreateRelationDialog } from './create-relation'
 import GraphLoader from './graph/components/graph-loader'
-import Loader from '../loader'
-import { useGraphControls } from '@/stores/graph-controls-store'
-import NodesTable from '../table'
-import { findActionItemByKey } from '@/lib/action-items'
-import { useActionItems } from '@/hooks/use-action-items'
-import { toast } from 'sonner'
-import MapPanel from '../map/map-panel'
 import NewActions from './add-item-dialog'
-import GraphMain from './graph/components/graph-main'
 import Settings, { KeyboardShortcuts } from './settings/settings'
 import { type GraphNode, type GraphEdge } from '@/types'
 import { MergeDialog } from './graph/actions/merge-nodes'
 import { useCollectionStore } from '@/stores/collection-store'
 import { useGraphRefresh } from '@/hooks/use-graph-refresh'
-import { usePermissions } from '@/hooks/use-can'
-const RelationshipsTable = lazy(() => import('@/components/table/relationships-view'))
-
-// Separate component for the drag overlay
-const DragOverlay = memo(({ isDragging }: { isDragging: boolean }) => (
-  <div
-    className={cn(
-      'absolute flex items-center justify-center inset-0 bg-background/80 backdrop-blur-sm gap-1',
-      'opacity-0 pointer-events-none transition-opacity duration-200',
-      isDragging && 'opacity-100 pointer-events-auto'
-    )}
-  >
-    <p className="font-medium">Drop here to add node</p>
-    <ArrowDownToLineIcon className="opacity-60" />
-  </div>
-))
-DragOverlay.displayName = 'DragOverlay'
+import { DockWorkspace } from './workspace/dock-workspace'
 
 interface GraphPanelProps {
   graphData: { nds: GraphNode[]; rls: GraphEdge[] } | null
@@ -44,27 +17,28 @@ interface GraphPanelProps {
   isRefetching: boolean
 }
 
+/**
+ * Sketch page: data loading + workspace-level dialogs around the
+ * dockable workspace. Graph/Table/Map/Relationships and every side
+ * panel are dock panels (see workspace/panels.tsx); dialogs stay at
+ * this level so they survive panel moves.
+ */
 const GraphPanel = ({ graphData, isLoading }: GraphPanelProps) => {
-  const { canCreate } = usePermissions()
-  const handleOpenFormModal = useGraphStore((s) => s.handleOpenFormModal)
-  const view = useGraphControls((s) => s.view)
   const updateGraphData = useGraphStore((s) => s.updateGraphData)
   const setFilters = useGraphStore((s) => s.setFilters)
   const filters = useGraphStore((s) => s.filters)
-  const { actionItems, isLoading: isLoadingActionItems } = useActionItems()
 
   const { params, sketch } = useLoaderData({
     from: '/_auth/dashboard/investigations/$investigationId/$type/$id'
   })
-  const [isDraggingOver, setIsDraggingOver] = useState(false)
 
   // Dedicated hook for graph refresh on transform completion
   useGraphRefresh(params.id)
 
-  // Collections are sketch-scoped and the left-panel Collections tab
-  // outlives the graph view: load here (this panel stays mounted across
-  // Graph/Table/Map view switches) rather than in GraphMain, whose
-  // unmount used to reset the store and empty the sidebar on Table view.
+  // Collections are sketch-scoped and the Collections panel outlives
+  // the graph view: load here (this component stays mounted across
+  // panel moves) rather than in GraphMain, whose unmount used to
+  // reset the store and empty the sidebar on Table view.
   const loadCollections = useCollectionStore((s) => s.load)
   const resetCollections = useCollectionStore((s) => s.reset)
   useEffect(() => {
@@ -87,37 +61,6 @@ const GraphPanel = ({ graphData, isLoading }: GraphPanelProps) => {
     }
   }, [graphData?.nds, graphData?.rls, setFilters])
 
-  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    setIsDraggingOver(true)
-  }
-
-  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    setIsDraggingOver(true)
-  }
-
-  const handleDragLeave = () => {
-    setIsDraggingOver(false)
-  }
-
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    setIsDraggingOver(false)
-    if (isLoadingActionItems || !actionItems) {
-      toast.error('Sorry, an error occured. Please try again.')
-      return
-    }
-    const data = e.dataTransfer.getData('text/plain')
-    if (data) {
-      try {
-        const parsedData = JSON.parse(data)
-        handleOpenFormModal(findActionItemByKey(parsedData.itemKey, actionItems))
-      } catch (error) {
-        return
-      }
-    }
-  }
   if (isLoading) {
     return <GraphLoader />
   }
@@ -134,31 +77,8 @@ const GraphPanel = ({ graphData, isLoading }: GraphPanelProps) => {
   }
 
   return (
-    <div
-      onDragOver={canCreate ? handleDragOver : undefined}
-      onDragEnter={canCreate ? handleDragEnter : undefined}
-      onDragLeave={canCreate ? handleDragLeave : undefined}
-      onDrop={canCreate ? handleDrop : undefined}
-      className="h-full w-full flex flex-col relative outline-2 outline-transparent bg-background"
-    >
-      <Toolbar isLoading={isLoading} />
-      <Suspense
-        fallback={
-          <div className="h-full w-full flex items-center justify-center">
-            <div className="text-center flex items-center gap-2">
-              <Loader />
-            </div>
-          </div>
-        }
-      >
-        <div className="flex-1 min-h-0">
-          {view === 'graph' && <GraphMain />}
-          {view === 'table' && <NodesTable />}
-          {view === 'map' && <MapPanel />}
-          {view === 'relationships' && <RelationshipsTable />}
-        </div>
-      </Suspense>
-      <DragOverlay isDragging={isDraggingOver} />
+    <div className="h-full w-full flex flex-col relative bg-background overflow-clip">
+      <DockWorkspace sketchId={params.id} isLoading={isLoading} />
       <NewActions />
       <CreateRelationDialog />
       <MergeDialog />

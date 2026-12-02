@@ -430,6 +430,22 @@ else
             done)
             PATCH_COUNT="$(find "$REPO_DIR/docker/patches/collections" -type f | wc -l | tr -d ' ')"
             ok "Advanced Collections patches applied ($PATCH_COUNT files)"
+            # Remove upstream files our patches deleted (copy-over
+            # alone cannot express deletions). Paths are relative
+            # to the Flowsint checkout root; blank lines and
+            # comments are skipped.
+            DELETIONS_FILE="$REPO_DIR/docker/patches/collections-deletions.txt"
+            if [ -f "$DELETIONS_FILE" ]; then
+                DELETED_COUNT=0
+                while IFS= read -r rel || [ -n "$rel" ]; do
+                    case "$rel" in ''|'#'*) continue ;; esac
+                    if [ -f "$FLOWSINT_DIR/$rel" ]; then
+                        rm -f "$FLOWSINT_DIR/$rel"
+                        DELETED_COUNT=$((DELETED_COUNT + 1))
+                    fi
+                done < "$DELETIONS_FILE"
+                ok "patch deletions applied ($DELETED_COUNT files removed)"
+            fi
             note "Collections needs an api rebuild and the DB migration:"
             note "  cd $FLOWSINT_DIR && docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d --build api celery app"
             note "  docker compose -f docker-compose.dev.yml -f docker-compose.override.yml exec api alembic upgrade head"

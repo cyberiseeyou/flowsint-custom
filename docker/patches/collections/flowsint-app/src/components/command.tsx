@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { WorkspaceCommands } from '@/components/sketches/workspace/workspace-commands'
 import {
   CalendarRange,
   Camera,
@@ -803,6 +804,7 @@ export function Command() {
                   </div>
                 </CommandItem>
               </CommandGroup>
+              <WorkspaceCommands onDone={() => setOpen(false)} />
               <CommandSeparator />
             </>
           )}
@@ -887,7 +889,7 @@ export function Command() {
                   <CommandGroup heading="Quick Actions">
                     <CommandItem
                       onSelect={() => {
-                        navigate({ to: '/dashboard/investigations' })
+                        navigate({ to: '/dashboard' })
                         setOpen(false)
                       }}
                     >
@@ -897,14 +899,29 @@ export function Command() {
                       </div>
                     </CommandItem>
                     <CommandItem
+                      value="enrichers browse registry catalog"
+                      keywords={['enrichers', 'registry', 'catalog', 'tools', 'posture', 'keys']}
+                      onSelect={() => {
+                        navigate({ to: '/dashboard/enrichers' })
+                        setOpen(false)
+                      }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Workflow className="h-4 w-4" />
+                        <span>Enrichers: Browse registry</span>
+                      </div>
+                    </CommandItem>
+                    <CommandItem
+                      value="flows recipes executions"
+                      keywords={['flows', 'recipes', 'executions', 'runs']}
                       onSelect={() => {
                         navigate({ to: '/dashboard/flows' })
                         setOpen(false)
                       }}
                     >
                       <div className="flex items-center gap-2">
-                        <Workflow className="h-4 w-4" />
-                        <span>Enrichers</span>
+                        <GitBranch className="h-4 w-4" />
+                        <span>Flows</span>
                       </div>
                     </CommandItem>
                   </CommandGroup>

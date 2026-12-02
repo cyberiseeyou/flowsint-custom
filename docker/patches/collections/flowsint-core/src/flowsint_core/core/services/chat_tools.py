@@ -3304,98 +3304,92 @@ class ChatToolExecutor:
             ),
         }
 
+    @staticmethod
+    def _gate_module() -> Any:
+        """Load the shared enrichment-gate module.
+
+        The gate verdicts live in ``enrichment_gate`` so chat and
+        the REST launch endpoints enforce identical semantics.
+        Falls back to loading the sibling file when this module is
+        imported standalone (tests).
+        """
+        try:
+            from . import enrichment_gate
+
+            return enrichment_gate
+        except Exception:
+            import importlib.util
+            import sys
+            from pathlib import Path
+
+            path = Path(__file__).with_name("enrichment_gate.py")
+            spec = importlib.util.spec_from_file_location(
+                "enrichment_gate", path
+            )
+            module = importlib.util.module_from_spec(spec)
+            # Register before exec: dataclasses resolve string
+            # annotations through sys.modules[cls.__module__].
+            sys.modules.setdefault(spec.name, module)
+            spec.loader.exec_module(module)  # type: ignore[union-attr]
+            return module
+
+    def _gate_views(
+        self,
+    ) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+        """Normalized gate views + edge pairs for the sketch graph."""
+        gate = self._gate_module()
+        graph = self._get_graph_raw()
+        views = {}
+        for node in graph.get("nds", []):
+            view = gate.view_from_raw_dict(node)
+            views[view.node_id] = view
+        edges = [
+            (str(edge.get("source")), str(edge.get("target")))
+            for edge in graph.get("rls", [])
+        ]
+        return views, edges
+
     def _individual_neighbors(
         self, node_id: str
     ) -> List[Tuple[str, bool]]:
         """(label, authorized) for each Individual adjacent to a node."""
-        graph = self._get_graph_raw()
-        by_id = {n.get("id"): n for n in graph.get("nds", [])}
-        neighbors: List[Tuple[str, bool]] = []
-        seen = set()
-        for edge in graph.get("rls", []):
-            other_id = None
-            if edge.get("source") == node_id:
-                other_id = edge.get("target")
-            elif edge.get("target") == node_id:
-                other_id = edge.get("source")
-            if not other_id or other_id in seen:
-                continue
-            seen.add(other_id)
-            other = by_id.get(other_id)
-            if not other or not _is_individual(other):
-                continue
-            props = _props_of(other)
-            role = str(props.get("investigation_role") or "").strip().lower()
-            authorized = (
-                role in _AUTHORIZED_ROLES
-                and _enrichment_allowed(props.get("enrichment_allowed"))
-            )
-            neighbors.append((_node_label(other), authorized))
-        return neighbors
+        gate = self._gate_module()
+        views, edges = self._gate_views()
+        return gate.individual_neighbors(str(node_id), views, edges)
 
     def _enrichment_gate_error(
         self, node: Dict[str, Any]
     ) -> Optional[str]:
         """Gate verdict for an enrichment target; None means allowed.
 
-        Individuals: fail-closed — primary_subject or family_member
-        with enrichment_allowed=true only (relatives unrestricted,
-        associates restricted).
-
-        Identifiers and other non-Individual nodes (Phone, Email,
-        Username, Location, ...): authorized through their owner.
-        Allowed when enrichment_allowed is not explicitly false and
-        either an adjacent Individual is authorized, or no Individual
-        is adjacent at all (an orphan identifier — enriching it is
-        how its owner is found). Blocked when every adjacent
-        Individual is restricted: deepening a restricted person's
-        identifiers would enrich them through the back door.
+        Delegates to the shared gate in ``enrichment_gate`` (the
+        same verdicts the REST launch endpoints enforce) and adds
+        chat-specific promotion guidance pointing at
+        ``set_investigation_role``.
         """
-        properties = _props_of(node)
-        label = (
-            properties.get("full_name") or node.get("nodeLabel") or node.get("id")
-        )
-        if _is_individual(node):
-            role = str(
-                properties.get("investigation_role") or ""
-            ).strip().lower()
-            if (
-                _enrichment_allowed(properties.get("enrichment_allowed"))
-                and role in _AUTHORIZED_ROLES
-            ):
-                return None
+        gate = self._gate_module()
+        views, edges = self._gate_views()
+        view = gate.view_from_raw_dict(node)
+        verdict = gate.gate_verdict(view, views, edges)
+        if verdict.allowed:
+            return None
+        if verdict.code == gate.CODE_RESTRICTED_INDIVIDUAL:
             return (
-                f"enrichment is blocked for '{label}': investigation_role "
-                f"is '{role or 'unspecified'}' and enrichment_allowed is "
-                f"{properties.get('enrichment_allowed')!r}. Only "
-                "primary_subject and family_member with "
-                "enrichment_allowed=true can be enriched. If the user's "
-                "task implies investigating this person, or the data "
-                "identifies them as family of a subject, call "
-                "set_investigation_role to promote them, then retry "
-                "this enrichment."
+                verdict.reason
+                + " If the user's task implies investigating this "
+                "person, or the data identifies them as family of "
+                "a subject, call set_investigation_role to promote "
+                "them, then retry this enrichment."
             )
-        allowed_value = properties.get("enrichment_allowed")
-        if allowed_value is False or (
-            isinstance(allowed_value, str)
-            and allowed_value.strip().lower() == "false"
-        ):
+        if verdict.code == gate.CODE_IDENTIFIER_RESTRICTED_OWNER:
             return (
-                f"enrichment is blocked for '{label}': enrichment_allowed "
-                "is explicitly false on this node."
-            )
-        owners = self._individual_neighbors(str(node.get("id")))
-        if owners and not any(authorized for _name, authorized in owners):
-            names = ", ".join(name for name, _a in owners)
-            return (
-                f"enrichment is blocked for '{label}': it belongs to "
-                f"restricted person(s) ({names}) who are not authorized "
-                "for enrichment. If the user's task implies "
-                "investigating the owner, or the data identifies them "
-                "as family of a subject, promote the owner with "
+                verdict.reason
+                + " If the user's task implies investigating the "
+                "owner, or the data identifies them as family of a "
+                "subject, promote the owner with "
                 "set_investigation_role, then retry."
             )
-        return None
+        return verdict.reason
 
     def run_enricher(
         self, enricher_name: str, node_id: str, approved: bool = False

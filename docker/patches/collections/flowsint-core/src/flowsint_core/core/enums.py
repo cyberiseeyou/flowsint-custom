@@ -125,6 +125,41 @@ class EnrichmentJobStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+class FlowExecutionStatus(str, Enum):
+    """Lifecycle of one flow execution (a saved flow run once).
+
+    PARTIAL is terminal: at least one step produced a usable
+    result and at least one step failed, was incomplete, or was
+    skipped. CANCELLED means the investigator stopped AI work on
+    the sketch mid-run; steps that already ran keep their data.
+    """
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class FlowStepStatus(str, Enum):
+    """Lifecycle of one enricher step inside a flow execution.
+
+    SKIPPED means the step never ran because its branch had no
+    inputs (an upstream step failed or returned nothing) or the
+    execution was cancelled before reaching it. INCOMPLETE
+    mirrors the enrichment-job meaning: the enricher ran cleanly
+    but could not check every applicable source.
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
 class ActivityKind(str, Enum):
     """Kind of one AI-activity feed entry.
 
