@@ -87,6 +87,38 @@ class EnrichmentJobService(BaseService):
         self._refresh(job)
         return job
 
+    def merge_outcome(
+        self, job_id: UUID, patch: Dict[str, Any]
+    ) -> Optional[EnrichmentJob]:
+        """Merge keys into a job's outcome JSON without overwriting.
+
+        Used for workflow bookkeeping (chain depth, follow-up job)
+        and post-enrichment AI review results recorded after the
+        terminal status was written.
+
+        Args:
+            job_id: Job to update.
+            patch: Top-level outcome keys to set/merge.
+
+        Returns:
+            The updated job, or None when missing.
+        """
+        job = self._job_repo.get_by_id(job_id)
+        if job is None:
+            return None
+        outcome = dict(job.outcome or {})
+        for key, value in (patch or {}).items():
+            if isinstance(value, dict) and isinstance(outcome.get(key), dict):
+                merged = dict(outcome[key])
+                merged.update(value)
+                outcome[key] = merged
+            else:
+                outcome[key] = value
+        job.outcome = outcome
+        self._commit()
+        self._refresh(job)
+        return job
+
     def mark_running(self, celery_task_id: str,
                      nodes_before: Optional[int] = None,
                      edges_before: Optional[int] = None) -> Optional[EnrichmentJob]:
@@ -163,7 +195,13 @@ class EnrichmentJobService(BaseService):
         if job is None:
             return None
         job.status = EnrichmentJobStatus.INCOMPLETE
-        job.outcome = dict(outcome or {})
+        merged_outcome = dict(outcome or {})
+        # Preserve workflow bookkeeping recorded at chain creation
+        # (depth, parent job) across the outcome overwrite.
+        existing_workflow = (job.outcome or {}).get("workflow")
+        if existing_workflow and "workflow" not in merged_outcome:
+            merged_outcome["workflow"] = existing_workflow
+        job.outcome = merged_outcome
         job.records_returned = records_returned
         job.nodes_after = nodes_after
         job.edges_after = edges_after

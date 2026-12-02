@@ -272,6 +272,143 @@ def _pair_agreement(subject_name: str, candidate_name: str) -> str:
     return "none"
 
 
+def normalize_name_parts(
+    first: Any = "",
+    last: Any = "",
+    full_name: Any = "",
+    aliases: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Normalize a person's name into first/middle/last + variants.
+
+    People-search fan-out sometimes stores a middle initial inside
+    the surname field (``last_name="A Labaume"`` for James A
+    Labaume). Searches built from that raw surname miss every
+    record filed under the real surname, and substring scoring
+    against "James Arthur Labaume" never reaches threshold. This
+    helper repairs that shape deterministically:
+
+    * a leading single-letter token in ``last`` becomes a middle
+      initial, the remainder is the surname;
+    * a 3+ token ``full_name`` splits first / middles / surname
+      (last token);
+    * aliases that agree on first + surname contribute fuller
+      variants (e.g. "James Arthur Labaume" from a record title).
+
+    Args:
+        first: First name as stored (may be empty).
+        last: Surname as stored (may carry a leading initial).
+        full_name: Full display name, when known.
+        aliases: Other known name forms for the person.
+
+    Returns:
+        Dict with ``first``, ``last`` (surname), ``middles``
+        (lowercase middle tokens), ``full`` (best full form), and
+        ``variants`` (deduped full-name forms, fullest first).
+    """
+    first_t = _name_tokens(first)
+    last_t = _name_tokens(last)
+    full_t = _name_tokens(full_name)
+
+    middles: List[str] = []
+    if len(full_t) >= 2:
+        first_tok = full_t[0]
+        surname = full_t[-1]
+        middles = full_t[1:-1]
+    else:
+        first_tok = first_t[0] if first_t else ""
+        middles = first_t[1:]
+        surname_tokens = list(last_t)
+        while len(surname_tokens) >= 2 and len(surname_tokens[0]) == 1:
+            middles.append(surname_tokens.pop(0))
+        surname = surname_tokens[-1] if surname_tokens else ""
+        if len(surname_tokens) > 1:
+            middles.extend(surname_tokens[:-1])
+
+    def _display(tokens: List[str]) -> str:
+        return " ".join(t.title() if len(t) > 1 else t.upper() for t in tokens)
+
+    variants: List[str] = []
+
+    def _add_variant(tokens: List[str]) -> None:
+        if len(tokens) >= 2:
+            form = _display(tokens)
+            if form and form not in variants:
+                variants.append(form)
+
+    if first_tok and surname:
+        _add_variant([first_tok] + middles + [surname])
+    for alias in aliases or []:
+        a_tokens = _name_tokens(alias)
+        if len(a_tokens) < 2:
+            continue
+        a_first, a_surnames = _first_and_surnames(a_tokens)
+        if (
+            first_tok and surname
+            and _first_names_equivalent(a_first, first_tok)
+            and _surname_agrees(a_surnames, [surname])
+        ):
+            _add_variant(a_tokens)
+            for tok in a_tokens[1:-1]:
+                if tok not in middles:
+                    middles.append(tok)
+    if first_tok and surname:
+        _add_variant([first_tok, surname])
+    variants.sort(key=lambda v: len(v.split()), reverse=True)
+    return {
+        "first": _display([first_tok]) if first_tok else "",
+        "last": _display([surname]) if surname else "",
+        "middles": middles,
+        "full": variants[0] if variants else _display(full_t),
+        "variants": variants,
+    }
+
+
+def name_match(
+    candidate_name: Any, parts: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Token-based name agreement + score for one candidate name.
+
+    Args:
+        candidate_name: Candidate display name.
+        parts: Output of :func:`normalize_name_parts`.
+
+    Returns:
+        Dict with ``agrees`` (first + surname token agreement),
+        ``middle_match`` (a subject middle token matches a
+        candidate middle token or its initial), and ``score``
+        (0..0.75 name-only component: surname 0.35, first 0.25,
+        middle 0.15).
+    """
+    c_tokens = _name_tokens(candidate_name)
+    if not c_tokens or not parts.get("first") or not parts.get("last"):
+        return {"agrees": False, "middle_match": False, "score": 0.0}
+    c_first, c_surnames = _first_and_surnames(c_tokens)
+    surname_ok = _surname_agrees(c_surnames, _name_tokens(parts["last"]))
+    first_ok = _first_names_equivalent(
+        c_first, _name_tokens(parts["first"])[0]
+    )
+    c_middles = c_tokens[1:-1] if len(c_tokens) > 2 else []
+    middle_match = False
+    for m in parts.get("middles") or []:
+        for cm in c_middles:
+            if m == cm or (len(m) == 1 and cm.startswith(m)) or (
+                len(cm) == 1 and m.startswith(cm)
+            ):
+                middle_match = True
+    score = 0.0
+    if surname_ok:
+        score += 0.35
+    if first_ok:
+        score += 0.25
+    if middle_match:
+        score += 0.15
+    return {
+        "agrees": bool(surname_ok and first_ok),
+        "middle_match": middle_match,
+        "score": round(score, 3),
+    }
+
+
 def name_agreement(
     subject_names: Sequence[str], candidate_names: Sequence[str]
 ) -> str:

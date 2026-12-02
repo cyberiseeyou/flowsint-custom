@@ -1,0 +1,358 @@
+"""Tests for merge execution + post-enrichment workflow/review.
+
+Covers the pure cores: lossless property/edge merging (Mat's
+rule: merging removes the duplicate and loses no information),
+graph-delta computation, LLM review sanitization (hallucinated
+enrichers/targets dropped), and the prerequisite-chain depth
+guard.
+
+Run: python -m pytest tests/test_merge_and_post_review.py -q
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import types
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = (
+    ROOT / "docker" / "patches" / "collections"
+    / "flowsint-core" / "src" / "flowsint_core" / "core"
+)
+
+
+def _load_module(name: str, path: Path) -> types.ModuleType:
+    """Load one module from a file path under a dotted name."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _install_stubs() -> Dict[str, types.ModuleType]:
+    """Stub package tree + load merge execution & post-review."""
+    for pkg_name in (
+        "flowsint_core",
+        "flowsint_core.core",
+        "flowsint_core.core.graph",
+        "flowsint_core.core.services",
+        "flowsint_core.core.repositories",
+    ):
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = []  # type: ignore[attr-defined]
+        sys.modules.setdefault(pkg_name, pkg)
+
+    # sqlalchemy is installed in the verify venv; enums/models/
+    # graph are stubbed to the surface the modules import.
+    enums = types.ModuleType("flowsint_core.core.enums")
+
+    class _E:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    enums.AuditActorType = SimpleNamespace(
+        INVESTIGATOR=_E("investigator"), SYSTEM=_E("system"),
+        AI_ASSISTANT=_E("ai_assistant"),
+    )
+    enums.CollectionMemberType = SimpleNamespace(NODE=_E("node"))
+    sys.modules["flowsint_core.core.enums"] = enums
+
+    graph = sys.modules["flowsint_core.core.graph"]
+    graph.create_graph_service = lambda **kw: None  # type: ignore[attr-defined]
+    gtypes = types.ModuleType("flowsint_core.core.graph.types")
+    gtypes.node_props_dict = lambda n: dict(n.properties or {})  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.graph.types"] = gtypes
+
+    models = types.ModuleType("flowsint_core.core.models")
+    for name in ("CollectionMember", "Observation", "PrimarySubject",
+                 "RelationshipClassification"):
+        setattr(models, name, type(name, (), {}))
+    sys.modules["flowsint_core.core.models"] = models
+
+    repos = types.ModuleType("flowsint_core.core.repositories")
+    repos.SketchRepository = object  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.repositories"] = repos
+
+    base = types.ModuleType("flowsint_core.core.services.base")
+
+    class BaseService:
+        def __init__(self, db: Any, **kw: Any) -> None:
+            self._db = db
+
+        def _check_permission(self, *a: Any, **kw: Any) -> None:
+            return None
+
+    base.BaseService = BaseService  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.base"] = base
+
+    exc = types.ModuleType("flowsint_core.core.services.exceptions")
+
+    class NotFoundError(Exception):
+        pass
+
+    class ValidationError(Exception):
+        pass
+
+    exc.NotFoundError = NotFoundError  # type: ignore[attr-defined]
+    exc.ValidationError = ValidationError  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.exceptions"] = exc
+
+    audit = types.ModuleType("flowsint_core.core.services.audit_service")
+    audit.AuditService = object  # type: ignore[attr-defined]
+    audit.create_audit_service = lambda db: SimpleNamespace(record=lambda **kw: None)  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.audit_service"] = audit
+
+    logger = types.ModuleType("flowsint_core.core.logger")
+    logger.Logger = SimpleNamespace(error=lambda *a, **kw: None)  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.logger"] = logger
+
+    celery_mod = types.ModuleType("flowsint_core.core.celery")
+    celery_mod.celery = SimpleNamespace(  # type: ignore[attr-defined]
+        signature=lambda *a, **kw: SimpleNamespace(apply_async=lambda: None)
+    )
+    sys.modules["flowsint_core.core.celery"] = celery_mod
+
+    analysis_gen = types.ModuleType(
+        "flowsint_core.core.services.analysis_generation"
+    )
+    analysis_gen.bullet_list = lambda items: {"type": "bulletList", "items": items}  # type: ignore[attr-defined]
+    analysis_gen.doc = lambda blocks: {"type": "doc", "content": blocks}  # type: ignore[attr-defined]
+    analysis_gen.heading = lambda lvl, text: {"type": "heading", "text": text}  # type: ignore[attr-defined]
+    analysis_gen.paragraph = lambda text: {"type": "paragraph", "text": text}  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.analysis_generation"] = analysis_gen
+
+    jobsvc = types.ModuleType(
+        "flowsint_core.core.services.enrichment_job_service"
+    )
+    jobsvc.create_enrichment_job_service = lambda db: SimpleNamespace(  # type: ignore[attr-defined]
+        merge_outcome=lambda *a, **kw: None
+    )
+    sys.modules["flowsint_core.core.services.enrichment_job_service"] = jobsvc
+
+    merge_exec = _load_module(
+        "flowsint_core.core.services.merge_execution_service",
+        CORE / "services" / "merge_execution_service.py",
+    )
+    post_review = _load_module(
+        "flowsint_core.core.services.post_enrichment_review",
+        CORE / "services" / "post_enrichment_review.py",
+    )
+    return {"merge_exec": merge_exec, "post_review": post_review}
+
+
+MODS = _install_stubs()
+ME = MODS["merge_exec"]
+PR = MODS["post_review"]
+
+
+class MergePropertiesTests(unittest.TestCase):
+    """Merging must lose no information."""
+
+    def test_empty_canonical_takes_duplicate_value(self) -> None:
+        merged, changed = ME.merge_node_properties(
+            {"full_name": "Roberta Lee Labaume", "age": 57},
+            {"full_name": "Roberta L Labaume", "birth_date": "1969-09"},
+        )
+        self.assertEqual(merged["birth_date"], "1969-09")
+        self.assertIn("birth_date", changed)
+
+    def test_conflict_goes_to_later_collected(self) -> None:
+        merged, _ = ME.merge_node_properties(
+            {"city": "Brazil", "collected_at": "2026-01-01T00:00:00+00:00"},
+            {"city": "Terre Haute",
+             "collected_at": "2026-06-01T00:00:00+00:00"},
+        )
+        self.assertEqual(merged["city"], "Terre Haute")
+        merged2, _ = ME.merge_node_properties(
+            {"city": "Brazil", "collected_at": "2026-06-01T00:00:00+00:00"},
+            {"city": "Terre Haute",
+             "collected_at": "2026-01-01T00:00:00+00:00"},
+        )
+        self.assertEqual(merged2["city"], "Brazil")
+
+    def test_lists_and_aliases_union_both_names_kept(self) -> None:
+        merged, _ = ME.merge_node_properties(
+            {"full_name": "Roberta Lee Labaume", "aliases": ["Roberta Lee"],
+             "phones": ["8126914605"]},
+            {"full_name": "Roberta L Labaume", "aliases": ["Roberta L"],
+             "phones": ["8125550100"]},
+        )
+        self.assertEqual(
+            sorted(merged["phones"]), ["8125550100", "8126914605"]
+        )
+        for name in ("Roberta Lee", "Roberta L", "Roberta Lee Labaume",
+                      "Roberta L Labaume"):
+            self.assertIn(name, merged["aliases"])
+
+    def test_partial_identifiers_union(self) -> None:
+        canon = {"partial_phones": json.dumps([{"mask": "812***4605"}])}
+        dup = {"partial_phones": json.dumps([{"mask": "***691****"}])}
+        merged, _ = ME.merge_node_properties(canon, dup)
+        masks = {p["mask"] for p in json.loads(merged["partial_phones"])}
+        self.assertEqual(masks, {"812***4605", "***691****"})
+
+    def test_identity_fields_never_copied(self) -> None:
+        merged, _ = ME.merge_node_properties(
+            {"uuid": "canon-uuid", "full_name": "A"},
+            {"uuid": "dup-uuid", "merged_into": "x", "status": "merged"},
+        )
+        self.assertEqual(merged["uuid"], "canon-uuid")
+        self.assertNotIn("merged_into", merged)
+
+
+class MergeEdgePropertiesTests(unittest.TestCase):
+    """Re-pointed relationships keep their properties."""
+
+    def test_missing_props_filled(self) -> None:
+        merged = ME._merge_edge_properties(
+            {"source": "tps"},
+            {"last_reported": "2021-04", "valid_from": "2019-01"},
+        )
+        self.assertEqual(merged["last_reported"], "2021-04")
+        self.assertEqual(merged["valid_from"], "2019-01")
+        self.assertEqual(merged["source"], "tps")
+
+    def test_conflict_later_collected_wins(self) -> None:
+        merged = ME._merge_edge_properties(
+            {"last_reported": "2020-01",
+             "collected_at": "2026-01-01T00:00:00+00:00"},
+            {"last_reported": "2021-04",
+             "collected_at": "2026-06-01T00:00:00+00:00"},
+        )
+        self.assertEqual(merged["last_reported"], "2021-04")
+
+
+class DeltaTests(unittest.TestCase):
+    """Post-enrichment delta computation."""
+
+    def test_new_changed_and_edges(self) -> None:
+        before = {"u1": {"full_name": "Britney", "collected_at": "t0"}}
+        after = {
+            "u1": {"full_name": "Britney", "age": 24, "collected_at": "t1"},
+            "u2": {"full_name": "Roberta"},
+        }
+        edges_before: Dict[str, Any] = {}
+        edges_after = {"e1": ("u1", "u2", "RELATED_TO")}
+        delta = PR.compute_delta(before, after, edges_before, edges_after)
+        self.assertEqual(delta["new_nodes"], ["u2"])
+        self.assertEqual(delta["changed_nodes"], {"u1": ["age"]})
+        self.assertEqual(delta["new_edges"], [("u1", "u2", "RELATED_TO")])
+
+    def test_collected_at_alone_is_not_a_change(self) -> None:
+        delta = PR.compute_delta(
+            {"u1": {"collected_at": "t0"}}, {"u1": {"collected_at": "t1"}},
+            {}, {},
+        )
+        self.assertEqual(delta["changed_nodes"], {})
+
+
+class SanitizeReviewTests(unittest.TestCase):
+    """LLM recommendations are validated before storage."""
+
+    LABELS = {"u1": "Britney Labaume", "u2": "Roberta L Labaume"}
+    ALLOWED = {"individual_to_tps", "individual_to_photos"}
+
+    def test_valid_recommendations_kept(self) -> None:
+        parsed = {
+            "inferences": [{
+                "kind": "family_link",
+                "summary": "Roberta is consistent with Britney's parent.",
+                "confidence": 0.8,
+                "evidence": "Shared phone, 32-year gap.",
+                "people": ["Roberta L Labaume", "Britney Labaume"],
+            }],
+            "next_tools": [{
+                "enricher": "individual_to_tps",
+                "target": "Roberta L Labaume",
+                "reason": "Confirm her addresses and relatives.",
+                "priority": 1,
+            }],
+        }
+        review = PR._sanitize_review(parsed, self.ALLOWED, self.LABELS)
+        self.assertEqual(len(review["inferences"]), 1)
+        self.assertEqual(len(review["next_tools"]), 1)
+        self.assertEqual(review["next_tools"][0]["target_uuid"], "u2")
+
+    def test_hallucinated_enricher_and_target_dropped(self) -> None:
+        parsed = {
+            "inferences": [],
+            "next_tools": [
+                {"enricher": "individual_to_magic",
+                 "target": "Britney Labaume", "reason": "x"},
+                {"enricher": "individual_to_tps",
+                 "target": "Nobody Here", "reason": "x"},
+            ],
+        }
+        review = PR._sanitize_review(parsed, self.ALLOWED, self.LABELS)
+        self.assertEqual(review["next_tools"], [])
+
+    def test_confidence_clamped_and_people_filtered(self) -> None:
+        parsed = {
+            "inferences": [{
+                "kind": "identity", "summary": "s", "confidence": 7.5,
+                "evidence": "", "people": ["Ghost Person"],
+            }],
+            "next_tools": [],
+        }
+        review = PR._sanitize_review(parsed, self.ALLOWED, self.LABELS)
+        self.assertEqual(review["inferences"][0]["confidence"], 1.0)
+        self.assertEqual(review["inferences"][0]["people"], [])
+
+
+class WorkflowGuardTests(unittest.TestCase):
+    """Prerequisite chaining stops at the depth guard."""
+
+    def test_depth_exhausted_launches_nothing(self) -> None:
+        registry = types.ModuleType("flowsint_enrichers")
+        registry.ENRICHER_REGISTRY = SimpleNamespace(  # type: ignore[attr-defined]
+            enricher_exists=lambda name: True
+        )
+        sys.modules["flowsint_enrichers"] = registry
+        job = SimpleNamespace(
+            id=uuid.uuid4(),
+            sketch_id=uuid.uuid4(),
+            enricher_name="individual_to_photos",
+            target_node_uuids=["u1"],
+            target_labels=["Britney"],
+            created_by=uuid.uuid4(),
+            outcome={"workflow": {"depth": PR.MAX_WORKFLOW_DEPTH}},
+        )
+        outcome = {
+            "status": "incomplete",
+            "suggested_prerequisites": ["individual_to_tps"],
+        }
+        self.assertIsNone(
+            PR.launch_prerequisite_workflow(SimpleNamespace(), job, outcome)
+        )
+
+    def test_no_valid_prerequisites_launches_nothing(self) -> None:
+        registry = types.ModuleType("flowsint_enrichers")
+        registry.ENRICHER_REGISTRY = SimpleNamespace(  # type: ignore[attr-defined]
+            enricher_exists=lambda name: False
+        )
+        sys.modules["flowsint_enrichers"] = registry
+        job = SimpleNamespace(
+            id=uuid.uuid4(), sketch_id=uuid.uuid4(),
+            enricher_name="individual_to_photos",
+            target_node_uuids=["u1"], target_labels=["Britney"],
+            created_by=uuid.uuid4(), outcome={},
+        )
+        outcome = {
+            "status": "incomplete",
+            "suggested_prerequisites": ["individual_to_nope"],
+        }
+        self.assertIsNone(
+            PR.launch_prerequisite_workflow(SimpleNamespace(), job, outcome)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

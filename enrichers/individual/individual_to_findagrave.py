@@ -28,8 +28,11 @@ from flowsint_enrichers.osint_common import (
     fan_out_family,
     fan_out_obituary,
     host_api_post,
+    location_from_place_text,
     mark_subject,
+    name_parts_for,
     provenance,
+    residence_city_state,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -119,22 +122,21 @@ class IndividualToFindAGraveEnricher(Enricher):
 
     def _run_on_host(self, individual: Individual) -> Optional[Dict[str, Any]]:
         """Call the host API Find a Grave endpoint."""
-        first = individual.first_name or ""
-        last = individual.last_name or ""
-        if not (first and last) and individual.full_name:
-            parts = individual.full_name.split()
-            if len(parts) >= 2:
-                first, last = parts[0], parts[-1]
+        parts = name_parts_for(individual)
+        first, last = parts["first"], parts["last"]
         if not (first and last):
             return None
         location = ""
         if self.params:
             location = str(self.params.get("location") or "")
-        if not location and individual.place_of_residence:
-            location = individual.place_of_residence
+        if not location:
+            _street, city, state = residence_city_state(individual)
+            location = ", ".join(p for p in (city, state) if p)
         payload = {
             "first": first,
             "last": last,
+            "full_name": individual.full_name or parts["full"],
+            "aliases": parts["variants"],
             "birth_year": _year_of(individual.birth_date),
             "death_year": _year_of(getattr(individual, "death_date", None)),
             "location": location or None,
@@ -169,19 +171,58 @@ class IndividualToFindAGraveEnricher(Enricher):
                     self.sketch_id,
                     {"message": f"[Find a Grave] No confident memorial for {individual.full_name}"},
                 )
+                # Record the negative check so downstream photo
+                # collection knows the memorial source was checked
+                # (and found nothing), not merely unattempted.
+                self._extracted_data.append({
+                    "individual": individual,
+                    "memorial": None,
+                    "candidates": (outcome or {}).get("candidates") or [],
+                    "obituary": {},
+                    "checked_no_match": True,
+                })
                 enriched.append(individual)
                 continue
             memorial = outcome["chosen"]
             mark_subject(individual)
-            if memorial.get("birth_date") and not individual.birth_date:
-                individual.birth_date = memorial["birth_date"][:7]
+            # Repair stored name shape from the verified memorial:
+            # a surname carrying a middle initial ("A Labaume")
+            # becomes the real surname + middle name.
+            memorial_name = str(memorial.get("name") or "").strip()
+            if memorial_name:
+                m_parts = name_parts_for({"full_name": memorial_name})
+                if m_parts["last"] and individual.last_name != m_parts["last"]:
+                    try:
+                        individual.last_name = m_parts["last"]
+                    except Exception:
+                        pass
+                if m_parts["middles"] and not getattr(individual, "middle_name", None):
+                    try:
+                        individual.middle_name = " ".join(
+                            m.title() if len(m) > 1 else m.upper()
+                            for m in m_parts["middles"]
+                        )
+                    except Exception:
+                        pass
+            if memorial.get("birth_date"):
+                current_birth = str(individual.birth_date or "")
+                memorial_birth = str(memorial["birth_date"])
+                if not current_birth or (
+                    len(memorial_birth) > len(current_birth)
+                    and memorial_birth.startswith(current_birth)
+                ):
+                    individual.birth_date = memorial_birth[:10] if len(memorial_birth) >= 10 else memorial_birth[:7]
             if memorial.get("death_date"):
                 individual.death_date = memorial["death_date"]
                 individual.is_deceased = True
             if memorial.get("death_place"):
-                individual.death_place = memorial["death_place"]
+                individual.death_place = location_from_place_text(
+                    memorial["death_place"]
+                )
             if memorial.get("birth_place"):
-                individual.birth_place = memorial["birth_place"]
+                individual.birth_place = location_from_place_text(
+                    memorial["birth_place"]
+                )
             photos = memorial.get("photos") or []
             if photos:
                 try:
@@ -207,6 +248,27 @@ class IndividualToFindAGraveEnricher(Enricher):
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             memorial = extraction["memorial"]
+            if extraction.get("checked_no_match"):
+                doc = Document(
+                    title=(
+                        f"FindAGrave check: {individual.full_name} "
+                        "— no confident memorial"
+                    ),
+                    description=(
+                        "Find a Grave was searched and no memorial "
+                        "met the confidence threshold. "
+                        f"Candidates considered: "
+                        f"{len(extraction.get('candidates') or [])}."
+                    ),
+                    doc_type="findagrave_check",
+                    created_date=datetime.now(timezone.utc).isoformat(),
+                    author="findagrave",
+                )
+                self.create_node(stamp(doc, source=SOURCE))
+                self.create_relationship(
+                    individual, doc, "HAS_RECORD", properties=provenance(SOURCE)
+                )
+                continue
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
 

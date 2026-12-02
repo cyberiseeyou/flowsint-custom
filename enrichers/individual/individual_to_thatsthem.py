@@ -38,8 +38,10 @@ from flowsint_enrichers.osint_common import (
     mark_related,
     mark_subject,
     merge_partial_identifiers,
+    name_parts_for,
     provenance,
     reconcile_partials,
+    residence_city_state,
     stamp,
     unverified_message,
     verification_ok,
@@ -128,24 +130,17 @@ class IndividualToThatsThemEnricher(Enricher):
         enriched: List[OutputType] = []
         self._extracted_data = []
         for individual in data:
-            first = individual.first_name or ""
-            last = individual.last_name or ""
-            if not (first and last) and individual.full_name:
-                parts = individual.full_name.split()
-                if len(parts) >= 2:
-                    first, last = parts[0], parts[-1]
+            parts = name_parts_for(individual)
+            first, last = parts["first"], parts["last"]
             if not (first and last):
                 enriched.append(individual)
                 continue
-            city = state = None
-            residence = individual.place_of_residence or ""
-            if "," in residence:
-                bits = [b.strip() for b in residence.split(",")]
-                city = bits[0] or None
-                state = bits[1][:2] if len(bits) > 1 else None
+            _street, city, state = residence_city_state(individual)
             payload = {
                 "first": first,
                 "last": last,
+                "full_name": individual.full_name or parts["full"],
+                "aliases": parts["variants"],
                 "birth_year": _year_of(individual.birth_date),
                 "age": individual.age,
                 "city": city,

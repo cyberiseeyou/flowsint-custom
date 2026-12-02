@@ -27,6 +27,7 @@ from flowsint_core.core.services import (
     create_audit_service,
     create_enrichment_job_service,
     create_merge_candidate_service,
+    create_merge_execution_service,
     create_observation_service,
     create_review_service,
     create_subject_service,
@@ -226,6 +227,41 @@ def propose_merge_candidate(
             conflicting_identifiers=payload.conflicting_identifiers,
             reasons=payload.reasons,
             decision_source=payload.decision_source,
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+class MergeNodesPayload(BaseModel):
+    """Direct merge execution request (host API / investigator)."""
+
+    canonical_uuid: str
+    duplicate_uuid: str
+    merged_properties: Optional[dict] = None
+
+
+@router.post("/merge-nodes")
+def merge_nodes(
+    sketch_id: UUID,
+    payload: MergeNodesPayload,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Merge duplicate into canonical, removing the duplicate node.
+
+    All information transfers first: properties, relationships
+    (with their properties), observations, subject designations,
+    collection memberships, and classifications. The duplicate is
+    soft-deleted and snapshotted in the returned report.
+    """
+    try:
+        service = create_merge_execution_service(db)
+        return service.execute_merge(
+            sketch_id,
+            payload.canonical_uuid,
+            payload.duplicate_uuid,
+            current_user.id,
+            merged_properties=payload.merged_properties,
         )
     except Exception as e:
         _handle_errors(e)

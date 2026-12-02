@@ -177,6 +177,49 @@ def _has_memorial_evidence(
     return False
 
 
+# Markers that email-discovery enrichers have already run for a
+# person (record documents, source stamps).
+_EMAIL_DISCOVERY_MARKERS = (
+    "permutation", "thatsthem", "truepeoplesearch", "idcrawl",
+    "anywho", "people search", "peoplesearch",
+)
+
+
+def _email_discovery_ran(
+    anchor: Optional[Dict[str, Any]], neighbors: List[Dict[str, Any]]
+) -> bool:
+    """Whether email-discovery tools already ran for this person.
+
+    Evidence: linked record documents from people-search or
+    permutation runs, or discovery sources stamped on the anchor.
+
+    Args:
+        anchor: Anchor node dict, or None.
+        neighbors: Anchor neighbor node dicts.
+
+    Returns:
+        True when discovery evidence exists in the graph.
+    """
+    if anchor is None:
+        return False
+    haystacks: List[str] = []
+    for node in [anchor] + neighbors:
+        props = node["props"]
+        haystacks.extend([
+            str(props.get("source") or "").lower(),
+            str(props.get("doc_type") or "").lower(),
+            str(props.get("title") or "").lower(),
+            str(node.get("label") or "").lower(),
+        ])
+        sources = props.get("sources")
+        if isinstance(sources, list):
+            haystacks.extend(str(s).lower() for s in sources)
+    return any(
+        marker in text for text in haystacks
+        for marker in _EMAIL_DISCOVERY_MARKERS
+    )
+
+
 def analyze_photo_prerequisites(
     anchor: Optional[Dict[str, Any]],
     nodes: List[Dict[str, Any]],
@@ -255,6 +298,11 @@ def analyze_photo_prerequisites(
         checked.append("graph_photos")
 
     if emails:
+        checked.append("gravatar")
+    elif _email_discovery_ran(anchor, neighbors):
+        # Email discovery already ran and found no addresses:
+        # Gravatar has nothing to check, which is a checked
+        # source with a negative result, not an unchecked one.
         checked.append("gravatar")
     else:
         unchecked.append({

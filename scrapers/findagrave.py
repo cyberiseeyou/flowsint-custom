@@ -17,7 +17,7 @@ Page structure verified live 2026-12-01:
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 
 BASE = "https://www.findagrave.com"
@@ -119,7 +119,8 @@ def _parse_vital(soup: Any, label: str) -> tuple[Optional[str], Optional[str]]:
     """Extract (date_text, place) from a Birth/Death vital block."""
     for node in soup.find_all(string=re.compile(rf"^\s*{label}\s*$")):
         container = node.parent
-        for _ in range(4):
+        remembered: Tuple[Optional[str], Optional[str]] = (None, None)
+        for _ in range(6):
             if container is None:
                 break
             text = _text(container)
@@ -134,17 +135,22 @@ def _parse_vital(soup: Any, label: str) -> tuple[Optional[str], Optional[str]]:
                 date_text = date_m.group(1) if date_m else None
                 place = None
                 if date_m:
-                    after = rest[date_m.end():].strip(" |")
-                    after = re.sub(r"^\(aged \d+\)\s*", "", after).strip()
+                    after = rest[date_m.end():].strip(" |,")
+                    after = re.sub(r"^\(aged \d+\)\s*,?\s*", "", after).strip()
                     # Cut at the next vital label / UI chrome.
                     after = re.split(
                         r"\b(?:Birth|Death|Cenotaph|Burial|Read More|Show Map)\b",
                         after,
-                    )[0].strip(" |")
+                    )[0].strip(" |,")
                     if after:
                         place = after[:120]
-                return date_text, place
+                if place:
+                    return date_text, place
+                if date_text and remembered[0] is None:
+                    remembered = (date_text, None)
             container = container.parent
+        if remembered[0]:
+            return remembered
     return None, None
 
 
@@ -222,9 +228,15 @@ def parse_memorial(html: str, url: str = "") -> Dict[str, Any]:
 
     photos: List[str] = []
     for img in soup.find_all("img"):
-        src = img.get("src") or ""
-        if "images.findagrave.com/photos/" in src and "photoThumbnails" not in src:
+        src = img.get("src") or img.get("data-src") or ""
+        if "images.findagrave.com/" in src and "/photos" in src:
+            if "photoThumbnails" in src:
+                continue
             clean = src.split("?")[0]
+            # Sized variants (photos250/photos/..., photos100/...)
+            # point at the same file as the full-size photos/ path.
+            clean = re.sub(r"/photos\d+/photos/", "/photos/", clean)
+            clean = re.sub(r"/photos\d+/", "/photos/", clean)
             if clean not in photos:
                 photos.append(clean)
     photos = photos[:20]
@@ -289,23 +301,40 @@ def score_candidate(
     birth_year: Optional[int] = None,
     death_year: Optional[int] = None,
     location: Optional[str] = None,
+    parts: Optional[Dict[str, Any]] = None,
 ) -> float:
-    """Score a search candidate against the requested identity (0-1)."""
-    score = 0.0
-    cand_name = (candidate.get("name") or "").lower()
-    if last and last.lower() in cand_name:
-        score += 0.35
-    if first and first.lower() in cand_name:
-        score += 0.25
-    if birth_year and candidate.get("birth_year") == birth_year:
-        score += 0.2
+    """Score a search candidate against the requested identity (0-1).
+
+    Name agreement is token-based (surname + first + middle), so
+    "James Arthur Labaume" matches subject "James A Labaume".
+    A known birth-year conflict caps the score below the choice
+    threshold: a memorial with different birth years is a
+    different person, however good the name looks.
+    """
+    import person_verification as pv
+
+    parts = parts or pv.normalize_name_parts(first, last)
+    match = pv.name_match(candidate.get("name") or "", parts)
+    score = match["score"]
+    corroborated = bool(match["middle_match"])
+    cand_birth = candidate.get("birth_year")
+    if birth_year and cand_birth:
+        if cand_birth == birth_year:
+            score += 0.2
+            corroborated = True
+        else:
+            return round(min(score, 0.4), 3)
     if death_year and candidate.get("death_year") == death_year:
         score += 0.1
+        corroborated = True
     if location:
         hay = f"{candidate.get('cemetery') or ''} {candidate.get('card_text') or ''}".lower()
         tokens = [t for t in re.split(r"[^a-z]+", location.lower()) if len(t) > 2]
         if tokens and any(t in hay for t in tokens):
             score += 0.1
+            corroborated = True
+    candidate["name_agrees"] = match["agrees"]
+    candidate["corroborated"] = corroborated
     return round(min(score, 1.0), 3)
 
 
@@ -334,39 +363,104 @@ class FindAGrave:
         death_year: Optional[int] = None,
         location: Optional[str] = None,
         limit: int = 10,
+        full_name: Optional[str] = None,
+        aliases: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Search memorials and return the best-scoring parsed memorial.
 
-        Returns {candidates, chosen (parsed memorial or None), error}.
-        Only the best candidate is parsed in full (selected-only rule);
-        the candidate list rides along for investigator review.
+        Returns {candidates, chosen (parsed memorial or None),
+        ambiguous, search_urls, name_parts, error}. Only the best
+        candidate is parsed in full (selected-only rule); the
+        candidate list rides along for investigator review. A
+        candidate is chosen only with token name agreement plus
+        at least one corroborator (middle name, birth/death year,
+        or location); two corroborated candidates within 0.1
+        score points are ambiguous and neither is chosen.
+
+        The surname is normalized before searching: a stored
+        surname carrying a middle initial ("A Labaume") searches
+        as the real surname. Attempts run birth-year-filtered
+        first, then unfiltered, until a choosable candidate
+        appears.
         """
         from chrome_cdp import ChromeSession
+        import person_verification as pv
 
-        params = [
-            f"firstname={quote_plus(first or '')}",
-            f"lastname={quote_plus(last or '')}",
-        ]
-        if birth_year:
-            params.append(f"birthyear={birth_year}")
-        if death_year:
-            params.append(f"deathyear={death_year}")
-        if location:
-            params.append(f"location={quote_plus(location)}")
-        search_url = f"{BASE}/memorial/search?" + "&".join(params)
+        parts = pv.normalize_name_parts(first, last, full_name, aliases)
+        first_n, last_n = parts["first"], parts["last"]
+        if not (first_n and last_n):
+            return {
+                "candidates": [], "chosen": None, "ambiguous": False,
+                "search_urls": [], "name_parts": parts,
+                "error": "findagrave: first and last name required",
+            }
+
+        def _url(with_birth: bool, with_death: bool) -> str:
+            params = [
+                f"firstname={quote_plus(first_n)}",
+                f"lastname={quote_plus(last_n)}",
+            ]
+            if with_birth and birth_year:
+                params.append(f"birthyear={birth_year}")
+            if with_death and death_year:
+                params.append(f"deathyear={death_year}")
+            if location:
+                params.append(f"location={quote_plus(location)}")
+            return f"{BASE}/memorial/search?" + "&".join(params)
+
+        attempts = [_url(True, True), _url(False, False)]
+        attempts = list(dict.fromkeys(attempts))
+        search_urls: List[str] = []
         try:
             with ChromeSession() as browser:
-                html = self._fetch(browser, search_url)
-                candidates = parse_search_results(html, limit=limit)
-                for cand in candidates:
-                    cand["score"] = score_candidate(
-                        cand, first, last, birth_year, death_year, location)
-                candidates.sort(key=lambda c: c["score"], reverse=True)
+                by_id: Dict[str, Dict[str, Any]] = {}
+                for url in attempts:
+                    search_urls.append(url)
+                    html = self._fetch(browser, url)
+                    for cand in parse_search_results(html, limit=limit):
+                        cand["score"] = score_candidate(
+                            cand, first_n, last_n, birth_year,
+                            death_year, location, parts=parts)
+                        existing = by_id.get(cand["memorial_id"])
+                        if existing is None or cand["score"] > existing["score"]:
+                            by_id[cand["memorial_id"]] = cand
+                    ranked = sorted(
+                        by_id.values(), key=lambda c: c["score"], reverse=True)
+                    if ranked and ranked[0]["score"] >= 0.6 and ranked[0].get("name_agrees") and ranked[0].get("corroborated"):
+                        break
+                candidates = sorted(
+                    by_id.values(), key=lambda c: c["score"], reverse=True)
                 chosen = None
-                if candidates and candidates[0]["score"] >= 0.5:
-                    mhtml = self._fetch(browser, candidates[0]["url"])
-                    chosen = parse_memorial(mhtml, candidates[0]["url"])
-                    chosen["score"] = candidates[0]["score"]
-                return {"candidates": candidates, "chosen": chosen, "error": None}
+                ambiguous = False
+                if candidates:
+                    top = candidates[0]
+                    choosable = (
+                        top["score"] >= 0.6
+                        and top.get("name_agrees")
+                        and top.get("corroborated")
+                    )
+                    if choosable and len(candidates) > 1:
+                        second = candidates[1]
+                        if (
+                            second["score"] >= 0.6
+                            and second.get("name_agrees")
+                            and second.get("corroborated")
+                            and top["score"] - second["score"] < 0.1
+                        ):
+                            ambiguous = True
+                            choosable = False
+                    if choosable:
+                        mhtml = self._fetch(browser, top["url"])
+                        chosen = parse_memorial(mhtml, top["url"])
+                        chosen["score"] = top["score"]
+                return {
+                    "candidates": candidates, "chosen": chosen,
+                    "ambiguous": ambiguous, "search_urls": search_urls,
+                    "name_parts": parts, "error": None,
+                }
         except Exception as exc:  # noqa: BLE001 - surface as structured error
-            return {"candidates": [], "chosen": None, "error": f"findagrave: {exc}"}
+            return {
+                "candidates": [], "chosen": None, "ambiguous": False,
+                "search_urls": search_urls, "name_parts": parts,
+                "error": f"findagrave: {exc}",
+            }

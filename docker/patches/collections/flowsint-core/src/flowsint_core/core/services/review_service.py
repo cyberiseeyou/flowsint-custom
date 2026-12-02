@@ -413,6 +413,17 @@ NON_CONTRADICTING_PROPERTIES = frozenset({
     "collected_at",
     "needs_review",
     "review_reason",
+    # Merge bookkeeping: provenance records, not identity facts.
+    "merged_from",
+    "merge_sources",
+    "merge_operation_id",
+    "merged_into",
+    "status",
+    "distinct_from",
+    # Derived counts restated by each collection run; a changed
+    # count means collection improved, not that sources disagree
+    # about who the person is.
+    "photo_count",
 })
 
 _ADDRESS_PROPERTIES = frozenset({
@@ -3108,6 +3119,44 @@ class ReviewService(SketchScopedService):
             self._incomplete_prerequisites(jobs, node_by_uuid)
         ):
             add_reason(enricher, node, priority, title, detail)
+
+        # Post-enrichment AI reviews: tool recommendations from
+        # the automatic delta review after each enricher run.
+        # Deduped against gap reasons by add_reason; the AI reason
+        # rides along so the investigator sees why it is suggested.
+        ai_seen: Set[Tuple[str, str]] = set()
+        for job in jobs:
+            outcome = getattr(job, "outcome", None) or {}
+            if not isinstance(outcome, dict):
+                continue
+            ai_review = outcome.get("ai_review") or {}
+            for rec in ai_review.get("next_tools") or []:
+                enricher = str(rec.get("enricher") or "")
+                target_uuid = str(rec.get("target_uuid") or "")
+                node = node_by_uuid.get(target_uuid)
+                if not enricher or node is None:
+                    continue
+                if (enricher, target_uuid) in ai_seen:
+                    continue
+                ai_seen.add((enricher, target_uuid))
+                label = str(
+                    _node_props(node).get("full_name")
+                    or node.nodeLabel or "this node"
+                )
+                try:
+                    priority = int(rec.get("priority") or 2)
+                except (TypeError, ValueError):
+                    priority = 2
+                add_reason(
+                    enricher,
+                    node,
+                    max(1, min(3, priority)),
+                    _PREREQUISITE_TITLES.get(
+                        enricher, "Run {enricher} for {label}"
+                    ).format(enricher=enricher, label=label),
+                    f"AI review after {job.enricher_name}: "
+                    f"{str(rec.get('reason') or '').strip()}"[:300],
+                )
 
         steps: List[Dict[str, Any]] = []
         for (enricher, _key), entry in pending.items():

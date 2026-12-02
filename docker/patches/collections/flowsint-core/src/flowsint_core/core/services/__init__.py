@@ -26,6 +26,10 @@ from .merge_candidate_service import (
     MergeCandidateService,
     create_merge_candidate_service,
 )
+from .merge_execution_service import (
+    MergeExecutionService,
+    create_merge_execution_service,
+)
 from .observation_service import ObservationService, create_observation_service
 from .review_service import ReviewService, create_review_service
 from .subject_service import SubjectService, create_subject_service
@@ -127,6 +131,8 @@ __all__ = [
     "create_enrichment_job_service",
     "MergeCandidateService",
     "create_merge_candidate_service",
+    "MergeExecutionService",
+    "create_merge_execution_service",
     "ObservationService",
     "create_observation_service",
     "ReviewService",

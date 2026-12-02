@@ -183,16 +183,35 @@ def _record_from_json(rec: Dict[str, Any]) -> Dict[str, Any]:
         if of_m:
             city, state = of_m.group(1).strip(), of_m.group(2).strip()
             loc_text = f"{city}, {state}"
+    birth_year = _birth_year_from_text(snippet)
     return {
         "name": raw_name,
         "death_date": str(death).strip() or (str(death_year) if death_year else ""),
         "death_year": death_year,
+        "birth_year": birth_year,
         "location": loc_text,
         "city": city,
         "state": state,
         "snippet": snippet[:2000],
         "url": url,
     }
+
+
+def _birth_year_from_text(text: str) -> Optional[int]:
+    """Extract a birth year from obituary text, when stated.
+
+    Accepts "born on September 1, 1954", "born in 1954", and a
+    leading lifespan range "1954 - 2026". Returns None when the
+    text states no birth year (never inferred from age alone).
+    """
+    born_m = re.search(
+        r"\bborn\b[^.]*?\b(19\d{2}|20\d{2})\b", text or "", re.I)
+    if born_m:
+        return int(born_m.group(1))
+    range_m = re.search(r"\b(19\d{2}|20\d{2})\s*-\s*(?:19\d{2}|20\d{2})\b", text or "")
+    if range_m:
+        return int(range_m.group(1))
+    return None
 
 
 def _name_from_slug(href: str) -> str:
@@ -283,6 +302,7 @@ def parse_search_html(html: str) -> List[Dict[str, Any]]:
             "name": name.strip(),
             "death_date": str(death_year) if death_year else "",
             "death_year": death_year,
+            "birth_year": _birth_year_from_text(snippet),
             "location": f"{city}, {state}".strip(", ") if city else "",
             "city": city,
             "state": state,
@@ -292,12 +312,33 @@ def parse_search_html(html: str) -> List[Dict[str, Any]]:
     return candidates
 
 
+_MONTHS = {
+    "january": "01", "february": "02", "march": "03", "april": "04",
+    "may": "05", "june": "06", "july": "07", "august": "08",
+    "september": "09", "october": "10", "november": "11",
+    "december": "12",
+}
+
+
+def _iso_from_long_date(text: str) -> str:
+    """Convert "September 1, 1954" / "May 9, 2026" to ISO date."""
+    m = re.search(
+        r"\b(January|February|March|April|May|June|July|August|"
+        r"September|October|November|December)\s+(\d{1,2}),\s*(\d{4})\b",
+        text or "",
+    )
+    if not m:
+        return ""
+    return f"{m.group(3)}-{_MONTHS[m.group(1).lower()]}-{int(m.group(2)):02d}"
+
+
 def parse_detail_html(html: str) -> Dict[str, Any]:
     """Parse a Legacy /person/... detail page for obituary text."""
     soup = _soup(html)
     out: Dict[str, Any] = {
-        "name": "", "death_date": "", "location": "",
-        "obituary_text": "", "truncated": False, "funeral_home": "",
+        "name": "", "death_date": "", "birth_date": "", "age": None,
+        "location": "", "obituary_text": "", "truncated": False,
+        "funeral_home": "", "partner_url": "",
     }
     data = _next_data(soup)
     if data:
@@ -316,14 +357,58 @@ def parse_detail_html(html: str) -> Dict[str, Any]:
             if "survived by" in text.lower() and len(text) > len(best):
                 best = text
         out["obituary_text"] = re.sub(r"\s+", " ", best).strip()[:8000]
+    if not out["obituary_text"]:
+        # Person-page body: the obituary paragraph sits in the
+        # main content even when no survivor list is rendered.
+        main = soup.find("main") or soup.body
+        if main is not None:
+            text = re.sub(r"\s+", " ", main.get_text(" ", strip=True))
+            passed = re.search(r"([A-Z][^.]*\bpassed away\b[^.]*\.(?:\s*[^.]*\.){0,4})", text)
+            if passed:
+                out["obituary_text"] = passed.group(1).strip()[:8000]
     h1 = soup.find("h1")
-    if h1 and not out["name"]:
-        out["name"] = h1.get_text(" ", strip=True)
+    h1_text = h1.get_text(" ", strip=True) if h1 else ""
+    if h1_text:
+        # "James Labaume Obituary, Age 71 - May 9, 2026 - Brazil, Indiana"
+        name_m = re.match(r"(.+?)\s+Obituary\b", h1_text)
+        if name_m and not out["name"]:
+            out["name"] = name_m.group(1).strip()
+        elif not out["name"] and len(h1_text) <= 60:
+            out["name"] = h1_text.strip()
+        age_m = re.search(r"\bAge\s+(\d{1,3})\b", h1_text)
+        if age_m:
+            out["age"] = int(age_m.group(1))
+        if not out["death_date"]:
+            out["death_date"] = _iso_from_long_date(h1_text)
+        loc_m = re.search(r"-\s*([^,]+,\s*[A-Z][a-z]+)\s*$", h1_text)
+        if loc_m and not out["location"]:
+            out["location"] = loc_m.group(1).strip()
+    born_m = re.search(
+        r"\bborn\b[^.]*?((?:January|February|March|April|May|June|July|"
+        r"August|September|October|November|December)\s+\d{1,2},\s*\d{4})",
+        out["obituary_text"],
+    )
+    if born_m:
+        out["birth_date"] = _iso_from_long_date(born_m.group(1))
+    if not out["death_date"]:
+        out["death_date"] = _iso_from_long_date(out["obituary_text"])
     lowered = out["obituary_text"].lower()
     out["truncated"] = any(m in lowered for m in _TRUNCATION_MARKERS)
     fh = re.search(r"([A-Z][\w&'. -]+(?:Funeral Home|Mortuary|Cremation))", out["obituary_text"])
     if fh:
         out["funeral_home"] = fh.group(1).strip()
+    # Partner full-obituary link (funeral home site) when the
+    # Legacy page truncates the text.
+    for link in soup.find_all("a", href=re.compile(r"^https?://")):
+        href = link.get("href") or ""
+        if "legacy.com" in href:
+            continue
+        link_text = link.get_text(" ", strip=True).lower()
+        if "obituar" in link_text or "funeral" in link_text or "samaritan" in href:
+            out["partner_url"] = href
+            if not out["funeral_home"] and "funeral" in link_text:
+                out["funeral_home"] = link.get_text(" ", strip=True)
+            break
     return out
 
 
@@ -334,26 +419,45 @@ def score_candidate(
     city: Optional[str] = None,
     state: Optional[str] = None,
     death_year: Optional[int] = None,
+    birth_year: Optional[int] = None,
+    parts: Optional[Dict[str, Any]] = None,
 ) -> float:
-    """Score a Legacy candidate 0..1 against known facts."""
-    score = 0.0
-    name = str(cand.get("name") or "").lower()
-    target = f"{first} {last}".strip().lower()
-    if name == target:
-        score += 0.5
-    elif last.lower() in name and first.lower() in name:
-        score += 0.4
-    elif last.lower() in name:
-        score += 0.15
+    """Score a Legacy candidate 0..1 against known facts.
+
+    Name agreement is token-based, so candidate "James Arthur
+    Labaume" matches subject "James A Labaume" (middle initial
+    expands). Corroboration comes from a stated birth year,
+    death year, or known city/state in the snippet. A stated
+    birth-year conflict caps the score below threshold.
+    """
+    import person_verification as pv
+
+    parts = parts or pv.normalize_name_parts(first, last)
+    match = pv.name_match(cand.get("name") or "", parts)
+    score = match["score"]
+    corroborated = bool(match["middle_match"])
+    cand_birth = cand.get("birth_year")
+    if birth_year and cand_birth:
+        if cand_birth == birth_year:
+            score += 0.2
+            corroborated = True
+        else:
+            cand["name_agrees"] = match["agrees"]
+            cand["corroborated"] = False
+            return round(min(score, 0.4), 3)
     location = str(cand.get("location") or "").lower()
     snippet = str(cand.get("snippet") or "").lower()
     if city and city.lower() in (location + " " + snippet):
-        score += 0.2
+        score += 0.15
+        corroborated = True
     if state and re.search(rf"\b{re.escape(state.lower())}\b", location + " " + snippet):
-        score += 0.1
+        score += 0.05
     if death_year and str(death_year) in str(cand.get("death_date") or ""):
-        score += 0.2
-    return max(0.0, min(1.0, score))
+        score += 0.15
+        corroborated = True
+    cand["name_agrees"] = match["agrees"]
+    cand["corroborated"] = corroborated
+    return max(0.0, min(1.0, round(score, 3)))
 
 
 def search_obituaries(
@@ -363,51 +467,113 @@ def search_obituaries(
     state: Optional[str] = None,
     death_year: Optional[int] = None,
     max_pages: int = 2,
+    birth_year: Optional[int] = None,
+    full_name: Optional[str] = None,
+    aliases: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Search Legacy for a person's obituary; fetch the best detail.
 
+    Queries run fullest name variant first ("James Arthur
+    Labaume"), then first + surname with place, then first +
+    surname alone, stopping once a choosable candidate appears.
+    A candidate is chosen only with token name agreement, a
+    score of at least 0.55, and one corroborator beyond the
+    name (middle name, birth/death year, or known city).
+
     Returns:
         Dict with candidates (scored), chosen (candidate + detail
-        obituary text), search_url, error. Never raises.
+        obituary text), search_url, search_urls, name_parts,
+        error. Never raises.
     """
-    first, last = (first or "").strip(), (last or "").strip()
-    query = " ".join(p for p in (first, last, city or "", state or "") if p)
-    url = (
-        f"{BASE}/obituaries/search?query={quote(query)}"
-        "&countryUrl=united-states-of-america&dateRange=All&page=1"
-    )
+    import person_verification as pv
+
+    parts = pv.normalize_name_parts(first, last, full_name, aliases)
+    first_n, last_n = parts["first"], parts["last"]
     result: Dict[str, Any] = {
-        "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "candidates": [], "chosen": None, "search_url": "",
+        "search_urls": [], "name_parts": parts, "error": None,
     }
-    if not (first and last):
+    if not (first_n and last_n):
         result["error"] = "first and last name required"
         return result
-    candidates: List[Dict[str, Any]] = []
-    for page_no in range(1, max(1, max_pages) + 1):
-        page_url = url.replace("page=1", f"page={page_no}")
-        html = fetch_page(page_url)
-        if not html:
-            if page_no == 1:
-                result["error"] = "search page fetch failed"
-                return result
-            break
-        page_candidates = parse_search_html(html)
-        if not page_candidates:
-            break
-        candidates.extend(page_candidates)
-    for cand in candidates:
-        cand["score"] = round(
-            score_candidate(cand, first, last, city, state, death_year), 3
+
+    queries: List[str] = []
+    for variant in parts["variants"]:
+        queries.append(variant)
+    placed = " ".join(
+        p for p in (first_n, last_n, city or "", state or "") if p)
+    if placed not in queries:
+        queries.append(placed)
+    plain = f"{first_n} {last_n}"
+    if plain not in queries:
+        queries.append(plain)
+
+    by_key: Dict[str, Dict[str, Any]] = {}
+
+    def _ranked() -> List[Dict[str, Any]]:
+        return sorted(by_key.values(), key=lambda c: c["score"], reverse=True)
+
+    def _choosable(cand: Dict[str, Any]) -> bool:
+        return bool(
+            cand["score"] >= 0.55
+            and cand.get("name_agrees")
+            and cand.get("corroborated")
         )
-    candidates.sort(key=lambda c: c["score"], reverse=True)
+
+    for query in queries:
+        base_url = (
+            f"{BASE}/obituaries/search?query={quote(query)}"
+            "&countryUrl=united-states-of-america&dateRange=All&page=1"
+        )
+        result["search_urls"].append(base_url)
+        if not result["search_url"]:
+            result["search_url"] = base_url
+        for page_no in range(1, max(1, max_pages) + 1):
+            page_url = base_url.replace("page=1", f"page={page_no}")
+            html = fetch_page(page_url)
+            if not html:
+                if page_no == 1 and not by_key and query == queries[-1]:
+                    result["error"] = "search page fetch failed"
+                break
+            page_candidates = parse_search_html(html)
+            if not page_candidates:
+                break
+            for cand in page_candidates:
+                cand["score"] = score_candidate(
+                    cand, first_n, last_n, city, state, death_year,
+                    birth_year=birth_year, parts=parts)
+                key = cand.get("url") or cand.get("name", "").lower()
+                existing = by_key.get(key)
+                if existing is None or cand["score"] > existing["score"]:
+                    by_key[key] = cand
+            ranked = _ranked()
+            if ranked and _choosable(ranked[0]):
+                break
+        ranked = _ranked()
+        if ranked and _choosable(ranked[0]):
+            break
+
+    candidates = _ranked()
     result["candidates"] = candidates
-    if not candidates or candidates[0]["score"] < 0.5:
+    if not candidates or not _choosable(candidates[0]):
         return result
     chosen = dict(candidates[0])
     detail_url = chosen.get("url") or ""
     if detail_url:
         detail_html = fetch_page(detail_url)
         if detail_html:
-            chosen["detail"] = parse_detail_html(detail_html)
+            detail = parse_detail_html(detail_html)
+            # Follow the funeral-home partner page when Legacy
+            # truncates the obituary: the full text (with the
+            # survivor list) lives there.
+            if detail.get("truncated") and detail.get("partner_url"):
+                partner_html = fetch_page(detail["partner_url"])
+                if partner_html:
+                    partner = parse_detail_html(partner_html)
+                    if len(partner.get("obituary_text") or "") > len(detail.get("obituary_text") or ""):
+                        detail["obituary_text"] = partner["obituary_text"]
+                        detail["truncated"] = False
+                        detail["partner_text_used"] = True
+            chosen["detail"] = detail
     result["chosen"] = chosen
     return result

@@ -845,6 +845,8 @@ def _run_findagrave(body: Dict[str, Any]) -> Dict[str, Any]:
         birth_year=body.get("birth_year"),
         death_year=body.get("death_year"),
         location=body.get("location"),
+        full_name=str(body.get("full_name") or "") or None,
+        aliases=[str(a) for a in body.get("aliases") or [] if a],
     )
     obituary: Dict[str, Any] = {}
     chosen = result.get("chosen")
@@ -1132,10 +1134,14 @@ def _run_legacy(body: Dict[str, Any]) -> Dict[str, Any]:
     if not (args["first"] and args["last"]):
         return {"candidates": [], "chosen": None, "obituary": {}, "error": "first and last required"}
     death_year = body.get("death_year")
+    birth_year = body.get("birth_year")
     result = legacy.search_obituaries(
         args["first"], args["last"],
         city=args["city"], state=args["state"],
         death_year=int(death_year) if death_year else None,
+        birth_year=int(birth_year) if birth_year else None,
+        full_name=str(body.get("full_name") or "") or None,
+        aliases=[str(a) for a in body.get("aliases") or [] if a],
     )
     obituary: Dict[str, Any] = {}
     poi_relationships = None

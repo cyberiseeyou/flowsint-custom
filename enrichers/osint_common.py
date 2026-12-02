@@ -265,6 +265,145 @@ def _identifier_strings(value: Any, attr: str) -> List[str]:
     return out
 
 
+def name_parts_for(individual: Any) -> Dict[str, Any]:
+    """Normalized name parts for host-API people searches.
+
+    Repairs the stored-name shape where a middle initial sits
+    inside ``last_name`` ("A Labaume" for James A Labaume):
+    searches must use the real surname, with the initial kept
+    as a middle token for matching. Aliases that agree on
+    first + surname contribute fuller variants.
+
+    Args:
+        individual: Individual entity or node-like dict.
+
+    Returns:
+        Dict with ``first``, ``last``, ``middles``, ``full``,
+        and ``variants`` (fullest first).
+    """
+    first = str(_get_prop(individual, "first_name") or "").strip()
+    last = str(_get_prop(individual, "last_name") or "").strip()
+    full_name = str(_get_prop(individual, "full_name") or "").strip()
+    aliases_raw = _get_prop(individual, "aliases") or []
+    aliases = (
+        [str(a) for a in aliases_raw if a]
+        if isinstance(aliases_raw, (list, tuple)) else []
+    )
+    suffixes = {"jr", "sr", "ii", "iii", "iv", "v", "md", "phd", "esq", "dds"}
+
+    def _tokens(name: str) -> List[str]:
+        text = re.sub(r"[^a-z\s'-]", " ", str(name or "").lower())
+        text = text.replace("-", " ").replace("'", "")
+        return [t for t in text.split() if t and t not in suffixes]
+
+    def _display(tokens: List[str]) -> str:
+        return " ".join(
+            t.title() if len(t) > 1 else t.upper() for t in tokens)
+
+    full_t = _tokens(full_name)
+    first_t = _tokens(first)
+    last_t = _tokens(last)
+    middles: List[str] = []
+    if len(full_t) >= 2:
+        first_tok, surname = full_t[0], full_t[-1]
+        middles = full_t[1:-1]
+    else:
+        first_tok = first_t[0] if first_t else ""
+        middles = first_t[1:]
+        surname_tokens = list(last_t)
+        while len(surname_tokens) >= 2 and len(surname_tokens[0]) == 1:
+            middles.append(surname_tokens.pop(0))
+        surname = surname_tokens[-1] if surname_tokens else ""
+        if len(surname_tokens) > 1:
+            middles.extend(surname_tokens[:-1])
+
+    variants: List[str] = []
+
+    def _add(tokens: List[str]) -> None:
+        if len(tokens) >= 2:
+            form = _display(tokens)
+            if form and form not in variants:
+                variants.append(form)
+
+    if first_tok and surname:
+        _add([first_tok] + middles + [surname])
+    for alias in aliases:
+        a_t = _tokens(alias)
+        if len(a_t) >= 2 and a_t[0] == first_tok and a_t[-1] == surname:
+            _add(a_t)
+            for tok in a_t[1:-1]:
+                if tok not in middles:
+                    middles.append(tok)
+    if first_tok and surname:
+        _add([first_tok, surname])
+    variants.sort(key=lambda v: len(v.split()), reverse=True)
+    return {
+        "first": _display([first_tok]) if first_tok else "",
+        "last": _display([surname]) if surname else "",
+        "middles": middles,
+        "full": variants[0] if variants else full_name,
+        "variants": variants,
+    }
+
+
+def location_from_place_text(text: Any) -> Any:
+    """Build a Location from place text ("Lincoln, Logan County, IL").
+
+    ``Individual.birth_place``/``death_place`` are Location objects;
+    assigning the raw string serializes but is dropped on read-back,
+    so enrichers must assign a Location. The full text rides in
+    ``address`` (Location has no state field) with city/country
+    parsed out when the comma shape allows.
+    """
+    from flowsint_types import Location
+
+    place = str(text or "").strip()
+    if not place:
+        return None
+    parts = [p.strip() for p in place.split(",") if p.strip()]
+    city = parts[0] if parts else ""
+    country = "US"
+    state = ""
+    if parts and parts[-1].upper() in ("USA", "US", "UNITED STATES"):
+        country = "US"
+        if len(parts) > 2:
+            state = parts[-2]
+    elif len(parts) > 2:
+        country = parts[-1]
+        state = parts[-2]
+    elif len(parts) == 2:
+        state = parts[-1]
+    return Location(address=place, city=city, state=state,
+                    country=country, zip="")
+
+
+def residence_city_state(
+    individual: Any,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """(street, city, state) from residence/address props.
+
+    Reads ``place_of_residence`` text first, then a structured
+    ``current_address`` (dict or object with city/state fields),
+    so enrichers can pass place corroboration even when the
+    residence string was never filled in.
+    """
+    street, city, state = _parse_residence(
+        str(_get_prop(individual, "place_of_residence") or "")
+    )
+    if city and state:
+        return street, city, state
+    current = _get_prop(individual, "current_address")
+    if isinstance(current, dict):
+        return (
+            str(current.get("street") or current.get("address") or "") or street,
+            str(current.get("city") or "") or city,
+            (str(current.get("state") or "").upper()[:2] or None) or state,
+        )
+    if current:
+        return _parse_residence(str(current))
+    return street, city, state
+
+
 def known_identifiers(node: Any) -> Dict[str, Any]:
     """Known full + partial identifiers of a node, for host-API calls.
 
@@ -335,16 +474,15 @@ def subject_facts(
     when the subject is not in the graph yet) the Individual's
     own fields still apply.
     """
-    first = str(_get_prop(individual, "first_name") or "").strip()
-    last = str(_get_prop(individual, "last_name") or "").strip()
+    parts = name_parts_for(individual)
+    first = parts["first"]
+    last = parts["last"]
     full_name = str(_get_prop(individual, "full_name") or "").strip()
-    if not (first and last) and full_name:
-        parts = full_name.split()
-        if len(parts) >= 2:
-            first = first or parts[0]
-            last = last or parts[-1]
     aliases_raw = _get_prop(individual, "aliases") or []
     aliases = [str(a) for a in aliases_raw if a] if isinstance(aliases_raw, (list, tuple)) else []
+    for variant in parts["variants"]:
+        if variant not in aliases:
+            aliases.append(variant)
     birth_year: Optional[int] = None
     for raw in (_get_prop(individual, "birth_date"), _get_prop(individual, "birth_year")):
         if raw:
@@ -1727,7 +1865,9 @@ def fan_out_obituary(
         if deceased_info.get("death_date"):
             deceased_node.death_date = deceased_info["death_date"]
         if deceased_info.get("death_place"):
-            deceased_node.death_place = deceased_info["death_place"]
+            deceased_node.death_place = location_from_place_text(
+                deceased_info["death_place"]
+            )
         if deceased_info.get("age"):
             deceased_node.age = int(deceased_info["age"])
         dkey = person_key(deceased_name, getattr(deceased_node, "age", None))

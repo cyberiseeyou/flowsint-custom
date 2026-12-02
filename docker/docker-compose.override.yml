@@ -50,4 +50,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
+      # Post-enrichment AI review runs in the worker; it needs
+      # the same local FLM endpoint as the API chat assistant.
+      - LLM_PROVIDER=openai
+      - LLM_MODEL=${LLM_MODEL:-qwen3.5:9b}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-flm-local}
+      - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
       - TPS_HOST_API_TOKEN=${TPS_HOST_API_TOKEN:?TPS_HOST_API_TOKEN must be set in .env}

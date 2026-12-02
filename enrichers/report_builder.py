@@ -689,14 +689,41 @@ def collect_photo_candidates(
     candidates: List[Dict[str, Any]] = []
     seen = set()
 
+    # URLs another Individual owns are that person's photos, wherever
+    # they surface — including a subject photo_urls prop polluted by
+    # an earlier run that collected relatives' thumbnails.
+    other_owned = set()
+    for node in nodes:
+        if node["id"] == anchor_id or "individual" not in node["type"]:
+            continue
+        p = node["props"]
+        for key in ("photo_url", "avatar_url"):
+            if isinstance(p.get(key), str):
+                other_owned.add(p[key].strip())
+        urls = p.get("photo_urls")
+        if isinstance(urls, str):
+            try:
+                urls = json.loads(urls)
+            except ValueError:
+                urls = [urls]
+        if isinstance(urls, list):
+            other_owned.update(u.strip() for u in urls if isinstance(u, str))
+
     def add(url: Any, source: str, node_name: str) -> None:
         if not url or not isinstance(url, str):
             return
         url = url.strip()
-        if not url.startswith("http") or url in seen:
+        if not url.startswith("http") or url in seen or url in other_owned:
             return
         if "api.behindtheemail.com" in url:
             return  # masked BTE previews are not usable photos
+        # Provenance by host beats a stale node-level source stamp.
+        if "images.findagrave.com" in url:
+            source = "findagrave"
+        elif "gravatar.com" in url and source != "gravatar-derived":
+            source = "gravatar"
+        elif "githubusercontent.com" in url:
+            source = "github"
         seen.add(url)
         candidates.append({"url": url, "source": source, "node": node_name})
 
@@ -735,6 +762,11 @@ def collect_photo_candidates(
                 for gh in parsed.get("github") or []:
                     if isinstance(gh, dict):
                         add(gh.get("avatar_url"), "zehef-github", _display_name(other))
+            continue
+        if "individual" in other["type"]:
+            # A relative's photo_url is that relative's photo, never the
+            # subject's. Memorial family sections put thumbnails on the
+            # family nodes; collecting them here misattributes them.
             continue
         from_node(other)
         # Accounts 2 hops out carry profile photos too.

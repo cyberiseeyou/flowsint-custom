@@ -33,11 +33,12 @@ db: Session = next(get_db())
 def _graph_snapshot(sketch_id: str | None):
     """Snapshot node properties by uuid plus node/edge counts.
 
-    Returns ({uuid: props}, node_count, edge_count). Best-effort: a
+    Returns ({uuid: props}, node_count, edge_count,
+    {edge_id: (src_uuid, tgt_uuid, label)}). Best-effort: a
     snapshot failure must never fail the enrichment itself.
     """
     if not sketch_id:
-        return {}, 0, 0
+        return {}, 0, 0, {}
     try:
         from ..core.graph import create_graph_service
 
@@ -45,18 +46,26 @@ def _graph_snapshot(sketch_id: str | None):
             sketch_id=sketch_id, enable_batching=False
         ).get_sketch_graph()
         snapshot = {}
+        uuid_by_element = {}
         for node in graph.nodes:
             if node.uuid:
                 snapshot[node.uuid] = node_props_dict(node)
-        return snapshot, len(graph.nodes), len(graph.edges)
+                uuid_by_element[node.id] = node.uuid
+        edges = {}
+        for edge in graph.edges:
+            src = uuid_by_element.get(edge.source)
+            tgt = uuid_by_element.get(edge.target)
+            if src and tgt and edge.id:
+                edges[edge.id] = (src, tgt, (edge.label or "").upper())
+        return snapshot, len(graph.nodes), len(graph.edges), edges
     except Exception as exc:
         Logger.error(sketch_id, {"message": f"Graph snapshot failed: {exc}"})
-        return {}, 0, 0
+        return {}, 0, 0, {}
 
 
 def _finalize_job(session, task_id: str, sketch_id, owner_id,
                   enricher_name: str, results, before, counts_before,
-                  outcome=None):
+                  outcome=None, edges_before=None):
     """Record job outcome, observations, and retrieval evidence.
 
     An enricher may set ``_job_outcome`` to a dict with
@@ -66,9 +75,15 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
     of ``mark_succeeded``; graph-diff observations and retrieval
     evidence are recorded identically either way, because partial
     writes still count.
+
+    After recording, two automatic follow-ups run (both
+    best-effort): an incomplete job launches its prerequisite
+    enrichers and a follow-up run of itself, and the job's graph
+    delta gets an AI review (duplicate checks on new people,
+    assumptions, recommended next tools).
     """
     job_service = create_enrichment_job_service(session)
-    after, nodes_after, edges_after = _graph_snapshot(sketch_id)
+    after, nodes_after, edges_after, edge_map_after = _graph_snapshot(sketch_id)
     records_returned = len(results) if isinstance(results, list) else None
     if isinstance(outcome, dict) and outcome.get("status") == "incomplete":
         job = job_service.mark_incomplete(
@@ -108,6 +123,39 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
         evidence_id=evidence.id if evidence else None,
     )
 
+    # Automatic follow-ups: prerequisite workflow for incomplete
+    # jobs, then AI review of the graph delta. Neither may fail
+    # the job; failures are logged and recorded on the outcome.
+    try:
+        from ..core.services.post_enrichment_review import (
+            launch_prerequisite_workflow,
+            maybe_dispatch_followup,
+            review_enrichment_delta,
+        )
+
+        # A finished prerequisite may complete a workflow chain.
+        maybe_dispatch_followup(session, job)
+        if isinstance(outcome, dict) and outcome.get("status") == "incomplete":
+            workflow = launch_prerequisite_workflow(session, job, outcome)
+            if workflow is None:
+                job_service.merge_outcome(job.id, {
+                    "workflow": {
+                        "launched": False,
+                        "reason": "no prerequisite chain launched "
+                                  "(depth exhausted or prerequisites "
+                                  "unavailable)",
+                    },
+                })
+        review_enrichment_delta(
+            session, job, before, after,
+            edges_before or {}, edge_map_after,
+        )
+    except Exception as exc:
+        Logger.error(
+            sketch_id,
+            {"message": f"Post-enrichment follow-up failed: {exc}"},
+        )
+
 
 @celery.task(name="run_enricher", bind=True)
 def run_enricher(
@@ -130,7 +178,7 @@ def run_enricher(
         session.add(scan)
         session.commit()
 
-        before, nodes_before, edges_before = _graph_snapshot(sketch_id)
+        before, nodes_before, edges_before, edge_map_before = _graph_snapshot(sketch_id)
         create_enrichment_job_service(session).mark_running(
             self.request.id, nodes_before=nodes_before, edges_before=edges_before
         )
@@ -168,6 +216,7 @@ def run_enricher(
                 session, self.request.id, sketch_id, owner_id,
                 enricher_name, results, before, (nodes_before, edges_before),
                 outcome=getattr(enricher, "_job_outcome", None),
+                edges_before=edge_map_before,
             )
         except Exception as exc:
             Logger.error(
@@ -223,7 +272,7 @@ def run_template_enricher(
         session.add(scan)
         session.commit()
 
-        before, nodes_before, edges_before = _graph_snapshot(sketch_id)
+        before, nodes_before, edges_before, edge_map_before = _graph_snapshot(sketch_id)
         create_enrichment_job_service(session).mark_running(
             self.request.id, nodes_before=nodes_before, edges_before=edges_before
         )
@@ -267,6 +316,7 @@ def run_template_enricher(
                 session, self.request.id, sketch_id, owner_id,
                 template_name, results, before, (nodes_before, edges_before),
                 outcome=getattr(enricher, "_job_outcome", None),
+                edges_before=edge_map_before,
             )
         except Exception as exc:
             Logger.error(

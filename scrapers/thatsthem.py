@@ -259,14 +259,24 @@ def _facts_from_args(
     subject_facts: Optional[Dict[str, Any]] = None,
 ) -> pv.SubjectFacts:
     """Subject facts from an explicit dict or the legacy search args."""
+    parts = pv.normalize_name_parts(first, last)
+    first_n = parts["first"] or first
+    last_n = parts["last"] or last
     if subject_facts:
         facts = pv.SubjectFacts.from_dict(subject_facts)
-        facts.first = facts.first or first
-        facts.last = facts.last or last
+        # Repair a stored surname carrying a middle initial
+        # ("A Labaume") so verification compares real surnames.
+        fact_parts = pv.normalize_name_parts(facts.first, facts.last)
+        facts.first = fact_parts["first"] or facts.first or first_n
+        facts.last = fact_parts["last"] or facts.last or last_n
+        for variant in parts["variants"] + fact_parts["variants"]:
+            if variant not in facts.aliases:
+                facts.aliases.append(variant)
         return facts
     return pv.SubjectFacts.from_dict({
-        "first": first,
-        "last": last,
+        "first": first_n,
+        "last": last_n,
+        "aliases": parts["variants"],
         "birth_year": birth_year,
         "age": age,
         "cities": [city] if city else [],
@@ -448,10 +458,16 @@ def search_person(
         ({verified, ambiguous, chosen_verdict,
         candidate_verdicts}), search_url, and error. Never raises.
     """
-    first, last = (first or "").strip(), (last or "").strip()
+    # Normalize before building the /name/First-Last URL: a
+    # stored surname with a leading middle initial ("A Labaume")
+    # produces a URL That's Them has no record under.
+    parts = pv.normalize_name_parts(first, last)
+    first = parts["first"] or (first or "").strip()
+    last = parts["last"] or (last or "").strip()
     url = f"{BASE}/name/{quote(first)}-{quote(last)}"
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "name_parts": parts,
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],

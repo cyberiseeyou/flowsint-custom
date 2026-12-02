@@ -27,7 +27,9 @@ from flowsint_enrichers.osint_common import (
     fan_out_obituary,
     host_api_post,
     mark_subject,
+    name_parts_for,
     provenance,
+    residence_city_state,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -118,24 +120,23 @@ class IndividualToLegacyEnricher(Enricher):
             except (TypeError, ValueError):
                 death_year = 0
         for individual in data:
-            first = individual.first_name or ""
-            last = individual.last_name or ""
-            if not (first and last) and individual.full_name:
-                parts = individual.full_name.split()
-                if len(parts) >= 2:
-                    first, last = parts[0], parts[-1]
+            parts = name_parts_for(individual)
+            first, last = parts["first"], parts["last"]
             if not (first and last):
                 enriched.append(individual)
                 continue
-            city = state = None
-            residence = individual.place_of_residence or ""
-            if "," in residence:
-                bits = [b.strip() for b in residence.split(",")]
-                city = bits[0] or None
-                state = bits[1][:2] if len(bits) > 1 else None
+            _street, city, state = residence_city_state(individual)
+            birth_year = None
+            if individual.birth_date:
+                digits = "".join(
+                    ch for ch in str(individual.birth_date) if ch.isdigit())
+                birth_year = int(digits[:4]) if len(digits) >= 4 else None
             payload = {
                 "first": first, "last": last,
+                "full_name": individual.full_name or parts["full"],
+                "aliases": parts["variants"],
                 "city": city, "state": state,
+                "birth_year": birth_year,
                 "death_year": death_year or None,
                 "poi_name": individual.full_name or f"{first} {last}",
             }
@@ -153,9 +154,52 @@ class IndividualToLegacyEnricher(Enricher):
                     self.sketch_id,
                     {"message": f"[Legacy] No confident obituary for {first} {last} ({len(result.get('candidates') or [])} candidates)"},
                 )
+                # Record the negative check so downstream photo
+                # collection knows the memorial source was checked.
+                self._extracted_data.append({
+                    "individual": individual,
+                    "result": result,
+                    "checked_no_match": True,
+                })
                 enriched.append(individual)
                 continue
             mark_subject(individual)
+            # Fill vital facts the obituary states and the graph
+            # does not yet hold (never overwrite known values).
+            detail = chosen.get("detail") or {}
+            if detail.get("birth_date"):
+                current_birth = str(individual.birth_date or "")
+                detail_birth = str(detail["birth_date"])
+                if not current_birth or (
+                    len(detail_birth) > len(current_birth)
+                    and detail_birth.startswith(current_birth)
+                ):
+                    try:
+                        individual.birth_date = detail_birth
+                    except Exception:
+                        pass
+            if detail.get("death_date") and not getattr(individual, "death_date", None):
+                try:
+                    individual.death_date = detail["death_date"]
+                    individual.is_deceased = True
+                except Exception:
+                    pass
+            chosen_name = str(detail.get("name") or chosen.get("name") or "")
+            if chosen_name:
+                c_parts = name_parts_for({"full_name": chosen_name})
+                if c_parts["last"] and individual.last_name != c_parts["last"]:
+                    try:
+                        individual.last_name = c_parts["last"]
+                    except Exception:
+                        pass
+                if c_parts["middles"] and not getattr(individual, "middle_name", None):
+                    try:
+                        individual.middle_name = " ".join(
+                            m.title() if len(m) > 1 else m.upper()
+                            for m in c_parts["middles"]
+                        )
+                    except Exception:
+                        pass
             self._extracted_data.append({
                 "individual": individual,
                 "result": result,
@@ -173,6 +217,27 @@ class IndividualToLegacyEnricher(Enricher):
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             result = extraction["result"]
+            if extraction.get("checked_no_match"):
+                doc = Document(
+                    title=(
+                        f"Legacy check: {individual.full_name} "
+                        "— no confident obituary"
+                    ),
+                    description=(
+                        "Legacy.com was searched and no obituary "
+                        "met the confidence threshold. "
+                        f"Candidates considered: "
+                        f"{len(result.get('candidates') or [])}."
+                    ),
+                    doc_type="legacy_check",
+                    created_date=datetime.now(timezone.utc).isoformat(),
+                    author="legacy",
+                )
+                self.create_node(stamp(doc, source=SOURCE))
+                self.create_relationship(
+                    individual, doc, "HAS_RECORD", properties=provenance(SOURCE)
+                )
+                continue
             chosen = result.get("chosen") or {}
             detail = chosen.get("detail") or {}
             self.create_node(stamp(individual, source=SOURCE))
