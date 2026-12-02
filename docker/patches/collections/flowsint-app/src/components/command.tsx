@@ -287,16 +287,28 @@ export function Command() {
   const runTopNextSteps = runAction(async () => {
     if (!sketchCtx) return
     const queue = await investigationRecordsService.getReviewQueue(sketchCtx.sketchId)
-    const launchable = (queue.next_steps ?? [])
+    // Phasing doctrine: bulk runs stay inside the lowest
+    // incomplete enrichment phase (primary first, then the
+    // most-linked next target, then linked entities).
+    const launchableAll = (queue.next_steps ?? [])
       .map((step) => ({
         enricher:
           step.action?.type === 'launch_enricher' ? step.action.enricher : step.enricher,
         nodeId: step.action?.type === 'launch_enricher' ? step.action.node_id : step.node_id,
-        priority: step.priority ?? 99
+        priority: step.priority ?? 99,
+        phase: step.phase ?? 1
       }))
-      .filter((s): s is { enricher: string; nodeId: string; priority: number } =>
-        Boolean(s.enricher && s.nodeId)
+      .filter(
+        (
+          s
+        ): s is { enricher: string; nodeId: string; priority: number; phase: number } =>
+          Boolean(s.enricher && s.nodeId)
       )
+    const currentPhase = launchableAll.length
+      ? Math.min(...launchableAll.map((s) => s.phase))
+      : 1
+    const launchable = launchableAll
+      .filter((s) => s.phase === currentPhase)
       .sort((a, b) => a.priority - b.priority)
       .slice(0, 5)
     if (launchable.length === 0) return toast.info('No launchable next steps right now.')
@@ -314,8 +326,8 @@ export function Command() {
     }
     toast.success(
       launched === launchable.length
-        ? `Launched ${launched} enricher${launched === 1 ? '' : 's'}.`
-        : `Launched ${launched} of ${launchable.length} enrichers.`
+        ? `Launched ${launched} Phase ${currentPhase} enricher${launched === 1 ? '' : 's'}.`
+        : `Launched ${launched} of ${launchable.length} Phase ${currentPhase} enrichers.`
     )
   })
 

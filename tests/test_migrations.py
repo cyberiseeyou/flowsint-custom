@@ -63,7 +63,7 @@ def _down_revision_of(path: Path) -> str | None:
 class MigrationChainTests(unittest.TestCase):
     def test_chain_is_linear_single_head(self) -> None:
         files = sorted(VERSIONS.glob("*.py"))
-        self.assertEqual(len(files), 6, f"unexpected migration set: {files}")
+        self.assertEqual(len(files), 7, f"unexpected migration set: {files}")
         revisions = {_revision_of(f): _down_revision_of(f) for f in files}
         self.assertEqual(
             revisions,
@@ -75,10 +75,32 @@ class MigrationChainTests(unittest.TestCase):
                 "d4e5f6a7b8c9": "c7d1e2f3a4b5",
                 "e5f6a7b8c9d0": "d4e5f6a7b8c9",
                 "f6a7b8c9d0e1": "e5f6a7b8c9d0",
+                "b7c8d9e0f1a2": "f6a7b8c9d0e1",
             },
         )
         heads = set(revisions) - {d for d in revisions.values() if d}
-        self.assertEqual(heads, {"f6a7b8c9d0e1"})
+        self.assertEqual(heads, {"b7c8d9e0f1a2"})
+
+    def test_activity_events_migration(self) -> None:
+        text = _read(VERSIONS / "b7c8d9e0f1a2_activity_events.py")
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        self.assertIn("ALTER TYPE enrichmentjobstatus", upgrade)
+        self.assertIn("ADD VALUE IF NOT EXISTS 'CANCELLED'", upgrade)
+        self.assertIn('create_table(\n        "activity_events"', upgrade)
+        self.assertIn('create_table(\n        "sketch_ai_state"', upgrade)
+        self.assertIn('"idx_activity_events_sketch_id"', upgrade)
+        downgrade = text.split("def downgrade")[1]
+        self.assertIn('drop_table("activity_events")', downgrade)
+        self.assertIn('drop_table("sketch_ai_state")', downgrade)
+        models = _read(CORE / "models.py")
+        self.assertIn('__tablename__ = "activity_events"', models)
+        self.assertIn('__tablename__ = "sketch_ai_state"', models)
+        self.assertIn("class ActivityEvent", models)
+        self.assertIn("class SketchAiState", models)
+        enums = _read(CORE / "enums.py")
+        self.assertIn('CANCELLED = "cancelled"', enums)
+        self.assertIn("class ActivityKind", enums)
+        self.assertIn("class ActivityStatus", enums)
 
     def test_contradiction_reviews_migration(self) -> None:
         text = _read(VERSIONS / "d4e5f6a7b8c9_contradiction_reviews.py")

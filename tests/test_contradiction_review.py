@@ -104,6 +104,10 @@ def _install_stubs() -> types.ModuleType:
     base.SketchScopedService = SketchScopedService  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.collection_base"] = base
 
+    _load_module(
+        "flowsint_core.core.services.enrichment_phasing",
+        CORE / "services" / "enrichment_phasing.py",
+    )
     return _load_module(
         "flowsint_core.core.services.review_service",
         CORE / "services" / "review_service.py",

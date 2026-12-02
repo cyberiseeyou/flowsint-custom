@@ -71,6 +71,27 @@ class EnrichmentJobRepository(BaseRepository[EnrichmentJob]):
             .first()
         )
 
+    def get_active_by_sketch(self, sketch_id: UUID) -> List[EnrichmentJob]:
+        """Queued or running jobs for a sketch, oldest first.
+
+        Args:
+            sketch_id: Sketch whose active jobs are wanted.
+
+        Returns:
+            Active jobs ordered by creation time ascending.
+        """
+        return (
+            self._db.query(EnrichmentJob)
+            .filter(
+                EnrichmentJob.sketch_id == sketch_id,
+                EnrichmentJob.status.in_(
+                    [EnrichmentJobStatus.QUEUED, EnrichmentJobStatus.RUNNING]
+                ),
+            )
+            .order_by(EnrichmentJob.created_at.asc())
+            .all()
+        )
+
     def find_active_duplicate(
         self, sketch_id: UUID, enricher_name: str, target_node_uuids: List[str]
     ) -> Optional[EnrichmentJob]:

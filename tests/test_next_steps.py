@@ -102,6 +102,10 @@ def _install_stubs() -> types.ModuleType:
     base.SketchScopedService = SketchScopedService  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.collection_base"] = base
 
+    _load_module(
+        "flowsint_core.core.services.enrichment_phasing",
+        CORE / "services" / "enrichment_phasing.py",
+    )
     return _load_module(
         "flowsint_core.core.services.review_service",
         CORE / "services" / "review_service.py",
@@ -113,6 +117,7 @@ review_service = _install_stubs()
 CONTRACT_KEYS = {
     "id", "kind", "title", "detail", "priority", "enricher",
     "node_id", "node_uuid", "label", "job_id", "count", "action",
+    "phase", "phase_label", "link_strength", "link_evidence",
 }
 
 
@@ -135,7 +140,10 @@ def make_node(
 
 
 def make_edge(
-    source: SimpleNamespace, target: SimpleNamespace, label: str
+    source: SimpleNamespace,
+    target: SimpleNamespace,
+    label: str,
+    props: Optional[Dict[str, Any]] = None,
 ) -> SimpleNamespace:
     """Build a fake graph edge between two fake nodes."""
     return SimpleNamespace(
@@ -144,6 +152,7 @@ def make_edge(
         source=source.id,
         target=target.id,
         label=label,
+        properties=dict(props or {}),
     )
 
 
@@ -233,7 +242,8 @@ class NextStepsTests(unittest.TestCase):
         step = tps[0]
         self.assertEqual(step["kind"], "run_enricher")
         self.assertEqual(step["priority"], 1)
-        self.assertIn("phone", step["title"].lower())
+        self.assertEqual(step["phase"], 1)
+        self.assertTrue(step["title"].startswith("Enrich Jane Doe — "))
         self.assertEqual(
             step["action"],
             {
@@ -243,10 +253,10 @@ class NextStepsTests(unittest.TestCase):
             },
         )
         self.assertEqual(step["node_uuid"], person.uuid)
-        # Phone + family + address reasons merged into one detail.
-        self.assertIn("No phone numbers", step["detail"])
-        self.assertIn("family relationships", step["detail"])
-        self.assertIn("No addresses", step["detail"])
+        # Missing-data gaps are named in the detail.
+        self.assertIn("no phone numbers", step["detail"])
+        self.assertIn("no family relationships", step["detail"])
+        self.assertIn("no addresses", step["detail"])
         # Secondary phone sources also suggested.
         self.assertEqual(
             by_enricher(steps, "individual_to_thatsthem")[0]["priority"], 2
@@ -289,16 +299,25 @@ class NextStepsTests(unittest.TestCase):
         self.assertEqual(len(photos), 1)
         self.assertEqual(photos[0]["priority"], 2)
         self.assertIn("photo", photos[0]["title"].lower())
-        # Complete data suppresses the discovery enrichers.
+        # Doctrine: every runnable tool is suggested once for the
+        # primary, even when some data is already present; only
+        # settled jobs and document markers suppress.
         for enricher in (
             "individual_to_tps",
             "individual_to_thatsthem",
             "individual_to_anywho",
             "individual_to_email_permutations",
+        ):
+            self.assertEqual(
+                len(by_enricher(steps, enricher)), 1,
+                f"{enricher} expected under full-enrichment doctrine",
+            )
+        for enricher in (
             "individual_to_dossier",
             "individual_to_timeline",
             "individual_to_coresidence",
             "individual_to_mycase",  # KY address: no Indiana court search
+            "individual_to_imll",
         ):
             self.assertEqual(
                 by_enricher(steps, enricher), [], f"{enricher} unexpected"
@@ -327,9 +346,10 @@ class NextStepsTests(unittest.TestCase):
         grave = by_enricher(steps, "individual_to_findagrave")
         self.assertEqual(len(grave), 1)
         self.assertEqual(grave[0]["node_uuid"], older.uuid)
+        # No relatives recorded yet: family graph waits until
+        # people-search results give it something to organize.
         family_graph = by_enricher(steps, "individual_to_family_graph")
-        self.assertEqual(len(family_graph), 2)
-        self.assertTrue(all(s["priority"] == 3 for s in family_graph))
+        self.assertEqual(family_graph, [])
 
     def test_partial_completion_suggestion(self) -> None:
         partials = json.dumps([
@@ -360,8 +380,9 @@ class NextStepsTests(unittest.TestCase):
 
         tps = by_enricher(steps, "individual_to_tps")
         self.assertEqual(len(tps), 1)
-        self.assertEqual(tps[0]["priority"], 2)
-        self.assertIn("Complete masked phone numbers", tps[0]["title"])
+        self.assertEqual(tps[0]["priority"], 1)
+        self.assertTrue(tps[0]["title"].startswith("Enrich Jane Doe — "))
+        self.assertIn("not completed yet", tps[0]["detail"])
         self.assertIn("812-251-", tps[0]["detail"])
 
     def test_completed_partials_suppress_completion_suggestion(self) -> None:
@@ -391,7 +412,9 @@ class NextStepsTests(unittest.TestCase):
             [person, phone, relative, home], edges, [make_subject(person)]
         )
         steps = steps_for(service)
-        self.assertEqual(by_enricher(steps, "individual_to_tps"), [])
+        tps = by_enricher(steps, "individual_to_tps")
+        self.assertEqual(len(tps), 1)
+        self.assertNotIn("not completed yet", tps[0]["detail"])
 
     def test_succeeded_or_running_enricher_not_suggested(self) -> None:
         person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
@@ -548,23 +571,63 @@ class NextStepsTests(unittest.TestCase):
         steps = steps_for(service)
         mycase = by_enricher(steps, "individual_to_mycase")
         self.assertEqual(len(mycase), 1)
-        self.assertEqual(mycase[0]["priority"], 3)
+        self.assertEqual(mycase[0]["priority"], 1)
+        self.assertEqual(
+            mycase[0]["title"], "Enrich Jane Doe — MyCase court records"
+        )
+        imll = by_enricher(steps, "individual_to_imll")
+        self.assertEqual(len(imll), 1)
         cores = by_enricher(steps, "individual_to_coresidence")
         self.assertEqual(len(cores), 1)
         self.assertEqual(cores[0]["priority"], 3)
 
-        # A linked CourtCase suppresses the MyCase suggestion.
+        # A linked CourtCase alone does not suppress MyCase;
+        # only a settled MyCase job does.
         case = make_node("CourtCase", "84D01-2501-CM-000001")
         edges2 = edges + [make_edge(person, case, "HAS_CASE")]
         service2 = build_service(
             [person, home, phone, case], edges2, [make_subject(person)]
         )
         steps2 = steps_for(service2)
-        self.assertEqual(by_enricher(steps2, "individual_to_mycase"), [])
+        self.assertEqual(len(by_enricher(steps2, "individual_to_mycase")), 1)
+        service3 = build_service(
+            [person, home, phone], edges, [make_subject(person)],
+            jobs=[make_job(
+                "individual_to_mycase", [person.uuid], status="succeeded"
+            )],
+        )
+        steps3 = steps_for(service3)
+        self.assertEqual(by_enricher(steps3, "individual_to_mycase"), [])
 
     def test_dossier_and_timeline_gaps(self) -> None:
+        # A bare person has too little data to synthesize.
         person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
         service = build_service([person], [], [make_subject(person)])
+        steps = steps_for(service)
+        self.assertEqual(by_enricher(steps, "individual_to_dossier"), [])
+        self.assertEqual(by_enricher(steps, "individual_to_timeline"), [])
+
+        # With >= 8 facts/nodes of data, synthesis steps appear.
+        rich = make_node(
+            "Individual", "Jane Doe",
+            {"full_name": "Jane Doe", "birth_date": "1991-10-16",
+             "photo_url": "https://example.com/j.jpg", "age": 35,
+             "current_address": "1 Main St, Louisville, KY"},
+        )
+        phone = make_node("Phone", "(812) 297-8184")
+        email = make_node("Email", "jane@example.com")
+        home = make_node("Location", "1 Main St", {"state": "KY"})
+        relative = make_node("Individual", "John Doe")
+        edges = [
+            make_edge(rich, phone, "HAS_PHONE"),
+            make_edge(rich, email, "HAS_EMAIL"),
+            make_edge(rich, home, "LIVES_AT"),
+            make_edge(rich, relative, "RELATED_TO"),
+        ]
+        service = build_service(
+            [rich, phone, email, home, relative], edges,
+            [make_subject(rich)],
+        )
         steps = steps_for(service)
         dossier = by_enricher(steps, "individual_to_dossier")
         timeline = by_enricher(steps, "individual_to_timeline")
@@ -572,13 +635,15 @@ class NextStepsTests(unittest.TestCase):
         self.assertEqual(dossier[0]["priority"], 4)
         self.assertEqual(len(timeline), 1)
         self.assertEqual(timeline[0]["priority"], 4)
+        person = rich
 
         # A dossier Document naming the subject (even unlinked)
         # suppresses the dossier suggestion.
         doc = make_node("Document", "Dossier: Jane Doe",
                         {"title": "Dossier: Jane Doe"})
         service2 = build_service(
-            [person, doc], [], [make_subject(person)]
+            [person, phone, email, home, relative, doc], edges,
+            [make_subject(person)]
         )
         steps2 = steps_for(service2)
         self.assertEqual(by_enricher(steps2, "individual_to_dossier"), [])
@@ -605,8 +670,16 @@ class NextStepsTests(unittest.TestCase):
             self.assertIn(step["priority"], (1, 2, 3, 4, 5))
         ids = [s["id"] for s in steps]
         self.assertEqual(len(ids), len(set(ids)), "step ids must be unique")
-        keys = [(s["priority"], (s["label"] or "").lower()) for s in steps]
-        self.assertEqual(keys, sorted(keys), "steps sorted by (priority, label)")
+        phases = [s["phase"] for s in steps]
+        self.assertEqual(phases, sorted(phases), "steps ordered by phase")
+        self.assertTrue(all(p == 1 for p in phases))
+        self.assertTrue(
+            all(
+                s["title"].startswith("Enrich ")
+                for s in steps if s["kind"] == "run_enricher"
+            ),
+            "enricher steps use entity-centric titles",
+        )
         # Highest-priority steps come first.
         self.assertEqual(steps[0]["priority"], 1)
 
@@ -653,7 +726,7 @@ class PhotoPrerequisiteTests(unittest.TestCase):
         self.assertEqual(len(photos), 1)
         self.assertEqual(photos[0]["priority"], 3)
         self.assertIn(
-            "Run after email/username discovery", photos[0]["detail"]
+            "runs email/username discovery first", photos[0]["detail"]
         )
 
     def test_photos_priority2_when_email_known(self) -> None:
@@ -679,7 +752,22 @@ class PhotoPrerequisiteTests(unittest.TestCase):
             [make_subject(person)],
         )
         steps = steps_for(service)
-        self.assertEqual(by_enricher(steps, "individual_to_photos"), [])
+        # A photo is on file, so the step verifies sources rather
+        # than reporting a gap; a settled photos job suppresses it.
+        photos = by_enricher(steps, "individual_to_photos")
+        self.assertEqual(len(photos), 1)
+        self.assertIn("on file", photos[0]["detail"])
+        service2 = build_service(
+            [person, image],
+            [make_edge(person, image, "HAS_IMAGE")],
+            [make_subject(person)],
+            jobs=[make_job(
+                "individual_to_photos", [person.uuid], status="succeeded"
+            )],
+        )
+        self.assertEqual(
+            by_enricher(steps_for(service2), "individual_to_photos"), []
+        )
 
     def test_incomplete_photos_job_surfaces_prerequisites(self) -> None:
         person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
@@ -736,6 +824,274 @@ class PhotoPrerequisiteTests(unittest.TestCase):
         )
         steps = steps_for(service)
         self.assertEqual(by_enricher(steps, "individual_to_tps"), [])
+
+
+
+class PhasingTests(unittest.TestCase):
+    """Mat's 2026-12-02 phasing doctrine for next steps."""
+
+    def _primary_with_family(self):
+        """Primary (Indiana) + parent (strong links) + aunt (weak)."""
+        primary = make_node(
+            "Individual", "Britney Marie Labaume",
+            {"full_name": "Britney Marie Labaume",
+             "birth_date": "2001-12-05"},
+        )
+        home = make_node(
+            "Location", "403 W Logan St",
+            {"state": "IN", "city": "Brazil"},
+        )
+        phone = make_node("Phone", "+18126914605")
+        mother = make_node(
+            "Individual", "Roberta Lee Labaume",
+            {"full_name": "Roberta Lee Labaume",
+             "birth_date": "1969-09"},
+        )
+        aunt = make_node(
+            "Individual", "Mary Labaume",
+            {"full_name": "Mary Labaume", "birth_date": "1955-03"},
+        )
+        edges = [
+            make_edge(primary, home, "LIVES_AT",
+                      {"valid_from": "2021-01", "is_current": True}),
+            make_edge(mother, home, "LIVES_AT",
+                      {"valid_from": "2021-01", "is_current": True}),
+            make_edge(mother, primary, "PARENT_OF"),
+            make_edge(primary, phone, "HAS_PHONE"),
+            make_edge(mother, phone, "HAS_PHONE"),
+            make_edge(primary, aunt, "RELATED_TO"),
+        ]
+        subjects = [
+            make_subject(primary),
+            make_subject(mother, role="family_member"),
+            make_subject(aunt, role="family_member"),
+        ]
+        return primary, mother, aunt, [primary, mother, aunt, home, phone], edges, subjects
+
+    def test_phase1_primary_first_with_mycase_early(self) -> None:
+        primary, mother, _aunt, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        service = build_service(nodes, edges, subjects)
+        steps = steps_for(service)
+
+        phases = [s["phase"] for s in steps]
+        self.assertEqual(phases, sorted(phases))
+        phase1 = [s for s in steps if s["phase"] == 1]
+        self.assertTrue(phase1)
+        self.assertTrue(
+            all(s["node_uuid"] == primary.uuid for s in phase1)
+        )
+        mycase = [
+            s for s in by_enricher(steps, "individual_to_mycase")
+            if s["node_uuid"] == primary.uuid
+        ]
+        self.assertEqual(len(mycase), 1)
+        self.assertEqual(mycase[0]["phase"], 1)
+        # MyCase is among the first Phase-1 steps (second tool).
+        self.assertLessEqual(steps.index(mycase[0]), 2)
+        self.assertIn("dated addresses", mycase[0]["detail"])
+        # Every Phase-1 step precedes every Phase-2 step.
+        first_phase2 = min(
+            i for i, s in enumerate(steps) if s["phase"] == 2
+        )
+        self.assertLess(steps.index(mycase[0]), first_phase2)
+        # Marriage-license lookup follows MyCase for Indiana.
+        imll = [
+            s for s in by_enricher(steps, "individual_to_imll")
+            if s["node_uuid"] == primary.uuid
+        ]
+        self.assertEqual(len(imll), 1)
+        self.assertGreater(steps.index(imll[0]), steps.index(mycase[0]))
+
+    def test_link_strength_ranking_and_evidence(self) -> None:
+        _primary, mother, aunt, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        service = build_service(nodes, edges, subjects)
+        steps = steps_for(service)
+
+        phase2 = [s for s in steps if s["phase"] == 2]
+        self.assertTrue(phase2)
+        # Mother (parent 3 + shared phone 2 + co-residence 2 = 7)
+        # outranks aunt (stated relative 2).
+        mother_steps = [s for s in phase2 if s["node_uuid"] == mother.uuid]
+        aunt_steps = [s for s in phase2 if s["node_uuid"] == aunt.uuid]
+        self.assertTrue(mother_steps and aunt_steps)
+        self.assertEqual(mother_steps[0]["link_strength"], 7)
+        self.assertEqual(aunt_steps[0]["link_strength"], 2)
+        self.assertLess(
+            steps.index(mother_steps[0]), steps.index(aunt_steps[0])
+        )
+        evidence = " ".join(mother_steps[0]["link_evidence"])
+        self.assertIn("parent of Britney Marie Labaume", evidence)
+        self.assertIn("shares phone +1…4605", evidence)
+        self.assertIn("lived at 403 W Logan St", evidence)
+        self.assertIn("7 link(s) to Britney Marie Labaume",
+                      mother_steps[0]["detail"])
+        self.assertEqual(
+            mother_steps[0]["phase_label"],
+            "Phase 2 — Next target: Roberta Lee Labaume",
+        )
+
+    def test_zero_link_associate_gets_no_steps(self) -> None:
+        primary, _m, _a, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        stranger = make_node(
+            "Individual", "Random Person",
+            {"full_name": "Random Person", "birth_date": "1990-01"},
+        )
+        nodes = nodes + [stranger]
+        subjects = subjects + [make_subject(stranger, role="associate")]
+        service = build_service(nodes, edges, subjects)
+        steps = steps_for(service)
+        self.assertEqual(
+            [s for s in steps if s["node_uuid"] == stranger.uuid], []
+        )
+
+    def test_high_link_associate_gets_promotion_only(self) -> None:
+        primary, _m, _a, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        father = make_node(
+            "Individual", "James Arthur Labaume",
+            {"full_name": "James Arthur Labaume",
+             "birth_date": "1954-09-01", "death_date": "2026-05-08"},
+        )
+        phone = make_node("Phone", "+18124467563")
+        nodes = nodes + [father, phone]
+        edges = edges + [
+            make_edge(father, primary, "PARENT_OF"),
+            make_edge(primary, phone, "HAS_PHONE"),
+            make_edge(father, phone, "HAS_PHONE"),
+        ]
+        subjects = subjects + [make_subject(father, role="related_person")]
+        service = build_service(nodes, edges, subjects)
+        steps = steps_for(service)
+
+        father_steps = [s for s in steps if s["node_uuid"] == father.uuid]
+        self.assertEqual(len(father_steps), 1)
+        step = father_steps[0]
+        self.assertEqual(step["kind"], "consider_promotion")
+        self.assertEqual(step["phase"], 2)
+        self.assertEqual(step["link_strength"], 5)
+        self.assertIn("parent of Britney Marie Labaume", step["detail"])
+        self.assertEqual(step["action"]["type"], "promote")
+
+    def test_stale_address_deprioritized(self) -> None:
+        primary = make_node(
+            "Individual", "Jane Doe",
+            {"full_name": "Jane Doe", "birth_date": "1991-10-16"},
+        )
+        current = make_node(
+            "Location", "10 Current Ave", {"state": "IN", "city": "Brazil"}
+        )
+        stale = make_node(
+            "Location", "99 Old Rd", {"state": "IN", "city": "Brazil"}
+        )
+        roommate = make_node(
+            "Individual", "Old Roommate", {"full_name": "Old Roommate"}
+        )
+        edges = [
+            make_edge(primary, current, "LIVES_AT",
+                      {"valid_from": "2023-01", "is_current": True}),
+            make_edge(primary, stale, "LIVED_AT",
+                      {"valid_from": "2004-01", "valid_until": "2004-03"}),
+            make_edge(roommate, stale, "LIVED_AT",
+                      {"valid_from": "2004-01", "valid_until": "2004-03"}),
+        ]
+        service = build_service(
+            [primary, current, stale, roommate], edges,
+            [make_subject(primary)],
+        )
+        steps = steps_for(service)
+        beacon = by_enricher(steps, "location_to_beacon")
+        self.assertEqual(len(beacon), 2)
+        self.assertEqual(beacon[0]["node_uuid"], current.uuid)
+        self.assertEqual(beacon[1]["node_uuid"], stale.uuid)
+        self.assertIn("Weak relevance", beacon[1]["detail"])
+        self.assertTrue(
+            beacon[0]["title"].startswith("Enrich 10 Current Ave — ")
+        )
+
+    def test_entity_of_noncurrent_target_waits(self) -> None:
+        _primary, mother, aunt, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        aunt_phone = make_node("Phone", "+18125550100")
+        mother_phone = make_node("Phone", "+18125550200")
+        nodes = nodes + [aunt_phone, mother_phone]
+        edges = edges + [
+            make_edge(aunt, aunt_phone, "HAS_PHONE"),
+            make_edge(mother, mother_phone, "HAS_PHONE"),
+        ]
+        service = build_service(nodes, edges, subjects)
+        steps = steps_for(service)
+        # Mother is the current Phase-2 target: her phone deepens;
+        # the aunt's phone waits until she becomes the target.
+        self.assertTrue(
+            [s for s in steps if s["node_uuid"] == mother_phone.uuid]
+        )
+        self.assertEqual(
+            [s for s in steps if s["node_uuid"] == aunt_phone.uuid], []
+        )
+
+    def test_ai_recommendation_for_zero_link_person_dropped(self) -> None:
+        primary, _m, _a, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        stranger = make_node(
+            "Individual", "Random Person", {"full_name": "Random Person"}
+        )
+        nodes = nodes + [stranger]
+        subjects = subjects + [make_subject(stranger, role="associate")]
+        outcome = {
+            "ai_review": {
+                "next_tools": [
+                    {"enricher": "individual_to_tps",
+                     "target_uuid": stranger.uuid,
+                     "reason": "look into this person", "priority": 1},
+                    {"enricher": "individual_to_mycase",
+                     "target_uuid": primary.uuid,
+                     "reason": "court records", "priority": 1},
+                ]
+            }
+        }
+        jobs = [make_job(
+            "individual_to_tps", [primary.uuid],
+            status="succeeded", outcome=outcome,
+        )]
+        service = build_service(nodes, edges, subjects, jobs=jobs)
+        steps = steps_for(service)
+        self.assertEqual(
+            [s for s in steps if s["node_uuid"] == stranger.uuid], []
+        )
+        mycase = [
+            s for s in by_enricher(steps, "individual_to_mycase")
+            if s["node_uuid"] == primary.uuid
+        ]
+        self.assertEqual(len(mycase), 1)
+        self.assertIn("AI review after individual_to_tps",
+                      mycase[0]["detail"])
+
+    def test_phase_advances_when_primary_tool_settles(self) -> None:
+        primary, _m, _a, nodes, edges, subjects = (
+            self._primary_with_family()
+        )
+        jobs = [make_job(
+            "individual_to_mycase", [primary.uuid], status="succeeded"
+        )]
+        service = build_service(nodes, edges, subjects, jobs=jobs)
+        steps = steps_for(service)
+        self.assertEqual(
+            [s for s in by_enricher(steps, "individual_to_mycase")
+             if s["node_uuid"] == primary.uuid],
+            [],
+        )
+        # Phase 1 still leads with the primary's remaining tools.
+        self.assertEqual(steps[0]["phase"], 1)
+        self.assertEqual(steps[0]["node_uuid"], primary.uuid)
 
 
 if __name__ == "__main__":

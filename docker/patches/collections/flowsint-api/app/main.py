@@ -21,6 +21,7 @@ from app.api.routes import enricher_templates
 from app.api.routes import evidence
 from app.api.routes import investigation_records
 from app.api.routes import relationship_classifications
+from app.api.routes import activity
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
 # Falls back to localhost dev origin when unset. Never use "*" with allow_credentials=True.
@@ -82,4 +83,9 @@ app.include_router(
     investigation_records.router,
     prefix="/api/sketches/{sketch_id}",
     tags=["investigation-records"],
+)
+app.include_router(
+    activity.router,
+    prefix="/api/sketches",
+    tags=["activity"],
 )

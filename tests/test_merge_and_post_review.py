@@ -63,6 +63,20 @@ def _install_stubs() -> Dict[str, types.ModuleType]:
         AI_ASSISTANT=_E("ai_assistant"),
     )
     enums.CollectionMemberType = SimpleNamespace(NODE=_E("node"))
+    enums.ActivityKind = SimpleNamespace(
+        JOB_QUEUED=_E("job_queued"), JOB_RUNNING=_E("job_running"),
+        JOB_SUCCEEDED=_E("job_succeeded"), JOB_FAILED=_E("job_failed"),
+        JOB_INCOMPLETE=_E("job_incomplete"),
+        JOB_CANCELLED=_E("job_cancelled"), TOOL_CALL=_E("tool_call"),
+        TOOL_RESULT=_E("tool_result"), AI_REASONING=_E("ai_reasoning"),
+        AI_REVIEW=_E("ai_review"),
+        WORKFLOW_LAUNCHED=_E("workflow_launched"),
+        STOP_REQUESTED=_E("stop_requested"), INFO=_E("info"),
+    )
+    enums.ActivityStatus = SimpleNamespace(
+        RUNNING=_E("running"), DONE=_E("done"), FAILED=_E("failed"),
+        INFO=_E("info"),
+    )
     sys.modules["flowsint_core.core.enums"] = enums
 
     graph = sys.modules["flowsint_core.core.graph"]
@@ -137,9 +151,20 @@ def _install_stubs() -> Dict[str, types.ModuleType]:
     )
     sys.modules["flowsint_core.core.services.enrichment_job_service"] = jobsvc
 
+    activity = types.ModuleType(
+        "flowsint_core.core.services.activity_service"
+    )
+    activity.record_activity = lambda *a, **kw: None  # type: ignore[attr-defined]
+    activity.is_stop_requested = lambda *a, **kw: False  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.activity_service"] = activity
+
     merge_exec = _load_module(
         "flowsint_core.core.services.merge_execution_service",
         CORE / "services" / "merge_execution_service.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.enrichment_phasing",
+        CORE / "services" / "enrichment_phasing.py",
     )
     post_review = _load_module(
         "flowsint_core.core.services.post_enrichment_review",
@@ -306,6 +331,93 @@ class SanitizeReviewTests(unittest.TestCase):
         self.assertEqual(review["inferences"][0]["confidence"], 1.0)
         self.assertEqual(review["inferences"][0]["people"], [])
 
+
+
+class RerankNextToolsTests(unittest.TestCase):
+    """Phasing doctrine re-ranks AI next-tool recommendations."""
+
+    def _graph(self):
+        nodes = {
+            "p1": {"label": "Britney Marie Labaume", "type": "individual",
+                   "props": {"investigation_role": "primary_subject"}},
+            "m1": {"label": "Roberta Lee Labaume", "type": "individual",
+                   "props": {"investigation_role": "family_member"}},
+            "a1": {"label": "Random Associate", "type": "individual",
+                   "props": {"investigation_role": "associate"}},
+            "ph1": {"label": "+18126914605", "type": "phone", "props": {}},
+            "ph2": {"label": "+18125559999", "type": "phone", "props": {}},
+        }
+        edges = [
+            {"source": "m1", "target": "p1", "label": "PARENT_OF",
+             "props": {}},
+            {"source": "p1", "target": "ph1", "label": "HAS_PHONE",
+             "props": {}},
+            {"source": "m1", "target": "ph1", "label": "HAS_PHONE",
+             "props": {}},
+            {"source": "a1", "target": "ph2", "label": "HAS_PHONE",
+             "props": {}},
+        ]
+        return nodes, edges
+
+    def _review(self, tools):
+        return {"inferences": [], "next_tools": tools}
+
+    def test_primary_before_family_before_entity(self) -> None:
+        nodes, edges = self._graph()
+        review = PR._rerank_next_tools(self._review([
+            {"enricher": "phone_to_tps", "target": "+18126914605",
+             "target_uuid": "ph1", "reason": "who holds it", "priority": 1},
+            {"enricher": "individual_to_tps",
+             "target": "Roberta Lee Labaume", "target_uuid": "m1",
+             "reason": "more on mother", "priority": 1},
+            {"enricher": "individual_to_mycase",
+             "target": "Britney Marie Labaume", "target_uuid": "p1",
+             "reason": "court records", "priority": 3},
+        ]), nodes, edges)
+        tools = review["next_tools"]
+        self.assertEqual(
+            [t["enricher"] for t in tools],
+            ["individual_to_mycase", "individual_to_tps", "phone_to_tps"],
+        )
+        self.assertEqual([t["phase"] for t in tools], [1, 2, 3])
+        self.assertEqual(
+            tools[0]["title"],
+            "Enrich Britney Marie Labaume — MyCase court records",
+        )
+        self.assertEqual(tools[1]["link_strength"], 5)
+        self.assertIn("parent of Britney Marie Labaume",
+                      tools[1]["link_evidence"])
+        self.assertEqual(review["dropped_next_tools"], [])
+
+    def test_zero_link_associate_dropped_with_reason(self) -> None:
+        nodes, edges = self._graph()
+        review = PR._rerank_next_tools(self._review([
+            {"enricher": "individual_to_tps", "target": "Random Associate",
+             "target_uuid": "a1", "reason": "look into them",
+             "priority": 1},
+            {"enricher": "phone_to_tps", "target": "+18125559999",
+             "target_uuid": "ph2", "reason": "associate's phone",
+             "priority": 1},
+        ]), nodes, edges)
+        self.assertEqual(review["next_tools"], [])
+        dropped = review["dropped_next_tools"]
+        self.assertEqual(len(dropped), 2)
+        self.assertIn("no links to the primary", dropped[0]["reason"])
+        self.assertIn("neither the primary", dropped[1]["reason"])
+
+    def test_strongly_linked_restricted_needs_promotion(self) -> None:
+        nodes, edges = self._graph()
+        nodes["m1"]["props"]["investigation_role"] = "related_person"
+        review = PR._rerank_next_tools(self._review([
+            {"enricher": "individual_to_tps",
+             "target": "Roberta Lee Labaume", "target_uuid": "m1",
+             "reason": "more on mother", "priority": 1},
+        ]), nodes, edges)
+        self.assertEqual(review["next_tools"], [])
+        self.assertIn(
+            "promotion to family member",
+            review["dropped_next_tools"][0]["reason"],
+        )
 
 class WorkflowGuardTests(unittest.TestCase):
     """Prerequisite chaining stops at the depth guard."""

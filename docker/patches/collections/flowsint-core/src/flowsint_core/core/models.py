@@ -24,9 +24,12 @@ from sqlalchemy import (
     Enum as SQLEnum,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.types import TypeDecorator
 
 from flowsint_core.core.enums import (
+    ActivityKind,
+    ActivityStatus,
     AuditActorType,
     ClassificationKind,
     CollectionMemberType,
@@ -858,6 +861,94 @@ class EnrichmentJob(Base):
         Index("idx_enrichment_jobs_status", "status"),
         Index("idx_enrichment_jobs_celery_task_id", "celery_task_id"),
         Index("idx_enrichment_jobs_created_at", "created_at"),
+    )
+
+
+class ActivityEvent(Base):
+    """One entry in a sketch's AI-activity feed.
+
+    Activity events make AI work visible while it happens instead
+    of only when data lands: enrichment job lifecycle transitions,
+    chat tool calls and their outcomes, the assistant's narration
+    between tool rounds, post-enrichment AI reviews, prerequisite
+    workflow launches, and investigator stop actions. The feed is
+    append-only; each row is also published to the sketch's Redis
+    channel so open UIs update live.
+    """
+
+    __tablename__ = "activity_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind = Column(
+        SQLEnum(ActivityKind),
+        nullable=False,
+        default=ActivityKind.INFO,
+    )
+    # Who acted: an enricher name, "ai_assistant", "investigator",
+    # or "system".
+    actor: Mapped[str] = mapped_column(String, nullable=False, default="system")
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[str] = mapped_column(Text, nullable=True)
+    meta: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("enrichment_jobs.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status = Column(
+        SQLEnum(ActivityStatus),
+        nullable=False,
+        default=ActivityStatus.INFO,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_activity_events_sketch_id", "sketch_id"),
+        Index("idx_activity_events_created_at", "created_at"),
+        Index("idx_activity_events_job_id", "job_id"),
+    )
+
+
+class SketchAiState(Base):
+    """Per-sketch AI stop flag.
+
+    Set when an investigator stops all AI work on a sketch; while
+    set, prerequisite workflows do not launch, post-enrichment
+    follow-ups are skipped, and the chat tool loop aborts between
+    rounds. The flag clears automatically on the next manual
+    enricher launch or chat message.
+    """
+
+    __tablename__ = "sketch_ai_state"
+
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    stop_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    stopped_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    stopped_at = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
 

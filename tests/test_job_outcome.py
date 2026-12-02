@@ -151,6 +151,14 @@ def _install_job_service_stubs() -> types.ModuleType:
     audit.AuditService = _AuditRecorder  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.audit_service"] = audit
 
+    activity = types.ModuleType(
+        "flowsint_core.core.services.activity_service"
+    )
+    activity.record_activity = lambda *a, **kw: None  # type: ignore[attr-defined]
+    activity.clear_stop_flag = lambda *a, **kw: None  # type: ignore[attr-defined]
+    activity.is_stop_requested = lambda *a, **kw: False  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.activity_service"] = activity
+
     service = _load_module(
         "flowsint_core.core.services.enrichment_job_service",
         CORE / "services" / "enrichment_job_service.py",
@@ -262,6 +270,7 @@ class _JobServiceRecorder:
         return SimpleNamespace(
             id=uuid.uuid4(), target_labels=["Jane Doe"],
             target_node_uuids=["node-uuid-1"],
+            status=EnrichmentJobStatus.RUNNING,
         )
 
     def mark_succeeded(self, task_id: str, **kwargs: Any) -> Any:

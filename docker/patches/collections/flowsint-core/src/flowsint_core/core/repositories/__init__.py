@@ -29,6 +29,7 @@ from .investigation_records_repository import (
     PrimarySubjectRepository,
     SuggestionReviewRepository,
 )
+from .activity_repository import ActivityRepository, SketchAiStateRepository
 
 __all__ = [
     "BaseRepository",
@@ -55,4 +56,6 @@ __all__ = [
     "ObservationRepository",
     "PrimarySubjectRepository",
     "SuggestionReviewRepository",
+    "ActivityRepository",
+    "SketchAiStateRepository",
 ]

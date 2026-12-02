@@ -1,6 +1,6 @@
 import { fetchWithAuth } from './api'
 
-export type EnrichmentJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'incomplete'
+export type EnrichmentJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'incomplete' | 'cancelled'
 
 export interface JobOutcome {
   status: string
@@ -186,6 +186,12 @@ export interface NextStep {
   enricher?: string
   count?: number
   action?: NextStepAction
+  /** Enrichment phase: 0 decision, 1 primary, 2 next target, 3 entities. */
+  phase?: number
+  phase_label?: string
+  /** Phase-2 link strength against the primary target. */
+  link_strength?: number | null
+  link_evidence?: string[]
 }
 
 export interface ReviewQueue {

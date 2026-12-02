@@ -122,6 +122,40 @@ class EnrichmentJobStatus(str, Enum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     INCOMPLETE = "incomplete"
+    CANCELLED = "cancelled"
+
+
+class ActivityKind(str, Enum):
+    """Kind of one AI-activity feed entry.
+
+    Activity events make AI work visible while it happens: job
+    lifecycle transitions, chat tool calls and their outcomes, the
+    assistant's between-round narration, post-enrichment reviews,
+    prerequisite workflow launches, and investigator stop actions.
+    """
+
+    JOB_QUEUED = "job_queued"
+    JOB_RUNNING = "job_running"
+    JOB_SUCCEEDED = "job_succeeded"
+    JOB_FAILED = "job_failed"
+    JOB_INCOMPLETE = "job_incomplete"
+    JOB_CANCELLED = "job_cancelled"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    AI_REASONING = "ai_reasoning"
+    AI_REVIEW = "ai_review"
+    WORKFLOW_LAUNCHED = "workflow_launched"
+    STOP_REQUESTED = "stop_requested"
+    INFO = "info"
+
+
+class ActivityStatus(str, Enum):
+    """Display state of one activity entry."""
+
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    INFO = "info"
 
 
 class MergeCandidateStatus(str, Enum):

@@ -56,6 +56,11 @@ from .flow_service import FlowService, create_flow_service
 from .investigation_service import InvestigationService, create_investigation_service
 from .key_service import create_key_service, keyService
 from .log_service import LogService, create_log_service
+from .activity_service import (
+    ActivityService,
+    create_activity_service,
+    record_activity,
+)
 from .scan_service import ScanService, create_scan_service
 from .sketch_service import SketchService, create_sketch_service
 from .template_generator_service import (
@@ -100,6 +105,9 @@ __all__ = [
     "create_scan_service",
     "LogService",
     "create_log_service",
+    "ActivityService",
+    "create_activity_service",
+    "record_activity",
     # Services - Phase 4
     "FlowService",
     "create_flow_service",
