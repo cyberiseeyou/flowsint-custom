@@ -420,6 +420,10 @@ NON_CONTRADICTING_PROPERTIES = frozenset({
     "merged_into",
     "status",
     "distinct_from",
+    # Derived counts restated by each collection run; a changed
+    # count means collection improved, not that sources disagree
+    # about who the person is.
+    "photo_count",
 })
 
 _ADDRESS_PROPERTIES = frozenset({

@@ -346,6 +346,37 @@ def name_parts_for(individual: Any) -> Dict[str, Any]:
     }
 
 
+def location_from_place_text(text: Any) -> Any:
+    """Build a Location from place text ("Lincoln, Logan County, IL").
+
+    ``Individual.birth_place``/``death_place`` are Location objects;
+    assigning the raw string serializes but is dropped on read-back,
+    so enrichers must assign a Location. The full text rides in
+    ``address`` (Location has no state field) with city/country
+    parsed out when the comma shape allows.
+    """
+    from flowsint_types import Location
+
+    place = str(text or "").strip()
+    if not place:
+        return None
+    parts = [p.strip() for p in place.split(",") if p.strip()]
+    city = parts[0] if parts else ""
+    country = "US"
+    state = ""
+    if parts and parts[-1].upper() in ("USA", "US", "UNITED STATES"):
+        country = "US"
+        if len(parts) > 2:
+            state = parts[-2]
+    elif len(parts) > 2:
+        country = parts[-1]
+        state = parts[-2]
+    elif len(parts) == 2:
+        state = parts[-1]
+    return Location(address=place, city=city, state=state,
+                    country=country, zip="")
+
+
 def residence_city_state(
     individual: Any,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1834,7 +1865,9 @@ def fan_out_obituary(
         if deceased_info.get("death_date"):
             deceased_node.death_date = deceased_info["death_date"]
         if deceased_info.get("death_place"):
-            deceased_node.death_place = deceased_info["death_place"]
+            deceased_node.death_place = location_from_place_text(
+                deceased_info["death_place"]
+            )
         if deceased_info.get("age"):
             deceased_node.age = int(deceased_info["age"])
         dkey = person_key(deceased_name, getattr(deceased_node, "age", None))

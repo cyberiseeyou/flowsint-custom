@@ -90,16 +90,37 @@ class GraphSerializer:
             for name in required:
                 if name not in props:
                     props[name] = ""
-            invalid_fields = {err["loc"][0] for err in e.errors()}
-            for name in invalid_fields - required:
-                props.pop(name, None)
+            # Nested models (e.g. Individual.birth_place: Location)
+            # lose required subfields the same way (zip="" stripped);
+            # dropping the whole field would erase a valid place.
+            # Repair missing nested values with "" first.
+            for err in e.errors():
+                loc = err.get("loc") or ()
+                if len(loc) >= 2 and err.get("type") == "missing":
+                    node = props
+                    for part in loc[:-1]:
+                        if isinstance(node, dict) and isinstance(
+                            node.get(part), dict
+                        ):
+                            node = node[part]
+                        else:
+                            node = None
+                            break
+                    if isinstance(node, dict):
+                        node.setdefault(loc[-1], "")
             try:
                 return DetectedType(**props)
-            except ValidationError:
-                # Last resort: coerce invalid required values to str.
-                for name in invalid_fields & required:
-                    props[name] = str(props.get(name) or "")
-                return DetectedType(**props)
+            except ValidationError as e2:
+                invalid_fields = {err["loc"][0] for err in e2.errors()}
+                for name in invalid_fields - required:
+                    props.pop(name, None)
+                try:
+                    return DetectedType(**props)
+                except ValidationError:
+                    # Last resort: coerce invalid required values to str.
+                    for name in invalid_fields & required:
+                        props[name] = str(props.get(name) or "")
+                    return DetectedType(**props)
 
     @staticmethod
     def graph_node_to_flowsint_type(node: GraphNode) -> FlowsintType:

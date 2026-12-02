@@ -689,11 +689,31 @@ def collect_photo_candidates(
     candidates: List[Dict[str, Any]] = []
     seen = set()
 
+    # URLs another Individual owns are that person's photos, wherever
+    # they surface — including a subject photo_urls prop polluted by
+    # an earlier run that collected relatives' thumbnails.
+    other_owned = set()
+    for node in nodes:
+        if node["id"] == anchor_id or "individual" not in node["type"]:
+            continue
+        p = node["props"]
+        for key in ("photo_url", "avatar_url"):
+            if isinstance(p.get(key), str):
+                other_owned.add(p[key].strip())
+        urls = p.get("photo_urls")
+        if isinstance(urls, str):
+            try:
+                urls = json.loads(urls)
+            except ValueError:
+                urls = [urls]
+        if isinstance(urls, list):
+            other_owned.update(u.strip() for u in urls if isinstance(u, str))
+
     def add(url: Any, source: str, node_name: str) -> None:
         if not url or not isinstance(url, str):
             return
         url = url.strip()
-        if not url.startswith("http") or url in seen:
+        if not url.startswith("http") or url in seen or url in other_owned:
             return
         if "api.behindtheemail.com" in url:
             return  # masked BTE previews are not usable photos

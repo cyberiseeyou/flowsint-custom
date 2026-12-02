@@ -28,6 +28,7 @@ from flowsint_enrichers.osint_common import (
     fan_out_family,
     fan_out_obituary,
     host_api_post,
+    location_from_place_text,
     mark_subject,
     name_parts_for,
     provenance,
@@ -215,9 +216,13 @@ class IndividualToFindAGraveEnricher(Enricher):
                 individual.death_date = memorial["death_date"]
                 individual.is_deceased = True
             if memorial.get("death_place"):
-                individual.death_place = memorial["death_place"]
+                individual.death_place = location_from_place_text(
+                    memorial["death_place"]
+                )
             if memorial.get("birth_place"):
-                individual.birth_place = memorial["birth_place"]
+                individual.birth_place = location_from_place_text(
+                    memorial["birth_place"]
+                )
             photos = memorial.get("photos") or []
             if photos:
                 try:
