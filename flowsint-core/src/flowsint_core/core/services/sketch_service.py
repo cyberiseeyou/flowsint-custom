@@ -118,7 +118,7 @@ class SketchService(BaseService):
         sketch = self._get_sketch_with_permission(sketch_id, user_id, ["read"])
 
         resolver = (
-            self._type_registry.build_type_resolver(user_id)
+            self._type_registry.build_graph_type_resolver(user_id)
             if self._type_registry
             else None
         )
@@ -423,7 +423,7 @@ class SketchService(BaseService):
 
         try:
             resolver = (
-                self._type_registry.build_type_resolver(user_id)
+                self._type_registry.build_graph_type_resolver(user_id)
                 if self._type_registry
                 else None
             )
@@ -447,7 +447,7 @@ class SketchService(BaseService):
         sketch = self._get_sketch_with_permission(sketch_id, user_id, ["read"])
 
         resolver = (
-            self._type_registry.build_type_resolver(user_id)
+            self._type_registry.build_graph_type_resolver(user_id)
             if self._type_registry
             else None
         )

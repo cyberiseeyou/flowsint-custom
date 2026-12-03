@@ -1,6 +1,6 @@
 """Seeded mechanical flows: Domain Recon, Email Recon, Username Sweep.
 
-Flows are saved recipes for mechanical enricher chains. Three
+Flows are saved recipes for mechanical enricher chains. Four
 recipes ship with the platform so the flows surface is useful
 on day one and doubles as worked examples of the editor's
 node/edge schema:
@@ -11,20 +11,29 @@ node/edge schema:
   plus breach check, Gravatar, and reputation branches.
 - **Username Sweep** — Sherlock, Maigret, and Blackbird
   account-discovery branches.
+- **Person Verify → Deepen** — the conditional-recipe worked
+  example: TPS first, ThatsThem only on verified people
+  (``verified_only``), MyCase only when verified and earlier
+  steps found new nodes (``if_new_nodes``). The
+  person-verification gate still applies inside every people
+  enricher; the conditions keep unverified seeds from
+  spending court-record and people-search runs.
 
 Seeding is idempotent by flow name: existing flows (including
 user-edited copies of a seed) are left untouched. Seeded
 schemas carry ``"seeded": true`` so the flows list can badge
 them; editing a seeded flow in the editor rewrites its schema
-and naturally drops the badge.
+and naturally drops the badge. Every seeded step carries a
+stable ``step_id`` UUID.
 """
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List
+import uuid
+from typing import Any, Dict, List, Union
 
 from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
-from flowsint_types import Domain, Email, Username
+from flowsint_types import Domain, Email, Individual, Username
 from sqlalchemy.orm import Session
 
 from flowsint_core.utils import extract_input_schema_flow
@@ -37,6 +46,7 @@ _TYPE_CLASSES = {
     "Domain": Domain,
     "Email": Email,
     "Username": Username,
+    "Individual": Individual,
 }
 
 # Category colors mirror the editor's node palette fallbacks.
@@ -46,6 +56,7 @@ _CATEGORY_COLORS = {
     "username": "#f59e0b",
     "ip": "#10b981",
     "social": "#ec4899",
+    "individual": "#f43f5e",
 }
 _DEFAULT_COLOR = "#94a3b8"
 _EDGE_STYLE = {"stroke": "#64748b"}
@@ -102,6 +113,37 @@ SEED_FLOWS: List[Dict[str, Any]] = [
             ["username_to_blackbird"],
         ],
     },
+    {
+        "name": "Person Verify → Deepen",
+        "description": (
+            "Conditional person recipe: TruePeopleSearch first; "
+            "ThatsThem deepens only verified people "
+            "(verified_only), and MyCase court records run only "
+            "when the person is verified and earlier steps "
+            "found new nodes (verified_only + if_new_nodes). "
+            "An unverified seed ends after TPS with the skip "
+            "reasons recorded on the execution."
+        ),
+        "input_type": "Individual",
+        "branches": [
+            [
+                "individual_to_tps",
+                {
+                    "enricher": "individual_to_thatsthem",
+                    "label": "ThatsThem (verified only)",
+                    "conditions": [{"type": "verified_only"}],
+                },
+                {
+                    "enricher": "individual_to_mycase",
+                    "label": "MyCase (verified, if new nodes)",
+                    "conditions": [
+                        {"type": "verified_only"},
+                        {"type": "if_new_nodes"},
+                    ],
+                },
+            ],
+        ],
+    },
 ]
 
 
@@ -143,32 +185,43 @@ def _type_node(input_type: str, timestamp: int) -> Dict[str, Any]:
 
 
 def _enricher_node(
-    meta: Dict[str, Any], timestamp: int, x: int, y: int
+    meta: Dict[str, Any],
+    timestamp: int,
+    x: int,
+    y: int,
+    label: Any = None,
+    conditions: Any = None,
 ) -> Dict[str, Any]:
     """Build one editor enricher node from registry metadata."""
     category = (meta.get("category") or "").lower()
+    data: Dict[str, Any] = {
+        "id": meta["name"],
+        "step_id": str(uuid.uuid4()),
+        "class_name": meta.get("class_name"),
+        "module": meta.get("module") or "",
+        "key": meta["name"],
+        "color": _CATEGORY_COLORS.get(category, _DEFAULT_COLOR),
+        "name": meta["name"],
+        "category": meta.get("category"),
+        "type": "enricher",
+        "inputs": meta.get("inputs"),
+        "outputs": meta.get("outputs"),
+        "documentation": meta.get("documentation"),
+        "description": meta.get("description"),
+        "required_params": meta.get("required_params"),
+        "params": {},
+        "params_schema": meta.get("params_schema") or [],
+        "icon": meta.get("icon"),
+    }
+    if label:
+        data["label"] = label
+    if conditions:
+        data["conditions"] = conditions
     return {
         "id": f"{meta['name']}-{timestamp}",
         "type": "enricher",
         "position": {"x": x, "y": y},
-        "data": {
-            "id": meta["name"],
-            "class_name": meta.get("class_name"),
-            "module": meta.get("module") or "",
-            "key": meta["name"],
-            "color": _CATEGORY_COLORS.get(category, _DEFAULT_COLOR),
-            "name": meta["name"],
-            "category": meta.get("category"),
-            "type": "enricher",
-            "inputs": meta.get("inputs"),
-            "outputs": meta.get("outputs"),
-            "documentation": meta.get("documentation"),
-            "description": meta.get("description"),
-            "required_params": meta.get("required_params"),
-            "params": {},
-            "params_schema": meta.get("params_schema") or [],
-            "icon": meta.get("icon"),
-        },
+        "data": data,
     }
 
 
@@ -222,9 +275,26 @@ def build_seed_schema(definition: Dict[str, Any]) -> Dict[str, Any]:
     for branch_index, chain in enumerate(definition["branches"]):
         previous = type_node
         y = branch_index * 180
-        for depth, enricher_name in enumerate(chain):
+        for depth, chain_item in enumerate(chain):
+            # Chain items are enricher names, or dicts carrying
+            # a label and step conditions (conditional recipes).
+            if isinstance(chain_item, dict):
+                enricher_name = chain_item["enricher"]
+                label = chain_item.get("label")
+                conditions = chain_item.get("conditions")
+            else:
+                enricher_name = chain_item
+                label = None
+                conditions = None
             meta = _enricher_metadata(enricher_name)
-            node = _enricher_node(meta, next_ts(), x=300 * (depth + 1), y=y)
+            node = _enricher_node(
+                meta,
+                next_ts(),
+                x=300 * (depth + 1),
+                y=y,
+                label=label,
+                conditions=conditions,
+            )
             nodes.append(node)
             edges.append(_edge(previous, node))
             previous = node

@@ -335,6 +335,14 @@ class FlowStepExecution(Base):
     branch_name: Mapped[str] = mapped_column(Text, nullable=True)
     # The flow-editor node id ("<enricher_name>-<timestamp>").
     node_id: Mapped[str] = mapped_column(String, nullable=False)
+    # Stable step UUID from the flow schema (data.step_id):
+    # execution history references steps by this identity, so
+    # renaming or reordering a step never breaks its history.
+    # NULL on executions recorded before step IDs existed.
+    flow_step_id: Mapped[str] = mapped_column(String, nullable=True)
+    # Step display name snapshotted at run time (the
+    # investigator's label, else the enricher/condition name).
+    step_label: Mapped[str] = mapped_column(Text, nullable=True)
     enricher_name: Mapped[str] = mapped_column(String, nullable=False)
     job_id: Mapped[uuid.UUID] = mapped_column(
         Uuid,
@@ -374,6 +382,15 @@ class FlowStepExecution(Base):
     skipped_input_summary: Mapped[dict] = mapped_column(
         JSON().with_variant(JSONB, "postgresql"), nullable=True
     )
+    # Step-condition evaluation (conditional recipes): the
+    # conditions as evaluated — per-condition passed/filtered
+    # counts with sample labels and machine skip reasons
+    # (condition_unverified, condition_no_new_nodes, …), plus
+    # the If-track route for condition steps. NULL when the
+    # step carried no conditions.
+    condition_summary: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
     error: Mapped[str] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -386,6 +403,7 @@ class FlowStepExecution(Base):
     __table_args__ = (
         Index("ix_flow_step_executions_execution_id", "execution_id"),
         Index("ix_flow_step_executions_job_id", "job_id"),
+        Index("ix_flow_step_executions_flow_step_id", "flow_step_id"),
     )
 
 
@@ -540,6 +558,15 @@ class CustomType(Base):
         nullable=False,
     )
     schema: Mapped[dict] = mapped_column(JSON, nullable=False)
+    # Code base type this custom type extends (e.g. "Individual");
+    # enrichers for the base become runnable via semantic projection.
+    base_type: Mapped[str] = mapped_column(String, nullable=True)
+    # "private" (owner only) or "shared" (all users incl. the AI
+    # service account). Existing rows default private; new types
+    # default shared at the API layer.
+    visibility: Mapped[str] = mapped_column(
+        String, server_default="private", nullable=False
+    )
     icon: Mapped[str] = mapped_column(String, nullable=True)
     color: Mapped[str] = mapped_column(String, nullable=True)
     status: Mapped[str] = mapped_column(String, server_default="draft", nullable=False)
@@ -560,6 +587,7 @@ class CustomType(Base):
         Index("idx_custom_types_owner_id", "owner_id"),
         Index("idx_custom_types_name", "name"),
         Index("idx_custom_types_status", "status"),
+        Index("idx_custom_types_visibility", "visibility"),
     )
 
 

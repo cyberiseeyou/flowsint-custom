@@ -1556,6 +1556,16 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                             "enrichment runs immediately"
                         ),
                     },
+                    "force": {
+                        "type": "boolean",
+                        "description": (
+                            "Bypass the duplicate-run guard. A tool "
+                            "that already ran on this node with the "
+                            "same inputs returns already_run; only "
+                            "set force=true when the investigator "
+                            "explicitly asked to re-run it."
+                        ),
+                    },
                 },
                 "required": ["enricher_name", "node_id"],
             },
@@ -1585,6 +1595,15 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                             "properties": {
                                 "enricher_name": {"type": "string"},
                                 "node_id": {"type": "string"},
+                                "force": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Bypass the duplicate-run "
+                                        "guard for this run; only "
+                                        "when the investigator "
+                                        "explicitly asked to re-run."
+                                    ),
+                                },
                             },
                             "required": ["enricher_name", "node_id"],
                         },
@@ -3391,8 +3410,138 @@ class ChatToolExecutor:
             )
         return verdict.reason
 
+    def _run_ledger(self) -> Tuple[Dict[Tuple[str, str], Any], Dict[str, str], Dict[str, Dict[str, Any]]]:
+        """(ledger, aliases, phasing nodes) for the active sketch.
+
+        Fail-soft: any error returns empty structures so the
+        ledger guard degrades to legacy behavior instead of
+        blocking enrichment.
+        """
+        try:
+            from flowsint_core.core.repositories import (
+                EnrichmentJobRepository,
+            )
+            from flowsint_core.core.services.run_ledger import (
+                build_ledger,
+                canonical_uuid_map,
+            )
+
+            sketch_id = self._require_sketch()
+            graph = self._get_graph_raw()
+            uuid_by_id: Dict[str, str] = {}
+            nodes: Dict[str, Dict[str, Any]] = {}
+            for node in graph.get("nds", []):
+                props = _props_of(node)
+                node_uuid = str(
+                    node.get("uuid") or props.get("uuid") or ""
+                )
+                if not node_uuid:
+                    continue
+                uuid_by_id[str(node.get("id"))] = node_uuid
+                nodes[node_uuid] = {
+                    "label": node.get("nodeLabel") or "",
+                    "type": str(node.get("nodeType") or "").lower(),
+                    "props": props,
+                }
+            edges = []
+            for edge in graph.get("rls", []):
+                source = uuid_by_id.get(str(edge.get("source")))
+                target = uuid_by_id.get(str(edge.get("target")))
+                if source and target:
+                    edges.append({
+                        "source": source, "target": target,
+                        "label": str(edge.get("label") or "").upper(),
+                        "props": {},
+                    })
+            jobs = EnrichmentJobRepository(self._db).get_by_sketch(
+                UUID(sketch_id), limit=500
+            )
+            return (
+                build_ledger(jobs, nodes, edges),
+                canonical_uuid_map(nodes),
+                nodes,
+            )
+        except Exception:  # noqa: BLE001 - guard must not block runs
+            return {}, {}, {}
+
+    def _ledger_refusal(
+        self, enricher_name: str, node: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Duplicate-run refusal for one launch, or None to proceed.
+
+        Mat's rule (2026-12-02): a tool that already ran on a
+        person with the same inputs must not be called again.
+        The refusal tells the model when it ran and what new
+        input would justify a re-run.
+        """
+        try:
+            from flowsint_core.core.services.run_ledger import (
+                STATE_ACTIVE,
+                STATE_BLOCKED,
+                STATE_DONE,
+                STATE_RERUN,
+                resolve_canonical,
+            )
+        except Exception:  # noqa: BLE001 - guard must not block runs
+            return None
+
+        ledger, aliases, _nodes = self._run_ledger()
+        if not ledger:
+            return None
+        props = _props_of(node)
+        node_uuid = str(node.get("uuid") or props.get("uuid") or "")
+        if not node_uuid:
+            return None
+        entry = ledger.get((
+            enricher_name, resolve_canonical(node_uuid, aliases)
+        ))
+        if entry is None:
+            return None
+        label = props.get("full_name") or node.get("nodeLabel") or node_uuid
+        if entry.state == STATE_DONE:
+            return {
+                "status": "already_run",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "last_run_at": entry.finished_at,
+                "last_job_id": entry.last_job_id,
+                "note": (
+                    f"{enricher_name} already ran on {label} "
+                    f"({str(entry.finished_at or '')[:10]}) and its "
+                    "sources were checked; no new identifiers or "
+                    "anchors have appeared since, so re-running "
+                    "would duplicate that work. Call get_next_steps "
+                    "for what is actually outstanding, or pass "
+                    "force=true only if the investigator explicitly "
+                    "asked to re-run it."
+                ),
+            }
+        if entry.state == STATE_ACTIVE:
+            return {
+                "status": "running",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "duplicate": True,
+                "note": "an identical enrichment is already running",
+            }
+        if entry.state == STATE_BLOCKED:
+            return {
+                "status": "blocked",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "note": (
+                    f"{enricher_name} on {label} is blocked: "
+                    f"{entry.blocking or 'prerequisite not run'} "
+                    "Run the prerequisite first (see get_next_steps)."
+                ),
+            }
+        if entry.state == STATE_RERUN:
+            return None  # justified; run_enricher notes it
+        return None
+
     def run_enricher(
-        self, enricher_name: str, node_id: str, approved: bool = False
+        self, enricher_name: str, node_id: str, approved: bool = False,
+        force: bool = False,
     ) -> Dict[str, Any]:
         """Run an enricher immediately (autonomous; no confirmation).
 
@@ -3400,10 +3549,14 @@ class ChatToolExecutor:
             enricher_name: Exact enricher name from the catalog.
             node_id: Graph element id of the node to enrich.
             approved: Accepted for backward compatibility; ignored.
+            force: Bypass the run-ledger duplicate guard. Only
+                for explicit investigator re-run requests; the
+                forced run is logged.
 
         Returns:
-            The run outcome: completed (with graph deltas), failed,
-            or running (task still in flight after the poll window).
+            The run outcome: completed (with graph deltas),
+            failed, running, already_run (ledger refusal), or
+            blocked (prerequisite outstanding).
 
         Raises:
             ValueError: Unknown enricher, missing node, or the
@@ -3427,6 +3580,36 @@ class ChatToolExecutor:
         gate_error = self._enrichment_gate_error(node)
         if gate_error:
             raise ValueError(gate_error)
+        # Run-ledger duplicate guard (Mat, 2026-12-02): a tool
+        # that already ran on this target with the same inputs
+        # is not called again. force=true is the investigator's
+        # explicit override and is logged on the job outcome.
+        rerun_note: Optional[str] = None
+        if not force:
+            refusal = self._ledger_refusal(enricher_name, node)
+            if refusal is not None:
+                return refusal
+            try:
+                from flowsint_core.core.services.run_ledger import (
+                    STATE_RERUN,
+                    resolve_canonical,
+                )
+
+                ledger, aliases, _n = self._run_ledger()
+                node_uuid_early = str(
+                    node.get("uuid") or properties.get("uuid") or ""
+                )
+                entry = ledger.get((
+                    enricher_name,
+                    resolve_canonical(node_uuid_early, aliases),
+                )) if ledger and node_uuid_early else None
+                if entry is not None and entry.state == STATE_RERUN:
+                    rerun_note = (
+                        f"Re-run justified: {entry.rerun_justification} "
+                        f"(last run {str(entry.finished_at or '')[:10]})."
+                    )
+            except Exception:  # noqa: BLE001 - note is best-effort
+                rerun_note = None
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
@@ -3437,7 +3620,7 @@ class ChatToolExecutor:
         )
 
         type_registry = create_type_registry_service(self._db)
-        resolver = type_registry.build_type_resolver(self._user_id)
+        resolver = type_registry.build_graph_type_resolver(self._user_id)
         graph_service = create_graph_service(
             sketch_id=sketch_id, type_resolver=resolver
         )
@@ -3469,6 +3652,13 @@ class ChatToolExecutor:
                 "duplicate": True,
                 "note": "an identical enrichment is already running",
             }
+        if force or rerun_note:
+            job_service.merge_outcome(job.id, {
+                "ledger": {
+                    "forced": bool(force),
+                    "rerun_justification": rerun_note,
+                },
+            })
         task = celery.send_task(
             "run_enricher",
             args=[enricher_name, entities, sketch_id, str(self._user_id)],
@@ -3542,7 +3732,10 @@ class ChatToolExecutor:
                 f"{MAX_BATCH_RUNS} or fewer"
             )
         results: List[Dict[str, Any]] = []
-        counts = {"completed": 0, "running": 0, "failed": 0, "error": 0}
+        counts = {
+            "completed": 0, "running": 0, "failed": 0, "error": 0,
+            "already_run": 0, "blocked": 0,
+        }
         for run in runs:
             if not isinstance(run, dict):
                 counts["error"] += 1
@@ -3557,7 +3750,10 @@ class ChatToolExecutor:
             enricher_name = str(run.get("enricher_name") or "")
             node_id = str(run.get("node_id") or "")
             try:
-                outcome = self.run_enricher(enricher_name, node_id)
+                outcome = self.run_enricher(
+                    enricher_name, node_id,
+                    force=bool(run.get("force")),
+                )
             except ValueError as exc:
                 outcome = {
                     "status": "error",
@@ -3718,14 +3914,29 @@ class ChatToolExecutor:
                 "node_uuid": step.get("node_uuid"),
                 "label": step.get("label"),
                 "action": step.get("action"),
+                "rerun_justification": step.get("rerun_justification"),
             })
+        # The ledger tells the model what NOT to repeat: tools
+        # already run on each target with unchanged inputs.
+        try:
+            from flowsint_core.core.services.run_ledger import (
+                already_run_summary,
+            )
+
+            ledger, _aliases, ledger_nodes = self._run_ledger()
+            already_run = already_run_summary(ledger, ledger_nodes)
+        except Exception:  # noqa: BLE001 - context is best-effort
+            already_run = []
         return {
             "next_steps": compact,
             "count": len(steps),
             "shown": len(compact),
+            "already_run": already_run,
             "note": (
                 "Top steps by priority. Execute launch_enricher actions "
-                "with run_enricher or run_enrichers."
+                "with run_enricher or run_enrichers. Tools listed in "
+                "already_run with state=done must not be re-run "
+                "unless the investigator explicitly asks (force=true)."
             ),
         }
 
@@ -4555,6 +4766,7 @@ class ChatToolExecutor:
                     str(args["enricher_name"]),
                     str(args["node_id"]),
                     bool(args.get("approved", False)),
+                    force=bool(args.get("force", False)),
                 )
             elif name == "run_enrichers":
                 result = self.run_enrichers(list(args["runs"]))

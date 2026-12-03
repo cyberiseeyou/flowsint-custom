@@ -40,6 +40,10 @@ class FlowStepExecutionRead(BaseModel):
     branch_id: str
     branch_name: Optional[str]
     node_id: str
+    # Stable step UUID + display-name snapshot (conditional
+    # recipes); null on executions recorded before step IDs.
+    flow_step_id: Optional[str] = None
+    step_label: Optional[str] = None
     enricher_name: str
     job_id: Optional[str]
     step_index: int
@@ -57,6 +61,9 @@ class FlowStepExecutionRead(BaseModel):
     # and the derived over-budget flag for this step.
     skipped_input_count: Optional[int] = None
     skipped_input_summary: Optional[Dict[str, Any]] = None
+    # Step-condition evaluation (per-condition counts, machine
+    # skip reasons, If-track route); null without conditions.
+    condition_summary: Optional[Dict[str, Any]] = None
     timed_out: bool = False
     error: Optional[str]
     started_at: Optional[str]

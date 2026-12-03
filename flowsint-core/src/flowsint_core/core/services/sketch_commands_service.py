@@ -149,6 +149,17 @@ def _enrichment_allowed(value: Any) -> bool:
     return str(value).strip().lower() not in ("false", "0", "no")
 
 
+def _is_person_node(node: GraphNode) -> bool:
+    """True for Individuals and Individual-derived custom types."""
+    if _canonical_type(node.nodeType) == "individual":
+        return True
+    props = _props(node)
+    return (
+        str(props.get("custom_base_type") or "").strip().lower()
+        == "individual"
+    )
+
+
 def _individual_order_key(node: GraphNode) -> Tuple[int, int, str]:
     """Authorized-first ordering for resolve-all.
 
@@ -526,7 +537,7 @@ class SketchCommandsService(SketchScopedService):
         from .enrichment_job_service import create_enrichment_job_service
         from .type_registry_service import create_type_registry_service
 
-        resolver = create_type_registry_service(self._db).build_type_resolver(
+        resolver = create_type_registry_service(self._db).build_graph_type_resolver(
             user_id
         )
         graph_service = create_graph_service(
@@ -586,7 +597,7 @@ class SketchCommandsService(SketchScopedService):
         individuals = [
             n
             for n in graph.nodes
-            if _canonical_type(n.nodeType) == "individual"
+            if _is_person_node(n)
             and not _already_merged(_props(n))
         ]
         individuals.sort(key=_individual_order_key)

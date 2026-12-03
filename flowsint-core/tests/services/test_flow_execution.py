@@ -153,6 +153,61 @@ def test_finalize_cap_skips_and_timeouts_are_partial(db_session):
     assert fast.summary["timed_out_steps"] == 0
 
 
+def test_finalize_condition_skips_are_not_gaps(db_session):
+    user, _inv, sketch, flow = _make_world(db_session)
+    service = create_flow_execution_service(db_session)
+
+    def run_case(step_specs):
+        execution = service.create_execution(
+            flow=flow,
+            sketch_id=sketch.id,
+            target_node_uuids=[],
+            target_labels=["Farrah L"],
+            created_by=user.id,
+        )
+        for i, spec in enumerate(step_specs):
+            spec = dict(spec)
+            condition_skip = spec.pop("condition_skip", False)
+            step = _add_step(db_session, execution, i, created_nodes=1, **spec)
+            if condition_skip:
+                step.condition_summary = {
+                    "conditions": [],
+                    "input_count": 1,
+                    "kept_count": 0,
+                    "rejected_count": 1,
+                    "filtered_count": 1,
+                    "skip_reason": "condition_unverified",
+                }
+                db_session.commit()
+        return service.finalize(execution.id)
+
+    # A condition-skipped step is a designed recipe outcome:
+    # the execution still succeeds, with the skip counted.
+    gated = run_case([
+        {"status": "succeeded"},
+        {"status": "skipped", "condition_skip": True},
+    ])
+    assert gated.status == "succeeded"
+    assert gated.summary["conditioned_steps"] == 1
+    assert gated.summary["condition_skipped_steps"] == 1
+    assert gated.summary["condition_filtered_inputs"] == 1
+
+    # Every step condition-skipped: the recipe ran and
+    # correctly decided nothing needed to execute.
+    all_gated = run_case([
+        {"status": "skipped", "condition_skip": True},
+        {"status": "skipped", "condition_skip": True},
+    ])
+    assert all_gated.status == "succeeded"
+
+    # A plain (non-condition) skip remains a gap -> partial.
+    plain = run_case([
+        {"status": "succeeded"},
+        {"status": "skipped"},
+    ])
+    assert plain.status == "partial"
+
+
 def test_execution_snapshots_effective_cap(db_session, monkeypatch):
     monkeypatch.delenv("FLOW_MAX_STEP_INPUTS", raising=False)
     user, _inv, sketch, flow = _make_world(db_session)

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -93,7 +94,13 @@ Enrichment phasing doctrine — recommendations must follow it:
 - Never recommend enriching a restricted person (associate/related person) or anyone with no links to the primary; strongly linked restricted people need promotion to family member first, which is an investigator decision, not an enricher.
 
 Respond with strict JSON only:
-{"inferences": [{"kind": "family_link|household|identity|relevance|other", "summary": "...", "confidence": 0.0-1.0, "evidence": "...", "people": ["label", ...]}], "next_tools": [{"enricher": "name", "target": "node label", "reason": "...", "priority": 1-3}]}"""
+{"inferences": [{"kind": "family_link|household|identity|relevance|other", "summary": "...", "confidence": 0.0-1.0, "evidence": "...", "people": ["label", ...]}], "next_tools": [{"enricher": "name", "target": "node label", "reason": "...", "priority": 1-3}], "notes": [{"target": "node label", "text": "...", "evidence": "..."}], "property_updates": [{"target": "node label", "field": "employer|occupation|education", "value": "...", "evidence": "..."}]}
+
+Your duties, in order:
+1. VALIDATE: the facts include deterministic validation verdicts. Data flagged contradicted/unverified may reference the wrong person — never build inferences on it without saying so, and recommend the tool that would resolve the attribution.
+2. NOTE what is significant: write short investigator notes for new identifiers, addresses, employers, court events, relatives, and photos. Every note cites its evidence.
+3. UPDATE properties only where evidence directly supports the value (employer, occupation, education). Never propose identity fields (name, birth date).
+4. NEXT TOOLS from gaps only: the facts list already_run tools per target. Never recommend an already-run tool unless your reason cites a new input that appeared since (the server drops unjustified repeats)."""
 
 
 def _now_iso() -> str:
@@ -104,6 +111,54 @@ def _now_iso() -> str:
 def _enum_value(value: Any) -> str:
     """String value of an enum-or-string field."""
     return str(getattr(value, "value", value) or "")
+
+
+# --- Run ledger helpers ----------------------------------------------------
+
+
+def _ledger_for_sketch(
+    session: Session, sketch_id: Any
+) -> Tuple[Dict[Tuple[str, str], Any], Dict[str, str]]:
+    """(run ledger, merge-alias map) for one sketch.
+
+    The ledger is the duplicate-run guard (Mat, 2026-12-02): a
+    tool that already ran on a target with the same inputs must
+    not run again. Ledger failures must never break enrichment,
+    so every error degrades to "no ledger" (legacy behavior).
+    """
+    try:
+        from ..repositories import EnrichmentJobRepository
+        from .run_ledger import build_ledger, canonical_uuid_map
+
+        jobs = EnrichmentJobRepository(session).get_by_sketch(
+            uuid.UUID(str(sketch_id)), limit=500
+        )
+        graph = create_graph_service(
+            sketch_id=str(sketch_id), enable_batching=False
+        ).get_sketch_graph()
+        nodes, edges = _phasing_graph(graph)
+        return build_ledger(jobs, nodes, edges), canonical_uuid_map(nodes)
+    except Exception as exc:  # noqa: BLE001 - ledger is a guard, not a gate
+        Logger.error(
+            str(sketch_id), {"message": f"Run ledger build failed: {exc}"}
+        )
+        return {}, {}
+
+
+def _ledger_state_for(
+    ledger: Dict[Tuple[str, str], Any],
+    aliases: Dict[str, str],
+    enricher: str,
+    target_uuids: Sequence[str],
+) -> List[Any]:
+    """Ledger entries for one enricher across target uuids."""
+    from .run_ledger import resolve_canonical
+
+    return [
+        ledger[(enricher, resolve_canonical(str(target), aliases))]
+        for target in target_uuids
+        if (enricher, resolve_canonical(str(target), aliases)) in ledger
+    ]
 
 
 # --- Prerequisite workflow -------------------------------------------
@@ -173,6 +228,57 @@ def launch_prerequisite_workflow(
     ]
     if not prerequisites:
         return None
+    # Run-ledger guard (Mat, 2026-12-02): never re-run a
+    # prerequisite that already ran on these targets with the
+    # same inputs. When every prerequisite is already done, the
+    # incomplete job is exhausted — its unchecked sources cannot
+    # be unlocked by re-running anything — so no chain launches
+    # and the ledger stops re-suggesting the original tool.
+    from .run_ledger import STATE_ACTIVE, STATE_DONE
+
+    ledger, aliases = _ledger_for_sketch(session, job.sketch_id)
+    target_uuids = [str(t) for t in (job.target_node_uuids or [])]
+    pending_prerequisites: List[str] = []
+    skipped_done: List[str] = []
+    for name in prerequisites:
+        entries = _ledger_state_for(ledger, aliases, name, target_uuids)
+        if entries and all(
+            e.state in (STATE_DONE, STATE_ACTIVE) for e in entries
+        ):
+            skipped_done.append(name)
+        else:
+            pending_prerequisites.append(name)
+    if skipped_done and not pending_prerequisites:
+        job_service_exhausted = create_enrichment_job_service(session)
+        job_service_exhausted.merge_outcome(job.id, {
+            "ledger_exhausted": True,
+            "workflow": {
+                "launched": False,
+                "reason": (
+                    "prerequisites already run with the same inputs "
+                    f"({', '.join(skipped_done)}); unchecked sources "
+                    "are exhausted"
+                ),
+            },
+        })
+        record_activity(
+            job.sketch_id,
+            ActivityKind.INFO,
+            job.enricher_name,
+            f"{job.enricher_name} sources exhausted — no re-run",
+            detail=(
+                "Prerequisite(s) "
+                + ", ".join(skipped_done)
+                + " already ran on this target with the same "
+                "inputs, so the unchecked sources cannot be "
+                "unlocked by re-running. The tool will be "
+                "suggested again only if new inputs appear."
+            ),
+            job_id=job.id,
+            status=ActivityStatus.DONE,
+        )
+        return None
+    prerequisites = pending_prerequisites
     workflow = (job.outcome or {}).get("workflow") or {}
     depth = int(workflow.get("depth") or 0)
     if depth >= MAX_WORKFLOW_DEPTH:
@@ -361,6 +467,47 @@ def maybe_dispatch_followup(session: Session, finished_job: Any) -> bool:
             "queued", "pending",
         ):
             continue
+        # Run-ledger guard: if the prerequisites added no new
+        # inputs, re-running the original would duplicate the
+        # parent run. Cancel the follow-up and mark the parent
+        # exhausted instead of dispatching.
+        from .run_ledger import STATE_DONE
+
+        ledger, aliases = _ledger_for_sketch(
+            session, followup.sketch_id
+        )
+        entries = _ledger_state_for(
+            ledger, aliases, followup.enricher_name,
+            [str(t) for t in (followup.target_node_uuids or [])],
+        )
+        if entries and all(e.state == STATE_DONE for e in entries):
+            job_service.merge_outcome(parent.id, {
+                "ledger_exhausted": True,
+                "workflow": {
+                    "followup_dispatched": False,
+                    "followup_cancelled_reason": (
+                        "prerequisites added no new inputs; "
+                        "re-running would duplicate the parent run"
+                    ),
+                },
+            })
+            job_service.mark_cancelled(followup.id)
+            record_activity(
+                followup.sketch_id,
+                ActivityKind.INFO,
+                followup.enricher_name,
+                f"{followup.enricher_name} re-run skipped — no new inputs",
+                detail=(
+                    "Prerequisites finished but added no new "
+                    "identifiers or anchors, so the follow-up run "
+                    "would duplicate the parent run. It will be "
+                    "suggested again if new inputs appear."
+                ),
+                meta={"parent_job_id": str(parent.id)},
+                job_id=followup.id,
+                status=ActivityStatus.DONE,
+            )
+            continue
         # Claim the dispatch before sending so concurrent
         # finalizes cannot double-dispatch.
         job_service.merge_outcome(parent.id, {
@@ -515,6 +662,550 @@ def _parse_llm_json(text: str) -> Optional[Dict[str, Any]]:
     return parsed if isinstance(parsed, dict) else None
 
 
+# --- Person validation + significance (Mat, 2026-12-02) --------------------
+#
+# After an enrichment runs, the AI's first job is validating that
+# the new data references the correct person; its second is
+# reviewing the information and recording what is significant
+# (notes + evidence-backed property updates). Deterministic
+# checks run first; the LLM only adds judgment on top.
+
+#: Fields the AI review may fill (never identity fields; seeded
+#: values are additionally protected per-node).
+_AI_UPDATABLE_FIELDS = frozenset({"employer", "occupation", "education"})
+
+_KINSHIP_EDGE_LABELS = frozenset({
+    "PARENT_OF", "CHILD_OF", "SPOUSE_OF", "SIBLING_OF",
+    "MARRIED_TO", "RELATED_TO",
+})
+
+
+def _name_tokens(value: Any) -> List[str]:
+    """Lowercased alphabetic name tokens."""
+    return [
+        t for t in re.split(r"[^a-z]+", str(value or "").lower()) if t
+    ]
+
+
+def _birth_year_of(props: Dict[str, Any]) -> Optional[int]:
+    """Birth year int from props, or None."""
+    for key in ("birth_date", "birth_year", "dob"):
+        match = re.match(r"^(\d{4})", str(props.get(key) or "").strip())
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _seed_states(props: Dict[str, Any]) -> set:
+    """States named by seed anchors (known addresses/prior cities)."""
+    states = set()
+    anchors = props.get("seed_anchors")
+    if isinstance(anchors, str):
+        try:
+            anchors = json.loads(anchors)
+        except ValueError:
+            anchors = {}
+    if isinstance(anchors, dict):
+        for key in ("known_addresses", "prior_cities"):
+            values = anchors.get(key) or []
+            if isinstance(values, str):
+                values = [values]
+            for value in values:
+                match = re.search(r"\b([A-Z]{2})\b", str(value))
+                if match:
+                    states.add(match.group(1))
+    return states
+
+
+def validate_delta(
+    job: Any,
+    delta: Dict[str, Any],
+    before: Dict[str, Dict[str, Any]],
+    after: Dict[str, Dict[str, Any]],
+    node_types: Dict[str, str],
+    node_labels: Dict[str, str],
+    new_edges: Sequence[Tuple[str, str, str]],
+) -> Dict[str, Any]:
+    """Validate new/changed data against the correct person.
+
+    Deterministic checks against seed anchors and pre-run facts:
+    birth-year conflicts, middle-initial conflicts, states
+    disjoint from seed history, namesake risks on new people,
+    and unverified record documents. Data is flagged, never
+    removed (data-retention rule).
+
+    Returns:
+        {"checked": int, "corroborated": int, "flags": [...]}
+        where each flag is {node_uuid, status, kind, detail}.
+    """
+    flags: List[Dict[str, Any]] = []
+    checked = 0
+    corroborated = 0
+    targets = [str(t) for t in (job.target_node_uuids or []) if t]
+
+    def flag(uuid_: str, status: str, kind: str, detail: str) -> None:
+        flags.append({
+            "node_uuid": uuid_, "status": status,
+            "kind": kind, "detail": detail,
+        })
+
+    # Changed facts on the run's own targets.
+    for target in targets:
+        old = before.get(target) or {}
+        new = after.get(target) or {}
+        if not new:
+            continue
+        old_year = _birth_year_of(old)
+        new_year = _birth_year_of(new)
+        if old_year and new_year and old_year != new_year:
+            checked += 1
+            if abs(old_year - new_year) > 2:
+                flag(
+                    target, "contradicted", "birth_conflict",
+                    f"Birth year changed {old_year} → {new_year}; "
+                    "may reference a different person.",
+                )
+            else:
+                flag(
+                    target, "unverified", "birth_variance",
+                    f"Birth year varies {old_year} vs {new_year}; "
+                    "confirm which source is authoritative.",
+                )
+        elif old_year and new_year:
+            checked += 1
+            corroborated += 1
+        anchors = old.get("seed_anchors")
+        if isinstance(anchors, str):
+            try:
+                anchors = json.loads(anchors)
+            except ValueError:
+                anchors = {}
+        seed_middle = ""
+        if isinstance(anchors, dict):
+            seed_middle = str(anchors.get("middle_name") or "").strip()
+        new_middle = str(new.get("middle_name") or "").strip()
+        if seed_middle and new_middle and (
+            seed_middle[0].lower() != new_middle[0].lower()
+        ):
+            checked += 1
+            flag(
+                target, "contradicted", "middle_initial_conflict",
+                f"Middle name '{new_middle}' conflicts with the "
+                f"seeded '{seed_middle}'.",
+            )
+        seed_states = _seed_states(old)
+        new_state = str(new.get("state") or "").strip().upper()
+        if seed_states and new_state and new_state not in seed_states:
+            checked += 1
+            flag(
+                target, "unverified", "state_disjoint",
+                f"New state {new_state} is outside the seeded "
+                f"history ({', '.join(sorted(seed_states))}); "
+                "confirm the move or the attribution.",
+            )
+
+    # New people: namesake risk against the run's targets.
+    target_names = {
+        t: _name_tokens(
+            (after.get(t) or {}).get("full_name") or node_labels.get(t)
+        )
+        for t in targets
+    }
+    for uuid_ in delta["new_nodes"]:
+        if node_types.get(uuid_, "").lower() != "individual":
+            continue
+        props = after.get(uuid_) or {}
+        tokens = _name_tokens(props.get("full_name") or node_labels.get(uuid_))
+        if not tokens:
+            continue
+        checked += 1
+        for target, t_tokens in target_names.items():
+            if not t_tokens:
+                continue
+            same_last = tokens[-1] == t_tokens[-1]
+            first_close = (
+                tokens[0] == t_tokens[0]
+                or tokens[0][:3] == t_tokens[0][:3]
+            )
+            if same_last and first_close:
+                new_year = _birth_year_of(props)
+                target_year = _birth_year_of(after.get(target) or {})
+                if (
+                    new_year and target_year
+                    and abs(new_year - target_year) > 2
+                ):
+                    flag(
+                        uuid_, "unverified", "namesake_risk",
+                        f"Similar name to {node_labels.get(target)} "
+                        f"but birth years differ ({new_year} vs "
+                        f"{target_year}); confirm this is a distinct "
+                        "person, not misattributed data.",
+                    )
+                elif tokens == t_tokens:
+                    flag(
+                        uuid_, "unverified", "same_name",
+                        f"Same full name as {node_labels.get(target)}; "
+                        "possible duplicate or wrong-person data.",
+                    )
+                break
+
+    # Record documents that failed person verification stay leads.
+    for uuid_ in delta["new_nodes"]:
+        props = after.get(uuid_) or {}
+        verification = props.get("identity_verification")
+        if isinstance(verification, str):
+            try:
+                verification = json.loads(verification)
+            except ValueError:
+                verification = None
+        if isinstance(verification, dict):
+            status = str(verification.get("status") or "").lower()
+            if status and status != "verified":
+                checked += 1
+                flag(
+                    uuid_, "unverified", "unverified_record",
+                    "Record did not pass person verification; "
+                    "treat as leads only, not facts about the "
+                    "target.",
+                )
+
+    return {
+        "checked": checked,
+        "corroborated": corroborated,
+        "flags": flags,
+    }
+
+
+def extract_significance(
+    job: Any,
+    delta: Dict[str, Any],
+    before: Dict[str, Dict[str, Any]],
+    after: Dict[str, Dict[str, Any]],
+    node_types: Dict[str, str],
+    node_labels: Dict[str, str],
+    new_edges: Sequence[Tuple[str, str, str]],
+) -> List[Dict[str, Any]]:
+    """Deterministic significance items from one delta.
+
+    Each item: {kind, target_uuid, text, property_update?} —
+    new identifiers, addresses, court events, photos, relatives,
+    and employer facts the investigator should see recorded.
+    """
+    items: List[Dict[str, Any]] = []
+    targets = [str(t) for t in (job.target_node_uuids or []) if t]
+    enricher = str(job.enricher_name or "enricher")
+
+    # Which person each new node attaches to (via new edges).
+    attached: Dict[str, str] = {}
+    for src, tgt, _label in new_edges:
+        if src in targets:
+            attached[tgt] = src
+        elif tgt in targets:
+            attached[src] = tgt
+    default_target = targets[0] if targets else None
+
+    def note_target(uuid_: str) -> Optional[str]:
+        return attached.get(uuid_) or default_target
+
+    for uuid_ in delta["new_nodes"]:
+        node_type = node_types.get(uuid_, "").lower()
+        label = node_labels.get(uuid_, uuid_)
+        target = note_target(uuid_)
+        if target is None:
+            continue
+        props = after.get(uuid_) or {}
+        if node_type == "phone":
+            verdict = str(
+                props.get("temporal_verdict") or props.get("relevance") or ""
+            ).strip()
+            text = f"New phone {label} found via {enricher}."
+            if verdict:
+                text += f" Temporal note: {verdict[:160]}"
+            items.append({
+                "kind": "new_phone", "target_uuid": target,
+                "text": text,
+                "property_append": {"field": "phones", "value": label},
+            })
+        elif node_type == "email":
+            items.append({
+                "kind": "new_email", "target_uuid": target,
+                "text": f"New email {label} found via {enricher}.",
+                "property_append": {"field": "emails", "value": label},
+            })
+        elif node_type in ("username", "socialaccount"):
+            items.append({
+                "kind": "new_username", "target_uuid": target,
+                "text": f"New account/username {label} found via {enricher}.",
+            })
+        elif node_type == "location":
+            period = str(
+                props.get("reported_period")
+                or props.get("valid_from")
+                or ""
+            ).strip()
+            text = f"New address {label} found via {enricher}."
+            if period:
+                text += f" Reported: {period[:80]}."
+            items.append({
+                "kind": "new_address", "target_uuid": target, "text": text,
+            })
+        elif node_type == "courtcase":
+            items.append({
+                "kind": "court_event", "target_uuid": target,
+                "text": f"Court case {label} found via {enricher}.",
+            })
+        elif node_type == "image":
+            items.append({
+                "kind": "photo", "target_uuid": target,
+                "text": f"Photo collected via {enricher}.",
+            })
+        elif node_type == "individual":
+            kinship = next(
+                (
+                    lbl for src, tgt, lbl in new_edges
+                    if uuid_ in (src, tgt) and lbl in _KINSHIP_EDGE_LABELS
+                ),
+                None,
+            )
+            if kinship:
+                items.append({
+                    "kind": "new_relative", "target_uuid": target,
+                    "text": (
+                        f"New relative {label} ({kinship}) "
+                        f"surfaced via {enricher}."
+                    ),
+                })
+        employer = str(props.get("employer") or "").strip()
+        if employer and node_type == "individual" and uuid_ != target:
+            items.append({
+                "kind": "employer", "target_uuid": uuid_,
+                "text": f"Employer {employer} recorded via {enricher}.",
+            })
+
+    # Employer facts landing directly on a target.
+    for target in targets:
+        old = before.get(target) or {}
+        new = after.get(target) or {}
+        employer = str(new.get("employer") or "").strip()
+        if employer and employer != str(old.get("employer") or "").strip():
+            items.append({
+                "kind": "employer", "target_uuid": target,
+                "text": f"Employer {employer} recorded via {enricher}.",
+                "property_update": {
+                    "field": "employer", "value": employer,
+                    "evidence": f"{enricher} run",
+                },
+            })
+    return items[:25]
+
+
+def _apply_review_writes(
+    session: Session,
+    job: Any,
+    graph_service: Any,
+    graph: Any,
+    validation: Dict[str, Any],
+    significance: List[Dict[str, Any]],
+    llm_notes: List[Dict[str, Any]],
+    llm_updates: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Write validation flags, notes, and property updates to nodes.
+
+    Every write carries provenance (job id + enricher + time) in
+    ``ai_notes`` / ``ai_property_updates`` props and is audit-
+    logged by the caller. Seeded identity fields are never
+    overwritten; property updates fill empty fields only.
+
+    Returns:
+        {"notes_written": int, "property_updates": [...],
+         "flags_applied": int}
+    """
+    try:
+        from .provenance_service import seeded_fields_for
+    except Exception:  # noqa: BLE001 - fall back to identity-field guard
+        def seeded_fields_for(props: Dict[str, Any]) -> set:  # type: ignore[misc]
+            """Fallback: protect identity fields on seeded nodes."""
+            if props.get("seed_anchors") or props.get("seeded_fields"):
+                return {
+                    "full_name", "first_name", "last_name",
+                    "middle_name", "birth_date", "birth_year",
+                }
+            return set()
+
+    node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
+    notes_written = 0
+    applied_updates: List[Dict[str, Any]] = []
+    flags_applied = 0
+    now = _now_iso()
+    today = now[:10]
+
+    def load_props(node: Any) -> Dict[str, Any]:
+        return node_props_dict(node)
+
+    def write_node(node: Any, props: Dict[str, Any], note_text: Optional[str]) -> None:
+        updates: Dict[str, Any] = {"nodeProperties": props}
+        if note_text:
+            metadata = {}
+            current_meta = getattr(node, "nodeMetadata", None)
+            if current_meta is not None:
+                metadata = (
+                    current_meta.model_dump(mode="json")
+                    if hasattr(current_meta, "model_dump")
+                    else dict(current_meta)
+                )
+            existing = str(metadata.get("notes") or "").rstrip()
+            line = f"[AI review {today}] {note_text}"
+            metadata["notes"] = f"{existing}\n{line}".strip() if existing else line
+            updates["nodeMetadata"] = metadata
+        graph_service.update_node(element_id=node.id, updates=updates)
+
+    # Validation flags → attribution_status + ai_flags.
+    for flag_item in validation.get("flags") or []:
+        node = node_by_uuid.get(flag_item["node_uuid"])
+        if node is None:
+            continue
+        props = load_props(node)
+        props["attribution_status"] = flag_item["status"]
+        flags = props.get("ai_flags")
+        if isinstance(flags, str):
+            try:
+                flags = json.loads(flags)
+            except ValueError:
+                flags = []
+        if not isinstance(flags, list):
+            flags = []
+        flags.append({
+            "kind": flag_item["kind"], "detail": flag_item["detail"],
+            "status": flag_item["status"], "job_id": str(job.id),
+            "enricher": job.enricher_name, "at": now,
+        })
+        props["ai_flags"] = json.dumps(flags[-20:])
+        write_node(node, props, None)
+        flags_applied += 1
+
+    # Significance + LLM notes → node notes with provenance.
+    note_items: List[Dict[str, Any]] = [
+        {"target_uuid": i["target_uuid"], "text": i["text"],
+         "kind": i["kind"]}
+        for i in significance
+    ] + [
+        {"target_uuid": n.get("target_uuid"), "text": n["text"],
+         "kind": "llm_note"}
+        for n in llm_notes if n.get("target_uuid")
+    ]
+    notes_by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for item in note_items:
+        if item.get("target_uuid"):
+            notes_by_target.setdefault(item["target_uuid"], []).append(item)
+    for target_uuid, items in notes_by_target.items():
+        node = node_by_uuid.get(target_uuid)
+        if node is None:
+            continue
+        props = load_props(node)
+        ai_notes = props.get("ai_notes")
+        if isinstance(ai_notes, str):
+            try:
+                ai_notes = json.loads(ai_notes)
+            except ValueError:
+                ai_notes = []
+        if not isinstance(ai_notes, list):
+            ai_notes = []
+        combined_text = " ".join(i["text"] for i in items)
+        for item in items:
+            ai_notes.append({
+                "text": item["text"], "kind": item["kind"],
+                "job_id": str(job.id), "enricher": job.enricher_name,
+                "at": now,
+            })
+        props["ai_notes"] = json.dumps(ai_notes[-30:])
+        write_node(node, props, combined_text)
+        notes_written += len(items)
+
+    # Property updates: deterministic appends/fills + LLM proposals.
+    update_items: List[Dict[str, Any]] = []
+    for item in significance:
+        if item.get("property_append"):
+            update_items.append({
+                "target_uuid": item["target_uuid"],
+                "append": item["property_append"],
+                "evidence": item["text"],
+            })
+        if item.get("property_update"):
+            update_items.append({
+                "target_uuid": item["target_uuid"],
+                **item["property_update"],
+            })
+    for update in llm_updates:
+        if update.get("target_uuid"):
+            update_items.append({
+                "target_uuid": update["target_uuid"],
+                "field": update["field"], "value": update["value"],
+                "evidence": update["evidence"],
+            })
+
+    for update in update_items:
+        node = node_by_uuid.get(update["target_uuid"])
+        if node is None:
+            continue
+        props = load_props(node)
+        seeded = seeded_fields_for(props)
+        provenance = props.get("ai_property_updates")
+        if isinstance(provenance, str):
+            try:
+                provenance = json.loads(provenance)
+            except ValueError:
+                provenance = []
+        if not isinstance(provenance, list):
+            provenance = []
+        changed = False
+        if update.get("append"):
+            field_name = update["append"]["field"]
+            value = update["append"]["value"]
+            current = props.get(field_name)
+            values = current if isinstance(current, list) else (
+                [current] if current else []
+            )
+            if value not in values:
+                values.append(value)
+                props[field_name] = values
+                changed = True
+                provenance.append({
+                    "field": field_name, "value": value,
+                    "evidence": update.get("evidence") or "",
+                    "job_id": str(job.id), "at": now,
+                })
+        else:
+            field_name = update["field"]
+            value = update["value"]
+            if field_name in seeded:
+                continue
+            if str(props.get(field_name) or "").strip():
+                continue  # fill-empty only; never overwrite
+            props[field_name] = value
+            changed = True
+            provenance.append({
+                "field": field_name, "value": value,
+                "evidence": update.get("evidence") or "",
+                "job_id": str(job.id), "at": now,
+            })
+        if changed:
+            props["ai_property_updates"] = json.dumps(provenance[-30:])
+            write_node(node, props, None)
+            applied_updates.append({
+                "target_uuid": update["target_uuid"],
+                "field": update.get("field")
+                or update["append"]["field"],
+                "value": update.get("value")
+                or update["append"]["value"],
+            })
+
+    return {
+        "notes_written": notes_written,
+        "property_updates": applied_updates,
+        "flags_applied": flags_applied,
+    }
+
+
 def _sanitize_review(
     parsed: Optional[Dict[str, Any]],
     allowed_enrichers: set,
@@ -523,8 +1214,13 @@ def _sanitize_review(
     """Validate LLM review output against registry + graph labels."""
     inferences: List[Dict[str, Any]] = []
     next_tools: List[Dict[str, Any]] = []
+    notes: List[Dict[str, Any]] = []
+    property_updates: List[Dict[str, Any]] = []
     if not parsed:
-        return {"inferences": inferences, "next_tools": next_tools}
+        return {
+            "inferences": inferences, "next_tools": next_tools,
+            "notes": notes, "property_updates": property_updates,
+        }
     label_set = set(node_labels.values())
     for item in parsed.get("inferences") or []:
         if not isinstance(item, dict) or not item.get("summary"):
@@ -567,7 +1263,49 @@ def _sanitize_review(
             "reason": str(item.get("reason") or "")[:400],
             "priority": max(1, min(3, priority)),
         })
-    return {"inferences": inferences[:10], "next_tools": next_tools[:10]}
+    for item in parsed.get("notes") or []:
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("target") or "")
+        text = str(item.get("text") or "").strip()
+        if target not in label_set or not text:
+            continue
+        notes.append({
+            "target": target,
+            "target_uuid": next(
+                (u for u, lbl in node_labels.items() if lbl == target), None
+            ),
+            "text": text[:500],
+            "evidence": str(item.get("evidence") or "")[:400],
+        })
+    for item in parsed.get("property_updates") or []:
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("target") or "")
+        field_name = str(item.get("field") or "").strip().lower()
+        value = str(item.get("value") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        # Server-side allowlist: the model may only propose
+        # non-identity fields, and only with cited evidence.
+        if target not in label_set or not value or not evidence:
+            continue
+        if field_name not in _AI_UPDATABLE_FIELDS:
+            continue
+        property_updates.append({
+            "target": target,
+            "target_uuid": next(
+                (u for u, lbl in node_labels.items() if lbl == target), None
+            ),
+            "field": field_name,
+            "value": value[:200],
+            "evidence": evidence[:400],
+        })
+    return {
+        "inferences": inferences[:10],
+        "next_tools": next_tools[:10],
+        "notes": notes[:10],
+        "property_updates": property_updates[:10],
+    }
 
 
 def _phasing_graph(
@@ -610,6 +1348,8 @@ def _rerank_next_tools(
     review: Dict[str, Any],
     nodes: Dict[str, Dict[str, Any]],
     edges: List[Dict[str, Any]],
+    ledger: Optional[Dict[Tuple[str, str], Any]] = None,
+    aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Re-rank AI next-tool recommendations under the phasing doctrine.
 
@@ -727,6 +1467,55 @@ def _rerank_next_tools(
                 "reason": reason,
             })
             continue
+
+        # Run-ledger guard: the model cannot re-suggest a tool
+        # that already ran on this target with the same inputs.
+        if ledger:
+            from .run_ledger import (
+                STATE_ACTIVE,
+                STATE_BLOCKED,
+                STATE_DONE,
+                STATE_RERUN,
+                resolve_canonical,
+            )
+
+            entry = ledger.get((
+                str(rec.get("enricher") or ""),
+                resolve_canonical(target_uuid, aliases or {}),
+            ))
+            if entry is not None and entry.state in (
+                STATE_DONE, STATE_ACTIVE,
+            ):
+                dropped.append({
+                    "enricher": rec.get("enricher"),
+                    "target": label,
+                    "target_uuid": target_uuid or None,
+                    "reason": (
+                        f"Already run on {label} "
+                        f"({str(entry.finished_at or '')[:10]}) with "
+                        "the same inputs; re-running would duplicate "
+                        "the earlier run."
+                    ),
+                })
+                continue
+            if entry is not None and entry.state == STATE_BLOCKED:
+                dropped.append({
+                    "enricher": rec.get("enricher"),
+                    "target": label,
+                    "target_uuid": target_uuid or None,
+                    "reason": (
+                        entry.blocking
+                        or "Blocked behind an unrun prerequisite."
+                    ),
+                })
+                continue
+            if entry is not None and entry.state == STATE_RERUN:
+                rec = dict(rec)
+                rec["reason"] = (
+                    f"Re-run justified: {entry.rerun_justification}. "
+                    + str(rec.get("reason") or "")
+                )[:400]
+                rec["rerun_justification"] = entry.rerun_justification
         ranked_rec = dict(rec)
         ranked_rec["phase"] = phase
         ranked_rec["phase_label"] = phase_label(
@@ -782,6 +1571,9 @@ def _analysis_content(
     review: Dict[str, Any],
     merge_checks: List[Dict[str, Any]],
     node_labels: Dict[str, str],
+    validation: Optional[Dict[str, Any]] = None,
+    significance: Optional[List[Dict[str, Any]]] = None,
+    writes: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build the Analysis document body for one AI delta review."""
     blocks: List[Dict[str, Any]] = [
@@ -793,6 +1585,34 @@ def _analysis_content(
             f"{len(delta['new_edges'])} new relationship(s)."
         ),
     ]
+    if validation is not None:
+        blocks.append(heading(3, "Person validation"))
+        lines = [
+            f"Checked {validation['checked']} fact(s); "
+            f"{validation['corroborated']} corroborated against "
+            "seed anchors and prior facts."
+        ]
+        for flag_item in validation.get("flags") or []:
+            label = node_labels.get(
+                flag_item["node_uuid"], flag_item["node_uuid"]
+            )
+            lines.append(
+                f"{label}: {flag_item['status']} — {flag_item['detail']}"
+            )
+        blocks.append(bullet_list(lines))
+    if significance:
+        blocks.append(heading(3, "Significant findings (noted on nodes)"))
+        blocks.append(bullet_list([
+            f"{node_labels.get(i['target_uuid'], '')}: {i['text']}"
+            for i in significance[:15]
+        ]))
+    if writes and writes.get("property_updates"):
+        blocks.append(heading(3, "Property updates"))
+        blocks.append(bullet_list([
+            f"{node_labels.get(u['target_uuid'], '')}: "
+            f"{u['field']} = {u['value']}"
+            for u in writes["property_updates"]
+        ]))
     if delta["new_nodes"]:
         blocks.append(heading(3, "New nodes"))
         blocks.append(bullet_list([
@@ -826,7 +1646,7 @@ def _analysis_content(
             for t in review["next_tools"]
         ]))
     if review.get("dropped_next_tools"):
-        blocks.append(heading(3, "Recommendations held by phasing"))
+        blocks.append(heading(3, "Recommendations held (phasing / already run)"))
         blocks.append(bullet_list([
             f"{t['enricher']} on {t['target']} — {t['reason']}"
             for t in review["dropped_next_tools"]
@@ -958,11 +1778,51 @@ def review_enrichment_delta(
         if score > 0
     ]
 
+    # Mat's post-enrichment duties (2026-12-02), in order:
+    # 1) validate the new data references the correct person,
+    # 2) record what is significant (notes + property updates),
+    # 3) derive next steps from gaps, filtered by the run ledger
+    #    so a tool that already ran is never re-suggested.
+    ledger, ledger_aliases = _ledger_for_sketch(session, sketch_id)
+    from .run_ledger import already_run_summary
+
+    validation = validate_delta(
+        job, delta, before, after, node_types, node_labels,
+        delta["new_edges"],
+    )
+    significance = extract_significance(
+        job, delta, before, after, node_types, node_labels,
+        delta["new_edges"],
+    )
+
     facts = {
         "enricher": job.enricher_name,
         "targets": list(job.target_labels or []),
         "primary_subjects": subjects,
         "ranked_next_targets": ranked_next_targets,
+        "validation": {
+            "checked": validation["checked"],
+            "corroborated": validation["corroborated"],
+            "flags": [
+                {
+                    "node": node_labels.get(f["node_uuid"], f["node_uuid"]),
+                    "status": f["status"], "kind": f["kind"],
+                    "detail": f["detail"],
+                }
+                for f in validation["flags"]
+            ],
+        },
+        "significance": [
+            {
+                "kind": item["kind"],
+                "target": node_labels.get(
+                    item["target_uuid"], item["target_uuid"]
+                ),
+                "text": item["text"],
+            }
+            for item in significance
+        ],
+        "already_run": already_run_summary(ledger, phasing_nodes),
         "new_nodes": [
             {"label": node_labels.get(u, ""), "type": node_types.get(u, ""),
              **_node_summary(after.get(u) or {})}
@@ -993,7 +1853,27 @@ def review_enrichment_delta(
     }
     allowed = set(facts["allowed_enrichers"])
     review = _sanitize_review(_llm_review(facts), allowed, node_labels)
-    review = _rerank_next_tools(review, phasing_nodes, phasing_edges)
+    review = _rerank_next_tools(
+        review, phasing_nodes, phasing_edges,
+        ledger=ledger, aliases=ledger_aliases,
+    )
+
+    # Apply validation flags, notes, and property updates.
+    # Best-effort: a write failure is recorded, never fatal.
+    writes: Dict[str, Any] = {
+        "notes_written": 0, "property_updates": [], "flags_applied": 0,
+    }
+    try:
+        writes = _apply_review_writes(
+            session, job, graph_service, graph, validation,
+            significance, review.get("notes") or [],
+            review.get("property_updates") or [],
+        )
+    except Exception as exc:  # noqa: BLE001
+        writes["error"] = str(exc)[:300]
+        Logger.error(
+            sketch_id, {"message": f"AI review writes failed: {exc}"}
+        )
 
     record: Dict[str, Any] = {
         "reviewed_at": _now_iso(),
@@ -1007,6 +1887,15 @@ def review_enrichment_delta(
         },
         "merge_checks": merge_checks,
         "merge_check_errors": merge_check_errors,
+        "validation": {
+            "checked": validation["checked"],
+            "corroborated": validation["corroborated"],
+            "flags": validation["flags"],
+            "flags_applied": writes.get("flags_applied", 0),
+        },
+        "significance": significance,
+        "notes_written": writes.get("notes_written", 0),
+        "property_updates": writes.get("property_updates") or [],
         "inferences": review["inferences"],
         "next_tools": review["next_tools"],
         "dropped_next_tools": review.get("dropped_next_tools") or [],
@@ -1029,7 +1918,9 @@ def review_enrichment_delta(
                     f"{job.enricher_name} run."
                 ),
                 content=_analysis_content(
-                    job, delta, review, merge_checks, node_labels
+                    job, delta, review, merge_checks, node_labels,
+                    validation=validation, significance=significance,
+                    writes=writes,
                 ),
                 investigation_id=sketch_row.investigation_id,
                 owner_id=job.created_by,
@@ -1055,6 +1946,10 @@ def review_enrichment_delta(
                 f"{t['enricher']}@{t['target']}" for t in review["next_tools"]
             ],
             "merge_checks": len(merge_checks),
+            "validation_checked": validation["checked"],
+            "validation_flags": len(validation["flags"]),
+            "notes_written": writes.get("notes_written", 0),
+            "property_updates": writes.get("property_updates") or [],
             "analysis_id": record.get("analysis_id"),
         },
     )
@@ -1075,8 +1970,13 @@ def review_enrichment_delta(
         "ai_assistant",
         f"AI review after {job.enricher_name}",
         detail=(
-            f"{len(review['inferences'])} assumption(s), "
-            f"{len(review['next_tools'])} next tool(s) recommended"
+            f"Validated {validation['checked']} fact(s) "
+            f"({len(validation['flags'])} flagged), wrote "
+            f"{writes.get('notes_written', 0)} note(s), updated "
+            f"{len(writes.get('property_updates') or [])} "
+            f"propertie(s), {len(review['inferences'])} "
+            f"assumption(s), {len(review['next_tools'])} next "
+            "step(s)"
             + (f", {flagged} possible duplicate(s) flagged" if flagged else "")
             + merge_error_note
             + (". Next: " + " | ".join(top_tools) if top_tools else ".")
@@ -1092,6 +1992,9 @@ def review_enrichment_delta(
             "merge_checks": len(merge_checks),
             "merge_flagged": flagged,
             "merge_check_errors": merge_check_errors,
+            "validation": record["validation"],
+            "notes_written": writes.get("notes_written", 0),
+            "property_updates": writes.get("property_updates") or [],
             "analysis_id": record.get("analysis_id"),
             "delta": record["delta"],
         },

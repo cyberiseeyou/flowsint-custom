@@ -164,10 +164,19 @@ class TestParseFlowsintType:
         assert isinstance(result, Domain)
         assert result.domain == "example.com"
 
-    def test_raises_on_unknown_type(self):
+    def test_unknown_type_parses_generically(self):
+        # Wave 3 (custom-type inheritance): a stored node whose
+        # type cannot be resolved (custom type read without a
+        # DB-backed resolver, another user's private type) must
+        # not fail the graph read. It parses as a generic model
+        # preserving every property and the type name.
         entity = {"key": "value"}
-        with pytest.raises(ValueError, match="Unknown type: unknowntype"):
-            GraphSerializer.parse_flowsint_type(entity, "unknowntype")
+        result = GraphSerializer.parse_flowsint_type(entity, "unknowntype")
+        assert type(result).__name__ == "unknowntype"
+        assert result.key == "value"
+        # Cached per name: repeated parses share the model class.
+        again = GraphSerializer.parse_flowsint_type(entity, "unknowntype")
+        assert type(again) is type(result)
 
 
 class TestGraphNodeToFlowsintType:

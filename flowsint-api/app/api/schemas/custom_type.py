@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import UUID4, BaseModel, Field, field_validator
 
@@ -24,6 +24,21 @@ class CustomTypeCreate(BaseModel):
     )
     color: str = Field("#8E9E8C", description="Default color")
     icon: str = Field("Minus", description="Default icon")
+    base_type: Optional[str] = Field(
+        None,
+        description=(
+            "Code base type this type extends (e.g. Individual); "
+            "the base type's enrichers become runnable via "
+            "semantic projection"
+        ),
+    )
+    visibility: str = Field(
+        "shared",
+        description=(
+            "private (owner only) or shared (all users incl. the "
+            "AI service account). New types default to shared."
+        ),
+    )
 
     class Config:
         populate_by_name = True
@@ -33,6 +48,13 @@ class CustomTypeCreate(BaseModel):
     def validate_status(cls, v: str) -> str:
         if v not in ["draft", "published", "archived"]:
             raise ValueError("Status must be one of: draft, published, archived")
+        return v
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(cls, v: str) -> str:
+        if v not in ["private", "shared"]:
+            raise ValueError("Visibility must be one of: private, shared")
         return v
 
 
@@ -46,6 +68,10 @@ class CustomTypeUpdate(BaseModel):
     category: Optional[str] = None
     color: Optional[str] = None
     icon: Optional[str] = None
+    base_type: Optional[str] = Field(
+        None, description="New base type; empty string clears it"
+    )
+    visibility: Optional[str] = None
 
     class Config:
         populate_by_name = True
@@ -55,6 +81,13 @@ class CustomTypeUpdate(BaseModel):
     def validate_status(cls, v: Optional[str]) -> Optional[str]:
         if v is not None and v not in ["draft", "published", "archived"]:
             raise ValueError("Status must be one of: draft, published, archived")
+        return v
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in ["private", "shared"]:
+            raise ValueError("Visibility must be one of: private, shared")
         return v
 
 
@@ -69,10 +102,15 @@ class CustomTypeRead(ORMBase):
     json_schema: Dict[str, Any] = Field(..., alias="schema")
     status: str
     category: str
+    base_type: Optional[str] = None
+    visibility: str = "private"
     checksum: Optional[str]
     description: Optional[str]
     created_at: datetime
     updated_at: datetime
+    # Computed by the routes for the requesting user.
+    is_owner: bool = False
+    warnings: List[str] = Field(default_factory=list)
 
     class Config:
         populate_by_name = True

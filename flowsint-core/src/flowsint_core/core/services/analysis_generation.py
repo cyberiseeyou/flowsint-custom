@@ -18,11 +18,13 @@ promotion candidates rather than enriched.
 from __future__ import annotations
 
 import asyncio
+import calendar
+import hashlib
 import json
 import re
 import threading
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import UUID
 
@@ -321,25 +323,174 @@ def _partial_display(entry: Any) -> str:
     return str(entry)
 
 
+_MONTH_NAMES = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+
+def _date_bounds(year: int, month: int, day: Optional[int]) -> Optional[Tuple[date, date, str, str]]:
+    """Return inclusive date bounds + precision + label for a date.
+
+    Args:
+        year: Four-digit year.
+        month: Month number (1-12).
+        day: Day of month, or None for month precision.
+
+    Returns:
+        (start, end, precision, label), or None when invalid.
+    """
+    if not 1600 <= year <= 2100:
+        return None
+    try:
+        if day is None:
+            start = date(year, month, 1)
+            end = date(year, month, calendar.monthrange(year, month)[1])
+            return start, end, "month", f"{year:04d}-{month:02d}"
+        exact = date(year, month, day)
+        return exact, exact, "day", exact.isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_date_value(value: Any) -> Optional[Dict[str, str]]:
+    """Parse a date-ish value into normalized bounds and precision.
+
+    Supports ISO dates/timestamps, ``YYYY``, ``YYYY-MM``,
+    US ``MM/DD/YYYY`` (court records), ``Month D, YYYY``, and
+    ``Month YYYY``. Year/month precision expands to the full
+    period so temporal brushes treat ``2019`` as all of 2019.
+
+    Args:
+        value: A date string, number, date, or datetime.
+
+    Returns:
+        ``{"start", "end", "precision", "label"}`` with ISO dates,
+        or None when no valid date can be parsed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        exact = value.date()
+        return {
+            "start": exact.isoformat(),
+            "end": exact.isoformat(),
+            "precision": "day",
+            "label": exact.isoformat(),
+        }
+    if isinstance(value, date):
+        return {
+            "start": value.isoformat(),
+            "end": value.isoformat(),
+            "precision": "day",
+            "label": value.isoformat(),
+        }
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        year = int(value)
+        if 1700 <= year <= 2100 and float(value) == year:
+            return {
+                "start": f"{year:04d}-01-01",
+                "end": f"{year:04d}-12-31",
+                "precision": "year",
+                "label": f"{year:04d}",
+            }
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    # Timestamps: keep the date portion when it leads the value.
+    iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$", text)
+    if iso:
+        bounds = _date_bounds(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+    else:
+        month_match = re.match(r"^(\d{4})-(\d{2})$", text)
+        year_match = re.match(r"^(\d{4})$", text)
+        us_match = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$", text)
+        named_day = re.match(
+            r"^([A-Za-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$", text
+        )
+        named_month = re.match(r"^([A-Za-z]+)\.?\s+(\d{4})$", text)
+        if month_match:
+            bounds = _date_bounds(int(month_match.group(1)), int(month_match.group(2)), None)
+        elif year_match:
+            year = int(year_match.group(1))
+            if not 1700 <= year <= 2100:
+                return None
+            return {
+                "start": f"{year:04d}-01-01",
+                "end": f"{year:04d}-12-31",
+                "precision": "year",
+                "label": f"{year:04d}",
+            }
+        elif us_match:
+            bounds = _date_bounds(
+                int(us_match.group(3)), int(us_match.group(1)), int(us_match.group(2))
+            )
+        elif named_day and named_day.group(1).lower() in _MONTH_NAMES:
+            bounds = _date_bounds(
+                int(named_day.group(3)),
+                _MONTH_NAMES[named_day.group(1).lower()],
+                int(named_day.group(2)),
+            )
+        elif named_month and named_month.group(1).lower() in _MONTH_NAMES:
+            bounds = _date_bounds(
+                int(named_month.group(2)),
+                _MONTH_NAMES[named_month.group(1).lower()],
+                None,
+            )
+        else:
+            # No prefix fallback: a leading number is not a date.
+            # "1007 Gilbert Ave" and ZIP "47807" must never parse
+            # as years 1007/4780.
+            return None
+    if bounds is None:
+        return None
+    start, end, precision, label = bounds
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "precision": precision,
+        "label": label,
+    }
+
+
 def _date_key(value: Any) -> Optional[Tuple[int, int, int]]:
     """Extract a sortable (year, month, day) key from a date-ish value.
 
     Args:
-        value: A date string/number; only a leading YYYY[-MM[-DD]]
-            prefix is recognized.
+        value: A date string/number in any supported format.
 
     Returns:
-        The sort key, or None when no year can be parsed.
+        The sort key (period start), or None when unparseable.
     """
-    if value is None:
+    parsed = _parse_date_value(value)
+    if parsed is None:
         return None
-    match = _DATE_PREFIX_RE.match(str(value).strip())
-    if not match:
-        return None
-    year = int(match.group(1))
-    month = int(match.group(2)) if match.group(2) else 1
-    day = int(match.group(3)) if match.group(3) else 1
-    return (year, month, day)
+    start = date.fromisoformat(parsed["start"])
+    return (start.year, start.month, start.day)
 
 
 def _year_range(props: Dict[str, Any], edge: Optional[Dict[str, Any]] = None) -> str:
@@ -889,12 +1040,72 @@ def _stated_relationship(
             if basis:
                 phrase = f"{phrase}, recorded basis: {basis}"
         rank = _anchor_rank(neighbor)
+        if label in _SPOUSE_LABELS and _role(person) == "primary_subject":
+            rank = min(rank, 1)
         key = (rank, -strength, _label(neighbor).lower())
         if best is None or key < best[0]:
             best = (key, rank, phrase)
     if best is None:
         return None
     return best[1], best[2]
+
+
+def _stated_relationship_at(
+    person: Dict[str, Any],
+    neighbor_pairs: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    event_start: Optional[str],
+    spouse_periods: Optional[Dict[frozenset, Tuple[str, Optional[str]]]],
+) -> Optional[Tuple[int, str]]:
+    """Best stated relationship that holds at an event date.
+
+    Same ranking as ``_stated_relationship``, but spouse phrases
+    whose recorded marriage period does not cover the event date
+    are skipped in favor of the next candidate (e.g. the spouse
+    from the marriage that was current then).
+    """
+    candidates: List[Tuple[Tuple[int, int, str], int, str, Any, str]] = []
+    for edge, neighbor in neighbor_pairs:
+        if _type(neighbor).lower() != "individual":
+            continue
+        label = str(edge.get("label") or edge.get("type") or "").upper()
+        spec = _STATED_RELATIONSHIPS.get(label)
+        if spec is None:
+            continue
+        source_phrase, target_phrase, strength = spec
+        phrase_word = (
+            source_phrase if edge.get("source") == person.get("id") else target_phrase
+        )
+        phrase = f"{phrase_word} {_label(neighbor)}"
+        if label == "RELATED_TO":
+            props = _edge_props(edge)
+            basis = (
+                props.get("relationship")
+                or props.get("relationship_basis")
+                or props.get("basis")
+                or ""
+            )
+            if basis:
+                phrase = f"{phrase}, recorded basis: {basis}"
+        rank = _anchor_rank(neighbor)
+        # A recorded spouse of the primary subject is family by
+        # the marriage record itself, whatever their stored role.
+        if label in _SPOUSE_LABELS and _role(person) == "primary_subject":
+            rank = min(rank, 1)
+        key = (rank, -strength, _label(neighbor).lower())
+        candidates.append((key, rank, phrase, neighbor.get("id"), label))
+    candidates.sort(key=lambda c: c[0])
+    for _key, rank, phrase, neighbor_id, label in candidates:
+        if (
+            label in _SPOUSE_LABELS
+            and spouse_periods
+            and event_start
+            and not _spouse_covers(
+                spouse_periods, person.get("id"), neighbor_id, event_start
+            )
+        ):
+            continue
+        return rank, phrase
+    return None
 
 
 def _shared_identifier_text(
@@ -1036,35 +1247,353 @@ def _linked_person_text(
     return f" (linked to {_label(person)}, {role_text})"
 
 
-def build_timeline(
-    nodes: Sequence[Dict[str, Any]], edges: Sequence[Dict[str, Any]]
-) -> List[Dict[str, Any]]:
-    """Build dated timeline events derivable from graph properties.
+def _node_ref(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a JSON-safe reference to a graph node.
 
-    Sources: birth dates, address year ranges, court-case dates,
-    document dates, and document collection timestamps. Every
-    person event identifies who the person is (investigation
-    role), how they connect to the subject(s) (stated relationship
-    edges or shared identifiers only — never inferred kinship),
-    and, for births, why the date matters. Births and addresses
-    of people with no stated relationship or shared identifier
-    connecting them to a subject or family member are omitted as
-    noise; court and document events name their linked subject.
+    Args:
+        node: A graph node dict.
+
+    Returns:
+        ``{id, uuid, label, type, role}`` reference dict.
+    """
+    return {
+        "id": str(node.get("id") or ""),
+        "uuid": str(node.get("uuid") or node.get("id") or ""),
+        "label": _label(node),
+        "type": _type(node),
+        "role": _role(node) if _type(node).lower() == "individual" else "",
+    }
+
+
+def _edge_ref_ids(edge: Dict[str, Any]) -> Tuple[str, str]:
+    """Return (frontend edge id, durable edge uuid) for an edge.
+
+    Args:
+        edge: A graph edge dict.
+
+    Returns:
+        The element id and uuid (uuid falls back to element id).
+    """
+    element_id = str(edge.get("id") or "")
+    return element_id, str(edge.get("uuid") or element_id)
+
+
+def _first_prop(props: Dict[str, Any], keys: Sequence[str]) -> Any:
+    """Return the first non-empty property value among ``keys``.
+
+    Args:
+        props: Property dict to inspect.
+        keys: Candidate keys in priority order.
+
+    Returns:
+        The first truthy value, or None.
+    """
+    for key in keys:
+        if props.get(key):
+            return props[key]
+    return None
+
+
+def _source_text(node: Dict[str, Any], edge: Optional[Dict[str, Any]] = None) -> str:
+    """Return the provenance source tag for a node/edge.
+
+    Args:
+        node: The graph node dict.
+        edge: Optional connecting edge whose source wins.
+
+    Returns:
+        The source tag string, or "" when unrecorded.
+    """
+    if edge is not None:
+        edge_source = _edge_props(edge).get("source")
+        if edge_source:
+            return str(edge_source)
+    props = _props(node)
+    if props.get("source"):
+        return str(props["source"])
+    sources = _as_list(props.get("sources"))
+    return str(sources[0]) if sources else ""
+
+
+def _evidence_ref(node: Dict[str, Any]) -> Dict[str, Any]:
+    """Return an evidence reference for an evidence-bearing node.
+
+    Args:
+        node: A graph node dict (case, license, document, image).
+
+    Returns:
+        Evidence dict with node ids, label, source, and URL.
+    """
+    props = _props(node)
+    ref = _node_ref(node)
+    return {
+        "node_id": ref["id"],
+        "node_uuid": ref["uuid"],
+        "label": ref["label"],
+        "type": ref["type"],
+        "source": _source_text(node),
+        "url": str(props.get("url") or props.get("source_url") or ""),
+    }
+
+
+def _is_record_document(node: Dict[str, Any]) -> bool:
+    """True for enricher bookkeeping documents (records/leads).
+
+    Args:
+        node: A graph node dict.
+
+    Returns:
+        True when the node is a record/leads/search document.
+    """
+    if _type(node).lower() != "document":
+        return False
+    props = _props(node)
+    doc_type = str(props.get("doc_type") or "").lower()
+    if doc_type == "evidence_capture":
+        return False
+    label = _label(node).lower()
+    markers = ("record", "leads", "search", "review", "coverage", "analysis")
+    return any(m in doc_type for m in markers) or any(
+        m in label for m in ("record:", "leads", "search:", "analysis:", "timeline:", "dossier:")
+    )
+
+
+_SPOUSE_LABELS = {"MARRIED_TO", "SPOUSE_OF", "HUSBAND_OF", "WIFE_OF"}
+
+
+def _spouse_periods(
+    nodes: Sequence[Dict[str, Any]],
+    neighbors: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]],
+) -> Dict[frozenset, Tuple[str, Optional[str]]]:
+    """Recorded marriage periods per spouse pair, from graph records.
+
+    Periods come only from marriage-license issue dates and
+    dissolution filing dates in the graph — never inferred. A
+    period ends at the pair's dissolution or at either person's
+    next recorded marriage, whichever comes first.
+
+    Args:
+        nodes: Graph node dicts.
+        neighbors: Neighbor index from ``_neighbors``.
+
+    Returns:
+        Map of frozenset({person_id, person_id}) to
+        (start_iso, end_iso_or_None).
+    """
+    marriages: List[Tuple[str, frozenset]] = []
+    dissolutions: List[Tuple[str, frozenset]] = []
+    for node in nodes:
+        ntype = _type(node).lower()
+        props = _props(node)
+        people = [
+            neighbor
+            for _edge, neighbor in neighbors.get(node.get("id"), [])
+            if _type(neighbor).lower() == "individual"
+        ]
+        if len(people) < 2:
+            continue
+        pair = frozenset({people[0].get("id"), people[1].get("id")})
+        if ntype == "license":
+            license_type = str(props.get("license_type") or "").lower()
+            if "marriage" not in license_type and "marriage" not in _label(node).lower():
+                continue
+            issued = _parse_date_value(
+                _first_prop(props, ("issued_date", "issue_date", "date"))
+            )
+            if issued:
+                marriages.append((issued["start"], pair))
+        elif ntype == "courtcase":
+            case_type = str(props.get("case_type") or "")
+            evidence_text = str(props.get("evidence") or "")
+            is_dissolution = (
+                "dissolution" in case_type.lower()
+                or "divorce" in case_type.lower()
+                or case_type.upper().startswith("DN")
+                or "petition for dissolution" in evidence_text.lower()
+            )
+            if not is_dissolution:
+                continue
+            filing = _parse_date_value(
+                _first_prop(props, ("filing_date", "case_date", "date", "filed_at"))
+            )
+            if filing:
+                # The marriage ends at the decree/status date when
+                # recorded, not at the petition filing.
+                status_match = re.search(
+                    r"CaseStatusDate:\s*([0-9/.-]+)", evidence_text
+                )
+                status = (
+                    _parse_date_value(status_match.group(1)) if status_match else None
+                )
+                end = filing["start"]
+                if status and status["start"] > end:
+                    end = status["start"]
+                dissolutions.append((end, pair))
+    periods: Dict[frozenset, Tuple[str, Optional[str]]] = {}
+    marriages.sort()
+    for start, pair in marriages:
+        ends = [d for d, p in dissolutions if p == pair and d >= start]
+        # A later recorded marriage means this one ended before it.
+        for s, p in marriages:
+            if p != pair and pair & p and s > start:
+                ends.append((date.fromisoformat(s) - timedelta(days=1)).isoformat())
+        periods[pair] = (start, min(ends) if ends else None)
+    return periods
+
+
+def _spouse_covers(
+    periods: Dict[frozenset, Tuple[str, Optional[str]]],
+    person_id: Any,
+    neighbor_id: Any,
+    event_start: Optional[str],
+) -> bool:
+    """True when a recorded marriage period covers an event date.
+
+    Pairs with no recorded period keep the edge-only wording
+    (returns True) — periods only suppress anachronistic spouse
+    phrasing when records prove the marriage had not started or
+    had ended.
+    """
+    if not event_start:
+        return True
+    period = periods.get(frozenset({person_id, neighbor_id}))
+    if period is None:
+        return True
+    start, end = period
+    return start <= event_start and (end is None or event_start <= end)
+
+
+def _who_text(
+    people: Sequence[Dict[str, Any]],
+    neighbors: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]],
+    event_start: Optional[str] = None,
+    spouse_periods: Optional[Dict[frozenset, Tuple[str, Optional[str]]]] = None,
+) -> str:
+    """Describe the people in an event: who, role, stated relationship.
+
+    Relationship wording comes only from recorded person-to-person
+    edges (``_stated_relationship``); kinship is never inferred.
+
+    Args:
+        people: Individual node dicts involved in the event.
+        neighbors: Neighbor index from ``_neighbors``.
+
+    Returns:
+        Semicolon-joined "Name (role; relationship)" phrases.
+    """
+    parts: List[str] = []
+    seen: set = set()
+    for person in people:
+        pid = person.get("id")
+        if pid in seen:
+            continue
+        seen.add(pid)
+        details = [_role_text(person)]
+        stated = _stated_relationship_at(
+            person, neighbors.get(pid, []), event_start, spouse_periods
+        )
+        if stated is not None and stated[0] <= 1:
+            details.append(stated[1])
+        parts.append(f"{_label(person)} ({'; '.join(details)})")
+    return "; ".join(parts)
+
+
+def _event_significance(kind: str, role: str = "") -> str:
+    """Explain why an event kind matters to the investigation.
+
+    Args:
+        kind: The event kind.
+        role: The primary person's investigation role, when known.
+
+    Returns:
+        One short significance sentence.
+    """
+    if kind == "birth":
+        return _birth_significance(role)
+    return {
+        "death": (
+            "The death date closes the person's record timeline and "
+            "explains why later records should not exist."
+        ),
+        "address": (
+            "A dated address places the person in a jurisdiction and "
+            "household context at that time, which anchors "
+            "co-residence and records searches."
+        ),
+        "court_case": (
+            "A court filing is a primary-source record tying the "
+            "named parties to a place, date, and dispute type."
+        ),
+        "dissolution": (
+            "A dissolution filing marks the legal end of a marriage "
+            "and links both spouses in a primary-source record."
+        ),
+        "court_decision": (
+            "The court's disposition date shows when the matter was "
+            "resolved and what the final legal status became."
+        ),
+        "marriage_license": (
+            "A marriage license is a primary-source record of the "
+            "relationship and its start date."
+        ),
+        "license": (
+            "A license record ties the holder to a regulated status "
+            "from its issue date."
+        ),
+        "document": (
+            "A dated document is evidence whose contents can be "
+            "checked against the graph facts it supports."
+        ),
+        "relationship": (
+            "A dated relationship record shows when the connection "
+            "between these people was reported."
+        ),
+        "observation": (
+            "A source-reported observation shows what a source "
+            "recorded about this entity at that time."
+        ),
+    }.get(
+        kind,
+        "A dated record anchors this entity in the investigation timeline.",
+    )
+
+
+def build_timeline_events(
+    nodes: Sequence[Dict[str, Any]],
+    edges: Sequence[Dict[str, Any]],
+    observations: Sequence[Dict[str, Any]] = (),
+) -> List[Dict[str, Any]]:
+    """Build structured timeline events from graph + observation data.
+
+    Sources: birth/death dates, address validity intervals,
+    court-case filings (plus dissolution petitions and disposition
+    dates parsed from MyCase evidence text), marriage/license
+    issue dates, dated documents, dated relationship edges, and
+    source-reported observations. Dates accept ISO and US court
+    formats (``MM/DD/YYYY``); year/month precision expands to the
+    full period. Every event identifies who is involved (role +
+    stated relationship from edges only), why it matters, its
+    source, and the graph entities/edges it activates so the UI
+    can brush-filter the graph and focus evidence.
 
     Args:
         nodes: Graph node dicts.
         edges: Graph edge dicts.
+        observations: Normalized observation dicts (node_uuid,
+            property_name, value, source, source_reported_at).
 
     Returns:
-        Events sorted by date: ``{"date": str, "event": str}``.
+        Events sorted by start date, each a JSON-safe dict with
+        ``start``/``end`` ISO bounds, ``precision``, ``entity``,
+        ``entity_ids``, ``edge_ids``, ``focus_node_id``,
+        ``lane_id``, ``who``, ``why``, ``source``, ``evidence``,
+        and ``historical`` (False for collection bookkeeping).
     """
     neighbors = _neighbors(nodes, edges)
-    events: List[Tuple[Tuple[int, int, int], str, str]] = []
-
-    def add(value: Any, text: str) -> None:
-        key = _date_key(value)
-        if key is not None:
-            events.append((key, str(value)[:10], text))
+    by_id = {n.get("id"): n for n in nodes if n.get("id")}
+    by_uuid = {str(n.get("uuid")): n for n in nodes if n.get("uuid")}
+    events: List[Dict[str, Any]] = []
+    seen_keys: set = set()
 
     individuals = _individuals(nodes)
     primary_subjects = [n for n in individuals if _role(n) == "primary_subject"]
@@ -1076,20 +1605,15 @@ def build_timeline(
         n.get("id"): _identifier_sets(n, neighbors.get(n.get("id"), []))
         for n in individuals
     }
+    spouse_periods_map = _spouse_periods(nodes, neighbors)
 
     def person_context(node: Dict[str, Any]) -> Tuple[bool, str]:
         """Return (include_in_timeline, relationship phrase)."""
         stated = _stated_relationship(node, neighbors.get(node.get("id"), []))
-        shared = _shared_identifier_text(
-            node.get("id"), anchors, identifier_sets
-        )
+        shared = _shared_identifier_text(node.get("id"), anchors, identifier_sets)
         connected = (stated is not None and stated[0] <= 1) or shared is not None
-        included = (
-            _role(node) in PROFILE_ROLES or not anchors or connected
-        )
+        included = _role(node) in PROFILE_ROLES or not anchors or connected
         if _role(node) == "primary_subject":
-            # The subject is the anchor: only a relationship to
-            # another primary subject adds context.
             if stated is not None and stated[0] == 0:
                 phrase = stated[1]
             else:
@@ -1107,6 +1631,158 @@ def build_timeline(
             phrase = ""
         return included, phrase
 
+    def linked_people(node: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Individual neighbors of a node, anchors first."""
+        people = [
+            neighbor
+            for _edge, neighbor in neighbors.get(node.get("id"), [])
+            if _type(neighbor).lower() == "individual"
+        ]
+        people.sort(key=lambda n: (_anchor_rank(n), _label(n).lower()))
+        return people
+
+    def incident_edge_ids(
+        node: Dict[str, Any], other_ids: set
+    ) -> Tuple[List[str], List[str]]:
+        """Edge ids connecting ``node`` to any id in ``other_ids``."""
+        element_ids: List[str] = []
+        uuids: List[str] = []
+        for edge, neighbor in neighbors.get(node.get("id"), []):
+            if neighbor.get("id") in other_ids:
+                element_id, edge_uuid = _edge_ref_ids(edge)
+                if element_id:
+                    element_ids.append(element_id)
+                if edge_uuid:
+                    uuids.append(edge_uuid)
+        return element_ids, uuids
+
+    def add_event(
+        kind: str,
+        value: Any,
+        title: str,
+        description: str,
+        entity: Dict[str, Any],
+        related: Sequence[Dict[str, Any]] = (),
+        edge_pairs: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]] = (),
+        end_value: Any = None,
+        source: str = "",
+        focus: Optional[Dict[str, Any]] = None,
+        historical: bool = True,
+        highlight: bool = False,
+        evidence_nodes: Sequence[Dict[str, Any]] = (),
+        relationship_text: str = "",
+    ) -> None:
+        """Append one parsed, deduplicated timeline event."""
+        parsed = _parse_date_value(value)
+        if parsed is None:
+            return
+        start = parsed["start"]
+        end = parsed["end"]
+        precision = parsed["precision"]
+        label = parsed["label"]
+        if end_value is not None:
+            parsed_end = _parse_date_value(end_value)
+            if parsed_end is not None and parsed_end["end"] >= start:
+                end = parsed_end["end"]
+                if end != parsed["end"]:
+                    label = f"{label} – {parsed_end['label']}"
+                    precision = "range"
+        entity_ref = _node_ref(entity)
+        related_refs = [_node_ref(n) for n in related if n.get("id") != entity.get("id")]
+        all_refs = [entity_ref] + related_refs
+        dedupe = (
+            kind,
+            start,
+            entity_ref["uuid"],
+            tuple(sorted(r["uuid"] for r in related_refs)),
+            title.lower(),
+        )
+        if dedupe in seen_keys:
+            return
+        seen_keys.add(dedupe)
+
+        edge_element_ids: List[str] = []
+        edge_uuids: List[str] = []
+        for edge, _neighbor in edge_pairs:
+            element_id, edge_uuid = _edge_ref_ids(edge)
+            if element_id and element_id not in edge_element_ids:
+                edge_element_ids.append(element_id)
+            if edge_uuid and edge_uuid not in edge_uuids:
+                edge_uuids.append(edge_uuid)
+        if not edge_element_ids:
+            other_ids = {r["id"] for r in related_refs}
+            edge_element_ids, edge_uuids = incident_edge_ids(entity, other_ids)
+
+        people = [n for n in [entity, *related] if _type(n).lower() == "individual"]
+        # Relationship wording must hold at the event date too.
+        if relationship_text.lower().startswith("spouse of ") and people:
+            spouse_label = relationship_text[len("spouse of ") :].strip()
+            subject = focus or entity
+            spouse_id = next(
+                (
+                    neighbor.get("id")
+                    for _edge, neighbor in neighbors.get(subject.get("id"), [])
+                    if _label(neighbor) == spouse_label
+                ),
+                None,
+            )
+            if spouse_id is not None and not _spouse_covers(
+                spouse_periods_map, subject.get("id"), spouse_id, start
+            ):
+                relationship_text = ""
+        lane_node = entity
+        if _type(entity).lower() != "individual" and people:
+            lane_node = people[0]
+        focus_node = focus or entity
+        evidence = [
+            _evidence_ref(n)
+            for n in evidence_nodes
+            if _type(n).lower() in ("document", "courtcase", "license", "image")
+        ]
+        if not evidence and _type(entity).lower() in (
+            "document",
+            "courtcase",
+            "license",
+            "image",
+        ):
+            evidence = [_evidence_ref(entity)]
+        event_id = hashlib.sha1(
+            f"{kind}|{start}|{entity_ref['uuid']}|{title}".encode("utf-8")
+        ).hexdigest()[:16]
+        events.append(
+            {
+                "id": event_id,
+                "kind": kind,
+                "title": title,
+                "event": description,
+                "date": label,
+                "start": start,
+                "end": end,
+                "precision": precision,
+                "entity": entity_ref,
+                "related_entities": related_refs,
+                "entity_ids": [r["id"] for r in all_refs if r["id"]],
+                "entity_uuids": [r["uuid"] for r in all_refs if r["uuid"]],
+                "edge_ids": edge_element_ids,
+                "edge_uuids": edge_uuids,
+                "focus_node_id": str(focus_node.get("id") or ""),
+                "focus_node_uuid": str(focus_node.get("uuid") or focus_node.get("id") or ""),
+                "lane_id": str(lane_node.get("uuid") or lane_node.get("id") or ""),
+                "lane_node_id": str(lane_node.get("id") or ""),
+                "lane_label": _label(lane_node),
+                "who": _who_text(people, neighbors, start, spouse_periods_map),
+                "relationship": relationship_text,
+                "why": _event_significance(
+                    kind, _role(people[0]) if people else ""
+                ),
+                "source": source or _source_text(entity),
+                "evidence": evidence,
+                "historical": historical,
+                "highlight": highlight,
+            }
+        )
+
+    # --- People: births, deaths, addresses ---
     for node in individuals:
         included, relationship = person_context(node)
         if not included:
@@ -1119,10 +1795,28 @@ def build_timeline(
             age_text = _age_relationship_text(node, primary_subjects)
             if age_text:
                 parts.append(age_text)
-            add(
+            add_event(
+                "birth",
                 birth,
+                f"{_label(node)} born",
                 f"{_label(node)} born ({'; '.join(parts)}). "
                 f"{_birth_significance(_role(node))}",
+                node,
+                relationship_text=relationship,
+                highlight=_role(node) in PROFILE_ROLES,
+            )
+        death = _first_prop(
+            _props(node), ("death_date", "date_of_death", "died_on")
+        )
+        if death:
+            add_event(
+                "death",
+                death,
+                f"{_label(node)} died",
+                f"{_label(node)} ({_role_text(node)}) died.",
+                node,
+                relationship_text=relationship,
+                highlight=True,
             )
         address_context = _role_text(node)
         if relationship:
@@ -1131,48 +1825,643 @@ def build_timeline(
             if _type(neighbor).lower() != "location":
                 continue
             props = _props(neighbor)
-            start = None
-            for key in ("year_from", "start_year", "from_year", "start_date"):
-                if props.get(key):
-                    start = props[key]
-                    break
-            if start is None:
-                start = _edge_props(edge).get("start_date") or edge.get("date")
+            edge_props = _edge_props(edge)
+            start = _first_prop(
+                props,
+                ("year_from", "start_year", "from_year", "start_date", "valid_from"),
+            ) or _first_prop(
+                edge_props,
+                ("valid_from", "start_date", "first_reported", "reported_from"),
+            ) or edge.get("date")
+            end = _first_prop(
+                props, ("year_to", "end_year", "to_year", "end_date", "valid_until")
+            ) or _first_prop(
+                edge_props,
+                ("valid_until", "end_date", "last_reported", "reported_until"),
+            )
             if start is not None:
-                add(
+                add_event(
+                    "address",
                     start,
+                    f"{_label(node)} recorded at {_label(neighbor)}",
                     f"{_label(node)} ({address_context}) recorded at "
                     f"{_label(neighbor)}" + _year_range(props, edge),
+                    node,
+                    related=[neighbor],
+                    edge_pairs=[(edge, neighbor)],
+                    end_value=end,
+                    source=_source_text(neighbor, edge),
+                    relationship_text=relationship,
+                    highlight=_role(node) == "primary_subject",
                 )
 
+    # --- Court cases, licenses, documents, generic dated nodes ---
     for node in nodes:
         ntype = _type(node).lower()
         props = _props(node)
+        people = linked_people(node)
         linked = _linked_person_text(neighbors.get(node.get("id"), []))
         if "case" in ntype or "court" in ntype:
-            for key in ("filing_date", "case_date", "date", "filed_at"):
-                if props.get(key):
-                    add(props[key], f"Court record: {_label(node)}{linked}")
-                    break
+            filing = _first_prop(
+                props, ("filing_date", "case_date", "date", "filed_at", "source_reported_at")
+            )
+            case_type = str(
+                props.get("case_type") or props.get("case_sub_type") or ""
+            )
+            evidence_text = str(props.get("evidence") or "")
+            is_dissolution = (
+                "dissolution" in case_type.lower()
+                or "divorce" in case_type.lower()
+                or case_type.upper().startswith("DN")
+                or "petition for dissolution" in evidence_text.lower()
+            )
+            party_names = [
+                str(p) for p in _as_list(props.get("parties")) if str(p).strip()
+            ]
+            party_text = (
+                " and ".join(_label(p) for p in people[:2])
+                if people
+                else " and ".join(party_names[:2])
+            )
+            non_primary = next(
+                (p for p in people if _role(p) != "primary_subject"), None
+            )
+            if filing:
+                kind = "dissolution" if is_dissolution else "court_case"
+                title = (
+                    f"Dissolution of marriage filed — {_label(node)}"
+                    + (f" ({party_text})" if party_text else "")
+                    if is_dissolution
+                    else f"Court case filed — {_label(node)}"
+                    + (f" ({party_text})" if party_text else "")
+                )
+                add_event(
+                    kind,
+                    filing,
+                    title,
+                    f"Court record: {_label(node)}{linked}",
+                    node,
+                    related=people,
+                    focus=non_primary if is_dissolution else node,
+                    # Briefing highlights: dissolutions and cases
+                    # involving family; routine filings stay events.
+                    highlight=is_dissolution
+                    or any(_anchor_rank(p) == 1 for p in people),
+                )
+            # Significant docket milestones parsed from MyCase evidence.
+            milestone_dates = set()
+            for match in re.finditer(
+                r"EventDate=([0-9/.-]+);\s*EventType=[^;]+;\s*Description=([^\n]+)",
+                evidence_text,
+            ):
+                lowered = match.group(2).lower()
+                if (
+                    "petition for dissolution" in lowered
+                    or "order issued" in lowered
+                    or "judgment" in lowered
+                    or "decree" in lowered
+                ):
+                    parsed_milestone = _parse_date_value(match.group(1))
+                    if parsed_milestone:
+                        milestone_dates.add(parsed_milestone["start"])
+            status_match = re.search(r"CaseStatusDate:\s*([0-9/.-]+)", evidence_text)
+            parsed_status = (
+                _parse_date_value(status_match.group(1)) if status_match else None
+            )
+            # A docket milestone on the status date is the same
+            # court action; emit only the milestone.
+            if status_match and not (
+                parsed_status and parsed_status["start"] in milestone_dates
+            ):
+                add_event(
+                    "court_decision",
+                    status_match.group(1),
+                    f"Court status recorded — {_label(node)}"
+                    + (f" ({party_text})" if party_text else ""),
+                    f"Court record: {_label(node)}{linked} — status "
+                    f"{props.get('status') or 'recorded'} on "
+                    f"{status_match.group(1)}.",
+                    node,
+                    related=people,
+                    focus=non_primary if is_dissolution else node,
+                    highlight=is_dissolution,
+                )
+            for match in re.finditer(
+                r"EventDate=([0-9/.-]+);\s*EventType=[^;]+;\s*Description=([^\n]+)",
+                evidence_text,
+            ):
+                description = match.group(2).strip()
+                lowered = description.lower()
+                if "petition for dissolution" in lowered:
+                    add_event(
+                        "dissolution",
+                        match.group(1),
+                        f"Petition for dissolution filed — {_label(node)}"
+                        + (f" ({party_text})" if party_text else ""),
+                        f"Court record: {_label(node)}{linked} — {description}.",
+                        node,
+                        related=people,
+                        focus=non_primary or node,
+                        highlight=True,
+                    )
+                elif "order issued" in lowered or "judgment" in lowered or "decree" in lowered:
+                    add_event(
+                        "court_decision",
+                        match.group(1),
+                        f"Court order issued — {_label(node)}"
+                        + (f" ({party_text})" if party_text else ""),
+                        f"Court record: {_label(node)}{linked} — {description}.",
+                        node,
+                        related=people,
+                        focus=non_primary if is_dissolution else node,
+                        highlight=is_dissolution,
+                    )
+        elif ntype == "license":
+            issued = _first_prop(
+                props, ("issued_date", "issue_date", "date", "source_reported_at")
+            )
+            license_type = str(props.get("license_type") or "").lower()
+            is_marriage = "marriage" in license_type or "marriage" in _label(node).lower()
+            holders = [
+                neighbor
+                for edge, neighbor in neighbors.get(node.get("id"), [])
+                if str(edge.get("label") or "").upper() == "HOLDS_LICENSE"
+                and _type(neighbor).lower() == "individual"
+            ] or people
+            holders.sort(key=lambda n: (_anchor_rank(n), _label(n).lower()))
+            holder_text = " and ".join(_label(p) for p in holders[:2])
+            non_primary = next(
+                (p for p in holders if _role(p) != "primary_subject"), None
+            )
+            if issued:
+                add_event(
+                    "marriage_license" if is_marriage else "license",
+                    issued,
+                    (
+                        f"Marriage license issued — {holder_text}"
+                        if is_marriage and holder_text
+                        else f"License issued — {_label(node)}"
+                    ),
+                    f"License record: {_label(node)}{linked}",
+                    node,
+                    related=holders,
+                    focus=non_primary or node,
+                    highlight=is_marriage,
+                )
         elif ntype == "document":
-            dated = None
-            for key in ("document_date", "date", "published_at", "filed_at"):
-                if props.get(key):
-                    dated = props[key]
-                    break
+            dated = _first_prop(
+                props, ("document_date", "date", "published_at", "filed_at")
+            )
+            record_doc = _is_record_document(node)
             if dated is not None:
-                add(dated, f"Document dated: {_label(node)}{linked}")
-            elif props.get("collected_at"):
-                add(
-                    props["collected_at"],
+                add_event(
+                    "document",
+                    dated,
+                    f"Document dated — {_label(node)}",
+                    f"Document dated: {_label(node)}{linked}",
+                    node,
+                    related=people,
+                    historical=not record_doc,
+                )
+            elif props.get("collected_at") or props.get("created_date"):
+                add_event(
+                    "document",
+                    props.get("collected_at") or props.get("created_date"),
+                    f"Document collected — {_label(node)}",
                     f"Document collected: {_label(node)}{linked}",
+                    node,
+                    related=people,
+                    historical=False,
+                )
+        elif ntype != "individual":
+            # Generic dated properties on other entity types.
+            handled = {
+                "collected_at",
+                "created_date",
+                "last_updated",
+                "source_reported_at",
+                "birth_date",
+                "death_date",
+            }
+            added = 0
+            for key, value in props.items():
+                if added >= 3 or key in handled or not value:
+                    continue
+                lowered = key.lower()
+                if not (lowered == "date" or lowered.endswith("_date") or lowered.endswith("_at")):
+                    continue
+                if _parse_date_value(value) is None:
+                    continue
+                human = key.replace("_", " ")
+                add_event(
+                    "dated_record",
+                    value,
+                    f"{_label(node)} — {human}",
+                    f"{_label(node)}: {human} recorded as {value}{linked}.",
+                    node,
+                    related=people,
+                )
+                added += 1
+
+    # --- Dated relationship edges (when no license/case event covers it) ---
+    license_keys = {
+        (e["start"], tuple(sorted(e["entity_uuids"])))
+        for e in events
+        if e["kind"] == "marriage_license"
+    }
+    for edge in edges:
+        label = str(edge.get("label") or edge.get("type") or "").upper()
+        if label not in _STATED_RELATIONSHIPS and label != "MARRIED_TO":
+            continue
+        source = by_id.get(edge.get("source"))
+        target = by_id.get(edge.get("target"))
+        if source is None or target is None:
+            continue
+        if _type(source).lower() != "individual" or _type(target).lower() != "individual":
+            continue
+        reported = _first_prop(
+            _edge_props(edge), ("source_reported_at", "valid_from", "date")
+        ) or edge.get("date")
+        parsed = _parse_date_value(reported)
+        if parsed is None:
+            continue
+        pair = tuple(sorted([str(source.get("uuid") or ""), str(target.get("uuid") or "")]))
+        covered = any(
+            start == parsed["start"] and set(pair).issubset(set(uuids))
+            for start, uuids in license_keys
+        )
+        if covered:
+            continue
+        phrase = _STATED_RELATIONSHIPS.get(label, ("related to", "related to", 0))[0]
+        add_event(
+            "relationship",
+            reported,
+            f"{_label(source)} {phrase} {_label(target)}",
+            f"Relationship record: {_label(source)} {phrase} "
+            f"{_label(target)} (reported {parsed['label']}).",
+            source,
+            related=[target],
+            edge_pairs=[(edge, target)],
+            source=_source_text(source, edge),
+            highlight=label in ("MARRIED_TO", "SPOUSE_OF"),
+        )
+
+    # --- Source-reported observations ---
+    interesting_props = {
+        "address",
+        "current_address",
+        "phone",
+        "phone_numbers",
+        "phones",
+        "email",
+        "email_addresses",
+        "emails",
+        "occupation",
+        "employer",
+        "marital_status",
+        "spouse_name",
+    }
+    seen_observations = set()
+    for obs in observations:
+        node = by_uuid.get(str(obs.get("node_uuid") or ""))
+        if node is None:
+            continue
+        prop_name = str(obs.get("property_name") or "")
+        normalized = prop_name.strip().lower().replace(" ", "_")
+        root_prop = normalized.split(".")[0]
+        is_subfield = "." in normalized
+        date_named = "date" in root_prop or root_prop in (
+            "birth",
+            "death",
+            "dob",
+            "dod",
+        )
+        if is_subfield and not date_named:
+            # Flattened subfields ("current address.zip") duplicate
+            # the parent observation; never their own event.
+            continue
+        reported = obs.get("source_reported_at")
+        value = obs.get("value")
+        reported_date = _parse_date_value(reported) if reported else None
+        value_date = (
+            _parse_date_value(value)
+            if date_named and isinstance(value, (str, int, float))
+            else None
+        )
+        if root_prop not in interesting_props and value_date is None:
+            continue
+        # Event time is the source-reported date, or the value
+        # itself for date-valued properties. Collection time is
+        # never historical, and a non-date value (an address, a
+        # ZIP) is never parsed as a date.
+        when = reported if reported_date else (value if value_date else None)
+        if when is None:
+            continue
+        if isinstance(value, (dict, list)):
+            continue
+        value_text = str(value).strip()
+        if not value_text or len(value_text) > 120:
+            continue
+        dedupe_key = (
+            str(node.get("uuid") or ""),
+            root_prop,
+            (reported_date or value_date or {}).get("start", ""),
+            value_text.lower(),
+        )
+        if dedupe_key in seen_observations:
+            continue
+        seen_observations.add(dedupe_key)
+        source = str(obs.get("source") or "")
+        add_event(
+            "observation",
+            when,
+            f"{_label(node)} reported — {root_prop.replace('_', ' ')}",
+            f"{_label(node)}: {root_prop.replace('_', ' ')} reported "
+            f"as {value_text}" + (f" (source: {source})" if source else "") + ".",
+            node,
+            source=source,
+        )
+
+    # The earliest and latest court filings are biographically
+    # notable even when routine; mark them as briefing highlights.
+    court_events = [e for e in events if e["kind"] == "court_case"]
+    if court_events:
+        court_events.sort(key=lambda e: e["start"])
+        court_events[0]["highlight"] = True
+        court_events[-1]["highlight"] = True
+
+    events.sort(key=lambda e: (e["start"], e["end"], e["title"].lower()))
+    return events
+
+
+def build_timeline(
+    nodes: Sequence[Dict[str, Any]], edges: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Build dated timeline events derivable from graph properties.
+
+    Thin text view over ``build_timeline_events`` for dossier
+    rendering: every person event identifies who the person is
+    (investigation role), how they connect to the subject(s)
+    (stated relationship edges or shared identifiers only — never
+    inferred kinship), and why the date matters.
+
+    Args:
+        nodes: Graph node dicts.
+        edges: Graph edge dicts.
+
+    Returns:
+        Events sorted by date: ``{"date": str, "event": str}``.
+    """
+    events = build_timeline_events(nodes, edges)
+    return [
+        {"date": event["date"], "event": event["event"]}
+        for event in events[:_MAX_TIMELINE_EVENTS]
+    ]
+
+
+def build_timeline_activity(
+    nodes: Sequence[Dict[str, Any]],
+    edges: Sequence[Dict[str, Any]],
+    events: Sequence[Dict[str, Any]],
+    observations: Sequence[Dict[str, Any]] = (),
+    classifications: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Build node/edge activity intervals for temporal brushing.
+
+    Intervals come from timeline events, edge validity properties
+    (``valid_from``/``valid_until``, reported ranges), relationship
+    classifications, and source-reported observations. Collection
+    timestamps are not historical activity and are excluded.
+
+    Args:
+        nodes: Graph node dicts.
+        edges: Graph edge dicts.
+        events: Output of ``build_timeline_events``.
+        observations: Normalized observation dicts.
+        classifications: Relationship classifications by edge uuid.
+
+    Returns:
+        ``{"nodes": [...], "edges": [...]}`` interval dicts with
+        frontend ids, uuids, ISO start/end, and basis text.
+    """
+    by_uuid = {str(n.get("uuid")): n for n in nodes if n.get("uuid")}
+    node_intervals: List[Dict[str, Any]] = []
+    edge_intervals: List[Dict[str, Any]] = []
+
+    def node_interval(node_id: str, node_uuid: str, start: str, end: str, basis: str) -> None:
+        if node_id and start and end:
+            node_intervals.append(
+                {
+                    "node_id": node_id,
+                    "node_uuid": node_uuid,
+                    "start": start,
+                    "end": end,
+                    "basis": basis,
+                }
+            )
+
+    for event in events:
+        if not event.get("historical", True):
+            continue
+        for node_id, node_uuid in zip(
+            event.get("entity_ids") or [], event.get("entity_uuids") or []
+        ):
+            node_interval(
+                str(node_id),
+                str(node_uuid),
+                str(event["start"]),
+                str(event["end"]),
+                f"event:{event['kind']}",
+            )
+        for edge_id, edge_uuid in zip(
+            event.get("edge_ids") or [], event.get("edge_uuids") or []
+        ):
+            edge_intervals.append(
+                {
+                    "edge_id": str(edge_id),
+                    "edge_uuid": str(edge_uuid),
+                    "start": str(event["start"]),
+                    "end": str(event["end"]),
+                    "basis": f"event:{event['kind']}",
+                }
+            )
+
+    classifications = classifications or {}
+    for edge in edges:
+        props = _edge_props(edge)
+        element_id, edge_uuid = _edge_ref_ids(edge)
+        classification = classifications.get(edge_uuid) or {}
+        start_value = _first_prop(
+            props, ("valid_from", "first_reported", "reported_from", "start_date")
+        ) or classification.get("valid_from")
+        end_value = _first_prop(
+            props, ("valid_until", "last_reported", "reported_until", "end_date")
+        ) or classification.get("valid_until")
+        reported = _first_prop(props, ("source_reported_at", "date")) or edge.get("date")
+        parsed_start = _parse_date_value(start_value or reported)
+        if parsed_start is None:
+            continue
+        parsed_end = _parse_date_value(end_value)
+        start = parsed_start["start"]
+        end = parsed_end["end"] if parsed_end and parsed_end["end"] >= start else parsed_start["end"]
+        basis = "classification" if classification.get("valid_from") else "edge_validity"
+        edge_intervals.append(
+            {
+                "edge_id": element_id,
+                "edge_uuid": edge_uuid,
+                "start": start,
+                "end": end,
+                "basis": basis,
+            }
+        )
+        for endpoint in (edge.get("source"), edge.get("target")):
+            node = next((n for n in nodes if n.get("id") == endpoint), None)
+            if node is not None:
+                node_interval(
+                    str(node.get("id") or ""),
+                    str(node.get("uuid") or node.get("id") or ""),
+                    start,
+                    end,
+                    basis,
                 )
 
-    events.sort(key=lambda e: (e[0], e[2].lower()))
-    return [
-        {"date": date_text, "event": text}
-        for _key, date_text, text in events[:_MAX_TIMELINE_EVENTS]
-    ]
+    for obs in observations:
+        node = by_uuid.get(str(obs.get("node_uuid") or ""))
+        parsed = _parse_date_value(obs.get("source_reported_at"))
+        if node is None or parsed is None:
+            continue
+        node_interval(
+            str(node.get("id") or ""),
+            str(node.get("uuid") or ""),
+            parsed["start"],
+            parsed["end"],
+            "observation",
+        )
+
+    def dedupe(intervals: List[Dict[str, Any]], id_key: str) -> List[Dict[str, Any]]:
+        seen: set = set()
+        out: List[Dict[str, Any]] = []
+        for interval in intervals:
+            key = (interval[id_key], interval["start"], interval["end"], interval["basis"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(interval)
+        out.sort(key=lambda i: (i["start"], i[id_key]))
+        return out
+
+    return {
+        "nodes": dedupe(node_intervals, "node_id"),
+        "edges": dedupe(edge_intervals, "edge_id"),
+    }
+
+
+def build_timeline_lanes(
+    events: Sequence[Dict[str, Any]], nodes: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Build swimlane metadata for timeline events.
+
+    Lanes are ordered primary subjects first, then family members,
+    then other people, then non-person entities.
+
+    Args:
+        events: Output of ``build_timeline_events``.
+        nodes: Graph node dicts.
+
+    Returns:
+        Lane dicts with ids, label, type, role, rank, and counts.
+    """
+    by_uuid = {str(n.get("uuid") or n.get("id")): n for n in nodes}
+    lanes: Dict[str, Dict[str, Any]] = {}
+    for event in events:
+        lane_id = str(event.get("lane_id") or "")
+        if not lane_id:
+            continue
+        lane = lanes.get(lane_id)
+        if lane is None:
+            node = by_uuid.get(lane_id)
+            is_person = node is not None and _type(node).lower() == "individual"
+            rank = _anchor_rank(node) if is_person else 3
+            lane = {
+                "id": lane_id,
+                "node_id": str(event.get("lane_node_id") or ""),
+                "label": str(event.get("lane_label") or lane_id),
+                "type": _type(node) if node else "",
+                "role": _role(node) if is_person else "",
+                "rank": rank,
+                "event_count": 0,
+                "first": str(event["start"]),
+                "last": str(event["end"]),
+            }
+            lanes[lane_id] = lane
+        lane["event_count"] += 1
+        lane["first"] = min(lane["first"], str(event["start"]))
+        lane["last"] = max(lane["last"], str(event["end"]))
+    return sorted(
+        lanes.values(),
+        key=lambda lane: (lane["rank"], -lane["event_count"], lane["label"].lower()),
+    )
+
+
+def build_timeline_highlights(
+    events: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Select briefing highlights from timeline events.
+
+    Highlights are the dated facts a briefing steps through:
+    births/deaths, marriages, dissolutions, court decisions in
+    dissolutions, filings involving family members, and the
+    earliest/latest court filings. Routine filings remain
+    timeline events without becoming briefing stops. Each
+    highlight carries who (role + stated relationship), why it
+    matters, and its evidence references.
+
+    Args:
+        events: Output of ``build_timeline_events``.
+
+    Returns:
+        Highlight dicts in chronological order (capped at 24).
+    """
+    selected: List[Dict[str, Any]] = []
+    for event in events:
+        if not event.get("historical", True):
+            continue
+        kind = str(event.get("kind") or "")
+        include = bool(event.get("highlight")) or kind in (
+            "marriage_license",
+            "dissolution",
+            "death",
+            "birth",
+        )
+        if not include:
+            continue
+        selected.append(
+            {
+                "id": event["id"],
+                "event_id": event["id"],
+                "kind": kind,
+                "date": event["date"],
+                "start": event["start"],
+                "end": event["end"],
+                "title": event["title"],
+                "event": event["event"],
+                "who": event["who"],
+                "relationship": event["relationship"],
+                "why": event["why"],
+                "source": event["source"],
+                "entity": event["entity"],
+                "related_entities": event["related_entities"],
+                "entity_ids": event["entity_ids"],
+                "entity_uuids": event["entity_uuids"],
+                "edge_ids": event["edge_ids"],
+                "edge_uuids": event["edge_uuids"],
+                "focus_node_id": event["focus_node_id"],
+                "focus_node_uuid": event["focus_node_uuid"],
+                "evidence": event["evidence"],
+            }
+        )
+    selected.sort(key=lambda h: (h["start"], h["title"].lower()))
+    return selected[:24]
 
 
 def build_open_questions(

@@ -5,6 +5,14 @@ import time
 from pydantic import ValidationError
 from .enricher_base import Enricher
 from flowsint_enrichers import ENRICHER_REGISTRY
+from .flow_conditions import (
+    REASON_ALL_PASSED,
+    REASON_NO_PASSING_INPUTS,
+    as_items,
+    evaluate_conditions,
+    has_new_nodes_gate,
+    rebuild_like,
+)
 from .flow_limits import item_sort_key, resolve_max_step_inputs
 from .types import FlowBranch, FlowStep
 from .logger import Logger
@@ -82,6 +90,16 @@ class FlowOrchestrator(Enricher):
     0 = unlimited). Items beyond the cap are recorded as
     skipped with reason ``input_cap`` and never reach the
     enricher, bounding fan-out from prolific upstream steps.
+
+    Conditional recipes: a step may carry conditions (see
+    ``core.flow_conditions``) evaluated before execution —
+    filters narrow its inputs, gates decide whether it runs.
+    The order is fixed: condition filter → input cap →
+    execute. ``condition`` (If) steps route inputs to a pass
+    or fail track; branch compute stamps each condition step
+    with the track its branch took. ``if_new_nodes`` gates
+    read the branch's cumulative created-node count, reported
+    by the recorder (graph-snapshot diff as fallback).
     """
 
     def __init__(
@@ -285,10 +303,11 @@ class FlowOrchestrator(Enricher):
             raise ValueError("No enricher branches provided")
 
         # Collect all enricher nodes across all branches
+        # (condition steps route inputs; they run no enricher).
         enricher_nodes = []
         for branch in self.enricher_branches:
             for step in branch.steps:
-                if step.type == "type":
+                if step.type in ("type", "condition"):
                     continue
                 enricher_nodes.append(step)
 
@@ -415,7 +434,13 @@ class FlowOrchestrator(Enricher):
     # -- step recorder hooks (fail-soft) ------------------------
 
     def _record_step_started(
-        self, branch, step, enricher_name, inputs, skipped_inputs=None
+        self,
+        branch,
+        step,
+        enricher_name,
+        inputs,
+        skipped_inputs=None,
+        condition_summary=None,
     ):
         """Notify the recorder a step is starting; returns step id."""
         if self.step_recorder is None:
@@ -430,6 +455,9 @@ class FlowOrchestrator(Enricher):
                 inputs=inputs,
                 skipped_inputs=skipped_inputs or [],
                 max_step_inputs=self.max_step_inputs,
+                flow_step_id=getattr(step, "step_id", None),
+                step_label=getattr(step, "label", None) or enricher_name,
+                condition_summary=condition_summary,
             )
         except Exception as exc:
             Logger.error(
@@ -439,17 +467,20 @@ class FlowOrchestrator(Enricher):
             return None
 
     def _record_step_finished(self, step_id, outputs, enricher, cache_hit=False):
+        """Close a step; returns its created-node count if known."""
         if self.step_recorder is None or step_id is None:
-            return
+            return None
         try:
-            self.step_recorder.step_finished(
+            created = self.step_recorder.step_finished(
                 step_id, outputs, enricher=enricher, cache_hit=cache_hit
             )
+            return created if isinstance(created, int) else None
         except Exception as exc:
             Logger.error(
                 self.sketch_id,
                 {"message": f"Step recording failed (finish): {exc}"},
             )
+            return None
 
     def _record_step_failed(self, step_id, error: str):
         if self.step_recorder is None or step_id is None:
@@ -462,7 +493,15 @@ class FlowOrchestrator(Enricher):
                 {"message": f"Step recording failed (fail): {exc}"},
             )
 
-    def _record_step_skipped(self, branch, step, enricher_name, reason: str):
+    def _record_step_skipped(
+        self,
+        branch,
+        step,
+        enricher_name,
+        reason: str,
+        condition_summary=None,
+        items_in: int = 0,
+    ):
         if self.step_recorder is None:
             return
         try:
@@ -473,12 +512,60 @@ class FlowOrchestrator(Enricher):
                 enricher_name=enricher_name,
                 depth=max(int(getattr(step, "depth", 1) or 1) - 1, 0),
                 reason=reason,
+                flow_step_id=getattr(step, "step_id", None),
+                step_label=getattr(step, "label", None) or enricher_name,
+                condition_summary=condition_summary,
+                items_in=items_in,
             )
         except Exception as exc:
             Logger.error(
                 self.sketch_id,
                 {"message": f"Step recording failed (skip): {exc}"},
             )
+
+    def _record_condition_evaluated(
+        self, branch, step, condition_summary, items_in: int, items_out: int
+    ):
+        """Record an If step's routing decision (no job)."""
+        if self.step_recorder is None:
+            return
+        hook = getattr(self.step_recorder, "condition_evaluated", None)
+        if hook is None:
+            return
+        try:
+            hook(
+                branch_id=branch.id,
+                branch_name=branch.name,
+                node_id=step.nodeId,
+                depth=max(int(getattr(step, "depth", 1) or 1) - 1, 0),
+                condition_summary=condition_summary,
+                items_in=items_in,
+                items_out=items_out,
+                flow_step_id=getattr(step, "step_id", None),
+                step_label=getattr(step, "label", None) or "If",
+            )
+        except Exception as exc:
+            Logger.error(
+                self.sketch_id,
+                {"message": f"Step recording failed (condition): {exc}"},
+            )
+
+    def _graph_node_ids(self):
+        """Current graph node uuids, or None when unavailable.
+
+        Fallback for ``if_new_nodes`` tracking when no recorder
+        reports created counts (legacy runs); the recorder's
+        per-step graph delta is the primary source.
+        """
+        try:
+            from ..tasks.enricher import _graph_snapshot
+
+            snapshot, _nodes, _edges, _edge_map = _graph_snapshot(
+                self.sketch_id
+            )
+            return set(snapshot.keys())
+        except Exception:
+            return None
 
     def _stop_requested(self) -> bool:
         if self.step_recorder is None:
@@ -523,32 +610,47 @@ class FlowOrchestrator(Enricher):
             # Process each step in the branch
             enricher_inputs = values
             branch_aborted_reason: Optional[str] = None
+            # Conditional recipes: cumulative graph nodes this
+            # branch's earlier steps created (if_new_nodes), and
+            # the condition block downstream steps inherit when
+            # a step's conditions leave them nothing to process.
+            branch_created_nodes = 0
+            branch_condition_block: Optional[tuple] = None
+            branch_needs_tracking = any(
+                has_new_nodes_gate(getattr(s, "conditions", None))
+                for s in branch.steps
+            )
             for step in branch.steps:
                 if step.type == "type":
                     continue
 
                 node_id = step.nodeId
-                enricher = self.enrichers.get(node_id)
+                is_condition = step.type == "condition"
+                if is_condition:
+                    enricher = None
+                    enricher_name = "flow_condition"
+                else:
+                    enricher = self.enrichers.get(node_id)
+                    if not enricher:
+                        Logger.error(
+                            self.sketch_id,
+                            {"message": f"Enricher not found for node {node_id}"},
+                        )
+                        self._record_step_skipped(
+                            branch,
+                            step,
+                            enricher_name_from_node_id(node_id),
+                            "Enricher not found in registry",
+                        )
+                        branch_aborted_reason = "Upstream enricher missing"
+                        continue
+                    enricher_name = enricher.name()
 
-                if not enricher:
-                    Logger.error(
-                        self.sketch_id,
-                        {"message": f"Enricher not found for node {node_id}"},
-                    )
-                    self._record_step_skipped(
-                        branch,
-                        step,
-                        enricher_name_from_node_id(node_id),
-                        "Enricher not found in registry",
-                    )
-                    branch_aborted_reason = "Upstream enricher missing"
-                    continue
-
-                enricher_name = enricher.name()
                 step_start_time = time.time()
 
                 step_result = {
                     "nodeId": node_id,
+                    "step_id": getattr(step, "step_id", None),
                     "enricher": enricher_name,
                     "status": "error",  # Default to error, will update on success
                 }
@@ -556,6 +658,7 @@ class FlowOrchestrator(Enricher):
                 # Create execution log entry
                 log_entry = {
                     "step_id": f"{branch_id}_{node_id}",
+                    "flow_step_id": getattr(step, "step_id", None),
                     "branch_id": branch_id,
                     "branch_name": branch_name,
                     "node_id": node_id,
@@ -595,11 +698,159 @@ class FlowOrchestrator(Enricher):
                     branch_results["steps"].append(step_result)
                     continue
 
-                # No inputs: upstream produced nothing. This step
-                # and the rest of the branch are skipped, not
-                # failed — nothing malfunctioned.
+                # Step conditions (conditional recipes): filters
+                # narrow the inputs, gates decide whether the
+                # step runs. Evaluated before the input cap —
+                # condition filter → cap → execute.
+                evaluation = None
+                if getattr(step, "conditions", None):
+                    evaluation = evaluate_conditions(
+                        step.conditions,
+                        enricher_inputs,
+                        branch_created_nodes=branch_created_nodes,
+                    )
+
+                # Condition (If) step: route inputs to this
+                # branch's track and record the decision.
+                if is_condition:
+                    route = getattr(step, "route", None) or "pass"
+                    if evaluation is None:
+                        pass_items = as_items(enricher_inputs)
+                        fail_items = []
+                        condition_summary = {
+                            "conditions": [],
+                            "input_count": len(pass_items),
+                            "kept_count": len(pass_items),
+                            "rejected_count": 0,
+                            "filtered_count": 0,
+                            "route": route,
+                        }
+                    else:
+                        pass_items = evaluation.kept
+                        fail_items = evaluation.rejected
+                        condition_summary = evaluation.to_summary(route=route)
+                    routed_items = (
+                        pass_items if route == "pass" else fail_items
+                    )
+                    self._record_condition_evaluated(
+                        branch,
+                        step,
+                        condition_summary,
+                        items_in=len(as_items(enricher_inputs)),
+                        items_out=len(routed_items),
+                    )
+                    step_result["status"] = "completed"
+                    step_result["route"] = route
+                    step_result["conditions"] = condition_summary
+                    step_result["outputs"] = to_json_serializable(routed_items)
+                    log_entry["status"] = "completed"
+                    log_entry["outputs"] = to_json_serializable(routed_items)
+                    log_entry["conditions"] = condition_summary
+                    log_entry["execution_time_ms"] = int(
+                        (time.time() - step_start_time) * 1000
+                    )
+                    if routed_items:
+                        branch_condition_block = None
+                    elif route == "pass":
+                        code = (
+                            evaluation.skip_reason
+                            if evaluation is not None
+                            else None
+                        ) or REASON_NO_PASSING_INPUTS
+                        detail = (
+                            evaluation.skip_detail
+                            if evaluation is not None
+                            else None
+                        ) or "condition routed no inputs to the pass track"
+                        branch_condition_block = (
+                            code,
+                            f"Skipped by condition: {detail}",
+                        )
+                    else:
+                        branch_condition_block = (
+                            REASON_ALL_PASSED,
+                            "Skipped by condition: all inputs passed "
+                            "the condition — nothing routed to the "
+                            "fail track",
+                        )
+                    results["results"][node_id] = routed_items
+                    enricher_inputs = routed_items
+                    self._update_execution_log(log_entry)
+                    branch_results["steps"].append(step_result)
+                    continue
+
+                condition_summary = None
+                if evaluation is not None:
+                    condition_summary = evaluation.to_summary()
+                    step_result["conditions"] = condition_summary
+                    log_entry["conditions"] = condition_summary
+                    if evaluation.skip_reason is not None:
+                        reason = (
+                            f"Skipped by condition: {evaluation.skip_detail}"
+                        )
+                        step_result["status"] = "skipped"
+                        step_result["error"] = reason
+                        log_entry["status"] = "skipped"
+                        log_entry["error"] = reason
+                        log_entry["execution_time_ms"] = int(
+                            (time.time() - step_start_time) * 1000
+                        )
+                        self._record_step_skipped(
+                            branch,
+                            step,
+                            enricher_name,
+                            reason,
+                            condition_summary=condition_summary,
+                            items_in=evaluation.input_count,
+                        )
+                        branch_condition_block = (
+                            evaluation.skip_reason,
+                            reason,
+                        )
+                        enricher_inputs = []
+                        self._update_execution_log(log_entry)
+                        branch_results["steps"].append(step_result)
+                        continue
+                    # Filters passed: the step processes only the
+                    # kept inputs (cap applies next).
+                    enricher_inputs = rebuild_like(
+                        enricher_inputs, evaluation.kept
+                    )
+                    branch_condition_block = None
+                    if evaluation.filtered_count:
+                        Logger.info(
+                            self.sketch_id,
+                            {
+                                "message": (
+                                    f"Step {enricher_name} conditions "
+                                    f"filtered "
+                                    f"{evaluation.filtered_count} input(s)"
+                                )
+                            },
+                        )
+
+                # No inputs: upstream produced nothing (or an
+                # upstream condition routed nothing here). This
+                # step and the rest of the branch are skipped,
+                # not failed — nothing malfunctioned.
                 if not enricher_inputs:
-                    reason = "No inputs — upstream step produced nothing"
+                    if branch_condition_block is not None:
+                        code, reason = branch_condition_block
+                        propagated_summary = {
+                            "conditions": [],
+                            "input_count": 0,
+                            "kept_count": 0,
+                            "rejected_count": 0,
+                            "filtered_count": 0,
+                            "skip_reason": code,
+                            "skip_detail": reason,
+                            "propagated": True,
+                        }
+                        step_result["conditions"] = propagated_summary
+                        log_entry["conditions"] = propagated_summary
+                    else:
+                        reason = "No inputs — upstream step produced nothing"
+                        propagated_summary = None
                     step_result["status"] = "skipped"
                     step_result["error"] = reason
                     log_entry["status"] = "skipped"
@@ -608,16 +859,21 @@ class FlowOrchestrator(Enricher):
                         (time.time() - step_start_time) * 1000
                     )
                     self._record_step_skipped(
-                        branch, step, enricher_name, reason
+                        branch,
+                        step,
+                        enricher_name,
+                        reason,
+                        condition_summary=propagated_summary,
                     )
                     self._update_execution_log(log_entry)
                     branch_results["steps"].append(step_result)
                     continue
 
                 # Per-step input cap: bound fan-out from a
-                # prolific upstream step. Skipped items are
-                # recorded (reason input_cap), never silently
-                # dropped; their nodes stay in the graph.
+                # prolific upstream step. Applies after condition
+                # filtering. Skipped items are recorded (reason
+                # input_cap), never silently dropped; their
+                # nodes stay in the graph.
                 enricher_inputs, cap_skipped = apply_input_cap(
                     enricher_inputs, self.max_step_inputs
                 )
@@ -642,12 +898,20 @@ class FlowOrchestrator(Enricher):
                         },
                     )
 
+                # New-node tracking fallback: snapshot before the
+                # step when the branch gates on created nodes
+                # and no recorder will report the delta.
+                snapshot_before = (
+                    self._graph_node_ids() if branch_needs_tracking else None
+                )
+
                 step_id = self._record_step_started(
                     branch,
                     step,
                     enricher_name,
                     enricher_inputs,
                     skipped_inputs=cap_skipped,
+                    condition_summary=condition_summary,
                 )
                 try:
                     # Check if we already have results for this enricher with these inputs
@@ -685,9 +949,17 @@ class FlowOrchestrator(Enricher):
                         (time.time() - step_start_time) * 1000
                     )
 
-                    self._record_step_finished(
+                    created_nodes = self._record_step_finished(
                         step_id, outputs, enricher, cache_hit=cache_hit
                     )
+                    if created_nodes is None and snapshot_before is not None:
+                        snapshot_after = self._graph_node_ids()
+                        if snapshot_after is not None:
+                            created_nodes = len(
+                                snapshot_after - snapshot_before
+                            )
+                    branch_created_nodes += created_nodes or 0
+                    step_result["created_nodes"] = created_nodes
 
                     # Update the global results mapping with the outputs
                     self.update_results_mapping(outputs, step.outputs, results_mapping)

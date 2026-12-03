@@ -37,16 +37,52 @@ class EnricherService(BaseService):
     def get_enrichers(
         self, category: Optional[str], user_id: UUID, enricher_registry
     ) -> List[Dict[str, Any]]:
+        """List enrichers applicable to a node type category.
+
+        Code types match enrichers declaring that input type. A
+        custom type inherits its base type's enrichers (annotated
+        ``inherited_via``); a custom type without a base gets only
+        enrichers accepting any input.
+
+        Args:
+            category: Node type name (code or custom), or None
+                for the full registry.
+            user_id: User whose custom-type visibility applies.
+            enricher_registry: Enricher registry to query.
+
+        Returns:
+            Applicable enricher metadata dicts.
+        """
         if not category or category.lower() == "undefined":
             return enricher_registry.list(exclude=["n8n_connector"])
 
-        custom_type = self._custom_type_repo.get_published_by_name_and_owner(
+        custom_type = self._custom_type_repo.get_visible_published_by_name(
             category, user_id
         )
 
         if custom_type:
-            return []
-            return enricher_registry.list(exclude=["n8n_connector"], wobbly_type=True)
+            base_type = getattr(custom_type, "base_type", None)
+            if base_type:
+                inherited = enricher_registry.list_by_input_type(
+                    base_type, exclude=["n8n_connector"]
+                )
+                annotated: List[Dict[str, Any]] = []
+                for enricher in inherited:
+                    entry = dict(enricher)
+                    entry["inherited_via"] = base_type
+                    entry["custom_type"] = custom_type.name
+                    annotated.append(entry)
+                return annotated
+            return [
+                dict(enricher)
+                for enricher in enricher_registry.list(
+                    exclude=["n8n_connector"]
+                )
+                if str(
+                    (enricher.get("inputs") or {}).get("type") or ""
+                ).lower()
+                == "any"
+            ]
 
         return enricher_registry.list_by_input_type(category, exclude=["n8n_connector"])
 

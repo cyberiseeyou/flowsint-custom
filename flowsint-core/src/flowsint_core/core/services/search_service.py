@@ -23,6 +23,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from ..custom_type_projection import project_serialized_entity
 from ..graph import create_graph_service
 from ..repositories import InvestigationRepository, SketchRepository
 from .base import BaseService
@@ -40,6 +41,7 @@ _SKIP_PROPERTIES = {
     "nodeMetadata", "nodeSize", "nodeColor", "nodeIcon", "nodeImage",
     "nodeFlag", "nodeShape", "seed_anchors", "seed_conflicts",
     "ai_observations", "analyst_summary", "investigator_notes",
+    "semantic_map", "custom_type_name", "custom_base_type",
 }
 
 _DIGITS_RE = re.compile(r"\D+")
@@ -102,7 +104,15 @@ def score_node(node: Dict[str, Any], query: str) -> Optional[Dict[str, Any]]:
     if q_digits and len(q_digits) >= 4 and q_digits in _digits(label):
         consider(45, "label", label)
 
-    for name, value in (node.get("props") or {}).items():
+    props = node.get("props") or {}
+    # Semantically mapped custom fields are also matched under
+    # their canonical names (a "cell" field mapped to phone is
+    # found as phone_numbers, a "dob" as birth_date), so search
+    # behaves identically across code and custom types.
+    if props.get("semantic_map") or props.get("custom_base_type"):
+        props = project_serialized_entity(dict(props))
+
+    for name, value in props.items():
         if name in _SKIP_PROPERTIES:
             continue
         for text in _text_values(value):

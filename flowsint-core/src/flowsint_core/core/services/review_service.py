@@ -20,6 +20,8 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ..enums import (
+    ActivityKind,
+    ActivityStatus,
     AuditActorType,
     ClassificationKind,
     MergeCandidateStatus,
@@ -27,6 +29,7 @@ from ..enums import (
     VerificationStatus,
 )
 from ..graph.types import node_props_dict
+from ..custom_type_projection import project_serialized_entity
 from ..repositories import (
     CollectionSuggestionRepository,
     ContradictionReviewRepository,
@@ -37,6 +40,7 @@ from ..repositories import (
     SketchRepository,
     SuggestionReviewRepository,
 )
+from .activity_service import record_activity
 from .audit_service import AuditService
 from .collection_base import SketchScopedService
 from .enrichment_phasing import (
@@ -260,6 +264,13 @@ def _birth_year_gap(
 
 def _node_props(node) -> Dict[str, Any]:
     props = node_props_dict(node)
+    # Custom types extending Individual carry person facts under
+    # custom field names (dob, cell); project semantically mapped
+    # fields onto the canonical Individual fields so name/birth/
+    # identifier logic reads them. Additive: canonical values
+    # already present always win.
+    if str(props.get("custom_base_type") or "").strip().lower() == "individual":
+        props = project_serialized_entity(props)
     props.setdefault("full_name", node.nodeLabel)
     return props
 
@@ -275,6 +286,16 @@ _OLDER_BIRTH_YEAR = 1975
 
 # Step titles use the entity-centric "Enrich {entity} — {purpose}"
 # frame from enrichment_phasing.enrich_title (Mat, 2026-12-02).
+
+
+def _parse_json_prop(value: Any) -> Any:
+    """Parse a JSON-string node prop; pass through non-strings."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
 
 
 def _step_id(kind: str, key: str, enricher: Optional[str]) -> str:
@@ -667,6 +688,55 @@ def _iso_or_none(value: Any) -> Optional[str]:
     return str(value)
 
 
+def _parse_iso(value: Any) -> Optional[datetime]:
+    """Parse a datetime or ISO string into an aware datetime.
+
+    Args:
+        value: Datetime, ISO-8601 string, or anything else.
+
+    Returns:
+        A timezone-aware datetime (naive values read as UTC), or
+        None when the value cannot be parsed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _earliest_iso(*values: Any) -> Optional[str]:
+    """Earliest parseable timestamp among values, as ISO, or None.
+
+    Used for review-queue ``first_seen_at``: the moment the
+    underlying evidence first existed (observation recorded, node
+    collected), so the UI can age queue items honestly instead of
+    stamping them with read time.
+
+    Args:
+        values: Datetimes / ISO strings / junk to consider.
+
+    Returns:
+        ISO string of the earliest parseable value, else None.
+    """
+    parsed = [p for p in (_parse_iso(v) for v in values) if p is not None]
+    if not parsed:
+        return None
+    return min(parsed).isoformat()
+
+
 def _same_name_part(name_a: Any, name_b: Any, index: int) -> bool:
     """Whether two full names share the indexed name part.
 
@@ -981,6 +1051,36 @@ def _node_type(node: Any) -> str:
         Lowercased node type, or "" when absent.
     """
     return str(getattr(node, "nodeType", "") or "").lower()
+
+
+def _effective_node_type(node: Any) -> str:
+    """Return a node's post-inheritance type, lowercased.
+
+    Custom types extending a code base report the base type
+    (from the ``custom_base_type`` prop stamp), so person logic
+    treats Individual-derived nodes as persons.
+
+    Args:
+        node: GraphNode (or test double).
+
+    Returns:
+        Lowercase effective type name.
+    """
+    props = node_props_dict(node)
+    stamped = str(props.get("custom_base_type") or "").strip().lower()
+    return stamped or _node_type(node)
+
+
+def _is_person_node(node: Any) -> bool:
+    """True for Individuals and Individual-derived custom types.
+
+    Args:
+        node: GraphNode (or test double).
+
+    Returns:
+        True when the effective type is ``individual``.
+    """
+    return _effective_node_type(node) == "individual"
 
 
 def _has_text(value: Any) -> bool:
@@ -1316,7 +1416,7 @@ class ReviewService(SketchScopedService):
             node = node_by_uuid.get(node_uuid)
             if (
                 node is not None
-                and _node_type(node) == "individual"
+                and _is_person_node(node)
                 and prop in _PERSON_ADDRESS_PROPERTIES
             ):
                 # A person has several addresses over time; their
@@ -1364,6 +1464,11 @@ class ReviewService(SketchScopedService):
                         "node_uuid": node_uuid,
                         "property": prop,
                         "values": values,
+                        "first_seen_at": _earliest_iso(*[
+                            getattr(r, "created_at", None)
+                            or getattr(r, "collected_at", None)
+                            for r in rows
+                        ]),
                     })
 
         # 2. Identity conflicts: two Individuals share an
@@ -1398,6 +1503,10 @@ class ReviewService(SketchScopedService):
                 "birth_conflict": True,
                 "name_conflict": False,
                 "birth_year_gap": _birth_year_gap(props_a, props_b),
+                "first_seen_at": _earliest_iso(
+                    props_a.get("collected_at"),
+                    props_b.get("collected_at"),
+                ),
             })
         for contradiction in contradictions:
             contradiction["key"] = contradiction_key(contradiction)
@@ -2127,6 +2236,25 @@ class ReviewService(SketchScopedService):
                     **detail,
                 },
             )
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            f"Contradiction resolved: {action.replace('_', ' ')}",
+            detail=(
+                f"Accepted value: {value}"
+                if action == "accept_value" and value
+                else None
+            ),
+            meta={
+                "triage": True,
+                "decision": "contradiction_resolved",
+                "contradiction_key": key,
+                "kind": kind,
+                "resolution_action": action,
+            },
+            status=ActivityStatus.DONE,
+        )
         refreshed = self._find_contradiction(sketch_id, user_id, key)
         return {
             "key": key,
@@ -2370,7 +2498,7 @@ class ReviewService(SketchScopedService):
                 if other_id is None or other_id in seen:
                     continue
                 other = node_by_id.get(other_id)
-                if other is None or _node_type(other) != "individual":
+                if other is None or not _is_person_node(other):
                     continue
                 if not other.uuid:
                     continue
@@ -2395,7 +2523,7 @@ class ReviewService(SketchScopedService):
             tgt = node_by_id.get(edge.target)
             if src is None or tgt is None:
                 continue
-            if _node_type(src) != "individual" or _node_type(tgt) != "individual":
+            if not _is_person_node(src) or not _is_person_node(tgt):
                 continue
             if src.uuid and tgt.uuid:
                 pairs.add(tuple(sorted([src.uuid, tgt.uuid])))
@@ -2945,6 +3073,21 @@ class ReviewService(SketchScopedService):
                 details={"kind": kind, "notes": notes,
                          "possible_connection_edges_removed": removed},
             )
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            f"Suggestion dismissed ({kind.replace('_', ' ')})",
+            detail=notes,
+            meta={
+                "triage": True,
+                "decision": "suggestion_dismissed",
+                "suggestion_key": key,
+                "kind": kind,
+                "possible_connection_edges_removed": removed,
+            },
+            status=ActivityStatus.DONE,
+        )
         return {"status": "dismissed", "key": key,
                 "possible_connection_edges_removed": removed}
 
@@ -3046,6 +3189,26 @@ class ReviewService(SketchScopedService):
                          "label": edge_label,
                          "evidence": match["evidence"]},
             )
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            (
+                f"Relationship accepted: {match.get('node_a_label') or node_a_uuid}"
+                f" —{edge_label}→ {match.get('node_b_label') or node_b_uuid}"
+            ),
+            detail=match["evidence"],
+            meta={
+                "triage": True,
+                "decision": "relationship_accepted",
+                "suggestion_key": match["key"],
+                "label": edge_label,
+                "relationship_uuid": edge_uuid,
+                "node_a_uuid": node_a_uuid,
+                "node_b_uuid": node_b_uuid,
+            },
+            status=ActivityStatus.DONE,
+        )
         return {
             "status": "accepted",
             "label": edge_label,
@@ -3136,7 +3299,9 @@ class ReviewService(SketchScopedService):
         phasing_nodes: Dict[str, Dict[str, Any]] = {
             n.uuid: {
                 "label": n.nodeLabel or "",
-                "type": _node_type(n),
+                # Effective (post-inheritance) type so phasing
+                # treats Individual-derived nodes as persons.
+                "type": _effective_node_type(n),
                 "props": _node_props(n),
             }
             for n in graph.nodes if n.uuid
@@ -3157,7 +3322,7 @@ class ReviewService(SketchScopedService):
         # Link strength for every non-primary Individual.
         people_uuids = [
             n.uuid for n in graph.nodes
-            if n.uuid and _node_type(n) == "individual"
+            if n.uuid and _is_person_node(n)
             and n.uuid not in primary_uuids
         ]
         ranked = rank_people(
@@ -3185,7 +3350,7 @@ class ReviewService(SketchScopedService):
             under the doctrine (restricted or zero-link people,
             entities unlinked to the primary/current target).
             """
-            node_type = _node_type(node)
+            node_type = _effective_node_type(node)
             uuid_ = node.uuid or ""
             if uuid_ in primary_uuids:
                 return (1, phase_label(1), None, [], 0, 0)
@@ -3227,12 +3392,32 @@ class ReviewService(SketchScopedService):
                 return (3, phase_label(3), None, [], owner_rank, relevance)
             return None
 
-        # (enricher, node_uuid) pairs that must not be re-suggested.
-        settled: Set[Tuple[str, str]] = set()
-        for job in jobs:
-            if _enum_value(job.status) in _SUCCESS_STATUSES + _ACTIVE_STATUSES:
-                for target in job.target_node_uuids or []:
-                    settled.add((job.enricher_name, target))
+        # Run ledger (Mat, 2026-12-02): a tool that already ran
+        # on a target with the same inputs is never re-suggested.
+        # Incomplete runs whose sources were checked/exhausted
+        # count as done; blocked runs surface as prerequisites;
+        # changed inputs re-eligible a run with a stated reason.
+        from .run_ledger import (
+            STATE_ACTIVE,
+            STATE_BLOCKED,
+            STATE_DONE,
+            STATE_FAILED,
+            STATE_RERUN,
+            build_ledger,
+            canonical_uuid_map,
+            resolve_canonical,
+        )
+
+        ledger = build_ledger(jobs, phasing_nodes, phasing_edges)
+        ledger_aliases = canonical_uuid_map(phasing_nodes)
+
+        def ledger_for(enricher: str, node: Any) -> Any:
+            """Ledger entry for one (enricher, node) pair, or None."""
+            if not node.uuid:
+                return None
+            return ledger.get(
+                (enricher, resolve_canonical(node.uuid, ledger_aliases))
+            )
 
         # (enricher, node key) -> {"node": node, "reasons": [...]}
         pending: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -3246,11 +3431,28 @@ class ReviewService(SketchScopedService):
             detail: str,
         ) -> None:
             """Queue one step reason, merging duplicates per node."""
-            if node.uuid and (enricher, node.uuid) in settled:
-                return
+            entry = ledger_for(enricher, node)
+            if entry is not None:
+                if entry.state in (STATE_DONE, STATE_ACTIVE, STATE_FAILED):
+                    # Done/active never re-suggest; failed runs
+                    # surface once as retry steps (phase 0).
+                    return
+                if entry.state == STATE_BLOCKED:
+                    # The prerequisite steps carry this pair.
+                    return
+                if entry.state == STATE_RERUN:
+                    title = title.replace("Enrich ", "Re-run ", 1)
+                    detail = (
+                        f"Re-run justified: "
+                        f"{entry.rerun_justification or 'inputs changed'} "
+                        f"(last run {str(entry.finished_at or '')[:10]}). "
+                        + detail
+                    )
             key = (enricher, node.uuid or node.id or "")
-            entry = pending.setdefault(key, {"node": node, "reasons": []})
-            entry["reasons"].append((order, priority, title, detail))
+            pending_entry = pending.setdefault(
+                key, {"node": node, "reasons": [], "ledger": entry}
+            )
+            pending_entry["reasons"].append((order, priority, title, detail))
 
         # Phase 1: fully enrich each primary target.
         for primary_uuid in primary_uuids:
@@ -3305,10 +3507,10 @@ class ReviewService(SketchScopedService):
             ):
                 add_reason(enricher, node, order, priority, title, detail)
 
-        # Incomplete jobs: suggested prerequisites become steps
-        # under the target's phase.
+        # Blocked ledger pairs: prerequisite steps become steps
+        # under the target's phase, carrying the blocking reason.
         for enricher, node, priority, title, detail in (
-            self._incomplete_prerequisites(jobs, node_by_uuid)
+            self._incomplete_prerequisites(jobs, node_by_uuid, ledger)
         ):
             if phase_for(node) is None:
                 continue
@@ -3394,6 +3596,24 @@ class ReviewService(SketchScopedService):
                 "phase_label": label_text,
                 "link_strength": score,
                 "link_evidence": evidence,
+                # Ledger transparency (additive): why this run is
+                # eligible despite any prior run on the target.
+                "rerun_justification": (
+                    entry["ledger"].rerun_justification
+                    if entry.get("ledger") is not None
+                    and entry["ledger"].state == "rerun"
+                    else None
+                ),
+                "last_run_at": (
+                    entry["ledger"].finished_at
+                    if entry.get("ledger") is not None else None
+                ),
+                "blocked_by": (
+                    entry["ledger"].blocking
+                    if entry.get("ledger") is not None
+                    and entry["ledger"].state == "blocked"
+                    else None
+                ),
             }
             steps.append(step)
             sort_keys[step["id"]] = (
@@ -3465,6 +3685,69 @@ class ReviewService(SketchScopedService):
                 (step["label"] or "").lower(), step["title"],
             )
 
+        # Attribution flags from post-enrichment AI validation:
+        # data the AI could not corroborate as belonging to the
+        # right person needs an investigator decision (phase 0).
+        for node in graph.nodes:
+            if not node.uuid:
+                continue
+            props = _node_props(node)
+            status = str(props.get("attribution_status") or "").strip()
+            if status not in ("contradicted", "unverified"):
+                continue
+            if str(props.get("attribution_reviewed") or "") in (
+                "true", "True", "1",
+            ):
+                continue
+            flags = _parse_json_prop(props.get("ai_flags"))
+            flag_text = ""
+            if isinstance(flags, list) and flags:
+                latest = flags[-1]
+                if isinstance(latest, dict):
+                    flag_text = str(latest.get("detail") or "")[:200]
+            label = str(
+                props.get("full_name") or node.nodeLabel or "this node"
+            )
+            step = {
+                "id": _step_id("review_attribution", node.uuid, None),
+                "kind": "review_attribution",
+                "title": f"Review attribution: {label}",
+                "detail": (
+                    f"AI validation marked this data {status} — it "
+                    "may not reference the correct person. "
+                    + (flag_text or "Inspect the evidence before "
+                       "relying on it.")
+                )[:300],
+                "priority": 1 if status == "contradicted" else 2,
+                "enricher": None,
+                "node_id": node.id,
+                "node_uuid": node.uuid,
+                "label": label,
+                "job_id": None,
+                "count": None,
+                "action": {
+                    "type": "review_attribution",
+                    "node_uuid": node.uuid,
+                    "attribution_status": status,
+                },
+                "phase": 0,
+                "phase_label": phase_label(0),
+                "link_strength": None,
+                "link_evidence": [],
+            }
+            steps.append(step)
+            sort_keys[step["id"]] = (
+                0, 0, 0, -3, step["priority"], label.lower(),
+                step["title"],
+            )
+
+        # Uniform step contract: every step carries the ledger
+        # fields (None when not applicable) so API consumers see
+        # one shape regardless of step kind.
+        for step in steps:
+            step.setdefault("rerun_justification", None)
+            step.setdefault("last_run_at", None)
+            step.setdefault("blocked_by", None)
         steps.sort(key=lambda s: sort_keys[s["id"]])
         return steps[:_MAX_NEXT_STEPS]
 
@@ -3532,7 +3815,7 @@ class ReviewService(SketchScopedService):
             or _has_text(props.get("username"))
         )
         relatives_exist = any(
-            _node_type(n) == "individual"
+            _is_person_node(n)
             and lbl in (
                 "RELATED_TO", "PARENT_OF", "CHILD_OF", "SPOUSE_OF",
                 "SIBLING_OF", "MARRIED_TO",
@@ -3772,7 +4055,7 @@ class ReviewService(SketchScopedService):
             empty for node types with no entity enrichers.
             Enrichers that already ran are filtered by the caller.
         """
-        node_type = _node_type(node)
+        node_type = _effective_node_type(node)
         tools = ENTITY_TOOL_ORDER.get(node_type)
         if not tools:
             return []
@@ -3780,7 +4063,7 @@ class ReviewService(SketchScopedService):
         label = str(props.get("value") or node.nodeLabel or node_type)
         owners = [
             n for _lbl, n, _e, _o in adjacency.get(node.id, [])
-            if _node_type(n) == "individual"
+            if _is_person_node(n)
         ]
         owner_label = "the primary target"
         for owner in owners:
@@ -3950,57 +4233,77 @@ class ReviewService(SketchScopedService):
         self,
         jobs: List[Any],
         node_by_uuid: Dict[str, Any],
+        ledger: Optional[Dict[Tuple[str, str], Any]] = None,
     ) -> List[Tuple[str, Any, int, str, str]]:
-        """Prerequisite steps recorded by incomplete jobs.
+        """Prerequisite steps for ledger-blocked (enricher, target) pairs.
 
-        An incomplete job ran cleanly but could not check every
-        applicable source; its outcome names the enrichers that
-        would unlock those sources. Each becomes a step on the
-        job's target node (the caller's add_reason dedupes against
-        gap reasons and settled enrichers).
+        A blocked pair ran incomplete with unchecked sources and
+        a named prerequisite has not run yet. Each pending
+        prerequisite becomes a step on the target node carrying
+        the blocking reason, so the investigator sees what the
+        prerequisite unlocks instead of a bare re-run suggestion
+        for the blocked tool itself.
 
         Args:
             jobs: Enrichment jobs for the sketch (newest first).
             node_by_uuid: Graph nodes indexed by durable uuid.
+            ledger: Run ledger from ``run_ledger.build_ledger``;
+                when omitted, falls back to raw incomplete jobs.
 
         Returns:
             (enricher, node, priority, title, detail) tuples.
         """
+        from .run_ledger import STATE_BLOCKED, STATE_DONE
+
         reasons: List[Tuple[str, Any, int, str, str]] = []
         seen: Set[Tuple[str, str]] = set()
-        for job in jobs:
-            if _enum_value(job.status) != "incomplete":
+        if ledger is None:
+            ledger = {}
+        for (blocked_enricher, target), entry in sorted(ledger.items()):
+            if entry.state != STATE_BLOCKED:
                 continue
-            outcome = getattr(job, "outcome", None) or {}
-            if not isinstance(outcome, dict):
+            node = node_by_uuid.get(target)
+            if node is None:
                 continue
-            prerequisites = outcome.get("suggested_prerequisites") or []
-            if not prerequisites:
-                continue
+            props = _node_props(node)
+            label = str(
+                props.get("full_name") or node.nodeLabel or "this person"
+            )
             goal = (
                 "photo collection"
-                if job.enricher_name == "individual_to_photos"
-                else job.enricher_name
+                if blocked_enricher == "individual_to_photos"
+                else blocked_enricher
             )
-            outcome_reason = str(outcome.get("reason") or "").strip()
-            for target in job.target_node_uuids or []:
-                node = node_by_uuid.get(target)
-                if node is None:
+            # Pending prerequisites are the ones not ledger-done.
+            blocked_job = next(
+                (
+                    j for j in jobs
+                    if str(getattr(j, "id", "")) == (entry.last_job_id or "")
+                ),
+                None,
+            )
+            outcome = (
+                getattr(blocked_job, "outcome", None) or {}
+                if blocked_job is not None else {}
+            )
+            prerequisites = [
+                str(p)
+                for p in (outcome.get("suggested_prerequisites") or [])
+            ]
+            for enricher in prerequisites:
+                prereq_entry = ledger.get((enricher, target))
+                if prereq_entry is not None and prereq_entry.state == STATE_DONE:
                     continue
-                props = _node_props(node)
-                label = str(
-                    props.get("full_name") or node.nodeLabel or "this person"
+                key = (enricher, target)
+                if key in seen:
+                    continue
+                seen.add(key)
+                title = enrich_title(enricher, label)
+                detail = (
+                    f"Prerequisite for {goal}. Blocked: "
+                    f"{entry.blocking or 'sources unchecked'}"
                 )
-                for enricher in prerequisites:
-                    key = (str(enricher), target)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    title = enrich_title(str(enricher), label)
-                    detail = f"Prerequisite for {goal}."
-                    if outcome_reason:
-                        detail = f"{detail} {outcome_reason}"
-                    reasons.append((str(enricher), node, 2, title, detail[:300]))
+                reasons.append((enricher, node, 2, title, detail[:300]))
         return reasons
 
     def _document_markers(
@@ -4217,9 +4520,26 @@ class ReviewService(SketchScopedService):
     # --- Review queue -----------------------------------------------------
 
     def review_queue(self, sketch_id: UUID, user_id: UUID) -> Dict[str, Any]:
-        """Everything awaiting an investigator decision in one place."""
+        """Everything awaiting an investigator decision in one place.
+
+        Every item carries ``first_seen_at`` — when its underlying
+        evidence first existed (candidate/observation created, node
+        collected) — so the triage UI can show honest ages and
+        stale highlighting instead of read-time stamps.
+        """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         _, _, graph = self._graph_uuid_sets(sketch_id)
+        collected_by_uuid = {
+            n.uuid: node_props_dict(n).get("collected_at")
+            for n in graph.nodes
+            if n.uuid
+        }
+
+        def _nodes_first_seen(*uuids: Optional[str]) -> Optional[str]:
+            return _earliest_iso(*[
+                collected_by_uuid.get(u) for u in uuids if u
+            ])
+
         candidates = self._candidate_repo.get_by_sketch(
             sketch_id, status=MergeCandidateStatus.PROPOSED
         )
@@ -4229,6 +4549,9 @@ class ReviewService(SketchScopedService):
                 "node_uuid": n.uuid,
                 "label": n.nodeLabel,
                 "reason": node_props_dict(n).get("review_reason"),
+                "first_seen_at": _iso_or_none(
+                    node_props_dict(n).get("collected_at")
+                ),
             }
             for n in graph.nodes
             if node_props_dict(n).get("needs_review")
@@ -4237,6 +4560,37 @@ class ReviewService(SketchScopedService):
             j for j in self._job_repo.get_by_sketch(sketch_id, limit=50)
             if j.status.value in ("failed",)
         ]
+        relationship_suggestions = self.suggest_relationships(
+            sketch_id, user_id
+        )
+        for suggestion in relationship_suggestions:
+            suggestion.setdefault(
+                "first_seen_at",
+                _nodes_first_seen(
+                    suggestion.get("node_a_uuid"),
+                    suggestion.get("node_b_uuid"),
+                ),
+            )
+        shared_identifiers = self.shared_identifier_items(
+            sketch_id, user_id
+        )
+        for item in shared_identifiers:
+            holder_uuids = [
+                h.get("uuid") for h in item.get("holders") or []
+            ]
+            item.setdefault(
+                "first_seen_at",
+                _nodes_first_seen(
+                    (item.get("identifier") or {}).get("uuid"),
+                    *holder_uuids,
+                ),
+            )
+        next_steps = self.suggest_next_steps(sketch_id, user_id)
+        for step in next_steps:
+            step.setdefault(
+                "first_seen_at",
+                _nodes_first_seen(step.get("node_uuid")),
+            )
         return {
             "merge_candidates": [
                 {
@@ -4247,6 +4601,9 @@ class ReviewService(SketchScopedService):
                     "matching_identifiers": c.matching_identifiers,
                     "conflicting_identifiers": c.conflicting_identifiers,
                     "reasons": c.reasons,
+                    "first_seen_at": _iso_or_none(
+                        getattr(c, "created_at", None)
+                    ),
                 }
                 for c in candidates
             ],
@@ -4256,23 +4613,25 @@ class ReviewService(SketchScopedService):
                     "suggested_name": s.suggested_name,
                     "rule_name": s.rule_name,
                     "member_count": len(s.member_uuids or []),
+                    "first_seen_at": _iso_or_none(
+                        getattr(s, "created_at", None)
+                    ),
                 }
                 for s in suggestions
             ],
-            "relationship_suggestions": self.suggest_relationships(
-                sketch_id, user_id
-            ),
-            "shared_identifiers": self.shared_identifier_items(
-                sketch_id, user_id
-            ),
+            "relationship_suggestions": relationship_suggestions,
+            "shared_identifiers": shared_identifiers,
             "contradictions": self.find_contradictions(sketch_id, user_id),
             "flagged_nodes": flagged_nodes,
             "failed_jobs": [
                 {"id": str(j.id), "enricher": j.enricher_name,
-                 "error": (j.error or "")[:200]}
+                 "error": (j.error or "")[:200],
+                 "first_seen_at": _iso_or_none(
+                     getattr(j, "created_at", None)
+                 )}
                 for j in failed_jobs
             ],
-            "next_steps": self.suggest_next_steps(sketch_id, user_id),
+            "next_steps": next_steps,
         }
 
 
