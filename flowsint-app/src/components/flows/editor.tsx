@@ -336,7 +336,7 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
 
   // #### Enricher CRUD Operations ####
   const saveFlow = useCallback(
-    async (name: string, description: string) => {
+    async (name: string, description: string, maxStepInputs: number) => {
       setLoading(true)
       try {
         const inputType = nodes.find((node) => node.data.type === 'type')?.data?.class_name
@@ -349,6 +349,7 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
           name: name,
           description: description,
           category: [inputType],
+          max_step_inputs: maxStepInputs,
           flow_schema: {
             nodes,
             edges
@@ -697,6 +698,7 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
         isLoading={loading}
         initialName={flow?.name}
         initialDescription={flow?.description}
+        initialMaxStepInputs={flow?.max_step_inputs}
       />
     </>
   )

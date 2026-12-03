@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { WorkspaceCommands } from '@/components/sketches/workspace/workspace-commands'
+import { DeclutterCommands } from '@/components/sketches/graph/declutter-commands'
 import {
   CalendarRange,
   Camera,
@@ -21,6 +22,8 @@ import {
   Scale,
   Search,
   Sparkles,
+  Redo2,
+  Undo2,
   Users,
   Workflow,
   Waypoints
@@ -49,6 +52,9 @@ import { collectionService } from '@/api/collection-service'
 import { investigationRecordsService } from '@/api/investigation-records-service'
 import { sketchCommandsService } from '@/api/sketch-commands-service'
 import { obsidianExportService } from '@/api/obsidian-export-service'
+import { searchService } from '@/api/search-service'
+import { openGlobalSearch } from '@/components/global-search'
+import { useUndoActions } from '@/components/sketches/undo/undo-controls'
 import { type Investigation } from '@/types/investigation'
 import { type Analysis } from '@/types'
 import { useGraphControls } from '@/stores/graph-controls-store'
@@ -146,6 +152,18 @@ export function Command() {
     queryFn: analysisService.get,
     enabled: open // Only fetch when dialog is open
   })
+
+  // Quick Open: global entity search across investigations
+  const debouncedSearch = React.useMemo(() => searchQuery.trim(), [searchQuery])
+  const { data: globalSearch } = useQuery({
+    queryKey: ['global-search', debouncedSearch],
+    queryFn: () => searchService.search(debouncedSearch),
+    enabled: open && debouncedSearch.length >= 2,
+    staleTime: 10_000
+  })
+
+  // Undo/redo for the sketch in context
+  const { stack: undoStack, doUndo, doRedo } = useUndoActions(sketchCtx?.sketchId)
 
   useKeyboardShortcut({
     key: 'j',
@@ -577,9 +595,85 @@ export function Command() {
           onValueChange={setSearchQuery}
         />
         <CommandList>
+          {/* Quick Open: global entity search across investigations */}
+          {searchQuery.trim().length >= 2 && (
+            <CommandGroup heading="Entities (all investigations)">
+              {(globalSearch?.groups ?? []).flatMap((group) =>
+                group.results.map((node) => (
+                  <CommandItem
+                    key={`${group.sketch_id}-${node.node_uuid ?? node.element_id}`}
+                    value={`entity ${node.label ?? ''} ${node.type} ${group.sketch_title}`}
+                    keywords={[
+                      node.label ?? '',
+                      node.type ?? '',
+                      group.investigation_title ?? ''
+                    ]}
+                    onSelect={() => {
+                      setOpen(false)
+                      navigate({
+                        to: '/dashboard/investigations/$investigationId/$type/$id',
+                        params: {
+                          investigationId: group.investigation_id,
+                          type: 'graph',
+                          id: group.sketch_id
+                        },
+                        search: { focus: node.node_uuid ?? node.element_id ?? '' }
+                      })
+                    }}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Search className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{node.label ?? node.element_id}</span>
+                      <span className="text-xs text-muted-foreground truncate">
+                        {group.investigation_title} · {group.sketch_title}
+                        {node.snippet ? ` · ${node.snippet}` : ''}
+                      </span>
+                    </div>
+                  </CommandItem>
+                ))
+              )}
+              <CommandItem
+                value="search all investigations quick open"
+                keywords={['search', 'find', 'entity', 'global']}
+                onSelect={() => {
+                  setOpen(false)
+                  openGlobalSearch()
+                }}
+              >
+                <div className="flex items-center gap-2">
+                  <Search className="h-4 w-4" />
+                  <span>Search all investigations… (Ctrl+P)</span>
+                </div>
+              </CommandItem>
+            </CommandGroup>
+          )}
           {sketchCtx && (
             <>
               <CommandGroup heading="Sketch actions">
+                {undoStack?.undo && (
+                  <CommandItem
+                    value={`undo ${undoStack.undo.label}`}
+                    keywords={['undo', 'restore', 'revert']}
+                    onSelect={runAction(async () => doUndo())}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Undo2 className="h-4 w-4" />
+                      <span>Undo: {undoStack.undo.label}</span>
+                    </div>
+                  </CommandItem>
+                )}
+                {undoStack?.redo && (
+                  <CommandItem
+                    value={`redo ${undoStack.redo.label}`}
+                    keywords={['redo', 'reapply']}
+                    onSelect={runAction(async () => doRedo())}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Redo2 className="h-4 w-4" />
+                      <span>Redo: {undoStack.redo.label}</span>
+                    </div>
+                  </CommandItem>
+                )}
                 <CommandItem
                   value="reorganize clusters by type layout"
                   keywords={['layout', 'organize', 'arrange', 'graph']}
@@ -805,6 +899,7 @@ export function Command() {
                 </CommandItem>
               </CommandGroup>
               <WorkspaceCommands onDone={() => setOpen(false)} />
+              <DeclutterCommands sketchId={sketchCtx.sketchId} onDone={() => setOpen(false)} />
               <CommandSeparator />
             </>
           )}

@@ -2,6 +2,7 @@ import type React from 'react'
 import { memo, useMemo, useState, useCallback, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useGraphStore } from '@/stores/graph-store'
+import { useDeclutterStore } from '@/stores/graph-declutter-store'
 import { useGraphControls } from '@/stores/graph-controls-store'
 import { useGraphSettingsStore } from '@/stores/graph-settings-store'
 import { Button } from '@/components/ui/button'
@@ -61,12 +62,24 @@ const NodeRenderer = memo(
       [node, onCheckboxChange]
     )
 
+    // Graph <-> list hover sync (Wave 2): hovering a row highlights
+    // the graph node; hovering the graph node highlights this row.
+    const isHovered = useDeclutterStore((s) => s.hoverNodeId === node.id)
+
     return (
       <div
         className={cn(
           'flex items-center overflow-hidden hover:bg-muted/50 border-b h-full',
-          isCurrent(node.id) && 'bg-muted/70'
+          isCurrent(node.id) && 'bg-muted/70',
+          isHovered && 'bg-primary/10'
         )}
+        onMouseEnter={() => useDeclutterStore.getState().setHover(node.id, 'table')}
+        onMouseLeave={() => {
+          const state = useDeclutterStore.getState()
+          if (state.hoverSource === 'table' && state.hoverNodeId === node.id) {
+            state.setHover(null, null)
+          }
+        }}
       >
         {canEdit && (
           <div className="pl-2">

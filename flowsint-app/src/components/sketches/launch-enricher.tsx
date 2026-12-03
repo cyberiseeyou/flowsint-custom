@@ -372,6 +372,21 @@ const LaunchEnricherOrFlowPanel = memo(
                                 </CardDescription>
                               )}
 
+                              <div className="pl-7">
+                                {(flow.effective_max_step_inputs ?? 200) > 0 ? (
+                                  <span className="text-xs text-muted-foreground">
+                                    Steps process up to{' '}
+                                    {flow.effective_max_step_inputs ?? 200} inputs
+                                    each
+                                  </span>
+                                ) : (
+                                  <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
+                                    No per-step input cap — steps can fan out
+                                    without limit
+                                  </span>
+                                )}
+                              </div>
+
                               <div className="flex flex-col space-y-1 text-xs text-muted-foreground pl-7">
                                 <div>
                                   Created{' '}

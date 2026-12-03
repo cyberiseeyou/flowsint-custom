@@ -304,6 +304,57 @@ export interface NodeRenderParams {
   rc: RenderContext
 }
 
+// --- Declutter helpers (Wave 2) ---
+
+/** Nodes that keep a real label at overview/mid zoom tiers. */
+const isImportantNode = (node: GraphNode, rc: RenderContext, isHighlighted: boolean): boolean =>
+  isHighlighted ||
+  rc.pathNodeIds.has(node.id) ||
+  node.nodeProperties?.investigation_role === 'primary_subject' ||
+  node.nodeProperties?.__clusterVirtual === true ||
+  (typeof node.nodeProperties?.__subtreeCollapsedCount === 'number' &&
+    (node.nodeProperties.__subtreeCollapsedCount as number) > 0)
+
+/** True when focus mode dims this node (outside ego network and off-path). */
+const isFocusDimmed = (node: GraphNode, rc: RenderContext): boolean =>
+  rc.focusActive && !rc.egoNodeIds.has(node.id) && !rc.pathNodeIds.has(node.id)
+
+/** Count pill for cluster supernodes (`42`) and subtree roots (`+17`). */
+const drawCountBadge = (
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  text: string,
+  rc: RenderContext
+) => {
+  const fontSize = Math.max(2.2, 3.4 / Math.max(rc.globalScale, 0.6))
+  ctx.font = `bold ${fontSize}px Sans-Serif`
+  const textWidth = ctx.measureText(text).width
+  const padX = fontSize * 0.45
+  const w = textWidth + padX * 2
+  const h = fontSize * 1.5
+  ctx.beginPath()
+  ctx.roundRect(x - w / 2, y - h / 2, w, h, h / 2)
+  ctx.fillStyle = 'rgba(255, 115, 0, 0.95)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)'
+  ctx.lineWidth = 0.4 / rc.globalScale
+  ctx.stroke()
+  ctx.fillStyle = '#FFFFFF'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(text, x, y + fontSize * 0.05)
+}
+
+const nodeBadgeText = (node: GraphNode): string | null => {
+  if (node.nodeProperties?.__clusterVirtual === true) {
+    const count = node.nodeProperties?.memberCount
+    return typeof count === 'number' ? String(count) : null
+  }
+  const subtree = node.nodeProperties?.__subtreeCollapsedCount
+  return typeof subtree === 'number' && subtree > 0 ? `+${subtree}` : null
+}
+
 // --- Card layout constants ---
 
 const CARD_BASE = {
@@ -394,6 +445,11 @@ const renderCardNode = (params: NodeRenderParams) => {
   const isHighlighted = highlightNodes.has(node.id) || isSelected(node.id) || isCurrent(node.id)
   const isHovered = hoverNode === node.id || isCurrent(node.id)
 
+  // Focus mode: nodes outside the ego network render as faint ghosts.
+  const focusDimmed = isFocusDimmed(node, rc)
+  const prevAlpha = ctx.globalAlpha
+  if (focusDimmed) ctx.globalAlpha = 0.13
+
   const nodeColor = rc.hasAnyHighlight
     ? isHighlighted
       ? node.nodeColor
@@ -420,6 +476,22 @@ const renderCardNode = (params: NodeRenderParams) => {
 
   const cardX = node.x - cardWidth / 2
   const cardY = node.y - cardHeight / 2
+
+  // Path-to-primary accent ring (focus mode).
+  if (rc.pathNodeIds.has(node.id)) {
+    const border = 3 / rc.globalScale
+    ctx.beginPath()
+    ctx.roundRect(
+      cardX - border,
+      cardY - border,
+      cardWidth + border * 2,
+      cardHeight + border * 2,
+      borderRadius + border
+    )
+    ctx.strokeStyle = 'rgba(255, 115, 0, 0.9)'
+    ctx.lineWidth = 1.6 / rc.globalScale
+    ctx.stroke()
+  }
 
   // Highlight ring
   if (isHighlighted) {
@@ -470,8 +542,9 @@ const renderCardNode = (params: NodeRenderParams) => {
   const iconX = cardX + paddingX + (isOutlined ? accentWidth : 0)
   const iconY = node.y - iconSize / 2
 
-  // Icon + text only when zoomed in enough
-  if (rc.shouldRenderDetails) {
+  // Icon + text: full detail tier, or important nodes at any tier
+  // (semantic zoom — primary subjects and cluster supernodes stay labeled).
+  if (rc.shouldRenderDetails || isImportantNode(node, rc, isHighlighted)) {
     if (showIcons) {
       const iconColor = isOutlined ? (theme === 'dark' ? '#FFFFFF' : '#000000') : '#FFFFFF'
       const visual = getNodeVisual(node, iconColor)
@@ -518,6 +591,14 @@ const renderCardNode = (params: NodeRenderParams) => {
   if (node.nodeFlag) {
     drawCardFlag(ctx, node, cardX, cardY, cardWidth, s)
   }
+
+  // Cluster / subtree count badge (top-right corner).
+  const badge = nodeBadgeText(node)
+  if (badge) {
+    drawCountBadge(ctx, cardX + cardWidth, cardY, badge, rc)
+  }
+
+  ctx.globalAlpha = prevAlpha
 }
 
 // --- Dot-style node renderer ---
@@ -547,6 +628,20 @@ const renderDotNode = (params: NodeRenderParams) => {
   const isHovered = hoverNode === node.id || isCurrent(node.id)
   const shape: NodeShape = node.nodeShape ?? 'circle'
 
+  // Focus mode: nodes outside the ego network render as faint ghosts.
+  const focusDimmed = isFocusDimmed(node, rc)
+  const prevAlpha = ctx.globalAlpha
+  if (focusDimmed) ctx.globalAlpha = 0.13
+
+  // Path-to-primary accent ring (focus mode).
+  if (rc.pathNodeIds.has(node.id)) {
+    const ringWidth = 4.5 / rc.globalScale
+    drawNodePath(ctx, node.x, node.y, size + ringWidth, shape)
+    ctx.strokeStyle = 'rgba(255, 115, 0, 0.9)'
+    ctx.lineWidth = 1.6 / rc.globalScale
+    ctx.stroke()
+  }
+
   // Highlight ring
   if (isHighlighted) {
     const borderWidth = 3 / rc.globalScale
@@ -573,9 +668,21 @@ const renderDotNode = (params: NodeRenderParams) => {
     drawFlag(ctx, node, size)
   }
 
-  // Zoomed out: mock label and early return
+  // Semantic zoom tiers: overview shows real labels for important
+  // nodes only; mid adds mock labels for the rest; detail shows all.
   if (!rc.shouldRenderDetails) {
-    drawMockLabel(ctx, node.x, node.y, size, rc)
+    if (isImportantNode(node, rc, isHighlighted)) {
+      if (showLabels) {
+        drawNodeLabel(ctx, node, size, isHighlighted, forceSettings, rc)
+      }
+    } else if (rc.labelTier === 'mid') {
+      drawMockLabel(ctx, node.x, node.y, size, rc)
+    }
+    const badge = nodeBadgeText(node)
+    if (badge) {
+      drawCountBadge(ctx, node.x + size * 0.85, node.y - size * 0.85, badge, rc)
+    }
+    ctx.globalAlpha = prevAlpha
     return
   }
 
@@ -591,6 +698,14 @@ const renderDotNode = (params: NodeRenderParams) => {
   if (showLabels) {
     drawNodeLabel(ctx, node, size, isHighlighted, forceSettings, rc)
   }
+
+  // Cluster / subtree count badge.
+  const badge = nodeBadgeText(node)
+  if (badge) {
+    drawCountBadge(ctx, node.x + size * 0.85, node.y - size * 0.85, badge, rc)
+  }
+
+  ctx.globalAlpha = prevAlpha
 }
 
 // --- Main dispatcher ---

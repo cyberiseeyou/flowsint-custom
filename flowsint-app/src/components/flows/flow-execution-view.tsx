@@ -10,6 +10,8 @@ import {
   ExternalLink,
   Loader2,
   MinusCircle,
+  Scissors,
+  Timer,
   XCircle
 } from 'lucide-react'
 import { flowService } from '@/api/flow-service'
@@ -109,9 +111,13 @@ function StepRow({
 }) {
   const [expanded, setExpanded] = useState(step.status === 'failed')
   const navigate = useNavigate()
+  const skippedCount = step.skipped_input_count ?? 0
+  const capped = skippedCount > 0
   const hasDetail =
     Boolean(step.input_summary) ||
     Boolean(step.output_summary) ||
+    Boolean(step.skipped_input_summary) ||
+    step.timed_out ||
     Boolean(step.error) ||
     Boolean(step.job_id)
 
@@ -130,11 +136,37 @@ function StepRow({
             reused
           </Badge>
         )}
+        {capped && (
+          <Badge
+            variant="outline"
+            className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-400"
+          >
+            <Scissors className="mr-1 h-3 w-3" />
+            capped
+          </Badge>
+        )}
+        {step.timed_out && (
+          <Badge
+            variant="outline"
+            className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-400"
+          >
+            <Timer className="mr-1 h-3 w-3" />
+            timed out
+          </Badge>
+        )}
         <span className="ml-auto flex shrink-0 items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
-          {step.items_in !== null && step.items_out !== null && (
-            <span>
-              {step.items_in} → {step.items_out} items
+          {capped && step.items_in !== null ? (
+            <span className="text-amber-600 dark:text-amber-400">
+              processed {step.items_in} of {step.items_in + skippedCount} inputs
+              (cap)
             </span>
+          ) : (
+            step.items_in !== null &&
+            step.items_out !== null && (
+              <span>
+                {step.items_in} → {step.items_out} items
+              </span>
+            )
           )}
           {step.created_node_count !== null && step.created_node_count > 0 && (
             <span className="text-emerald-600 dark:text-emerald-400">
@@ -157,7 +189,50 @@ function StepRow({
               {step.error}
             </p>
           )}
+          {step.timed_out && (
+            <p className="flex items-start gap-1.5 rounded bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400">
+              <Timer className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              {step.status === 'running'
+                ? 'This step has run past the 20-minute step budget. The underlying job keeps its own lifecycle — it is marked timed out here, not killed.'
+                : 'This step ran past the 20-minute step budget, so the execution counts as partial.'}
+            </p>
+          )}
           <SummaryLabels title="Input" summary={step.input_summary} />
+          {step.skipped_input_summary && (
+            <div>
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Skipped by input cap ({step.skipped_input_summary.count}
+                {step.skipped_input_summary.cap
+                  ? ` · cap ${step.skipped_input_summary.cap}`
+                  : ''}
+                )
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                These inputs were held back by the per-step cap (reason:{' '}
+                {step.skipped_input_summary.reason}). Their nodes remain in
+                the graph; only this step's processing was capped. Raise the
+                flow's cap or run the enricher manually to cover them.
+              </p>
+              {step.skipped_input_summary.labels.length > 0 && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {step.skipped_input_summary.labels.map((label, i) => (
+                    <Badge
+                      key={i}
+                      variant="outline"
+                      className="max-w-[220px] truncate font-mono text-[11px]"
+                    >
+                      {label}
+                    </Badge>
+                  ))}
+                  {step.skipped_input_summary.truncated && (
+                    <span className="text-[11px] text-muted-foreground">
+                      …and {step.skipped_input_summary.count - step.skipped_input_summary.labels.length} more
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           <SummaryLabels title="Output" summary={step.output_summary} />
           {step.job_id && (
             <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -271,6 +346,16 @@ export function FlowExecutionView({ executionId }: { executionId: string }) {
             Targets: {data.target_labels.join(', ')}
           </p>
         )}
+        {data.max_step_inputs !== null &&
+          (data.max_step_inputs > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Per-step input cap: {data.max_step_inputs}
+            </p>
+          ) : (
+            <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
+              No per-step input cap (unlimited)
+            </p>
+          ))}
         {summary && (
           <div className="flex flex-wrap gap-1.5">
             <Badge variant="secondary">{summary.succeeded} succeeded</Badge>
@@ -282,6 +367,22 @@ export function FlowExecutionView({ executionId }: { executionId: string }) {
             )}
             {summary.skipped > 0 && (
               <Badge variant="secondary">{summary.skipped} skipped</Badge>
+            )}
+            {(summary.skipped_inputs ?? 0) > 0 && (
+              <Badge
+                variant="outline"
+                className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+              >
+                {summary.skipped_inputs} inputs cap-skipped
+              </Badge>
+            )}
+            {(summary.timed_out_steps ?? 0) > 0 && (
+              <Badge
+                variant="outline"
+                className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+              >
+                {summary.timed_out_steps} timed out
+              </Badge>
             )}
             <Badge variant="secondary">+{summary.created_nodes} nodes</Badge>
             <Badge variant="secondary">+{summary.created_edges} edges</Badge>

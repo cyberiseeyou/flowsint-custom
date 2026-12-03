@@ -1,4 +1,10 @@
-import { createFileRoute, Link, useLoaderData } from '@tanstack/react-router'
+import {
+  createFileRoute,
+  Link,
+  useLoaderData,
+  useNavigate,
+  useRouterState
+} from '@tanstack/react-router'
 import GraphPanel from '@/components/sketches'
 import { sketchService } from '@/api/sketch-service'
 import { useQuery } from '@tanstack/react-query'
@@ -56,6 +62,45 @@ const GraphPageContent = () => {
     }
     setActions({ refetchGraph: refetchWithCallback })
   }, [refetch, setActions, id, data])
+
+
+  // Deep-link focus (?focus=<node uuid>): global search lands here.
+  // Select the node and center the canvas once layout positions exist,
+  // then clear the param so refreshes do not re-trigger it.
+  const navigate = useNavigate()
+  const searchStr = useRouterState({ select: (s) => s.location.searchStr })
+  const nodes = useGraphStore((s) => s.nodes)
+  const setCurrentNodeId = useGraphStore((s) => s.setCurrentNodeId)
+  const centerOnNode = useGraphControls((s) => s.centerOnNode)
+  useEffect(() => {
+    if (type !== 'graph') return
+    const focus = new URLSearchParams(searchStr).get('focus')
+    if (!focus || nodes.length === 0) return
+    const node = nodes.find((n) => n.uuid === focus || n.id === focus)
+    if (!node) return
+    setCurrentNodeId(node.id)
+    let attempts = 0
+    const timer = setInterval(() => {
+      attempts += 1
+      const current = useGraphStore
+        .getState()
+        .nodes.find((n) => n.id === node.id)
+      if (current && current.x !== undefined && current.y !== undefined) {
+        centerOnNode(current.x, current.y)
+        clearInterval(timer)
+      } else if (attempts >= 10) {
+        clearInterval(timer)
+      }
+    }, 200)
+    navigate({
+      to: '/dashboard/investigations/$investigationId/$type/$id',
+      params: { investigationId, type, id },
+      search: {},
+      replace: true
+    })
+    return () => clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [type, searchStr, nodes.length > 0])
 
   if (type === 'graph') {
     return <GraphPanel isLoading={isLoading} isRefetching={isRefetching} graphData={data} />

@@ -17,6 +17,27 @@ export interface RenderContext {
   // Selected edges as Set for O(1) lookup
   selectedEdgeIds: Set<string>
 
+  // --- Declutter (Wave 2): focus mode, edge visibility, semantic zoom ---
+  /** True when focus mode is active and ego sets are non-empty. */
+  focusActive: boolean
+  /** Node ids inside the focus ego network (full strength). */
+  egoNodeIds: Set<string>
+  /** Node ids on a focus->primary path (full strength + accent ring). */
+  pathNodeIds: Set<string>
+  /** Link keys (`${a}-${b}`, both directions) on focus->primary paths. */
+  pathLinkKeys: Set<string>
+  /** Edge labels hidden by the edge-type toggles. */
+  hiddenEdgeTypes: Set<string>
+  /** Only render edges whose endpoints are both selected (plus selected/current edges). */
+  selectionEdgesOnly: boolean
+  /** Selected node ids (for selectionEdgesOnly). */
+  selectedNodeIds: Set<string>
+  /**
+   * Semantic zoom tier: overview = important labels only;
+   * mid = important labels + mock labels; detail = everything.
+   */
+  labelTier: 'overview' | 'mid' | 'detail'
+
   // Theme-resolved colors
   themeBgFill: string
   themeSubtleBorder: string
@@ -31,12 +52,36 @@ export interface RenderContext {
   dimmedColorCache: Map<string, string>
 }
 
+export interface DeclutterRenderState {
+  focusActive: boolean
+  egoNodeIds: Set<string>
+  pathNodeIds: Set<string>
+  pathLinkKeys: Set<string>
+  hiddenEdgeTypes: Set<string>
+  selectionEdgesOnly: boolean
+  selectedNodeIds: Set<string>
+}
+
+const EMPTY_DECLUTTER: DeclutterRenderState = {
+  focusActive: false,
+  egoNodeIds: new Set(),
+  pathNodeIds: new Set(),
+  pathLinkKeys: new Set(),
+  hiddenEdgeTypes: new Set(),
+  selectionEdgesOnly: false,
+  selectedNodeIds: new Set()
+}
+
+/** Zoom below this = overview tier (important labels only). */
+export const OVERVIEW_ZOOM_THRESHOLD = 0.7
+
 export const createRenderContext = (
   globalScale: number,
   highlightNodes: Set<string>,
   highlightLinks: Set<string>,
   selectedEdges: { id: string }[],
-  theme: string
+  theme: string,
+  declutter: DeclutterRenderState = EMPTY_DECLUTTER
 ): RenderContext => {
   const isLight = theme === 'light'
 
@@ -46,6 +91,20 @@ export const createRenderContext = (
     globalScale,
 
     selectedEdgeIds: new Set(selectedEdges.map((e) => e.id)),
+
+    focusActive: declutter.focusActive,
+    egoNodeIds: declutter.egoNodeIds,
+    pathNodeIds: declutter.pathNodeIds,
+    pathLinkKeys: declutter.pathLinkKeys,
+    hiddenEdgeTypes: declutter.hiddenEdgeTypes,
+    selectionEdgesOnly: declutter.selectionEdgesOnly,
+    selectedNodeIds: declutter.selectedNodeIds,
+    labelTier:
+      globalScale > CONSTANTS.ZOOM_NODE_DETAIL_THRESHOLD
+        ? 'detail'
+        : globalScale > OVERVIEW_ZOOM_THRESHOLD
+          ? 'mid'
+          : 'overview',
 
     themeBgFill: isLight ? '#FFFFFF' : '#1a1a1a',
     themeSubtleBorder: isLight

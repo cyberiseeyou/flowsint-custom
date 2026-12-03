@@ -8,6 +8,18 @@ interface MinimapCanvasProps {
   graphRef: React.RefObject<any>
   canvasWidth: number
   canvasHeight: number
+  /** Focus ego set: nodes outside render faint. */
+  egoNodeIds?: Set<string>
+  /** Focus->primary path nodes: rendered with an accent ring. */
+  pathNodeIds?: Set<string>
+}
+
+interface MinimapProjection {
+  worldMinX: number
+  worldMinY: number
+  scale: number
+  offsetX: number
+  offsetY: number
 }
 
 const MinimapCanvas = ({
@@ -16,10 +28,14 @@ const MinimapCanvas = ({
   height = 120,
   graphRef,
   canvasWidth,
-  canvasHeight
+  canvasHeight,
+  egoNodeIds,
+  pathNodeIds
 }: MinimapCanvasProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const animationFrameRef = useRef<number | null>(null)
+  const projectionRef = useRef<MinimapProjection | null>(null)
+  const draggingRef = useRef(false)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -104,21 +120,34 @@ const MinimapCanvas = ({
           (x - worldMinX) * scale + offsetX,
           (y - worldMinY) * scale + offsetY
         ]
+        projectionRef.current = { worldMinX, worldMinY, scale, offsetX, offsetY }
 
         // Clear canvas
         ctx.clearRect(0, 0, width, height)
 
-        // Draw nodes
-        const nodeRadius = .75
+        // Draw nodes (cluster supernodes bigger; focus-dimmed faint)
         for (const node of nodes) {
           if (typeof node.x !== 'number' || typeof node.y !== 'number') continue
 
           const [cx, cy] = project(node.x, node.y)
+          const isCluster = node.nodeProperties?.__clusterVirtual === true
+          const isDimmed =
+            egoNodeIds && !egoNodeIds.has(node.id) && !pathNodeIds?.has(node.id)
 
           ctx.beginPath()
-          ctx.arc(cx, cy, nodeRadius, 0, 2 * Math.PI)
+          ctx.arc(cx, cy, isCluster ? 2.6 : 0.75, 0, 2 * Math.PI)
           ctx.fillStyle = node.nodeColor || '#888'
+          ctx.globalAlpha = isDimmed ? 0.25 : 1
           ctx.fill()
+          ctx.globalAlpha = 1
+
+          if (isCluster || pathNodeIds?.has(node.id)) {
+            ctx.beginPath()
+            ctx.arc(cx, cy, isCluster ? 3.6 : 2.2, 0, 2 * Math.PI)
+            ctx.strokeStyle = 'rgba(255, 115, 0, 0.9)'
+            ctx.lineWidth = 1
+            ctx.stroke()
+          }
         }
 
         // Draw viewport rectangle
@@ -157,18 +186,47 @@ const MinimapCanvas = ({
         cancelAnimationFrame(animationFrameRef.current)
       }
     }
-  }, [nodes, width, height, graphRef, canvasWidth, canvasHeight])
+  }, [nodes, width, height, graphRef, canvasWidth, canvasHeight, egoNodeIds, pathNodeIds])
+
+  // Click / drag on the minimap jumps the main viewport to that spot.
+  const jumpTo = (event: React.PointerEvent<HTMLCanvasElement>, animate: boolean) => {
+    const projection = projectionRef.current
+    const canvas = canvasRef.current
+    if (!projection || !canvas || !graphRef.current?.centerAt) return
+    const rect = canvas.getBoundingClientRect()
+    const px = event.clientX - rect.left
+    const py = event.clientY - rect.top
+    const worldX = (px - projection.offsetX) / projection.scale + projection.worldMinX
+    const worldY = (py - projection.offsetY) / projection.scale + projection.worldMinY
+    graphRef.current.centerAt(worldX, worldY, animate ? 250 : 0)
+  }
 
   return (
     <div
       style={{ width, height }}
       className="absolute bottom-3 right-3 bg-background/90 backdrop-blur-sm overflow-hidden border border-border rounded-lg"
+      title="Minimap — click or drag to jump"
     >
       <canvas
         ref={canvasRef}
         width={width}
         height={height}
-        className="bg-transparent"
+        className="bg-transparent cursor-pointer touch-none"
+        onPointerDown={(e) => {
+          draggingRef.current = true
+          e.currentTarget.setPointerCapture(e.pointerId)
+          jumpTo(e, true)
+        }}
+        onPointerMove={(e) => {
+          if (draggingRef.current) jumpTo(e, false)
+        }}
+        onPointerUp={(e) => {
+          draggingRef.current = false
+          e.currentTarget.releasePointerCapture(e.pointerId)
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false
+        }}
       />
     </div>
   )

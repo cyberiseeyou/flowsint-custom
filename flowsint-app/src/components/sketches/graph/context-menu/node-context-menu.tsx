@@ -14,8 +14,14 @@ import {
   Zap,
   BadgeCheck,
   BadgeAlert,
-  SquareArrowOutUpRight
+  SquareArrowOutUpRight,
+  Focus,
+  FoldVertical,
+  UnfoldVertical,
+  Layers
 } from 'lucide-react'
+import { useDeclutterStore, useSketchDeclutter } from '@/stores/graph-declutter-store'
+import { descendantsOf } from '../utils/cluster-projection'
 import { Enricher, Flow, GraphNode } from '@/types'
 import { useLaunchFlow } from '@/hooks/use-launch-flow'
 import { useLaunchEnricher } from '@/hooks/use-launch-enricher'
@@ -134,6 +140,9 @@ export default function ContextMenu({
           <NodeActions node={node} setMenu={setMenu} />
         </div>
       </div>
+
+      {/* View actions (Wave 2 declutter): focus, subtree + type clusters */}
+      <ViewActions node={node} sketchId={sketchId} setMenu={setMenu} />
 
       {/* Tabs - editor+ only */}
       {canEdit && (
@@ -310,6 +319,85 @@ export default function ContextMenu({
     </BaseContextMenu>
   )
 }
+
+type ViewActionsProps = {
+  node: GraphNode
+  sketchId?: string
+  setMenu: (menu: any | null) => void
+}
+
+/**
+ * Declutter actions for one node: focus its ego network, collapse or
+ * expand its lineage subtree, and collapse or expand its whole type.
+ * Subtree actions only appear when the node actually has lineage
+ * descendants in this sketch.
+ */
+const ViewActions = memo(({ node, sketchId, setMenu }: ViewActionsProps) => {
+  const declutter = useSketchDeclutter(sketchId)
+  const lineageChildren = useDeclutterStore((s) =>
+    sketchId ? s.lineageChildrenBySketch[sketchId] : undefined
+  )
+  if (!sketchId) return null
+
+  const descendantCount = lineageChildren
+    ? descendantsOf(node.id, lineageChildren).size
+    : 0
+  const subtreeCollapsed = declutter.collapsedSubtrees.includes(node.id)
+  const typeCollapsed = declutter.collapsedTypes.includes(node.nodeType)
+  const isFocused = declutter.focus?.nodeId === node.id
+
+  const act = (fn: () => void) => (e: React.MouseEvent) => {
+    e.stopPropagation()
+    fn()
+    setMenu(null)
+  }
+
+  return (
+    <div className="px-2 py-1.5 border-b border-border shrink-0 flex flex-wrap gap-1">
+      <Button
+        variant="ghost"
+        size="sm"
+        className="h-6 text-[11px] px-1.5"
+        onClick={act(() =>
+          useDeclutterStore
+            .getState()
+            .setFocus(sketchId, isFocused ? null : { nodeId: node.id, depth: 2 })
+        )}
+      >
+        <Focus className="h-3 w-3 mr-1" /> {isFocused ? 'Exit focus' : 'Focus'}
+      </Button>
+      {descendantCount > 0 && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-6 text-[11px] px-1.5"
+          onClick={act(() => useDeclutterStore.getState().toggleSubtree(sketchId, node.id))}
+        >
+          {subtreeCollapsed ? (
+            <>
+              <UnfoldVertical className="h-3 w-3 mr-1" /> Expand subtree
+            </>
+          ) : (
+            <>
+              <FoldVertical className="h-3 w-3 mr-1" /> Collapse subtree ({descendantCount})
+            </>
+          )}
+        </Button>
+      )}
+      <Button
+        variant="ghost"
+        size="sm"
+        className="h-6 text-[11px] px-1.5"
+        onClick={act(() =>
+          useDeclutterStore.getState().toggleTypeCluster(sketchId, node.nodeType)
+        )}
+      >
+        <Layers className="h-3 w-3 mr-1" />
+        {typeCollapsed ? `Expand ${node.nodeType}` : `Collapse all ${node.nodeType}`}
+      </Button>
+    </div>
+  )
+})
 
 type SubActionsProps = {
   node: GraphNode

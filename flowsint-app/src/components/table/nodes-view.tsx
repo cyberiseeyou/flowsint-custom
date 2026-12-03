@@ -1,6 +1,7 @@
 import { useGraphStore } from '@/stores/graph-store'
+import { useDeclutterStore } from '@/stores/graph-declutter-store'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useRef, useState, useMemo, useCallback, memo } from 'react'
+import { useRef, useState, useMemo, useCallback, useEffect, memo } from 'react'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Search, Users, Link, Filter, Calendar } from 'lucide-react'
@@ -31,6 +32,7 @@ interface NodeItemProps {
   node: GraphNode
   onNodeClick: (node: GraphNode) => void
   isSelected: boolean
+  isHighlighted: boolean
   onSelectionChange: (node: GraphNode, checked: boolean) => void
   canEdit: boolean
 }
@@ -39,6 +41,7 @@ const NodeItem = memo(function NodeItem({
   node,
   onNodeClick,
   isSelected,
+  isHighlighted,
   onSelectionChange,
   canEdit
 }: NodeItemProps) {
@@ -76,9 +79,20 @@ const NodeItem = memo(function NodeItem({
   }, [])
 
   return (
-    <div className="px-4">
+    <div
+      className="px-4"
+      onMouseEnter={() => useDeclutterStore.getState().setHover(node.id, 'table')}
+      onMouseLeave={() => {
+        const state = useDeclutterStore.getState()
+        if (state.hoverSource === 'table' && state.hoverNodeId === node.id) {
+          state.setHover(null, null)
+        }
+      }}
+    >
       <div
-        className="grid items-center h-14 gap-3 text-sm border-b last:border-b-0"
+        className={`grid items-center h-14 gap-3 text-sm border-b last:border-b-0 ${
+          isHighlighted ? 'bg-primary/10' : ''
+        }`}
         style={{
           gridTemplateColumns: canEdit ? '24px 32px auto 1fr 140px 160px 32px' : '32px auto 1fr 140px 160px 32px'
         }}
@@ -149,8 +163,11 @@ export default function NodesTable({ nodes }: NodesTableProps) {
   const [selectedType, setSelectedType] = useState<string>('all')
   const parentRef = useRef<HTMLDivElement>(null)
   const setCurrentNodeId = useGraphStore((s) => s.setCurrentNodeId)
+  const currentNodeId = useGraphStore((s) => s.currentNodeId)
   const selectedNodes = useGraphStore((s) => s.selectedNodes)
   const setSelectedNodes = useGraphStore((s) => s.setSelectedNodes)
+  // Graph -> table sync: hovering a graph node highlights its row.
+  const hoverNodeId = useDeclutterStore((s) => s.hoverNodeId)
 
   const onNodeClick = useCallback(
     (node: GraphNode) => {
@@ -230,6 +247,16 @@ export default function NodesTable({ nodes }: NodesTableProps) {
     estimateSize: () => ITEM_HEIGHT,
     overscan: 5
   })
+
+  // Graph -> table sync: bring the current node's row into view.
+  useEffect(() => {
+    if (!currentNodeId) return
+    const index = filteredNodes.findIndex((n) => n.id === currentNodeId)
+    if (index >= 0) {
+      virtualizer.scrollToIndex(index, { align: 'auto' })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentNodeId])
 
   if (!nodes || nodes.length === 0) {
     return (
@@ -343,6 +370,7 @@ export default function NodesTable({ nodes }: NodesTableProps) {
                   node={node}
                   onNodeClick={onNodeClick}
                   isSelected={isNodeSelected(node.id)}
+                  isHighlighted={hoverNodeId === node.id || currentNodeId === node.id}
                   onSelectionChange={handleNodeSelectionChange}
                   canEdit={canEdit}
                 />
