@@ -75,6 +75,7 @@ class FlowService(BaseService):
         description: Optional[str],
         category: List[str],
         flow_schema: Dict[str, Any],
+        max_step_inputs: Optional[int] = None,
     ) -> Flow:
         new_flow = Flow(
             id=uuid4(),
@@ -82,6 +83,7 @@ class FlowService(BaseService):
             description=description,
             category=category,
             flow_schema=flow_schema,
+            max_step_inputs=max_step_inputs,
             created_at=datetime.now(timezone.utc),
             last_updated_at=datetime.now(timezone.utc),
         )

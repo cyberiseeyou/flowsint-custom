@@ -5,12 +5,46 @@ import time
 from pydantic import ValidationError
 from .enricher_base import Enricher
 from flowsint_enrichers import ENRICHER_REGISTRY
+from .flow_limits import item_sort_key, resolve_max_step_inputs
 from .types import FlowBranch, FlowStep
 from .logger import Logger
 from ..utils import to_json_serializable
 import asyncio
 import json
 import os
+
+
+def apply_input_cap(inputs: Any, cap: int) -> tuple:
+    """Split a step's inputs into processed and cap-skipped items.
+
+    The cap bounds how many items one flow step processes, so a
+    prolific upstream enricher cannot hand the next step an
+    unbounded workload. Skipped items are returned separately
+    for recording (reason ``input_cap``); their graph nodes
+    already exist — only this step's processing is capped.
+
+    Ordering is deterministic: when the cap bites, items are
+    ordered by label (ties broken on string form, see
+    :func:`flowsint_core.core.flow_limits.item_sort_key`) and
+    the first ``cap`` are processed, so re-runs of the same
+    flow over the same data process the same subset. Inputs at
+    or under the cap keep their upstream order untouched.
+
+    Args:
+        inputs: The step's input payload (usually a list of
+            entity dicts; dicts/scalars count as one item).
+        cap: Maximum items to process; ``0`` means unlimited.
+
+    Returns:
+        ``(kept, skipped)`` — the inputs to execute with and
+        the items held back by the cap (empty when uncapped).
+    """
+    if cap <= 0 or not isinstance(inputs, (list, tuple)):
+        return inputs, []
+    if len(inputs) <= cap:
+        return inputs, []
+    ordered = sorted(inputs, key=item_sort_key)
+    return ordered[:cap], ordered[cap:]
 
 
 def enricher_name_from_node_id(node_id: str) -> str:
@@ -41,6 +75,13 @@ class FlowOrchestrator(Enricher):
     receives lifecycle hooks around every step so flow runs are
     persisted as queryable executions with per-step jobs.
     Recorder failures never break the flow.
+
+    Each step processes at most ``max_step_inputs`` input items
+    (resolved via
+    :func:`flowsint_core.core.flow_limits.resolve_max_step_inputs`;
+    0 = unlimited). Items beyond the cap are recorded as
+    skipped with reason ``input_cap`` and never reach the
+    enricher, bounding fan-out from prolific upstream steps.
     """
 
     def __init__(
@@ -50,10 +91,12 @@ class FlowOrchestrator(Enricher):
         enricher_branches: List[FlowBranch],
         vault=None,
         step_recorder: Optional[Any] = None,
+        max_step_inputs: Optional[int] = None,
     ):
         super().__init__(sketch_id, scan_id, vault=vault)
         self.enricher_branches = enricher_branches
         self.step_recorder = step_recorder
+        self.max_step_inputs = resolve_max_step_inputs(max_step_inputs)
         self.enrichers = {}  # Map of nodeId -> enricher instance
         self.execution_log_file = None  # Path to the execution log file
         self._create_execution_log()
@@ -371,7 +414,9 @@ class FlowOrchestrator(Enricher):
 
     # -- step recorder hooks (fail-soft) ------------------------
 
-    def _record_step_started(self, branch, step, enricher_name, inputs):
+    def _record_step_started(
+        self, branch, step, enricher_name, inputs, skipped_inputs=None
+    ):
         """Notify the recorder a step is starting; returns step id."""
         if self.step_recorder is None:
             return None
@@ -383,6 +428,8 @@ class FlowOrchestrator(Enricher):
                 enricher_name=enricher_name,
                 depth=max(int(getattr(step, "depth", 1) or 1) - 1, 0),
                 inputs=inputs,
+                skipped_inputs=skipped_inputs or [],
+                max_step_inputs=self.max_step_inputs,
             )
         except Exception as exc:
             Logger.error(
@@ -450,7 +497,11 @@ class FlowOrchestrator(Enricher):
         its own branch (downstream steps are recorded as
         skipped) — other branches still run. When the
         investigator stops AI work on the sketch, every
-        remaining step is skipped.
+        remaining step is skipped. Each step's inputs are
+        bounded by the per-step input cap (see
+        :func:`apply_input_cap`); cap-skipped items are
+        recorded on the step, and downstream steps receive
+        only the capped step's outputs.
         """
         # Update execution log to indicate scan has started
         self._update_execution_log(None, "running")
@@ -563,8 +614,40 @@ class FlowOrchestrator(Enricher):
                     branch_results["steps"].append(step_result)
                     continue
 
+                # Per-step input cap: bound fan-out from a
+                # prolific upstream step. Skipped items are
+                # recorded (reason input_cap), never silently
+                # dropped; their nodes stay in the graph.
+                enricher_inputs, cap_skipped = apply_input_cap(
+                    enricher_inputs, self.max_step_inputs
+                )
+                if cap_skipped:
+                    cap_info = {
+                        "cap": self.max_step_inputs,
+                        "processed": len(enricher_inputs),
+                        "skipped": len(cap_skipped),
+                        "reason": "input_cap",
+                    }
+                    step_result["input_cap"] = cap_info
+                    log_entry["input_cap"] = cap_info
+                    log_entry["inputs"] = to_json_serializable(enricher_inputs)
+                    Logger.info(
+                        self.sketch_id,
+                        {
+                            "message": (
+                                f"Step {enricher_name} capped at "
+                                f"{self.max_step_inputs} inputs "
+                                f"({len(cap_skipped)} skipped)"
+                            )
+                        },
+                    )
+
                 step_id = self._record_step_started(
-                    branch, step, enricher_name, enricher_inputs
+                    branch,
+                    step,
+                    enricher_name,
+                    enricher_inputs,
+                    skipped_inputs=cap_skipped,
                 )
                 try:
                     # Check if we already have results for this enricher with these inputs

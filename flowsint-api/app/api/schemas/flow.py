@@ -1,5 +1,5 @@
 from .base import ORMBase
-from pydantic import UUID4, BaseModel
+from pydantic import UUID4, BaseModel, Field
 from typing import Optional
 from datetime import datetime
 from typing import List, Optional, Dict, Any
@@ -10,6 +10,9 @@ class FlowCreate(BaseModel):
     description: Optional[str] = None
     category: Optional[List[str]] = None
     flow_schema: Optional[Dict[str, Any]] = None
+    # Per-step input cap (fan-out bound). None = env/default
+    # (200); 0 = unlimited.
+    max_step_inputs: Optional[int] = Field(default=None, ge=0)
 
 
 class FlowRead(ORMBase):
@@ -18,6 +21,7 @@ class FlowRead(ORMBase):
     description: Optional[str]
     category: Optional[List[str]]
     flow_schema: Optional[Dict[str, Any]]
+    max_step_inputs: Optional[int] = None
     created_at: datetime
     last_updated_at: datetime
     # List enrichment (populated by GET /flows; null elsewhere):
@@ -26,6 +30,9 @@ class FlowRead(ORMBase):
     step_count: Optional[int] = None
     seeded: Optional[bool] = None
     last_execution: Optional[Dict[str, Any]] = None
+    # The cap that will actually apply at launch (flow setting
+    # resolved through env/default); 0 = unlimited.
+    effective_max_step_inputs: Optional[int] = None
 
 
 class FlowStepExecutionRead(BaseModel):
@@ -46,6 +53,11 @@ class FlowStepExecutionRead(BaseModel):
     created_node_ids: List[str]
     input_summary: Optional[Dict[str, Any]]
     output_summary: Optional[Dict[str, Any]]
+    # Inputs held back by the per-step cap (reason input_cap)
+    # and the derived over-budget flag for this step.
+    skipped_input_count: Optional[int] = None
+    skipped_input_summary: Optional[Dict[str, Any]] = None
+    timed_out: bool = False
     error: Optional[str]
     started_at: Optional[str]
     completed_at: Optional[str]
@@ -62,6 +74,8 @@ class FlowExecutionRead(BaseModel):
     status: str
     target_node_uuids: List[str]
     target_labels: List[str]
+    # Effective per-step input cap snapshotted at launch.
+    max_step_inputs: Optional[int] = None
     summary: Optional[Dict[str, Any]]
     error: Optional[str]
     created_by: Optional[str]
@@ -83,3 +97,4 @@ class FlowUpdate(BaseModel):
     description: Optional[str] = None
     category: Optional[List[str]] = None
     flow_schema: Optional[Dict[str, Any]] = None
+    max_step_inputs: Optional[int] = Field(default=None, ge=0)

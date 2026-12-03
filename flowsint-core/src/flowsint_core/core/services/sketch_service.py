@@ -194,6 +194,11 @@ class SketchService(BaseService):
             graph_service = create_graph_service(
                 sketch_id=str(sketch_id), enable_batching=False
             )
+            from .undo_service import capture_node_edit_payload
+
+            undo_payload = capture_node_edit_payload(
+                graph_service, node_id, updates
+            )
             updated_element_id = graph_service.update_node(
                 element_id=node_id, updates=updates
             )
@@ -204,6 +209,14 @@ class SketchService(BaseService):
         if not updated_element_id:
             raise NotFoundError("Node not found or not accessible")
 
+        if undo_payload:
+            from .undo_service import record_undo_action_safe
+
+            record_undo_action_safe(
+                self._db, sketch_id, user_id, "node_edit",
+                f"Edit node '{undo_payload.get('label') or node_id}'",
+                undo_payload,
+            )
         return {"status": "node updated", "node": {"id": updated_element_id}}
 
     def update_node_positions(
@@ -234,11 +247,28 @@ class SketchService(BaseService):
             graph_service = create_graph_service(
                 sketch_id=str(sketch_id), enable_batching=False
             )
+            from .undo_service import capture_node_delete_payload
+
+            undo_payload = capture_node_delete_payload(graph_service, node_ids)
             deleted_count = graph_service.delete_nodes(node_ids)
         except Exception as e:
             print(f"Node deletion error: {e}")
             raise DatabaseError("Failed to delete nodes")
 
+        if deleted_count and undo_payload.get("nodes"):
+            from .undo_service import record_undo_action_safe
+
+            labels = ", ".join(
+                str(n.get("label") or n.get("element_id"))
+                for n in undo_payload["nodes"][:3]
+            )
+            record_undo_action_safe(
+                self._db, sketch_id, user_id, "node_delete",
+                f"Delete node '{labels}'"
+                if len(undo_payload["nodes"]) == 1
+                else f"Delete {len(undo_payload['nodes'])} nodes ({labels})",
+                undo_payload,
+            )
         return {"status": "nodes deleted", "count": deleted_count}
 
     def delete_relationships(
@@ -249,11 +279,28 @@ class SketchService(BaseService):
             graph_service = create_graph_service(
                 sketch_id=str(sketch_id), enable_batching=False
             )
+            from .undo_service import capture_edge_delete_payload
+
+            undo_payload = capture_edge_delete_payload(
+                graph_service, relationship_ids
+            )
             deleted_count = graph_service.delete_relationships(relationship_ids)
         except Exception as e:
             print(f"Relationship deletion error: {e}")
             raise DatabaseError("Failed to delete relationships")
 
+        if deleted_count and undo_payload.get("edges"):
+            from .undo_service import record_undo_action_safe
+
+            first = undo_payload["edges"][0]
+            record_undo_action_safe(
+                self._db, sketch_id, user_id, "edge_delete",
+                f"Delete relationship '{first.get('label')}' "
+                f"({first.get('source_label')} → {first.get('target_label')})"
+                if len(undo_payload["edges"]) == 1
+                else f"Delete {len(undo_payload['edges'])} relationships",
+                undo_payload,
+            )
         return {"status": "relationships deleted", "count": deleted_count}
 
     def update_relationship(
@@ -269,6 +316,11 @@ class SketchService(BaseService):
             graph_service = create_graph_service(
                 sketch_id=str(sketch_id), enable_batching=False
             )
+            from .undo_service import capture_edge_edit_payload
+
+            undo_payload = capture_edge_edit_payload(
+                graph_service, relationship_id, dict(data or {})
+            )
             result = graph_service.update_relationship(
                 element_id=relationship_id, properties=data
             )
@@ -279,6 +331,16 @@ class SketchService(BaseService):
         if not result:
             raise NotFoundError("Relationship not found or not accessible")
 
+        if undo_payload:
+            from .undo_service import record_undo_action_safe
+
+            if result.get("id"):
+                undo_payload["element_id"] = str(result["id"])
+            record_undo_action_safe(
+                self._db, sketch_id, user_id, "edge_edit",
+                f"Edit relationship '{undo_payload['after'].get('label')}'",
+                undo_payload,
+            )
         return {
             "status": "relationship updated",
             "relationship": {
@@ -315,6 +377,9 @@ class SketchService(BaseService):
             graph_service = create_graph_service(
                 sketch_id=str(sketch_id), enable_batching=False
             )
+            from .undo_service import capture_merge_ui_before
+
+            undo_before = capture_merge_ui_before(graph_service, old_node_ids)
             new_node_element_id = graph_service.merge_nodes(
                 old_node_ids=old_node_ids,
                 new_node_data=properties,
@@ -327,6 +392,24 @@ class SketchService(BaseService):
         if not new_node_element_id:
             raise DatabaseError("Failed to merge nodes")
 
+        try:
+            from .undo_service import finalize_merge_ui_payload, record_undo_action_safe
+
+            undo_payload = finalize_merge_ui_payload(
+                graph_service, undo_before, new_node_element_id
+            )
+            old_labels = ", ".join(
+                str(n.get("label") or n.get("element_id"))
+                for n in undo_payload.get("old_nodes") or []
+            )
+            record_undo_action_safe(
+                self._db, sketch_id, user_id, "merge_ui",
+                f"Merge {old_labels} into "
+                f"'{undo_payload.get('new_node_label') or 'Merged Node'}'",
+                undo_payload,
+            )
+        except Exception as e:  # noqa: BLE001 - undo recording is best-effort
+            print(f"Merge undo record skipped: {e}")
         return {
             "status": "nodes merged",
             "count": len(old_node_ids),

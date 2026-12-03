@@ -15,6 +15,8 @@ class FakeRecorder:
 
     def __init__(self, stopped=False):
         self.started = []
+        self.started_inputs = []
+        self.cap_skipped = []
         self.finished = []
         self.failed = []
         self.skipped = []
@@ -25,9 +27,12 @@ class FakeRecorder:
         return self._stopped
 
     def step_started(self, branch_id, branch_name, node_id, enricher_name,
-                     depth, inputs):
+                     depth, inputs, skipped_inputs=None,
+                     max_step_inputs=None):
         self._counter += 1
         self.started.append(enricher_name)
+        self.started_inputs.append(inputs)
+        self.cap_skipped.append(list(skipped_inputs or []))
         return uuid.uuid4()
 
     def step_finished(self, step_id, outputs, enricher=None, cache_hit=False):

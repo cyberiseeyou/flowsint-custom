@@ -129,9 +129,11 @@ class FlowExecutionStatus(str, Enum):
     """Lifecycle of one flow execution (a saved flow run once).
 
     PARTIAL is terminal: at least one step produced a usable
-    result and at least one step failed, was incomplete, or was
-    skipped. CANCELLED means the investigator stopped AI work on
-    the sketch mid-run; steps that already ran keep their data.
+    result and at least one step failed, was incomplete, was
+    skipped, had inputs held back by the per-step cap, or
+    exceeded the step time budget. CANCELLED means the
+    investigator stopped AI work on the sketch mid-run; steps
+    that already ran keep their data.
     """
 
     QUEUED = "queued"

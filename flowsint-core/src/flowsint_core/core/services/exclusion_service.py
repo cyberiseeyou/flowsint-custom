@@ -550,6 +550,13 @@ class ExclusionService(BaseService):
             for n in deleted_nodes
         ]
         result["wrong_sources"] = wrong_sources
+        from .undo_service import record_undo_action_safe
+
+        record_undo_action_safe(
+            self._session, sketch_id, user_id, "exclusion_create",
+            f"Exclude wrong person '{fingerprint_v.get('name') or 'candidate'}'",
+            {"exclusion_id": str(record.id)},
+        )
         return result
 
     def revoke_exclusion(
@@ -611,6 +618,73 @@ class ExclusionService(BaseService):
         result = _serialize_exclusion(record)
         result["restored_nodes"] = restored_nodes
         result["restored_edges"] = restored_edges
+        return result
+
+    def reapply_exclusion(
+        self,
+        sketch_id: UUID,
+        exclusion_id: UUID,
+        user_id: Optional[UUID],
+    ) -> Dict[str, Any]:
+        """Re-apply a revoked exclusion (redo of an exclusion undo).
+
+        Soft-deletes the snapshot's nodes/edges again and marks the
+        exclusion active. The fingerprint gate resumes rejecting the
+        candidate immediately.
+
+        Raises:
+            NotFoundError: Exclusion not found in the sketch.
+            ValidationError: Exclusion is not revoked.
+        """
+        self._require_sketch_permission(sketch_id, user_id, ["write"])
+        record = (
+            self._session.query(CandidateExclusion)
+            .filter(
+                CandidateExclusion.id == exclusion_id,
+                CandidateExclusion.sketch_id == sketch_id,
+            )
+            .first()
+        )
+        if record is None:
+            raise NotFoundError(f"exclusion {exclusion_id} not found")
+        if record.status == "active":
+            raise ValidationError("exclusion is already active")
+        snapshot = record.snapshot or {}
+        node_ids = [
+            str(n["element_id"])
+            for n in snapshot.get("nodes") or []
+            if n.get("element_id")
+        ]
+        edge_ids = [
+            str(e["element_id"])
+            for e in snapshot.get("edges") or []
+            if e.get("element_id")
+        ]
+        graph_service = create_graph_service(
+            sketch_id=str(sketch_id), enable_batching=False
+        )
+        deleted_nodes = graph_service.delete_nodes(node_ids) if node_ids else 0
+        deleted_edges = (
+            graph_service.delete_relationships(edge_ids) if edge_ids else 0
+        )
+        record.status = "active"
+        self._session.commit()
+        self._session.refresh(record)
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            "Wrong-person exclusion re-applied",
+            detail=(
+                f"Soft-deleted {deleted_nodes} node(s) and "
+                f"{deleted_edges} edge(s) again."
+            ),
+            meta={"exclusion_id": str(record.id)},
+            status=ActivityStatus.DONE,
+        )
+        result = _serialize_exclusion(record)
+        result["deleted_nodes"] = deleted_nodes
+        result["deleted_edges"] = deleted_edges
         return result
 
     def _write_summary_document(

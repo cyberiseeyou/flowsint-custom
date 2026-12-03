@@ -89,6 +89,9 @@ from .exclusion_service import (
     create_exclusion_service,
 )
 from .lineage_service import LineageService, create_lineage_service
+from .provenance_service import ProvenanceService, create_provenance_service
+from .search_service import GlobalSearchService, create_global_search_service
+from .undo_service import UndoService, create_undo_service
 from .scan_service import ScanService, create_scan_service
 from .sketch_service import SketchService, create_sketch_service
 from .template_generator_service import (
@@ -188,6 +191,12 @@ __all__ = [
     "create_review_service",
     "SubjectService",
     "create_subject_service",
+    "ProvenanceService",
+    "create_provenance_service",
+    "GlobalSearchService",
+    "create_global_search_service",
+    "UndoService",
+    "create_undo_service",
     # Vault
     "VaultService",
     "create_vault_service",

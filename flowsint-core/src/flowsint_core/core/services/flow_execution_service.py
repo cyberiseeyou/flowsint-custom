@@ -20,6 +20,16 @@ Investigator stop controls apply between steps: when AI work
 is stopped on the sketch, remaining steps are recorded as
 SKIPPED and the execution closes as CANCELLED. Data from
 steps that already ran is kept.
+
+Fan-out is bounded by the per-step input cap (see
+``core.flow_limits``): the effective cap is snapshotted on
+the execution at launch, inputs beyond it are recorded on
+the step as skipped with reason ``input_cap``, and an
+execution with cap-skipped or over-budget (timed-out) steps
+finalizes as PARTIAL rather than SUCCEEDED. The step time
+budget is derived on read — a running step past the budget
+serializes as timed-out — and never kills the underlying
+job, which keeps its own lifecycle.
 """
 from __future__ import annotations
 
@@ -32,6 +42,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ..enums import FlowExecutionStatus, FlowStepStatus
+from ..flow_limits import item_label, resolve_max_step_inputs, step_timeout
 from ..models import Flow, FlowExecution, FlowStepExecution
 from ..repositories import (
     FlowExecutionRepository,
@@ -42,40 +53,11 @@ from .base import BaseService
 from .exceptions import NotFoundError
 
 _MAX_SUMMARY_ITEMS = 10
-_MAX_LABEL_CHARS = 120
-_LABEL_FIELDS = (
-    "nodeLabel",
-    "domain",
-    "email",
-    "value",
-    "username",
-    "ip",
-    "url",
-    "name",
-    "first_name",
-    "phone",
-    "address",
-)
 
 
 def _item_label(item: Any) -> str:
     """Best-effort one-line label for a flow input/output item."""
-    data: Any = item
-    if hasattr(item, "model_dump"):
-        try:
-            data = item.model_dump(mode="json")
-        except Exception:
-            data = str(item)
-    if isinstance(data, dict):
-        for field in _LABEL_FIELDS:
-            value = data.get(field)
-            if value:
-                label = str(value)
-                if field == "first_name" and data.get("last_name"):
-                    label = f"{label} {data['last_name']}"
-                return label[:_MAX_LABEL_CHARS]
-        return str(data)[:_MAX_LABEL_CHARS]
-    return str(data)[:_MAX_LABEL_CHARS]
+    return item_label(item)
 
 
 def summarize_items(items: Any) -> Dict[str, Any]:
@@ -103,6 +85,63 @@ def summarize_items(items: Any) -> Dict[str, Any]:
             summary["truncated"] = True
         return summary
     return {"count": 1, "labels": [_item_label(items)]}
+
+
+def summarize_skipped_inputs(
+    skipped: List[Any], cap: Optional[int]
+) -> Dict[str, Any]:
+    """Bounded record of inputs held back by the per-step cap.
+
+    Args:
+        skipped: The items the cap skipped for one step.
+        cap: The cap that applied (0/None only when uncapped,
+            in which case there is nothing to summarize).
+
+    Returns:
+        Dict with ``reason`` (``input_cap``), the ``cap``,
+        total ``count``, up to ten sample ``labels``, and
+        ``truncated`` when samples were cut.
+    """
+    summary: Dict[str, Any] = {
+        "reason": "input_cap",
+        "cap": cap,
+        "count": len(skipped),
+        "labels": [_item_label(i) for i in skipped[:_MAX_SUMMARY_ITEMS]],
+    }
+    if len(skipped) > _MAX_SUMMARY_ITEMS:
+        summary["truncated"] = True
+    return summary
+
+
+def step_timed_out(
+    step: FlowStepExecution, now: Optional[datetime] = None
+) -> bool:
+    """True when a step exceeded the flow step time budget.
+
+    Derived, never persisted: a completed step is timed out
+    when its recorded duration exceeds the budget; a running
+    step is timed out once its elapsed time does. The budget
+    is a display/status guard — the underlying job is never
+    killed by it.
+
+    Args:
+        step: The step execution to evaluate.
+        now: Reference time for running steps (defaults to
+            the current UTC time).
+
+    Returns:
+        Whether the step is over budget.
+    """
+    budget_ms = int(step_timeout().total_seconds() * 1000)
+    if step.duration_ms is not None:
+        return step.duration_ms > budget_ms
+    if step.status == FlowStepStatus.RUNNING.value and step.started_at:
+        started = step.started_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        reference = now or datetime.now(timezone.utc)
+        return (reference - started).total_seconds() * 1000 > budget_ms
+    return False
 
 
 def _count_items(items: Any) -> int:
@@ -139,6 +178,11 @@ def serialize_step(step: FlowStepExecution) -> Dict[str, Any]:
         "created_node_ids": list(step.created_node_ids or []),
         "input_summary": step.input_summary,
         "output_summary": step.output_summary,
+        "skipped_input_count": step.skipped_input_count,
+        "skipped_input_summary": step.skipped_input_summary,
+        # Derived on read: the step ran (or is running) past
+        # the step time budget. The job itself is untouched.
+        "timed_out": step_timed_out(step),
         "error": step.error,
         "started_at": _iso(step.started_at),
         "completed_at": _iso(step.completed_at),
@@ -167,6 +211,7 @@ def serialize_execution(
         "status": execution.status,
         "target_node_uuids": list(execution.target_node_uuids or []),
         "target_labels": list(execution.target_labels or []),
+        "max_step_inputs": execution.max_step_inputs,
         "summary": execution.summary,
         "error": execution.error,
         "created_by": str(execution.created_by) if execution.created_by else None,
@@ -208,6 +253,7 @@ class FlowExecutionService(BaseService):
         target_node_uuids: List[str],
         target_labels: Optional[List[str]] = None,
         created_by: Optional[UUID] = None,
+        max_step_inputs: Optional[int] = None,
     ) -> FlowExecution:
         """Create a QUEUED execution at launch time.
 
@@ -217,11 +263,17 @@ class FlowExecutionService(BaseService):
             target_node_uuids: Graph node uuids selected as inputs.
             target_labels: Human-readable target labels.
             created_by: Launching user.
+            max_step_inputs: Effective per-step input cap to
+                snapshot; resolved from the flow's setting
+                (then env/default) when not given.
 
         Returns:
             The created execution.
         """
         sketch = self._sketch_repo.get_by_id(sketch_id)
+        effective_cap = resolve_max_step_inputs(
+            flow.max_step_inputs if max_step_inputs is None else max_step_inputs
+        )
         execution = FlowExecution(
             flow_id=flow.id,
             flow_name=flow.name,
@@ -230,6 +282,7 @@ class FlowExecutionService(BaseService):
             status=FlowExecutionStatus.QUEUED.value,
             target_node_uuids=list(target_node_uuids or []),
             target_labels=list(target_labels or []),
+            max_step_inputs=effective_cap,
             created_by=created_by,
         )
         self._execution_repo.add(execution)
@@ -283,12 +336,23 @@ class FlowExecutionService(BaseService):
         }
         created_nodes = sum(s.created_node_count or 0 for s in steps)
         created_edges = sum(s.created_edge_count or 0 for s in steps)
+        # Cap-skipped and over-budget steps produced usable
+        # results but did not cover everything: they make the
+        # execution partial, never failed.
+        capped_steps = sum(
+            1 for s in steps if (s.skipped_input_count or 0) > 0
+        )
+        skipped_inputs = sum(s.skipped_input_count or 0 for s in steps)
+        timed_out_steps = sum(1 for s in steps if step_timed_out(s))
         execution.summary = {
             "total_steps": len(steps),
             "succeeded": counts[FlowStepStatus.SUCCEEDED.value],
             "incomplete": counts[FlowStepStatus.INCOMPLETE.value],
             "failed": counts[FlowStepStatus.FAILED.value],
             "skipped": counts[FlowStepStatus.SKIPPED.value],
+            "capped_steps": capped_steps,
+            "skipped_inputs": skipped_inputs,
+            "timed_out_steps": timed_out_steps,
             "created_nodes": created_nodes,
             "created_edges": created_edges,
         }
@@ -306,6 +370,8 @@ class FlowExecutionService(BaseService):
                 counts[FlowStepStatus.FAILED.value]
                 + counts[FlowStepStatus.SKIPPED.value]
                 + counts[FlowStepStatus.INCOMPLETE.value]
+                + capped_steps
+                + timed_out_steps
             )
             if usable == 0:
                 execution.status = FlowExecutionStatus.FAILED.value
@@ -526,8 +592,23 @@ class FlowStepRecorder:
         enricher_name: str,
         depth: int,
         inputs: Any,
+        skipped_inputs: Optional[List[Any]] = None,
+        max_step_inputs: Optional[int] = None,
     ) -> Optional[UUID]:
         """Open a step: create its job and snapshot the graph.
+
+        Args:
+            branch_id: Branch the step belongs to.
+            branch_name: Human-readable branch name.
+            node_id: Flow-editor node id.
+            enricher_name: Registry name of the enricher.
+            depth: Position within the branch (0-based).
+            inputs: The inputs the step will process (already
+                bounded by the per-step cap).
+            skipped_inputs: Items the cap held back from this
+                step; recorded on the step with reason
+                ``input_cap`` so they stay visible.
+            max_step_inputs: The cap that applied.
 
         Returns:
             The step id, or None when recording failed (the flow
@@ -536,6 +617,12 @@ class FlowStepRecorder:
         from . import create_enrichment_job_service
 
         summary = summarize_items(inputs)
+        skipped = list(skipped_inputs or [])
+        skipped_summary = (
+            summarize_skipped_inputs(skipped, max_step_inputs)
+            if skipped
+            else None
+        )
         job_service = create_enrichment_job_service(self._db)
         job = job_service.create_flow_step_job(
             sketch_id=uuid.UUID(self._sketch_id),
@@ -565,6 +652,8 @@ class FlowStepRecorder:
             status=FlowStepStatus.RUNNING.value,
             items_in=_count_items(inputs),
             input_summary=summary,
+            skipped_input_count=len(skipped) if skipped else None,
+            skipped_input_summary=skipped_summary,
             started_at=datetime.now(timezone.utc),
         )
         self._step_counter += 1
@@ -576,6 +665,7 @@ class FlowStepRecorder:
             "before": before,
             "edge_map_before": edge_map_before,
             "started": time.monotonic(),
+            "skipped_summary": skipped_summary,
         }
         return step.id
 
@@ -689,6 +779,33 @@ class FlowStepRecorder:
 
         return _graph_snapshot(self._sketch_id)
 
+    def _merge_cap_outcome(
+        self, job_service: Any, job_id: Any, open_state: Dict[str, Any]
+    ) -> None:
+        """Annotate a step job when the input cap held items back.
+
+        Keeps lineage honest: the job processed a capped subset,
+        and its outcome says how much was skipped and why.
+        """
+        skipped_summary = open_state.get("skipped_summary")
+        if not skipped_summary or job_id is None:
+            return
+        try:
+            job_service.merge_outcome(
+                job_id,
+                {
+                    "workflow": {
+                        "input_cap": {
+                            "cap": skipped_summary.get("cap"),
+                            "skipped": skipped_summary.get("count"),
+                            "reason": "input_cap",
+                        }
+                    }
+                },
+            )
+        except Exception:
+            pass
+
     def _finish_cache_hit(
         self,
         step: FlowStepExecution,
@@ -734,6 +851,7 @@ class FlowStepRecorder:
                     original.step_index if original else None
                 )}},
             )
+            self._merge_cap_outcome(job_service, placeholder_job_id, open_state)
         output_summary = dict(output_summary)
         if original is not None:
             output_summary["reused_from_step"] = original.step_index
@@ -806,6 +924,7 @@ class FlowStepRecorder:
             )
         if job is None:
             return len(created_ids), len(created_edge_ids), created_ids
+        self._merge_cap_outcome(job_service, job.id, open_state)
         try:
             job_service.merge_outcome(
                 job.id,
@@ -879,6 +998,7 @@ class FlowStepRecorder:
         edge_map_before = open_state.get("edge_map_before") or {}
         job_service = create_enrichment_job_service(self._db)
         job = job_service.mark_failed_by_id(job_id, error, activity=False)
+        self._merge_cap_outcome(job_service, job_id, open_state)
         created_ids: List[str] = []
         created_edge_ids: List[str] = []
         try:

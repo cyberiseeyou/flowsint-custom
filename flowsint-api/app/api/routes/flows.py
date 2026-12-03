@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from flowsint_core.core.celery import celery
+from flowsint_core.core.flow_limits import resolve_max_step_inputs
 from flowsint_core.core.graph import create_graph_service
 from flowsint_core.core.models import Profile
 from flowsint_core.core.postgre_db import get_db
@@ -122,6 +123,10 @@ def get_flows(
                 "description": flow.description,
                 "category": flow.category,
                 "flow_schema": flow.flow_schema,
+                "max_step_inputs": flow.max_step_inputs,
+                "effective_max_step_inputs": resolve_max_step_inputs(
+                    flow.max_step_inputs
+                ),
                 "created_at": flow.created_at,
                 "last_updated_at": flow.last_updated_at,
                 "input_type": fields["input_type"],
@@ -262,6 +267,7 @@ def create_flow(
         description=payload.description,
         category=payload.category,
         flow_schema=payload.flow_schema,
+        max_step_inputs=payload.max_step_inputs,
     )
 
 
@@ -354,6 +360,10 @@ async def launch_flow(
 
         # Create the execution record before dispatch so the UI
         # can open the execution view and poll it immediately.
+        # The effective per-step input cap is snapshotted on
+        # the execution and handed to the task so the run is
+        # reproducible even if the flow is edited mid-flight.
+        effective_cap = resolve_max_step_inputs(flow.max_step_inputs)
         target_labels = [
             str(entity.get("nodeLabel") or entity.get("uuid") or "")
             for entity in entities
@@ -369,6 +379,7 @@ async def launch_flow(
             target_node_uuids=target_uuids,
             target_labels=[label for label in target_labels if label],
             created_by=current_user.id,
+            max_step_inputs=effective_cap,
         )
 
         task = celery.send_task(
@@ -381,6 +392,7 @@ async def launch_flow(
                 str(flow.id),
                 flow.name,
                 str(execution.id),
+                effective_cap,
             ],
         )
         execution_service.attach_task(execution.id, task.id)

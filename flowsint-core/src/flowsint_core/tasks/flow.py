@@ -79,6 +79,7 @@ def run_flow(
     flow_id: Optional[str] = None,
     flow_name: Optional[str] = None,
     execution_id: Optional[str] = None,
+    max_step_inputs: Optional[int] = None,
 ):
     """Run a saved flow, recording a queryable execution.
 
@@ -96,6 +97,9 @@ def run_flow(
         flow_id: Saved flow id, for execution linkage.
         flow_name: Flow display name for activity events.
         execution_id: Pre-created FlowExecution id, if any.
+        max_step_inputs: Effective per-step input cap resolved
+            at launch (0 = unlimited); resolved again from
+            env/default when not given.
     """
     session = SessionLocal()
     display_name = flow_name or "Flow"
@@ -158,8 +162,19 @@ def run_flow(
                 ActivityKind.JOB_RUNNING,
                 ActivityStatus.RUNNING,
                 f"Flow '{display_name}' started",
-                detail=f"{step_count} step(s) across {len(enricher_branches)} branch(es)",
-                extra_meta={"step_count": step_count},
+                detail=(
+                    f"{step_count} step(s) across "
+                    f"{len(enricher_branches)} branch(es); "
+                    + (
+                        f"per-step input cap {max_step_inputs}"
+                        if max_step_inputs
+                        else "no per-step input cap"
+                    )
+                ),
+                extra_meta={
+                    "step_count": step_count,
+                    "max_step_inputs": max_step_inputs,
+                },
             )
 
         enricher = FlowOrchestrator(
@@ -168,6 +183,7 @@ def run_flow(
             enricher_branches=enricher_branches,
             vault=vault,
             step_recorder=recorder,
+            max_step_inputs=max_step_inputs,
         )
 
         # Use the synchronous scan method which internally handles the async operations
@@ -195,6 +211,16 @@ def run_flow(
                     f"{summary.get('skipped', 0)} skipped; "
                     f"{summary.get('created_nodes', 0)} node(s) created"
                 )
+                if summary.get("skipped_inputs"):
+                    detail += (
+                        f"; {summary['skipped_inputs']} input(s) "
+                        "held back by the per-step cap"
+                    )
+                if summary.get("timed_out_steps"):
+                    detail += (
+                        f"; {summary['timed_out_steps']} step(s) "
+                        "exceeded the time budget"
+                    )
                 kind, status = _terminal_activity(execution.status)
                 _record_flow_activity(
                     sketch_id,
