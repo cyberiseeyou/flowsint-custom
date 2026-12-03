@@ -1,6 +1,6 @@
 import * as LucideIcons from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
-import type { SchemaField } from './field-row'
+import { semanticLabel, type SchemaField } from './field-row'
 
 interface TypePreviewProps {
   name: string
@@ -10,6 +10,8 @@ interface TypePreviewProps {
   fields: SchemaField[]
   status: 'draft' | 'published'
   category: string
+  baseType?: string
+  visibility?: 'private' | 'shared'
 }
 
 export function TypePreview({
@@ -19,7 +21,9 @@ export function TypePreview({
   color,
   fields,
   status,
-  category
+  category,
+  baseType,
+  visibility
 }: TypePreviewProps) {
   const Icon = (LucideIcons as any)[icon] || LucideIcons.FileQuestion
   const validFields = fields.filter((f) => f.key.trim())
@@ -44,6 +48,18 @@ export function TypePreview({
               <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">
                 {description || 'No description'}
               </p>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {baseType && (
+                  <Badge variant="secondary" className="text-[10px]">
+                    extends {baseType}
+                  </Badge>
+                )}
+                {visibility && (
+                  <Badge variant="outline" className="text-[10px]">
+                    {visibility === 'shared' ? 'Shared' : 'Private'}
+                  </Badge>
+                )}
+              </div>
             </div>
           </div>
 
@@ -51,7 +67,14 @@ export function TypePreview({
             <div className="mt-4 pt-3 border-t border-border/40 space-y-2">
               {validFields.slice(0, 4).map((field) => (
                 <div key={field.id} className="flex items-center justify-between">
-                  <span className="text-xs text-muted-foreground">{field.title || field.key}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {field.title || field.key}
+                    {field.semantic && (
+                      <span className="ml-1.5 text-[10px] font-medium text-primary">
+                        {semanticLabel(field.semantic)}
+                      </span>
+                    )}
+                  </span>
                   <span className="text-xs text-muted-foreground/60 font-mono">
                     {field.type}
                     {field.format && field.format !== 'none' ? `:${field.format}` : ''}
@@ -107,6 +130,7 @@ function buildSchema(name: string, fields: SchemaField[]) {
     const prop: any = { type: field.type, title: field.title || field.key }
     if (field.description) prop.description = field.description
     if (field.format && field.format !== 'none') prop.format = field.format
+    if (field.semantic) prop.semantic = field.semantic
     properties[field.key] = prop
     if (field.required) required.push(field.key)
   })

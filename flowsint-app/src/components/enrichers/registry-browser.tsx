@@ -333,6 +333,14 @@ export function RegistryBrowser({
                     <p className="mt-0.5 line-clamp-1 max-w-md text-xs text-muted-foreground">
                       {entry.description || entry.category || ''}
                     </p>
+                    {(entry.inherited_custom_types?.length ?? 0) > 0 && (
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        Also runs on{' '}
+                        {entry.inherited_custom_types!
+                          .map((t) => `${t.name} (via ${t.via})`)
+                          .join(', ')}
+                      </p>
+                    )}
                   </TableCell>
                   <TableCell>
                     <TypeFlow
@@ -396,6 +404,15 @@ export function RegistryBrowser({
                     keyStatus={entry.key_status}
                     requiredKeys={entry.required_keys}
                   />
+                  {(entry.inherited_custom_types ?? []).map((t) => (
+                    <span
+                      key={t.name}
+                      className="inline-flex items-center rounded-full border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary"
+                      title={`Inherited through the ${t.via} base type`}
+                    >
+                      {t.name} via {t.via}
+                    </span>
+                  ))}
                 </div>
                 <p className="text-xs text-muted-foreground">
                   {entry.stats.runs} runs · {formatSuccessRate(entry.stats.success_rate)}{' '}

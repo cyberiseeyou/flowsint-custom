@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Clock,
   ExternalLink,
+  GitBranch,
   Loader2,
   MinusCircle,
   Scissors,
@@ -102,6 +103,73 @@ function SummaryLabels({
   )
 }
 
+function ConditionSection({ step }: { step: FlowStepExecution }) {
+  const summary = step.condition_summary
+  if (!summary) return null
+  const isConditionStep = step.enricher_name === 'flow_condition'
+  return (
+    <div>
+      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        Conditions ({summary.kept_count} of {summary.input_count} inputs
+        passed
+        {summary.route ? ` · this branch took the ${summary.route} track` : ''}
+        )
+      </p>
+      {summary.skip_reason && (
+        <p className="mt-1 text-xs text-muted-foreground">
+          Skipped by condition (reason: {summary.skip_reason})
+          {summary.propagated
+            ? ' — inherited from an upstream condition block.'
+            : '.'}{' '}
+          Condition skips are designed recipe outcomes, not failures.
+        </p>
+      )}
+      <div className="mt-1 space-y-1.5">
+        {summary.conditions.map((condition, i) => (
+          <div key={i} className="text-xs">
+            <span className="font-medium">{condition.summary}</span>{' '}
+            <span className="text-muted-foreground">
+              — {condition.passed_count} passed
+              {condition.filtered_count > 0
+                ? `, ${condition.filtered_count} filtered (${condition.reason})`
+                : ''}
+              {condition.gate_passed === false ? ' — gate failed' : ''}
+              {condition.gate_passed === true ? ' — gate passed' : ''}
+            </span>
+            {condition.filtered_labels.length > 0 && (
+              <div className="mt-1 flex flex-wrap gap-1">
+                {condition.filtered_labels.map((label, j) => (
+                  <Badge
+                    key={j}
+                    variant="outline"
+                    className="max-w-[220px] truncate font-mono text-[11px]"
+                  >
+                    {label}
+                  </Badge>
+                ))}
+                {condition.filtered_truncated && (
+                  <span className="text-[11px] text-muted-foreground">
+                    …and{' '}
+                    {condition.filtered_count -
+                      condition.filtered_labels.length}{' '}
+                    more
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+        {isConditionStep && (
+          <p className="text-xs text-muted-foreground">
+            Routed {summary.kept_count} input(s) to the pass track and{' '}
+            {summary.rejected_count} to the fail track.
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function StepRow({
   step,
   execution
@@ -113,10 +181,18 @@ function StepRow({
   const navigate = useNavigate()
   const skippedCount = step.skipped_input_count ?? 0
   const capped = skippedCount > 0
+  const conditionSummary = step.condition_summary
+  const conditionSkipped =
+    step.status === 'skipped' &&
+    (conditionSummary?.skip_reason?.startsWith('condition_') ?? false)
+  const displayName =
+    step.step_label ||
+    (step.enricher_name === 'flow_condition' ? 'If' : step.enricher_name)
   const hasDetail =
     Boolean(step.input_summary) ||
     Boolean(step.output_summary) ||
     Boolean(step.skipped_input_summary) ||
+    Boolean(conditionSummary) ||
     step.timed_out ||
     Boolean(step.error) ||
     Boolean(step.job_id)
@@ -130,7 +206,25 @@ function StepRow({
         style={{ paddingLeft: `${12 + step.depth * 16}px` }}
       >
         <StepStatusIcon status={step.status} />
-        <span className="font-mono text-[13px] font-medium">{step.enricher_name}</span>
+        <span className="font-mono text-[13px] font-medium">{displayName}</span>
+        {step.step_label && step.enricher_name !== 'flow_condition' && (
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {step.enricher_name}
+          </span>
+        )}
+        {conditionSummary && (
+          <Badge
+            variant="outline"
+            className="border-purple-500/40 bg-purple-500/10 px-1.5 py-0 text-[10px] text-purple-700 dark:text-purple-400"
+          >
+            <GitBranch className="mr-1 h-3 w-3" />
+            {conditionSkipped
+              ? 'condition skip'
+              : conditionSummary.route
+                ? `${conditionSummary.route} track`
+                : 'conditions'}
+          </Badge>
+        )}
         {step.cache_hit && (
           <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
             reused
@@ -159,6 +253,13 @@ function StepRow({
             <span className="text-amber-600 dark:text-amber-400">
               processed {step.items_in} of {step.items_in + skippedCount} inputs
               (cap)
+            </span>
+          ) : conditionSummary &&
+            conditionSummary.filtered_count > 0 &&
+            step.items_in !== null ? (
+            <span className="text-purple-600 dark:text-purple-400">
+              processed {step.items_in} of {conditionSummary.input_count}{' '}
+              inputs (conditions)
             </span>
           ) : (
             step.items_in !== null &&
@@ -198,6 +299,7 @@ function StepRow({
             </p>
           )}
           <SummaryLabels title="Input" summary={step.input_summary} />
+          <ConditionSection step={step} />
           {step.skipped_input_summary && (
             <div>
               <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -374,6 +476,22 @@ export function FlowExecutionView({ executionId }: { executionId: string }) {
                 className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
               >
                 {summary.skipped_inputs} inputs cap-skipped
+              </Badge>
+            )}
+            {(summary.condition_skipped_steps ?? 0) > 0 && (
+              <Badge
+                variant="outline"
+                className="border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-400"
+              >
+                {summary.condition_skipped_steps} condition-skipped
+              </Badge>
+            )}
+            {(summary.condition_filtered_inputs ?? 0) > 0 && (
+              <Badge
+                variant="outline"
+                className="border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-400"
+              >
+                {summary.condition_filtered_inputs} inputs condition-filtered
               </Badge>
             )}
             {(summary.timed_out_steps ?? 0) > 0 && (

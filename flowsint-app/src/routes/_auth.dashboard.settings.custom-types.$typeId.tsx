@@ -18,6 +18,8 @@ import { ColorPicker } from '@/components/shared/color-picker'
 import { IconPickerTrigger } from '@/components/custom-types/icon-picker-trigger'
 import { FieldRow, type SchemaField } from '@/components/custom-types/field-row'
 import { TypePreview } from '@/components/custom-types/type-preview'
+import { enricherService } from '@/api/enricher-service'
+import { AlertTriangle } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useNodesDisplaySettings } from '@/stores/node-display-settings'
 import { clearIconTypeCache } from '@/components/sketches/graph/utils/image-cache'
@@ -42,6 +44,8 @@ function CustomTypeEditor() {
   const [description, setDescription] = useState('')
   const [status, setStatus] = useState<'draft' | 'published'>('draft')
   const [category, setCategory] = useState<string>('custom_types_category')
+  const [baseType, setBaseType] = useState<string>('none')
+  const [visibility, setVisibility] = useState<'private' | 'shared'>('shared')
   const [icon, setIcon] = useState(DEFAULT_ICON)
   const [color, setColor] = useState(DEFAULT_COLOR)
   const [fields, setFields] = useState<SchemaField[]>([])
@@ -63,6 +67,8 @@ function CustomTypeEditor() {
       setDescription(existingType.description || '')
       setStatus(existingType.status === 'archived' ? 'draft' : existingType.status)
       setCategory(existingType.category || 'custom_types_category')
+      setBaseType(existingType.base_type || 'none')
+      setVisibility(existingType.visibility || 'private')
       setIcon(existingType.icon || DEFAULT_ICON)
       setColor(existingType.color || DEFAULT_COLOR)
       parseSchemaToFields(existingType.schema)
@@ -70,6 +76,27 @@ function CustomTypeEditor() {
       addField()
     }
   }, [existingType, isNew])
+
+  // Code types available as inheritance bases.
+  const { data: baseTypes } = useQuery({
+    queryKey: ['custom-type-base-types'],
+    queryFn: () => customTypeService.baseTypes()
+  })
+
+  // Enrichers the selected base would inherit into this type.
+  const { data: inheritedEnrichers } = useQuery({
+    queryKey: ['custom-type-inherited-enrichers', baseType],
+    queryFn: () => enricherService.get(baseType),
+    enabled: baseType !== 'none'
+  })
+  const inheritedList: any[] = Array.isArray(inheritedEnrichers)
+    ? inheritedEnrichers
+    : []
+  const mappedMeanings = fields
+    .map((f) => f.semantic)
+    .filter((s): s is string => Boolean(s))
+  const missingPersonName =
+    baseType === 'Individual' && !mappedMeanings.includes('person_name')
 
   useEffect(() => {
     setName(name.replace(/ /g, ''))
@@ -86,7 +113,8 @@ function CustomTypeEditor() {
         type: value.type || 'string',
         format: value.format,
         description: value.description,
-        required: required.includes(key)
+        required: required.includes(key),
+        semantic: value.semantic
       })
     )
     setFields(parsedFields)
@@ -100,6 +128,7 @@ function CustomTypeEditor() {
       const prop: any = { type: field.type, title: field.title || field.key }
       if (field.description) prop.description = field.description
       if (field.format && field.format !== 'none') prop.format = field.format
+      if (field.semantic) prop.semantic = field.semantic
       properties[field.key] = prop
       if (field.required) required.push(field.key)
     })
@@ -186,7 +215,9 @@ function CustomTypeEditor() {
       icon,
       color,
       status,
-      category
+      category,
+      base_type: baseType === 'none' ? '' : baseType,
+      visibility
     }
 
     if (isNew) {
@@ -333,7 +364,88 @@ function CustomTypeEditor() {
                     </SelectContent>
                   </Select>
                 </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-muted-foreground/60">Extends</span>
+                  <Select value={baseType} onValueChange={(v: any) => setBaseType(v)}>
+                    <SelectTrigger className="w-[160px] h-7 text-xs border-border/40 bg-transparent">
+                      <SelectValue placeholder="No base type" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">No base type</SelectItem>
+                      {(baseTypes ?? []).map((b) => (
+                        <SelectItem key={b.name} value={b.name}>
+                          {b.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-muted-foreground/60">Visibility</span>
+                  <Select value={visibility} onValueChange={(v: any) => setVisibility(v)}>
+                    <SelectTrigger className="w-[130px] h-7 text-xs border-border/40 bg-transparent">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="shared">Shared</SelectItem>
+                      <SelectItem value="private">Private</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground/60">
+                Extending a base type makes its enrichers available on this type
+                (nodes are projected through your field meanings). Shared types
+                are visible to every user, including the AI service account —
+                recommended here; private types are only visible to you.
+              </p>
+              {baseType !== 'none' && (
+                <div className="rounded-lg border border-border/50 bg-muted/30 px-4 py-3 space-y-1.5">
+                  <p className="text-xs font-medium">
+                    {inheritedList.length} enricher
+                    {inheritedList.length !== 1 ? 's' : ''} will apply via {baseType}
+                  </p>
+                  {inheritedList.length > 0 && (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {inheritedList
+                        .slice(0, 12)
+                        .map((e: any) => e.name)
+                        .join(', ')}
+                      {inheritedList.length > 12
+                        ? `, and ${inheritedList.length - 12} more`
+                        : ''}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-muted-foreground">
+                    {mappedMeanings.length > 0
+                      ? `Field meanings mapped: ${mappedMeanings.join(', ')}.`
+                      : 'No field meanings mapped yet — map fields below so enrichers receive the data they need.'}
+                  </p>
+                </div>
+              )}
+              {missingPersonName && (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400">
+                    This type extends Individual but no field is mapped to
+                    &ldquo;Person name&rdquo;. Person enrichers, the verification
+                    gate, and merge candidates need a name — map one field below
+                    to Person name. You can still save without it.
+                  </p>
+                </div>
+              )}
+              {(existingType?.warnings ?? []).length > 0 && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 space-y-1">
+                  {existingType!.warnings!.map((w) => (
+                    <p
+                      key={w}
+                      className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400"
+                    >
+                      {w}
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
             <Separator className="opacity-40" />
             <div className="space-y-4">
@@ -426,6 +538,8 @@ function CustomTypeEditor() {
                   fields={fields}
                   status={status}
                   category={category}
+                  baseType={baseType === 'none' ? undefined : baseType}
+                  visibility={visibility}
                 />
               </div>
             </div>

@@ -12,6 +12,12 @@ import { keyService } from '@/api/key-service'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../ui/tabs'
 import { MemoizedMarkdown } from '../chat/memoized-markdown'
 import { cn } from '@/lib/utils'
+import ConditionsEditor from './conditions-editor'
+import {
+  validateConditions,
+  type FlowCondition
+} from '@/lib/flow-conditions'
+import { toast } from 'sonner'
 
 const ParamsDialog = () => {
   const openParamsDialog = useFlowStore((s) => s.openParamsDialog)
@@ -25,6 +31,8 @@ const ParamsDialog = () => {
     timeout: '60',
     priority: 'medium'
   })
+  const [label, setLabel] = useState('')
+  const [conditions, setConditions] = useState<FlowCondition[]>([])
 
   // Initialize params and settings when selectedNode changes
   useEffect(() => {
@@ -34,6 +42,8 @@ const ParamsDialog = () => {
     if (selectedNode?.data.settings) {
       setSettings({ ...settings, ...selectedNode.data.settings })
     }
+    setLabel(selectedNode?.data.label ?? '')
+    setConditions(selectedNode?.data.conditions ?? [])
   }, [selectedNode])
 
   // Fetch keys to convert between IDs and Key objects
@@ -44,26 +54,41 @@ const ParamsDialog = () => {
 
   const handleSave = useCallback(async () => {
     if (!selectedNode) return
+    const problems = validateConditions(conditions)
+    if (problems.length > 0) {
+      toast.error(problems.join(' '))
+      return
+    }
     const updatedNode = {
       ...selectedNode,
       data: {
         ...selectedNode.data,
         params,
-        settings
+        settings,
+        // Renaming a step changes only its label; the stable
+        // step_id (and its execution history) is untouched.
+        label: label.trim() || undefined,
+        conditions: conditions.length > 0 ? conditions : undefined
       }
     }
     updateNode(updatedNode)
     setOpenParamsDialog(false)
-  }, [selectedNode, updateNode, params, settings, setOpenParamsDialog])
+  }, [selectedNode, updateNode, params, settings, label, conditions, setOpenParamsDialog])
 
   if (!selectedNode) return
+
+  const isConditionNode = selectedNode.data.type === 'condition'
+  const displayName =
+    selectedNode.data.label ||
+    selectedNode.data.class_name ||
+    (isConditionNode ? 'If' : selectedNode.data.name)
 
   return (
     <Dialog open={openParamsDialog} onOpenChange={setOpenParamsDialog}>
       <DialogContent className="!w-[90vw] !max-w-[900px] h-[90vh] overflow-y-auto flex flex-col">
         <DialogHeader>
           <DialogTitle>
-            Configure <span className="text-primary">{selectedNode.data.class_name}</span>
+            Configure <span className="text-primary">{displayName}</span>
           </DialogTitle>
           <div className={cn('justify-start', 'flex w-full')}>
             <div className={cn('w-full', 'p-3 rounded-xl max-w-full', 'flex flex-col gap-2')}>
@@ -72,11 +97,43 @@ const ParamsDialog = () => {
           </div>
         </DialogHeader>
         <Tabs defaultValue="parameters" className="w-full">
-          <TabsList className="grid w-full grid-cols-2">
+          <TabsList className="grid w-full grid-cols-3">
             <TabsTrigger value="parameters">Parameters</TabsTrigger>
+            <TabsTrigger value="conditions">
+              Conditions
+              {conditions.length > 0 ? ` (${conditions.length})` : ''}
+            </TabsTrigger>
             <TabsTrigger value="documentation">Documentation</TabsTrigger>
           </TabsList>
           <TabsContent value="parameters" className="space-y-4 mt-4">
+            <div className="space-y-2">
+              <Label htmlFor="step-label" className="text-sm font-medium">
+                Step name
+              </Label>
+              <p className="text-sm opacity-60">
+                Optional display name. Renaming never breaks this step's
+                execution history — steps are tracked by a stable ID.
+              </p>
+              <Input
+                id="step-label"
+                placeholder={
+                  isConditionNode
+                    ? 'If'
+                    : (selectedNode.data.class_name ?? 'Step name')
+                }
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+              />
+            </div>
+            {isConditionNode && (
+              <p className="text-sm text-muted-foreground">
+                This If step routes inputs: passing inputs leave through
+                the green <span className="font-medium">pass</span> handle,
+                everything else through the rose{' '}
+                <span className="font-medium">fail</span> handle. Set its
+                routing rules in the Conditions tab.
+              </p>
+            )}
             <div className="grid gap-4">
               {selectedNode?.data?.params_schema?.map((param: EnricherParamSchemaItem) => (
                 <div className="space-y-2" key={param.name}>
@@ -104,6 +161,12 @@ const ParamsDialog = () => {
                 </div>
               ))}
             </div>
+          </TabsContent>
+          <TabsContent value="conditions" className="space-y-4 mt-4">
+            <ConditionsEditor
+              conditions={conditions}
+              onChange={setConditions}
+            />
           </TabsContent>
           <TabsContent value="documentation" className="space-y-4 mt-4">
             <div className="grid gap-4">

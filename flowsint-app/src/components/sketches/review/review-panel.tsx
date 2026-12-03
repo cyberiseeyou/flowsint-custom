@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   GitMerge,
+  Keyboard,
   Link2,
   ListChecks,
   Loader2,
@@ -30,6 +31,7 @@ import { usePermissions } from '@/hooks/use-can'
 import { enricherService } from '@/api/enricher-service'
 import { sketchService } from '@/api/sketch-service'
 import { ExcludeWrongPersonButton } from '../exclude-wrong-person'
+import { AgeBadge, TriageMode } from './triage-mode'
 import {
   investigationRecordsService,
   type Contradiction,
@@ -103,6 +105,7 @@ const CandidateCard = memo(
               {Math.round(candidate.confidence * 100)}%
             </Badge>
           )}
+          <AgeBadge firstSeenAt={candidate.first_seen_at ?? candidate.created_at} />
         </div>
         {candidate.matching_identifiers.length > 0 && (
           <div className="text-[11px] leading-relaxed">
@@ -338,6 +341,7 @@ const NextStepCard = memo(
               P{priority}
             </Badge>
           )}
+          <AgeBadge firstSeenAt={step.first_seen_at ?? null} />
         </div>
         {step.detail && (
           <p className="text-[11px] text-muted-foreground leading-relaxed">{step.detail}</p>
@@ -504,6 +508,7 @@ const ContradictionCard = memo(
               <Check className="h-3 w-3 mr-1" /> Resolved
             </Badge>
           )}
+          <AgeBadge firstSeenAt={c.first_seen_at ?? null} />
         </div>
         {c.kind === 'conflicting_values' ? (
           (c.values ?? []).map((v) => {
@@ -694,6 +699,7 @@ const SharedIdentifierCard = memo(
           <Badge variant="outline" className={`text-[10px] px-1.5 py-0 shrink-0 ${badge.className}`}>
             {badge.label}
           </Badge>
+          <AgeBadge firstSeenAt={item.first_seen_at ?? null} />
         </div>
         <div className="space-y-1">
           {item.holders.map((h) => (
@@ -787,9 +793,12 @@ const RelationshipSuggestionCard = memo(
         : label
     return (
       <div className="rounded-lg border bg-card p-3 space-y-2">
-        <p className="text-sm font-medium leading-snug">
-          {suggestion.node_a_label} ↔ {suggestion.node_b_label}
-        </p>
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-sm font-medium leading-snug">
+            {suggestion.node_a_label} ↔ {suggestion.node_b_label}
+          </p>
+          <AgeBadge firstSeenAt={suggestion.first_seen_at ?? null} />
+        </div>
         {(suggestion.shared_identifiers?.length ?? 0) > 0 && (
           <p className="text-[11px] text-muted-foreground">
             Shared:{' '}
@@ -871,6 +880,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
   const { canEdit } = usePermissions()
   const sketchId = useCollectionStore((s) => s.sketchId)
   const refreshGraph = useGraphControls((s) => s.refetchGraph)
+  const [mode, setMode] = useState<'list' | 'triage'>('list')
   const [queue, setQueue] = useState<ReviewQueue | null>(null)
   const [candidates, setCandidates] = useState<MergeCandidate[]>([])
   const [jobs, setJobs] = useState<EnrichmentJob[]>([])
@@ -1242,11 +1252,40 @@ export const ReviewPanel = memo(function ReviewPanel() {
   return (
     <div className="flex flex-col h-full min-h-0">
       <div className="flex items-center justify-between px-3 py-2 border-b">
-        <span className="text-xs font-medium">Review queue</span>
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs font-medium mr-1">Review queue</span>
+          <Button
+            size="sm"
+            variant={mode === 'list' ? 'default' : 'outline'}
+            className="h-6 text-[11px] px-2"
+            onClick={() => setMode('list')}
+          >
+            List
+          </Button>
+          <Button
+            size="sm"
+            variant={mode === 'triage' ? 'default' : 'outline'}
+            className="h-6 text-[11px] px-2"
+            onClick={() => setMode('triage')}
+          >
+            <Keyboard className="h-3 w-3 mr-1" /> Triage
+          </Button>
+        </div>
         <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={load} disabled={loading}>
           <RefreshCw className={`h-3 w-3 mr-1 ${loading ? 'animate-spin' : ''}`} /> Refresh
         </Button>
       </div>
+      {mode === 'triage' ? (
+        <TriageMode
+          sketchId={sketchId}
+          queue={queue}
+          candidates={candidates}
+          jobs={jobs}
+          canEdit={canEdit}
+          onReload={load}
+          onExit={() => setMode('list')}
+        />
+      ) : (
       <ScrollArea className="flex-1 min-h-0">
         <div className="px-3 pb-4 space-y-2">
           <SectionTitle
@@ -1369,7 +1408,10 @@ export const ReviewPanel = memo(function ReviewPanel() {
               />
               {queue!.flagged_nodes.map((n, i) => (
                 <div key={i} className="rounded-lg border bg-card p-3 space-y-1">
-                  <p className="text-sm font-medium">{n.label}</p>
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-sm font-medium">{n.label}</p>
+                    <AgeBadge firstSeenAt={n.first_seen_at ?? null} />
+                  </div>
                   {n.reason && (
                     <p className="text-[11px] text-muted-foreground leading-relaxed">{n.reason}</p>
                   )}
@@ -1456,6 +1498,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
           ))}
         </div>
       </ScrollArea>
+      )}
     </div>
   )
 })

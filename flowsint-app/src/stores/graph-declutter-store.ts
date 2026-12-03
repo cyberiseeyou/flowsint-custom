@@ -69,6 +69,21 @@ export const DEFAULT_SKETCH_DECLUTTER: SketchDeclutter = {
 
 export type HoverSource = 'graph' | 'table' | null
 
+/**
+ * Temporal brush (Wave 3 F3): a date window from the timeline
+ * panel plus the node/edge ids active inside it. The graph dims
+ * everything outside the active sets (focus+context), reusing the
+ * same render-context dimming as focus mode. Session-only.
+ */
+export interface TemporalBrush {
+  start: string
+  end: string
+  label: string
+  nodeIds: string[]
+  edgeIds: string[]
+  linkKeys: string[]
+}
+
 interface DeclutterStore {
   bySketch: Record<string, SketchDeclutter>
   // --- session-only (not persisted) ---
@@ -80,6 +95,8 @@ interface DeclutterStore {
   hoverSource: HoverSource
   selectedClusterId: string | null
   saveViewRequested: boolean
+  /** Temporal brush per sketch (timeline panel; not persisted). */
+  temporalBySketch: Record<string, TemporalBrush | null>
 
   getSketch: (sketchId: string) => SketchDeclutter
   patchSketch: (sketchId: string, patch: Partial<SketchDeclutter>) => void
@@ -101,6 +118,7 @@ interface DeclutterStore {
   setHover: (nodeId: string | null, source: HoverSource) => void
   setSelectedClusterId: (clusterId: string | null) => void
   setSaveViewRequested: (value: boolean) => void
+  setTemporalBrush: (sketchId: string, brush: TemporalBrush | null) => void
 }
 
 const patch = (
@@ -125,6 +143,7 @@ export const useDeclutterStore = create<DeclutterStore>()(
       hoverSource: null,
       selectedClusterId: null,
       saveViewRequested: false,
+      temporalBySketch: {},
 
       getSketch: (sketchId) => get().bySketch[sketchId] ?? DEFAULT_SKETCH_DECLUTTER,
 
@@ -240,7 +259,12 @@ export const useDeclutterStore = create<DeclutterStore>()(
 
       setSelectedClusterId: (clusterId) => set({ selectedClusterId: clusterId }),
 
-      setSaveViewRequested: (value) => set({ saveViewRequested: value })
+      setSaveViewRequested: (value) => set({ saveViewRequested: value }),
+
+      setTemporalBrush: (sketchId, brush) =>
+        set((s) => ({
+          temporalBySketch: { ...s.temporalBySketch, [sketchId]: brush }
+        }))
     }),
     {
       name: 'graph-declutter-storage',

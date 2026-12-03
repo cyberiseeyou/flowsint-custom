@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { MinimalTiptapEditor } from '@/components/analyses/editor'
 import { analysisService } from '@/api/analysis-service'
@@ -11,7 +11,9 @@ import {
   ChevronDown,
   ChevronsRight,
   ExternalLink,
-  MoreVertical
+  Link2,
+  MoreVertical,
+  Presentation
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
@@ -31,6 +33,50 @@ import {
 import { queryKeys } from '@/api/query-keys'
 import { useCreateAnalysis } from '@/hooks/use-create-analysis'
 import { SaveStatusBadge } from '@/components/shared/save-status-badge'
+import { useCoordinationStore, type DossierCitation } from '@/stores/coordination-store'
+import { useGraphStore } from '@/stores/graph-store'
+import { evidenceEdgeIdsFor, focusEntities } from '@/lib/entity-focus'
+import { openPanel } from '@/components/sketches/workspace/workspace-actions'
+import {
+  buildEntityNameIndex,
+  extractDossierClaims
+} from '@/components/sketches/timeline/timeline-utils'
+
+/** Render a queued citation as tiptap content (mention + cited fact). */
+const citationContent = (citation: DossierCitation) => {
+  const sourceParts = [
+    citation.source ? `Source: ${citation.source}` : null,
+    citation.sourceReportedAt ? `reported ${citation.sourceReportedAt}` : null,
+    citation.collectedAt ? `collected ${citation.collectedAt}` : null
+  ].filter(Boolean)
+  const bracket = sourceParts.length
+    ? ` [${sourceParts.join('; ')}]`
+    : ' [Source: graph record]'
+  const value =
+    citation.value && citation.value.length > 240
+      ? `${citation.value.slice(0, 240)}…`
+      : citation.value
+  const fact = citation.property
+    ? ` — ${citation.property}: ${value ?? ''}${bracket}`
+    : ` (${citation.nodeType})${bracket}`
+  return {
+    type: 'paragraph',
+    content: [
+      {
+        type: 'mention',
+        attrs: {
+          nodeId: citation.nodeId,
+          nodeUuid: citation.nodeUuid,
+          nodeLabel: citation.nodeLabel,
+          nodeType: citation.nodeType,
+          nodeIcon: citation.nodeIcon ?? null,
+          nodeImage: citation.nodeImage ?? null
+        }
+      },
+      { type: 'text', text: fact }
+    ]
+  }
+}
 
 interface AnalysisEditorProps {
   // Core data
@@ -81,13 +127,25 @@ export const AnalysisEditor = ({
   const { confirm } = useConfirm()
   const { canEdit } = usePermissions()
   const toggleAnalysis = useLayoutStore((s) => s.toggleAnalysis)
-  const { investigationId: routeInvestigationId, type } = useParams({ strict: false }) as {
+  const { investigationId: routeInvestigationId, type, id: routeId } = useParams({
+    strict: false
+  }) as {
     investigationId: string
     type: string
+    id?: string
   }
+  const sketchId = type === 'graph' ? routeId : undefined
+  const graphNodes = useGraphStore((s) => s.nodes)
+  const dossierInsert = useCoordinationStore((s) => s.dossierInsert)
+  const clearDossierInsert = useCoordinationStore((s) => s.clearDossierInsert)
+  const openBriefing = useCoordinationStore((s) => s.openBriefing)
+  const [showClaims, setShowClaims] = useState(true)
+  const lastSelectionRef = useRef<{ from: number; to: number } | null>(null)
+  const consumedInsertRef = useRef(0)
   const queryClient = useQueryClient()
   // State/refs for editor
   const editorContentRef = useRef<any>('')
+  const editorContentAnalysisRef = useRef<string | null>(null)
   const [titleValue, setTitleValue] = useState('')
   const [editor, setEditor] = useState<Editor | undefined>(undefined)
   const [isEditingTitle, setIsEditingTitle] = useState(false)
@@ -110,12 +168,94 @@ export const AnalysisEditor = ({
   const handleEditorChange = useCallback(
     (value: any) => {
       editorContentRef.current = value
+      editorContentAnalysisRef.current = analysis?.id ?? null
       if (analysis) {
         setSaveStatus('unsaved')
         debouncedSave()
       }
     },
     [analysis?.id, debouncedSave]
+  )
+
+  // --- Dossier coordination (Wave 3 F3) ---
+  const claims = useMemo(() => {
+    // Editor content only counts for the analysis it came from;
+    // after switching analyses the ref can hold the previous doc.
+    const liveContent =
+      editorContentAnalysisRef.current === analysis?.id
+        ? editorContentRef.current
+        : null
+    const content = (liveContent || analysis?.content) as any
+    let doc = content
+    if (typeof content === 'string') {
+      try {
+        doc = JSON.parse(content)
+      } catch {
+        return []
+      }
+    }
+    if (!doc || typeof doc !== 'object') return []
+    return extractDossierClaims(doc, buildEntityNameIndex(graphNodes))
+  }, [analysis?.content, graphNodes, saveStatus])
+
+  const nodeLabelById = useMemo(() => {
+    const map = new Map<string, string>()
+    graphNodes.forEach((n) => map.set(n.id, n.nodeLabel))
+    return map
+  }, [graphNodes])
+
+  const focusClaim = useCallback(
+    (nodeIds: string[]) => {
+      focusEntities({
+        sketchId,
+        nodeIds,
+        edgeIds: evidenceEdgeIdsFor(nodeIds),
+        focusNodeId: nodeIds[0],
+        inspectorTab: 'evidence',
+        depth: 1
+      })
+    },
+    [sketchId]
+  )
+
+  // Track the last cursor position so "Add to dossier" lands there.
+  useEffect(() => {
+    if (!editor) return
+    const track = () => {
+      const { from, to } = editor.state.selection
+      lastSelectionRef.current = { from, to }
+    }
+    editor.on('selectionUpdate', track)
+    return () => {
+      editor.off('selectionUpdate', track)
+    }
+  }, [editor])
+
+  // Consume queued "Add to dossier" citations.
+  useEffect(() => {
+    if (!dossierInsert || !editor || !analysis || !canEdit) return
+    if (consumedInsertRef.current === dossierInsert.nonce) return
+    consumedInsertRef.current = dossierInsert.nonce
+    const content = citationContent(dossierInsert.citation)
+    const selection = lastSelectionRef.current
+    const docSize = editor.state.doc.content.size
+    const at =
+      selection && selection.from > 0 && selection.from <= docSize
+        ? selection
+        : { from: docSize, to: docSize }
+    editor.chain().focus().insertContentAt(at, content).run()
+    clearDossierInsert()
+    toast.success(`Cited fact added to "${analysis.title || 'Untitled Analysis'}"`)
+  }, [dossierInsert, editor, analysis, canEdit, clearDossierInsert])
+
+  // Clickable entity decorations inside the editor text.
+  const handleEditorClick = useCallback(
+    (e: React.MouseEvent) => {
+      const el = (e.target as HTMLElement).closest?.('[data-node-id]')
+      const nodeId = el?.getAttribute('data-node-id')
+      if (nodeId) focusClaim([nodeId])
+    },
+    [focusClaim]
   )
 
   // Debounce function
@@ -355,6 +495,20 @@ export const AnalysisEditor = ({
             {showActions && canEdit && (
               <div className="flex items-center gap-1">
                 <SaveStatusBadge status={saveStatus} />
+                {sketchId && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 px-2 text-xs"
+                    title="Briefing mode — step through timeline highlights"
+                    onClick={() => {
+                      openPanel('graph')
+                      openBriefing(0)
+                    }}
+                  >
+                    <Presentation className="mr-1 h-4 w-4" /> Briefing
+                  </Button>
+                )}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <div>
@@ -411,9 +565,9 @@ export const AnalysisEditor = ({
       )}
 
       {/* Editor */}
-      <div className="flex-1 min-h-0 flex flex-col">
+      <div className="flex-1 min-h-0 flex flex-col" onClick={handleEditorClick}>
         {analysis ? (
-          <div className="h-full w-full">
+          <div className="h-full w-full overflow-y-auto">
             <MinimalTiptapEditor
               key={analysis.id}
               immediatelyRender={true}
@@ -457,6 +611,56 @@ export const AnalysisEditor = ({
           </div>
         )}
       </div>
+
+      {/* Linked claims: dossier facts wired to the graph */}
+      {analysis && claims.length > 0 && (
+        <div className="shrink-0 border-t">
+          <button
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium hover:bg-muted/50"
+            onClick={() => setShowClaims((v) => !v)}
+          >
+            <Link2 className="h-3.5 w-3.5 text-muted-foreground" />
+            Linked claims ({claims.length})
+            <span className="text-muted-foreground">
+              click a claim to highlight its evidence on the graph
+            </span>
+            <ChevronDown
+              className={`ml-auto h-3.5 w-3.5 transition-transform ${showClaims ? '' : '-rotate-90'}`}
+            />
+          </button>
+          {showClaims && (
+            <div className="max-h-56 overflow-y-auto px-2 pb-2">
+              {claims.map((claim) => (
+                <div
+                  key={claim.id}
+                  className="cursor-pointer rounded-md px-2 py-1.5 hover:bg-muted/60"
+                  onClick={() => focusClaim(claim.nodeIds)}
+                  title="Highlight this claim's entities and evidence"
+                >
+                  <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                    {claim.section}
+                  </div>
+                  <p className="line-clamp-2 text-xs">{claim.text}</p>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {claim.nodeIds.map((nodeId) => (
+                      <button
+                        key={nodeId}
+                        className="rounded-full border px-2 py-0.5 text-[11px] hover:bg-muted"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          focusClaim([nodeId])
+                        }}
+                      >
+                        {nodeLabelById.get(nodeId) ?? 'Entity'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

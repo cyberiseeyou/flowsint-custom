@@ -77,11 +77,43 @@ export interface FlowSkippedInputSummary {
   truncated?: boolean
 }
 
+/** One condition's recorded outcome on a step execution. */
+export interface FlowConditionResult {
+  type: string
+  summary: string
+  input_count: number
+  passed_count: number
+  filtered_count: number
+  filtered_labels: string[]
+  filtered_truncated?: boolean
+  reason?: string
+  gate_passed?: boolean
+}
+
+/** A step's condition evaluation (conditional recipes). */
+export interface FlowConditionSummary {
+  conditions: FlowConditionResult[]
+  input_count: number
+  kept_count: number
+  rejected_count: number
+  filtered_count: number
+  skip_reason?: string
+  skip_detail?: string
+  /** If steps: the track this branch took. */
+  route?: 'pass' | 'fail'
+  /** Skip inherited from an upstream condition block. */
+  propagated?: boolean
+}
+
 export interface FlowStepExecution {
   id: string
   branch_id: string
   branch_name: string | null
   node_id: string
+  /** Stable step UUID; null on pre-step-ID executions. */
+  flow_step_id: string | null
+  /** Step display name snapshotted at run time. */
+  step_label: string | null
   enricher_name: string
   job_id: string | null
   step_index: number
@@ -97,6 +129,8 @@ export interface FlowStepExecution {
   output_summary: FlowStepSummary | null
   skipped_input_count: number | null
   skipped_input_summary: FlowSkippedInputSummary | null
+  /** Condition evaluation; null when the step had none. */
+  condition_summary: FlowConditionSummary | null
   /** Derived server-side: step ran past the 20-minute budget. */
   timed_out: boolean
   error: string | null
@@ -114,6 +148,9 @@ export interface FlowExecutionSummary {
   capped_steps?: number
   skipped_inputs?: number
   timed_out_steps?: number
+  conditioned_steps?: number
+  condition_skipped_steps?: number
+  condition_filtered_inputs?: number
   created_nodes: number
   created_edges: number
 }

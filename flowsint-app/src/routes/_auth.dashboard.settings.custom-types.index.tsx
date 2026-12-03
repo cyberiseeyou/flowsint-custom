@@ -184,6 +184,27 @@ function CustomTypesList({ types, onDelete, navigate }: CustomTypesListProps) {
             </div>
           </CardHeader>
           <CardContent>
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {customType.base_type && (
+                <Badge variant="secondary" className="text-[11px]">
+                  extends {customType.base_type}
+                </Badge>
+              )}
+              <Badge variant="outline" className="text-[11px]">
+                {customType.visibility === 'shared' ? 'Shared' : 'Private'}
+              </Badge>
+              {!customType.is_owner && (
+                <Badge variant="outline" className="text-[11px]">
+                  Shared with you
+                </Badge>
+              )}
+              {(customType.warnings ?? []).length > 0 && (
+                <Badge variant="destructive" className="text-[11px]">
+                  {customType.warnings!.length} warning
+                  {customType.warnings!.length !== 1 ? 's' : ''}
+                </Badge>
+              )}
+            </div>
             <div className="flex items-center gap-2 text-sm text-muted-foreground mb-4">
               <Clock className="w-4 h-4" />
               <span>
@@ -198,15 +219,17 @@ function CustomTypesList({ types, onDelete, navigate }: CustomTypesListProps) {
                 onClick={() => navigate({ to: `/dashboard/settings/custom-types/${customType.id}` })}
               >
                 <Edit className="w-4 h-4 mr-2" />
-                Edit
+                {customType.is_owner ? 'Edit' : 'View'}
               </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => onDelete(customType)}
-              >
-                <Trash2 className="w-4 h-4" />
-              </Button>
+              {customType.is_owner && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onDelete(customType)}
+                >
+                  <Trash2 className="w-4 h-4" />
+                </Button>
+              )}
             </div>
           </CardContent>
         </Card>

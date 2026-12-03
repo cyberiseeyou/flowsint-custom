@@ -19,6 +19,8 @@ import { Play, Pause, SkipForward, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import EnricherNode from './enricher-node'
 import TypeNode from './type-node'
+import ConditionNode from './condition-node'
+import { newStepId } from '@/lib/flow-conditions'
 import { type EnricherNodeData } from '@/types/enricher'
 import { FlowControls } from './controls'
 import { getFlowDagreLayoutedElements } from '@/lib/utils'
@@ -46,7 +48,8 @@ import { queryKeys } from '@/api/query-keys'
 
 const nodeTypes: NodeTypes = {
   enricher: EnricherNode,
-  type: TypeNode
+  type: TypeNode,
+  condition: ConditionNode
 }
 
 interface FlowEditorProps {
@@ -176,10 +179,26 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
   } | null>(null)
 
   // #### Initialization Effects ####
-  // Initialize store with initial data
+  // Initialize store with initial data. Step nodes saved
+  // before stable step IDs existed get one here so the next
+  // save persists it (the backend backfills too).
   useEffect(() => {
     if (!hasInitialized.current && (initialNodes.length > 0 || initialEdges.length > 0)) {
-      setNodes(initialNodes)
+      const seenStepIds = new Set<string>()
+      const withStepIds = initialNodes.map((node) => {
+        if (node.data.type !== 'enricher' && node.data.type !== 'condition') {
+          return node
+        }
+        const existing = node.data.step_id
+        if (existing && !seenStepIds.has(existing)) {
+          seenStepIds.add(existing)
+          return node
+        }
+        const stepId = newStepId()
+        seenStepIds.add(stepId)
+        return { ...node, data: { ...node.data, step_id: stepId } }
+      })
+      setNodes(withStepIds as FlowNode[])
       setEdges(initialEdges)
       hasInitialized.current = true
     }
@@ -257,6 +276,7 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
         position,
         data: {
           id: enricherData.id,
+          step_id: newStepId(),
           class_name: enricherData.class_name,
           module: enricherData.module || '',
           key: enricherData.name,
@@ -333,6 +353,57 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
       })
     }, 100)
   }, [nodes, edges, setNodes, setEdges, fitView])
+
+  // #### Add If (condition) node ####
+  const setOpenParamsDialog = useFlowStore((state) => state.setOpenParamsDialog)
+  const onAddCondition = useCallback(() => {
+    if (!reactFlowWrapper.current || !reactFlowInstance) return
+    const bounds = reactFlowWrapper.current.getBoundingClientRect()
+    const position = reactFlowInstance.screenToFlowPosition({
+      x: bounds.left + bounds.width / 2,
+      y: bounds.top + bounds.height / 2
+    })
+    const conditionNode: FlowNode = {
+      id: `condition-${Date.now()}`,
+      type: 'condition',
+      position,
+      data: {
+        id: 'condition',
+        step_id: newStepId(),
+        class_name: 'Condition',
+        module: '',
+        key: 'condition',
+        color: '#a855f7',
+        name: 'condition',
+        category: 'condition',
+        type: 'condition',
+        // Type-agnostic routing: inputs accept any entity,
+        // outputs are the pass/fail tracks (handles).
+        inputs: {
+          type: 'Any',
+          properties: [{ name: 'input', type: 'Any' }]
+        },
+        outputs: {
+          type: 'Any',
+          properties: [
+            { name: 'pass', type: 'Any' },
+            { name: 'fail', type: 'Any' }
+          ]
+        },
+        documentation:
+          'Routes inputs by conditions: passing inputs leave through the pass handle, everything else through the fail handle.',
+        description: 'Route inputs by conditions (pass / fail tracks).',
+        required_params: false,
+        params: {},
+        params_schema: [],
+        icon: null,
+        conditions: [{ type: 'verified_only' }]
+      }
+    }
+    setNodes([...nodes, conditionNode])
+    setSelectedNode(conditionNode)
+    setOpenParamsDialog(true, conditionNode)
+  }, [reactFlowInstance, nodes, setNodes, setSelectedNode, setOpenParamsDialog])
 
   // #### Enricher CRUD Operations ####
   const saveFlow = useCallback(
@@ -679,6 +750,7 @@ const FlowEditor = memo(({ initialEdges, initialNodes, theme, flow }: FlowEditor
             handleSaveFlow={handleSaveFlow}
             handleDeleteFlow={handleDeleteFlow}
             onLayout={onLayout}
+            onAddCondition={onAddCondition}
             fitView={fitView}
             zoomIn={zoomIn}
             zoomOut={zoomOut}

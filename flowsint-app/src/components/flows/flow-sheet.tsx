@@ -16,6 +16,7 @@ import { Input } from '../ui/input'
 import { Alert, AlertDescription } from '../ui/alert'
 import { useIcon } from '@/hooks/use-icon'
 import { flowService } from '@/api/flow-service'
+import { newStepId } from '@/lib/flow-conditions'
 
 const FlowSheet = ({ onLayout }: { onLayout: () => void }) => {
   const openFlowSheet = useFlowStore((state) => state.openFlowSheet)
@@ -65,6 +66,7 @@ const FlowSheet = ({ onLayout }: { onLayout: () => void }) => {
         position,
         data: {
           id: enricher.id,
+          step_id: newStepId(),
           class_name: enricher.class_name,
           module: enricher.module || '',
           key: enricher.name,

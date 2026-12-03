@@ -23,6 +23,34 @@ export interface SchemaField {
   format?: string
   description?: string
   required: boolean
+  /** Canonical semantic meaning (custom_type_projection vocabulary). */
+  semantic?: string
+}
+
+/**
+ * Canonical semantic meanings a custom field can declare. Mirrors
+ * the backend vocabulary in custom_type_projection.CANONICAL_MEANINGS;
+ * mapped fields feed enricher projection, verification-gate
+ * anchors, merge candidates, and search.
+ */
+export const SEMANTIC_MEANINGS = [
+  { value: 'person_name', label: 'Person name', hint: 'Full name of a person — drives name matching, merge candidates, and gate name agreement' },
+  { value: 'birth_date', label: 'Birth date', hint: 'Date of birth (YYYY-MM-DD; partial OK) — a strong verification anchor' },
+  { value: 'birth_year', label: 'Birth year', hint: 'Year of birth only — a strong verification anchor' },
+  { value: 'phone', label: 'Phone number', hint: 'Full or masked phone — masked values are kept as partial identifiers' },
+  { value: 'email', label: 'Email address', hint: 'Full or masked email — masked values are kept as partial identifiers' },
+  { value: 'street_address', label: 'Street address', hint: 'Street line — with city/state/ZIP it becomes a strong verification anchor' },
+  { value: 'city', label: 'City', hint: 'City of an address or residence' },
+  { value: 'state', label: 'State / region', hint: 'State or region of an address or residence' },
+  { value: 'zip', label: 'ZIP / postal code', hint: 'ZIP or postal code of an address' },
+  { value: 'username', label: 'Username / handle', hint: 'Online username for account discovery' },
+  { value: 'url', label: 'URL', hint: 'Web URL (profile, photo, or page link)' },
+  { value: 'date', label: 'Date', hint: 'A generic date associated with this entity' },
+  { value: 'free_text', label: 'Free text', hint: 'Plain text — searchable, never used as a verification anchor' }
+] as const
+
+export function semanticLabel(value?: string): string | undefined {
+  return SEMANTIC_MEANINGS.find((m) => m.value === value)?.label
 }
 
 const FIELD_TYPES = [
@@ -140,6 +168,14 @@ export function FieldRow({ field, onUpdate, onDelete }: FieldRowProps) {
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              {field.semantic && (
+                <span
+                  className="inline-flex items-center rounded-full border border-primary/30 bg-primary/5 px-2 py-0.5 text-[10px] font-medium text-primary"
+                  title={`Mapped to canonical meaning: ${semanticLabel(field.semantic)}`}
+                >
+                  {semanticLabel(field.semantic)}
+                </span>
+              )}
               <Button
                 variant="ghost"
                 size="icon"
@@ -174,6 +210,33 @@ export function FieldRow({ field, onUpdate, onDelete }: FieldRowProps) {
                       checked={field.required}
                       onCheckedChange={(checked: boolean) => onUpdate({ required: checked })}
                     />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-muted-foreground">
+                      Meaning
+                    </label>
+                    <Select
+                      value={field.semantic || 'none'}
+                      onValueChange={(v: string) =>
+                        onUpdate({ semantic: v === 'none' ? undefined : v })
+                      }
+                    >
+                      <SelectTrigger className="h-8 text-sm">
+                        <SelectValue placeholder="No meaning" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">No meaning</SelectItem>
+                        {SEMANTIC_MEANINGS.map((m) => (
+                          <SelectItem key={m.value} value={m.value}>
+                            {m.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground/70">
+                      {SEMANTIC_MEANINGS.find((m) => m.value === field.semantic)?.hint ||
+                        'Map this field to a canonical meaning so enrichers, the verification gate, merge candidates, and search can use it.'}
+                    </p>
                   </div>
                 </div>
               </div>

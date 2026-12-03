@@ -17,9 +17,12 @@ import {
   SquareArrowOutUpRight,
   Focus,
   FoldVertical,
+  NotebookPen,
   UnfoldVertical,
   Layers
 } from 'lucide-react'
+import { useCoordinationStore } from '@/stores/coordination-store'
+import { openPanel } from '@/components/sketches/workspace/workspace-actions'
 import { useDeclutterStore, useSketchDeclutter } from '@/stores/graph-declutter-store'
 import { descendantsOf } from '../utils/cluster-projection'
 import { Enricher, Flow, GraphNode } from '@/types'
@@ -394,6 +397,36 @@ const ViewActions = memo(({ node, sketchId, setMenu }: ViewActionsProps) => {
       >
         <Layers className="h-3 w-3 mr-1" />
         {typeCollapsed ? `Expand ${node.nodeType}` : `Collapse all ${node.nodeType}`}
+      </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        className="h-6 text-[11px] px-1.5"
+        title="Insert a cited fact for this entity into the current analysis"
+        onClick={act(() => {
+          useCoordinationStore.getState().requestDossierInsert({
+            nodeId: node.id,
+            nodeUuid: node.uuid ?? null,
+            nodeLabel: node.nodeLabel,
+            nodeType: node.nodeType,
+            nodeIcon: (node.nodeIcon as string | null) ?? null,
+            nodeImage: node.nodeImage ?? null,
+            property: null,
+            value: null,
+            source:
+              typeof node.nodeProperties?.source === 'string'
+                ? node.nodeProperties.source
+                : null,
+            sourceReportedAt: null,
+            collectedAt:
+              typeof node.nodeProperties?.collected_at === 'string'
+                ? node.nodeProperties.collected_at
+                : null
+          })
+          openPanel('notes')
+        })}
+      >
+        <NotebookPen className="h-3 w-3 mr-1" /> Add to dossier
       </Button>
     </div>
   )

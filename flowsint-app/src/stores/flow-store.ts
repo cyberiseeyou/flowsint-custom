@@ -95,12 +95,28 @@ export const useFlowStore = create<EnricherState>((set, get) => ({
     })
   },
   onConnect: (connection: Connection) => {
-    if ([connection.targetHandle, 'Any'].includes(connection.sourceHandle)) {
-      toast.error(`Cannot connect ${connection.sourceHandle} to ${connection.targetHandle}.`)
+    // Typed ports: a connection is valid when the source and
+    // target types match, either side is type-agnostic
+    // ('Any' — condition nodes), or the source is an If
+    // node's pass/fail track handle.
+    const sourceHandle = connection.sourceHandle ?? ''
+    const targetHandle = connection.targetHandle ?? ''
+    const isConditionTrack = sourceHandle === 'pass' || sourceHandle === 'fail'
+    const compatible =
+      isConditionTrack ||
+      sourceHandle === targetHandle ||
+      sourceHandle === 'Any' ||
+      targetHandle === 'Any'
+    if (!compatible) {
+      toast.error(`Cannot connect ${sourceHandle} to ${targetHandle}.`)
+      return
+    }
+    const edgeId = `${connection.source}:${sourceHandle}-${connection.target}:${targetHandle}`
+    if (get().edges.some((edge) => edge.id === edgeId)) {
       return
     }
     const edge: FlowEdge = {
-      id: `${connection.source}-${connection.target}`,
+      id: edgeId,
       source: connection.source!,
       target: connection.target!,
       sourceHandle: connection.sourceHandle,

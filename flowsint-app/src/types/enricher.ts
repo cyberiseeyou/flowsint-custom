@@ -43,6 +43,10 @@ export interface Enricher {
   params: Record<string, string>
   params_schema: EnricherParamSchemaItem[]
   required_keys?: EnricherRequiredKey[]
+  /** Base type this enricher was inherited through (custom types). */
+  inherited_via?: string
+  /** Custom type the enricher list was resolved for. */
+  custom_type?: string
   settings?: Record<string, string>
   icon: string | null
   wobblyType?: boolean
@@ -56,6 +60,12 @@ export interface EnricherNodeData extends Enricher, Record<string, unknown> {
   color?: string
   computationState?: 'pending' | 'processing' | 'completed' | 'error'
   key: string
+  /** Stable step UUID (conditional recipes); survives renames. */
+  step_id?: string
+  /** Investigator-facing step name; identity stays step_id. */
+  label?: string
+  /** Step conditions evaluated before execution (AND-composed). */
+  conditions?: import('@/lib/flow-conditions').FlowCondition[]
 }
 
 // ================================
@@ -153,6 +163,8 @@ export interface RegistryEntry {
   posture_reviewed: boolean
   required_keys: RequiredKey[]
   key_status: EnricherKeyStatus
+  /** Custom types that inherit this enricher via their base type. */
+  inherited_custom_types?: { name: string; via: string }[]
   stats: EnricherRunStats
 }
 

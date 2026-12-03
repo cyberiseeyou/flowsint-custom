@@ -11,11 +11,10 @@ import type { MentionListRef, MentionItem } from './mention-list'
 import { memo, useCallback } from 'react'
 import { useIcon } from '@/hooks/use-icon'
 import { useNodesDisplaySettings } from '@/stores/node-display-settings'
-import { Button } from '@/components/ui/button'
 import { GRAPH_COLORS } from '@/components/sketches/graph'
 import { useGraphStore } from '@/stores/graph-store'
-import { useGraphControls } from '@/stores/graph-controls-store'
-import { GraphNode } from '@/types'
+import { evidenceEdgeIdsFor, focusEntities } from '@/lib/entity-focus'
+import { useParams } from '@tanstack/react-router'
 
 function hexWithOpacity(hex: string, opacity: number) {
   hex = hex.replace('#', '')
@@ -82,21 +81,19 @@ const MentionComponent = memo((props: any) => {
     ? // @ts-ignore
       (colors[nodeType] ?? GRAPH_COLORS.NODE_DEFAULT)
     : GRAPH_COLORS.NODE_DEFAULT
-  const centerOnNode = useGraphControls((state) => state.centerOnNode)
-  const setCurrentNodeFromId = useGraphStore((state) => state.setCurrentNodeFromId)
+  const params = useParams({ strict: false }) as { id?: string }
 
   const handleClick = useCallback(() => {
-    const currentNode = setCurrentNodeFromId(nodeId)
-    if (currentNode) {
-      const { x, y } = currentNode
-      // Auto-zoom if enabled and node has coordinates
-      if (x !== undefined && y !== undefined) {
-        setTimeout(() => {
-          centerOnNode(x, y)
-        }, 200)
-      }
-    }
-  }, [nodeId, centerOnNode, setCurrentNodeFromId])
+    if (!nodeId) return
+    focusEntities({
+      sketchId: params.id,
+      nodeIds: [nodeId],
+      edgeIds: evidenceEdgeIdsFor([nodeId]),
+      focusNodeId: nodeId,
+      inspectorTab: 'evidence',
+      depth: 1
+    })
+  }, [nodeId, params.id])
 
   return (
     <NodeViewWrapper className="inline-flex">

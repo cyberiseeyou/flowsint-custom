@@ -62,6 +62,8 @@ export interface MergeCandidate {
   decided_at: string | null
   merge_operation_id: string | null
   execution_result: Record<string, unknown> | null
+  /** When the candidate's evidence first existed (queue aging). */
+  first_seen_at?: string | null
   created_at: string
   updated_at: string
 }
@@ -77,6 +79,7 @@ export interface RelationshipSuggestion {
   shared_identifiers?: { type: string; label: string; uuid: string | null }[]
   evidence: string
   proposed_label: string
+  first_seen_at?: string | null
 }
 
 export type TemporalVerdict = 'temporal_overlap' | 'non_overlapping' | 'temporal_unknown'
@@ -100,6 +103,7 @@ export interface SharedIdentifierItem {
   verdict: TemporalVerdict
   evidence: string
   possible_connection_edge_ids: string[]
+  first_seen_at?: string | null
 }
 
 export type ContradictionVerdict =
@@ -165,6 +169,7 @@ export interface Contradiction {
   shared_identifiers?: { type: string; label: string }[]
   birth_conflict?: boolean
   name_conflict?: boolean
+  first_seen_at?: string | null
 }
 
 export type NextStepAction =
@@ -192,6 +197,7 @@ export interface NextStep {
   /** Phase-2 link strength against the primary target. */
   link_strength?: number | null
   link_evidence?: string[]
+  first_seen_at?: string | null
 }
 
 export interface ReviewQueue {
@@ -209,12 +215,23 @@ export interface ReviewQueue {
     suggested_name: string
     rule_name: string
     member_count: number
+    first_seen_at?: string | null
   }[]
   relationship_suggestions: RelationshipSuggestion[]
   shared_identifiers: SharedIdentifierItem[]
   contradictions: Contradiction[]
-  flagged_nodes: { node_uuid: string | null; label: string; reason: string | null }[]
-  failed_jobs: { id: string; enricher: string; error: string }[]
+  flagged_nodes: {
+    node_uuid: string | null
+    label: string
+    reason: string | null
+    first_seen_at?: string | null
+  }[]
+  failed_jobs: {
+    id: string
+    enricher: string
+    error: string
+    first_seen_at?: string | null
+  }[]
   next_steps: NextStep[]
 }
 

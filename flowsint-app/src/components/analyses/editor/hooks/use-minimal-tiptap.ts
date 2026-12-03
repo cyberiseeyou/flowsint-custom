@@ -17,7 +17,8 @@ import {
   UnsetAllMarks,
   ResetMarksOnEnter,
   FileHandler,
-  Mention
+  Mention,
+  EntityHighlight
 } from '../extensions'
 import { cn } from '@/lib/utils'
 import { fileToBase64, getOutput, randomId } from '../utils'
@@ -168,6 +169,7 @@ const createExtensions = ({
   ResetMarksOnEnter,
   CodeBlockLowlight,
   Mention,
+  EntityHighlight,
   Placeholder.configure({ placeholder: () => placeholder })
 ]
 

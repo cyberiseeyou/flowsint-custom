@@ -6,11 +6,13 @@ import { useAnalysisPanelStore } from '@/stores/analysis-panel-store'
 import { AnalysisEditor } from './analysis-editor'
 import { useEffect, memo } from 'react'
 import AnalysisSkeleton from './analysis-skeleton'
+import { useCoordinationStore } from '@/stores/coordination-store'
 
 export const AnalysisPanel = memo(() => {
   const { investigationId } = useParams({ strict: false }) as { investigationId: string }
   const currentAnalysisId = useAnalysisPanelStore((s) => s.currentAnalysisId)
   const setCurrentAnalysisId = useAnalysisPanelStore((s) => s.setCurrentAnalysisId)
+  const dossierInsert = useCoordinationStore((s) => s.dossierInsert)
 
   // Fetch all analyses for this investigation
   const {
@@ -73,6 +75,13 @@ export const AnalysisPanel = memo(() => {
 
   return (
     <div className="flex flex-col h-full w-full">
+      {dossierInsert && (!analyses || analyses.length === 0) && (
+        <div className="border-b bg-primary/10 px-3 py-2 text-xs">
+          Cited fact for{' '}
+          <span className="font-medium">{dossierInsert.citation.nodeLabel}</span>{' '}
+          is ready — create an analysis below and it will be inserted.
+        </div>
+      )}
       {/* Analysis Editor with all functionality */}
       <AnalysisEditor
         analysis={currentAnalysis}

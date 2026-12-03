@@ -5,10 +5,11 @@ import { BaseNode } from '../xyflow/base-node'
 import { NodeStatusIndicator } from '../xyflow/node-status-indicator'
 import { useNodesDisplaySettings } from '@/stores/node-display-settings'
 import { cn } from '@/lib/utils'
-import { Plus, TriangleAlert } from 'lucide-react'
+import { Plus, TriangleAlert, GitBranch } from 'lucide-react'
 import { type EnricherNodeProps } from '@/types/enricher'
 import { FlowNode, useFlowStore } from '@/stores/flow-store'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
+import { summarizeConditions } from '@/lib/flow-conditions'
 import { Button } from '../ui/button'
 import { ButtonHandle } from '../xyflow/button-handle'
 import { useIcon } from '@/hooks/use-icon'
@@ -18,6 +19,9 @@ function areEqual(prevProps: EnricherNodeProps, nextProps: EnricherNodeProps) {
   return (
     prevProps.data.class_name === nextProps.data.class_name &&
     prevProps.data.name === nextProps.data.name &&
+    prevProps.data.label === nextProps.data.label &&
+    JSON.stringify(prevProps.data.conditions ?? []) ===
+      JSON.stringify(nextProps.data.conditions ?? []) &&
     prevProps.data.module === nextProps.data.module &&
     prevProps.data.documentation === nextProps.data.documentation &&
     prevProps.data.description === nextProps.data.description &&
@@ -103,9 +107,35 @@ const EnricherNode = memo(({ data, isConnectable }: EnricherNodeProps) => {
             </div>
             <div className="flex items-center gap-2 truncate text-ellipsis">
               {Icon && <Icon size={24} />}
-              <div className="font-semibold text-sm">{data.class_name}</div>
+              <div className="font-semibold text-sm">
+                {data.label || data.class_name}
+              </div>
+              {data.label && (
+                <span className="text-[11px] text-muted-foreground">
+                  {data.class_name}
+                </span>
+              )}
             </div>
             <p className="text-xs text-muted-foreground mt-2 line-clamp-2">{data.description}</p>
+            {(data.conditions?.length ?? 0) > 0 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge
+                    variant="outline"
+                    className="border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-400"
+                  >
+                    <GitBranch className="mr-1 h-3 w-3" />
+                    {data.conditions?.length} condition
+                    {(data.conditions?.length ?? 0) > 1 ? 's' : ''}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {summarizeConditions(data.conditions).map((summary) => (
+                    <p key={summary}>{summary}</p>
+                  ))}
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
         </div>
         <div>

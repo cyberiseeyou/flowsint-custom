@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/button'
 import { Panel } from '@xyflow/react'
-import { Save, Trash2, ZoomIn, ZoomOut, Maximize, LayoutGrid } from 'lucide-react'
+import { Save, Trash2, ZoomIn, ZoomOut, Maximize, LayoutGrid, GitBranch } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { FlowNamePanel } from './flow-name-panel'
 
@@ -9,6 +9,7 @@ interface FlowControlsProps {
   handleSaveFlow: () => void
   handleDeleteFlow: () => void
   onLayout: () => void
+  onAddCondition: () => void
   fitView: () => void
   zoomIn: () => void
   zoomOut: () => void
@@ -21,6 +22,7 @@ export function FlowControls({
   handleSaveFlow,
   handleDeleteFlow,
   onLayout,
+  onAddCondition,
   fitView,
   zoomIn,
   zoomOut,
@@ -67,6 +69,23 @@ export function FlowControls({
             </TooltipContent>
           </Tooltip>
         )}
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="outline"
+              size="icon"
+              className="bg-card"
+              onClick={onAddCondition}
+              data-tour-id="add-condition-button"
+            >
+              <GitBranch className="h-4 w-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            <p>Add If condition (pass/fail routing)</p>
+          </TooltipContent>
+        </Tooltip>
 
         <Tooltip>
           <TooltipTrigger asChild>

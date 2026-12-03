@@ -251,6 +251,14 @@ const LaunchEnricherOrFlowPanel = memo(
                               <div className="flex items-center gap-3">
                                 <RadioGroupItem value={enricher.name} id={enricher.name} />
                                 <CardTitle className="text-base">{enricher.name}</CardTitle>
+                                {enricher.inherited_via && (
+                                  <span
+                                    className="inline-flex items-center rounded-full border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary"
+                                    title={`Inherited through the ${enricher.inherited_via} base type`}
+                                  >
+                                    via {enricher.inherited_via}
+                                  </span>
+                                )}
                               </div>
 
                               {enricher.description && (

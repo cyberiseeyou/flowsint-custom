@@ -73,8 +73,15 @@ export const renderLink = ({
   }
 
   const isPathLink = rc.pathLinkKeys.has(linkKey)
+  // Focus mode dims edges outside the ego network; a timeline
+  // brush dims edges inactive in its window (same ghost style).
   const focusDimmed =
-    rc.focusActive && !isPathLink && !(rc.egoNodeIds.has(start.id) && rc.egoNodeIds.has(end.id))
+    (rc.focusActive &&
+      !isPathLink &&
+      !(rc.egoNodeIds.has(start.id) && rc.egoNodeIds.has(end.id))) ||
+    (rc.temporalActive &&
+      !rc.temporalLinkKeys.has(linkKey) &&
+      !rc.temporalLinkKeys.has(`${end.id}-${start.id}`))
 
   let linkWidthBase = forceSettings?.linkWidth?.value ?? 2
 
