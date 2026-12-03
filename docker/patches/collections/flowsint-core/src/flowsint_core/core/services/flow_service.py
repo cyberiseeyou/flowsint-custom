@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session
 
+from ..flow_schema import ensure_step_ids, validate_flow_conditions
 from ..models import Flow, Sketch
 from ..repositories import (
     CustomTypeRepository,
@@ -77,6 +78,7 @@ class FlowService(BaseService):
         flow_schema: Dict[str, Any],
         max_step_inputs: Optional[int] = None,
     ) -> Flow:
+        flow_schema = self._normalize_schema(flow_schema)
         new_flow = Flow(
             id=uuid4(),
             name=name,
@@ -97,6 +99,10 @@ class FlowService(BaseService):
         if not flow:
             raise NotFoundError("Flow not found")
 
+        if "flow_schema" in updates and updates["flow_schema"] is not None:
+            updates["flow_schema"] = self._normalize_schema(
+                updates["flow_schema"]
+            )
         for key, value in updates.items():
             if key == "category":
                 if "SocialAccount" in value:
@@ -115,6 +121,47 @@ class FlowService(BaseService):
 
         self._flow_repo.delete(flow)
         self._commit()
+
+    @staticmethod
+    def _normalize_schema(
+        flow_schema: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Backfill stable step IDs and validate step conditions.
+
+        Raises:
+            ValueError: When any step condition is invalid; the
+                message names the offending steps so the editor
+                can surface it verbatim.
+        """
+        if not flow_schema:
+            return flow_schema
+        problems = validate_flow_conditions(flow_schema)
+        if problems:
+            raise ValueError(
+                "Invalid flow conditions: " + "; ".join(problems)
+            )
+        normalized, _changed = ensure_step_ids(flow_schema)
+        return normalized
+
+    def normalize_for_launch(self, flow: Flow) -> Flow:
+        """Persist step-ID backfills for a legacy flow at launch.
+
+        Flows saved before stable step IDs existed get IDs on
+        first launch so the execution references steps by their
+        durable identity from the start.
+        """
+        if not flow.flow_schema:
+            return flow
+        _normalized, changed = ensure_step_ids(flow.flow_schema)
+        if changed:
+            # JSON columns don't track nested mutation; flag it.
+            from sqlalchemy.orm.attributes import flag_modified
+
+            flag_modified(flow, "flow_schema")
+            flow.last_updated_at = datetime.now(timezone.utc)
+            self._commit()
+            self._refresh(flow)
+        return flow
 
     def get_sketch_for_launch(self, sketch_id: str, user_id: UUID) -> Sketch:
         sketch = self._sketch_repo.get_by_id(sketch_id)

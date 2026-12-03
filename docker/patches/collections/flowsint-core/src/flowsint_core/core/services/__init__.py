@@ -90,6 +90,7 @@ from .exclusion_service import (
 )
 from .lineage_service import LineageService, create_lineage_service
 from .provenance_service import ProvenanceService, create_provenance_service
+from .timeline_service import TimelineService, create_timeline_service
 from .search_service import GlobalSearchService, create_global_search_service
 from .undo_service import UndoService, create_undo_service
 from .scan_service import ScanService, create_scan_service
@@ -193,6 +194,8 @@ __all__ = [
     "create_subject_service",
     "ProvenanceService",
     "create_provenance_service",
+    "TimelineService",
+    "create_timeline_service",
     "GlobalSearchService",
     "create_global_search_service",
     "UndoService",

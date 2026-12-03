@@ -17,6 +17,7 @@ from flowsint_core.core.services import (
     PermissionDeniedError,
     ValidationError,
     create_lineage_service,
+    create_timeline_service,
 )
 
 from app.api.deps import get_current_user
@@ -45,6 +46,21 @@ def get_lineage(
     """Parent map + depths for the top-down flow layout."""
     try:
         return create_lineage_service(db).get_lineage(
+            sketch_id, current_user.id
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.get("/{sketch_id}/timeline")
+def get_timeline(
+    sketch_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Coordinated timeline: events, lanes, highlights, activity."""
+    try:
+        return create_timeline_service(db).get_timeline(
             sketch_id, current_user.id
         )
     except Exception as e:

@@ -47,6 +47,11 @@ try:  # Partial (masked) identifier matching; installed beside this module.
 except Exception:  # noqa: BLE001 - partial matching is additive, never fatal
     _pi = None  # type: ignore[assignment]
 
+try:  # Semantic projection for custom types extending Individual.
+    import semantic_projection as _sp
+except Exception:  # noqa: BLE001 - projection is additive, never fatal
+    _sp = None  # type: ignore[assignment]
+
 # ---------------------------------------------------------------------------
 # Nickname map
 # ---------------------------------------------------------------------------
@@ -367,7 +372,16 @@ def birth_key(props: Dict[str, Any]) -> str:
     """
     raw = _clean_str(props.get("birth_date") or props.get("birth_month_year") or "")
     if not raw:
+        year_only = props.get("birth_year")
+        if year_only:
+            m = re.match(r"^(\d{4})$", _clean_str(year_only))
+            if m:
+                return m.group(1)
         return ""
+    # Year only ("1991") — a stated birth year with no month.
+    m = re.match(r"^(\d{4})$", raw)
+    if m:
+        return m.group(1)
     # "YYYY-MM" or "YYYY-MM-DD".
     m = re.match(r"^(\d{4})-(\d{1,2})", raw)
     if m:
@@ -387,6 +401,44 @@ def birth_key(props: Dict[str, Any]) -> str:
     return ""
 
 
+def _birth_keys_match(birth_a: str, birth_b: str) -> bool:
+    """True when two birth keys agree (year-only matches its year).
+
+    A year-only key ("1991", from a birth_year-mapped custom
+    field) matches any month key in the same year; two month
+    keys must be identical.
+    """
+    if not birth_a or not birth_b:
+        return False
+    if birth_a == birth_b:
+        return True
+    return birth_a[:4] == birth_b[:4] and (
+        len(birth_a) == 4 or len(birth_b) == 4
+    )
+
+
+def _birth_keys_conflict(birth_a: str, birth_b: str) -> bool:
+    """True when two birth keys genuinely disagree.
+
+    Year-only vs a different year conflicts; same-year keys with
+    different stated months conflict; year-only vs same-year
+    month key does not.
+    """
+    if not birth_a or not birth_b:
+        return False
+    return not _birth_keys_match(birth_a, birth_b)
+
+
+def _identifier_text(item: Any, *keys: str) -> str:
+    """Text form of an identifier value (string or typed dict)."""
+    if isinstance(item, dict):
+        for key in keys:
+            if item.get(key):
+                return str(item[key])
+        return ""
+    return str(item or "")
+
+
 def _get_phones(props: Dict[str, Any]) -> List[str]:
     """Collect normalized phone numbers from node properties."""
     phones: List[str] = []
@@ -394,11 +446,11 @@ def _get_phones(props: Dict[str, Any]) -> List[str]:
         val = props.get(key)
         if isinstance(val, (list, tuple)):
             for item in val:
-                p = normalize_phone(str(item))
+                p = normalize_phone(_identifier_text(item, "number", "phone"))
                 if p:
                     phones.append(p)
         elif val:
-            p = normalize_phone(str(val))
+            p = normalize_phone(_identifier_text(val, "number", "phone"))
             if p:
                 phones.append(p)
     return sorted(set(phones))
@@ -407,15 +459,15 @@ def _get_phones(props: Dict[str, Any]) -> List[str]:
 def _get_emails(props: Dict[str, Any]) -> List[str]:
     """Collect normalized emails from node properties."""
     emails: List[str] = []
-    for key in ("email", "emails", "email_address"):
+    for key in ("email", "emails", "email_address", "email_addresses"):
         val = props.get(key)
         if isinstance(val, (list, tuple)):
             for item in val:
-                e = normalize_email(str(item))
+                e = normalize_email(_identifier_text(item, "email", "address"))
                 if e:
                     emails.append(e)
         elif val:
-            e = normalize_email(str(val))
+            e = normalize_email(_identifier_text(val, "email", "address"))
             if e:
                 emails.append(e)
     return sorted(set(emails))
@@ -660,7 +712,7 @@ def _structured_identifiers(
          else conflicting).append(entry)
     if birth_a and birth_b:
         entry = {"field": "birth_date", "a": birth_a, "b": birth_b}
-        (matching if birth_a == birth_b else conflicting).append(entry)
+        (matching if _birth_keys_match(birth_a, birth_b) else conflicting).append(entry)
     if age_a is not None and age_b is not None and age_a != age_b:
         conflicting.append({"field": "age", "a": age_a, "b": age_b})
     for field, values_a, values_b in (
@@ -766,7 +818,7 @@ def _score_pair_verdict(
     nickname_variant = bool(
         name_a and name_b and _is_nickname_variant(name_a, name_b)
     )
-    same_birth = bool(birth_a and birth_a == birth_b)
+    same_birth = _birth_keys_match(birth_a, birth_b)
     shared_phones = phones_a & phones_b
     shared_emails = emails_a & emails_b
     shared_addrs = addrs_a & addrs_b
@@ -846,7 +898,7 @@ def _score_pair_verdict(
     # conflict goes to review — a one-month source typo is possible,
     # and the investigator decides. Without strong agreement it is
     # distinct outright. ---
-    if birth_a and birth_b and birth_a != birth_b:
+    if _birth_keys_conflict(birth_a, birth_b):
         if (same_name or name_agree) and (
             shared_phones or shared_emails
             or partial_tier in ("strong", "weak")
@@ -1055,7 +1107,7 @@ def _score_pair_verdict(
         reasons.append(f"same last name ({la}) only — not enough to match")
     else:
         reasons.append("no name match and no shared identifier")
-    if birth_a and birth_b and birth_a != birth_b:
+    if _birth_keys_conflict(birth_a, birth_b):
         reasons.append(f"different birth month/year ({birth_a} vs {birth_b})")
     if age_a is not None and age_b is not None and age_a != age_b:
         reasons.append(f"different age ({age_a} vs {age_b})")
@@ -1407,14 +1459,50 @@ def _node_props(node: Dict[str, Any]) -> Dict[str, Any]:
     props["node_uuid"] = node.get("uuid") or props.get("uuid") or ""
     props["node_label"] = node.get("nodeLabel") or props.get("full_name") or ""
     props["node_type"] = node.get("nodeType") or node.get("node_type") or ""
+    # Custom types extending Individual carry person facts under
+    # custom field names; project semantically mapped fields onto
+    # the canonical Individual fields scoring reads. Original
+    # props are preserved by the projection.
+    if _sp is not None and (
+        props.get("custom_base_type") or props.get("semantic_map")
+    ):
+        try:
+            element_id = props["element_id"]
+            node_uuid = props["node_uuid"]
+            node_type = props["node_type"]
+            props = _sp.project_serialized_entity(props)
+            props["element_id"] = element_id
+            props["node_uuid"] = node_uuid
+            props["node_type"] = node_type
+            props["node_label"] = (
+                node.get("nodeLabel") or props.get("full_name") or ""
+            )
+        except Exception:  # noqa: BLE001 - scoring must not crash
+            logger.debug("semantic projection failed", exc_info=True)
     return props
 
 
 def _is_individual_type(props: Dict[str, Any]) -> bool:
-    """Check whether a node is an Individual (either label case)."""
+    """Check whether a node is a person (Individual or derived).
+
+    Custom types extending Individual count: their nodes carry
+    the ``custom_base_type`` stamp. Derived persons participate
+    in merge candidacy against Individuals and same-type nodes
+    under the same name-agreement + corroboration rules.
+    """
+    if str(props.get("custom_base_type") or "").strip().lower() == "individual":
+        return True
     label = (props.get("nodeLabel") or props.get("node_type") or "").lower()
     ntype = (props.get("nodeType") or props.get("node_type") or "").lower()
     return "individual" in label or "individual" in ntype
+
+
+def _is_derived_person(props: Dict[str, Any]) -> bool:
+    """True for Individual-derived custom types (not plain Individual)."""
+    return (
+        str(props.get("custom_base_type") or "").strip().lower() == "individual"
+        and str(props.get("node_type") or "").strip().lower() != "individual"
+    )
 
 
 def _is_merge_authorized(props: Dict[str, Any]) -> bool:
@@ -1491,6 +1579,15 @@ def _pick_canonical(
         b_auth = b_id in authorized_ids
         if a_auth != b_auth:
             return (a_id, b_id, a, b) if a_auth else (b_id, a_id, b, a)
+    # A plain Individual outranks an Individual-derived custom
+    # type: merging a derived duplicate into the code-type node
+    # keeps the canonical node on the schema enrichers and gates
+    # are written against (custom props survive via
+    # merge_properties).
+    a_derived = _is_derived_person(a)
+    b_derived = _is_derived_person(b)
+    if a_derived != b_derived:
+        return (b_id, a_id, b, a) if a_derived else (a_id, b_id, a, b)
     score_a = sum(
         1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
         if a.get(k)

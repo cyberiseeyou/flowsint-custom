@@ -57,6 +57,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import partial_identifiers as pi
 from name_variants import NICKNAME_TO_FORMAL
 
+try:  # Semantic projection for custom types extending Individual.
+    import semantic_projection as _sp
+except Exception:  # noqa: BLE001 - projection is additive, never fatal
+    _sp = None  # type: ignore[assignment]
+
 # Two verified candidates closer than this score margin are ambiguous.
 AMBIGUITY_MARGIN = 0.15
 
@@ -141,8 +146,22 @@ class SubjectFacts:
         ``middle_name``) so a subject node dict can be passed
         directly. Unknown keys are ignored; malformed values
         degrade to empty.
+
+        Custom types extending Individual are projected first:
+        semantically mapped fields (``dob`` -> birth_date,
+        ``cell`` -> phone, street/city/state -> address anchor)
+        fill the canonical keys below, so derived persons get the
+        full gate with anchors from their mapped fields. Unmapped
+        fields never become anchors.
         """
-        data = data or {}
+        data = dict(data or {})
+        if _sp is not None and (
+            data.get("semantic_map") or data.get("custom_base_type")
+        ):
+            try:
+                data = _sp.project_serialized_entity(data)
+            except Exception:  # noqa: BLE001 - gate must not crash
+                pass
 
         def _str_list(*keys: str) -> List[str]:
             out: List[str] = []
@@ -171,7 +190,7 @@ class SubjectFacts:
             except (TypeError, ValueError):
                 return None
 
-        anchors = data.get("anchors")
+        anchors = data.get("anchors") or data.get("seed_anchors")
         if isinstance(anchors, str):
             anchors = _parse_json_obj(anchors)
         if not isinstance(anchors, dict):
@@ -275,6 +294,27 @@ class SubjectFacts:
                 states.append(str(prior["state"]))
 
         exclusions = _dict_list("exclusions")
+
+        # Harvest canonical identifier lists (projected custom-type
+        # nodes and raw Individual props carry phone_numbers /
+        # email_addresses as [{number}] / [{email}] dicts).
+        phones = _str_list("phones", "known_phones")
+        for item in data.get("phone_numbers") or []:
+            if isinstance(item, dict):
+                value = str(item.get("number") or "").strip()
+            else:
+                value = str(item or "").strip()
+            if value and value not in phones:
+                phones.append(value)
+        emails = _str_list("emails", "known_emails")
+        for item in data.get("email_addresses") or []:
+            if isinstance(item, dict):
+                value = str(item.get("email") or "").strip()
+            else:
+                value = str(item or "").strip()
+            if value and value not in emails:
+                emails.append(value)
+
         return cls(
             first=first,
             last=last,
@@ -291,8 +331,8 @@ class SubjectFacts:
             prior_cities=prior_cities,
             employment=employment,
             descriptors=descriptors,
-            phones=_str_list("phones", "known_phones"),
-            emails=_str_list("emails", "known_emails"),
+            phones=phones,
+            emails=emails,
             partial_phones=_dict_list(
                 "partial_phones", "known_partial_phones"
             ),

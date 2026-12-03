@@ -320,6 +320,41 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     return sets.rootId ? sets : null
   }, [declutter.focus, graphData, primaryIds, representatives])
 
+  // --- Timeline brush: temporal focus+context sets ---
+  const temporalBrush = useDeclutterStore((s) =>
+    sketchId ? s.temporalBySketch[sketchId] : null
+  )
+  const temporalSets = useMemo(() => {
+    if (!temporalBrush) return null
+    const visibleIds = new Set(graphData.nodes.map((n: any) => n.id))
+    const reps = representatives ?? {}
+    const resolve = (id: string): string => {
+      let current = id
+      const guard = new Set<string>()
+      while (!visibleIds.has(current) && reps[current] && !guard.has(current)) {
+        guard.add(current)
+        current = reps[current]
+      }
+      return current
+    }
+    const nodeIds = new Set<string>()
+    temporalBrush.nodeIds.forEach((id) => {
+      const resolved = resolve(id)
+      if (visibleIds.has(resolved)) nodeIds.add(resolved)
+    })
+    const activeEdgeIds = new Set(temporalBrush.edgeIds)
+    const linkKeys = new Set<string>(temporalBrush.linkKeys)
+    graphData.links.forEach((link: any) => {
+      const a = typeof link.source === 'object' ? link.source.id : link.source
+      const b = typeof link.target === 'object' ? link.target.id : link.target
+      if (activeEdgeIds.has(link.id) || (nodeIds.has(a) && nodeIds.has(b))) {
+        linkKeys.add(`${a}-${b}`)
+        linkKeys.add(`${b}-${a}`)
+      }
+    })
+    return { nodeIds, linkKeys }
+  }, [temporalBrush, graphData, representatives])
+
   // Center the camera on the focus node when focus engages or moves
   // (depth changes keep the camera where the investigator put it).
   const lastFocusRootRef = useRef<string | null>(null)
@@ -543,6 +578,7 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     selectedEdges,
     theme,
     focusSets,
+    temporalSets,
     declutter.hiddenEdgeTypes,
     declutter.selectionEdgesOnly,
     selectedNodeIds
@@ -565,7 +601,10 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
             pathLinkKeys: focusSets?.pathLinks ?? new Set(),
             hiddenEdgeTypes: new Set(declutter.hiddenEdgeTypes),
             selectionEdgesOnly: declutter.selectionEdgesOnly,
-            selectedNodeIds
+            selectedNodeIds,
+            temporalActive: !!temporalSets,
+            temporalNodeIds: temporalSets?.nodeIds ?? new Set(),
+            temporalLinkKeys: temporalSets?.linkKeys ?? new Set()
           }
         )
         rcRef.current.frameKey = frameKey
@@ -579,6 +618,7 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
       theme,
       rcDepsVersion,
       focusSets,
+      temporalSets,
       declutter.hiddenEdgeTypes,
       declutter.selectionEdgesOnly,
       selectedNodeIds

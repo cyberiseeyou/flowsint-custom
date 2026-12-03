@@ -13,9 +13,10 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from ..enums import AuditActorType, MergeCandidateStatus
+from ..enums import ActivityKind, ActivityStatus, AuditActorType, MergeCandidateStatus
 from ..models import MergeCandidate
 from ..repositories import MergeCandidateRepository, SketchRepository
+from .activity_service import record_activity
 from .audit_service import AuditService
 from .base import BaseService
 from .exceptions import ConflictError, NotFoundError, ValidationError
@@ -134,6 +135,25 @@ class MergeCandidateService(BaseService):
                          "node_b": candidate.node_b_uuid,
                          "confidence": candidate.confidence},
             )
+        record_activity(
+            candidate.sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            (
+                f"Merge {'approved' if approve else 'rejected'}: "
+                f"{candidate.node_a_label or candidate.node_a_uuid} ↔ "
+                f"{candidate.node_b_label or candidate.node_b_uuid}"
+            ),
+            meta={
+                "triage": True,
+                "decision": "merge_approved" if approve else "merge_rejected",
+                "merge_candidate_id": str(candidate.id),
+                "node_a_uuid": candidate.node_a_uuid,
+                "node_b_uuid": candidate.node_b_uuid,
+                "confidence": candidate.confidence,
+            },
+            status=ActivityStatus.DONE,
+        )
         return candidate
 
     def record_execution(
@@ -166,6 +186,27 @@ class MergeCandidateService(BaseService):
                 details={"merge_operation_id": candidate.merge_operation_id,
                          "warnings": result.get("warnings") or []},
             )
+        record_activity(
+            candidate.sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            (
+                f"Merge {candidate.status.value.replace('_', ' ')}: "
+                f"{candidate.node_a_label or candidate.node_a_uuid} ↔ "
+                f"{candidate.node_b_label or candidate.node_b_uuid}"
+            ),
+            meta={
+                "triage": True,
+                "decision": f"merge_{candidate.status.value}",
+                "merge_candidate_id": str(candidate.id),
+                "merge_operation_id": candidate.merge_operation_id,
+            },
+            status=(
+                ActivityStatus.DONE
+                if candidate.status == MergeCandidateStatus.EXECUTED
+                else ActivityStatus.FAILED
+            ),
+        )
         return candidate
 
 

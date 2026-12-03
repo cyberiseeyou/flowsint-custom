@@ -24,6 +24,7 @@ import AnalysisList from '@/components/analyses/analyses-list'
 import FlowNavigation from '@/components/flows/flow-navigation'
 import { LogPanel } from '@/components/layout/log-panel'
 import { ChatPanelContent } from '@/components/chat/chat-panel-content'
+import { TimelinePanel } from '@/components/sketches/timeline/timeline-panel'
 import Loader from '@/components/loader'
 import {
   ResizableHandle,
@@ -272,5 +273,11 @@ export const AnalysesPanelView = () => (
 export const FlowsPanelView = () => (
   <div className="h-full w-full min-h-0">
     <FlowNavigation />
+  </div>
+)
+
+export const TimelinePanelView = () => (
+  <div className="h-full w-full min-h-0 overflow-hidden">
+    <TimelinePanel />
   </div>
 )

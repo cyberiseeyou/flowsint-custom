@@ -1,13 +1,17 @@
-import { LayoutDashboard, PanelBottom, RotateCcw, Save } from 'lucide-react'
+import { CalendarRange, LayoutDashboard, PanelBottom, Presentation, RotateCcw, Save } from 'lucide-react'
 import { CommandGroup, CommandItem, CommandSeparator } from '@/components/ui/command'
 import { PANEL_DEFS, PANEL_MENU_ORDER, PRESET_NAMES } from './panel-defs'
 import {
   applyPreset,
   isPanelOpen,
+  openPanel,
   resetLayout,
   saveAsDefaultLayout,
   togglePanel
 } from './workspace-actions'
+import { useCoordinationStore } from '@/stores/coordination-store'
+import { useDeclutterStore } from '@/stores/graph-declutter-store'
+import { useParams } from '@tanstack/react-router'
 
 /**
  * Command-palette (Ctrl+J) workspace actions: preset switching,
@@ -15,12 +19,53 @@ import {
  * palette's sketch context; `onDone` closes the palette.
  */
 export const WorkspaceCommands = ({ onDone }: { onDone: () => void }) => {
+  const params = useParams({ strict: false }) as { id?: string }
   const run = (fn: () => void) => () => {
     fn()
     onDone()
   }
   return (
     <>
+      <CommandGroup heading="Timeline & Dossier">
+        <CommandItem
+          value="timeline: open"
+          keywords={['timeline', 'chronology', 'events', 'brush']}
+          onSelect={run(() => openPanel('timeline'))}
+        >
+          <div className="flex items-center gap-2">
+            <CalendarRange className="h-4 w-4" />
+            <span>Timeline: Open</span>
+          </div>
+        </CommandItem>
+        <CommandItem
+          value="dossier: briefing mode"
+          keywords={['briefing', 'dossier', 'presentation', 'highlights']}
+          onSelect={run(() => {
+            openPanel('graph')
+            useCoordinationStore.getState().openBriefing(0)
+          })}
+        >
+          <div className="flex items-center gap-2">
+            <Presentation className="h-4 w-4" />
+            <span>Dossier: Briefing mode</span>
+          </div>
+        </CommandItem>
+        <CommandItem
+          value="timeline: clear brush"
+          keywords={['timeline', 'brush', 'clear', 'temporal']}
+          onSelect={run(() => {
+            if (params.id) {
+              useDeclutterStore.getState().setTemporalBrush(params.id, null)
+            }
+          })}
+        >
+          <div className="flex items-center gap-2">
+            <CalendarRange className="h-4 w-4" />
+            <span>Timeline: Clear brush</span>
+          </div>
+        </CommandItem>
+      </CommandGroup>
+      <CommandSeparator />
       <CommandGroup heading="Workspace">
         {PRESET_NAMES.map((name) => (
           <CommandItem

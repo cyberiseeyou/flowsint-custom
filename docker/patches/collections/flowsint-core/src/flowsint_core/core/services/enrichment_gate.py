@@ -29,12 +29,47 @@ class NodeView:
         node_type: Canonical lowercase node type.
         label: Display label.
         props: Node properties as a plain dict.
+        effective_type: Canonical type after custom-type
+            inheritance (a ``PersonOfInterest`` node extending
+            ``Individual`` has effective type ``individual``).
+            Empty means "same as node_type"; the
+            ``custom_base_type`` prop stamp is the fallback.
     """
 
     node_id: str
     node_type: str
     label: str
     props: Dict[str, Any] = field(default_factory=dict)
+    effective_type: str = ""
+
+
+def effective_type_of(view: NodeView) -> str:
+    """Resolve a view's effective (post-inheritance) type.
+
+    Args:
+        view: Normalized node view.
+
+    Returns:
+        Lowercase effective type name.
+    """
+    if view.effective_type:
+        return canonical_type(view.effective_type)
+    stamped = canonical_type(view.props.get("custom_base_type"))
+    if stamped:
+        return stamped
+    return view.node_type
+
+
+def is_person_view(view: NodeView) -> bool:
+    """True when a view is a person (Individual or derived).
+
+    Args:
+        view: Normalized node view.
+
+    Returns:
+        True for Individuals and Individual-derived custom types.
+    """
+    return effective_type_of(view) == "individual"
 
 
 @dataclass(frozen=True)
@@ -125,11 +160,14 @@ def _props_of_graph_node(node: Any) -> Dict[str, Any]:
     return dict(vars(props))
 
 
-def view_from_graph_node(node: Any) -> NodeView:
+def view_from_graph_node(node: Any, effective_type: str = "") -> NodeView:
     """Build a NodeView from a GraphNode.
 
     Args:
         node: Graph node object from the graph service.
+        effective_type: Post-inheritance type override (from the
+            type registry); the node's ``custom_base_type`` stamp
+            is used when empty.
 
     Returns:
         Normalized view with properties as a plain dict.
@@ -141,6 +179,8 @@ def view_from_graph_node(node: Any) -> NodeView:
         node_type=canonical_type(node.nodeType),
         label=label,
         props=props,
+        effective_type=canonical_type(effective_type)
+        or canonical_type(props.get("custom_base_type")),
     )
 
 
@@ -161,20 +201,32 @@ def view_from_raw_dict(node: Dict[str, Any]) -> NodeView:
         node_type=canonical_type(node.get("nodeType")),
         label=label,
         props=props,
+        effective_type=canonical_type(props.get("custom_base_type")),
     )
 
 
-def views_from_graph(graph: Any) -> Tuple[Dict[str, NodeView], List[Tuple[str, str]]]:
+def views_from_graph(
+    graph: Any,
+    effective_types: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, NodeView], List[Tuple[str, str]]]:
     """Normalize a GraphData into views plus edge endpoint pairs.
 
     Args:
         graph: Graph nodes and edges from the graph service.
+        effective_types: Optional ``{node_type_lower:
+            effective_lower}`` inheritance map from the type
+            registry; node prop stamps are the fallback.
 
     Returns:
         Tuple of (views keyed by element id, (source, target)
         edge pairs).
     """
-    views = {view.node_id: view for view in (view_from_graph_node(n) for n in graph.nodes)}
+    effective_types = effective_types or {}
+    views = {}
+    for node in graph.nodes:
+        override = effective_types.get(canonical_type(node.nodeType), "")
+        view = view_from_graph_node(node, effective_type=override)
+        views[view.node_id] = view
     edges = [(str(e.source), str(e.target)) for e in graph.edges]
     return views, edges
 
@@ -206,7 +258,7 @@ def individual_neighbors(
             continue
         seen.add(other_id)
         other = views_by_id.get(other_id)
-        if other is None or other.node_type != "individual":
+        if other is None or not is_person_view(other):
             continue
         role = str(other.props.get("investigation_role") or "").strip().lower()
         authorized = (
@@ -232,7 +284,7 @@ def gate_verdict(
     Returns:
         The verdict; ``allowed`` True means enrichment may proceed.
     """
-    if view.node_type == "individual":
+    if is_person_view(view):
         role = str(view.props.get("investigation_role") or "").strip().lower()
         if enrichment_allowed_strict(
             view.props.get("enrichment_allowed")

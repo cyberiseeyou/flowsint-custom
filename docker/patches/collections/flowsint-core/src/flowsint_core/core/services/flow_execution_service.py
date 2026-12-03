@@ -153,6 +153,21 @@ def _count_items(items: Any) -> int:
     return 1
 
 
+def is_condition_skip(step: FlowStepExecution) -> bool:
+    """True when a step was skipped by its own conditions.
+
+    Condition skips are designed recipe outcomes (the recipe
+    decided this step should not run), not coverage gaps: they
+    do not make an execution partial the way failure-driven
+    skips do.
+    """
+    if step.status != FlowStepStatus.SKIPPED.value:
+        return False
+    summary = step.condition_summary or {}
+    reason = summary.get("skip_reason") or ""
+    return isinstance(reason, str) and reason.startswith("condition_")
+
+
 def _iso(value: Optional[datetime]) -> Optional[str]:
     """ISO-8601 string for a datetime, or None."""
     return value.isoformat() if value else None
@@ -165,6 +180,8 @@ def serialize_step(step: FlowStepExecution) -> Dict[str, Any]:
         "branch_id": step.branch_id,
         "branch_name": step.branch_name,
         "node_id": step.node_id,
+        "flow_step_id": step.flow_step_id,
+        "step_label": step.step_label,
         "enricher_name": step.enricher_name,
         "job_id": str(step.job_id) if step.job_id else None,
         "step_index": step.step_index,
@@ -180,6 +197,9 @@ def serialize_step(step: FlowStepExecution) -> Dict[str, Any]:
         "output_summary": step.output_summary,
         "skipped_input_count": step.skipped_input_count,
         "skipped_input_summary": step.skipped_input_summary,
+        # Step-condition evaluation (conditional recipes);
+        # null when the step carried no conditions.
+        "condition_summary": step.condition_summary,
         # Derived on read: the step ran (or is running) past
         # the step time budget. The job itself is untouched.
         "timed_out": step_timed_out(step),
@@ -344,6 +364,16 @@ class FlowExecutionService(BaseService):
         )
         skipped_inputs = sum(s.skipped_input_count or 0 for s in steps)
         timed_out_steps = sum(1 for s in steps if step_timed_out(s))
+        # Conditional recipes: steps carrying conditions, steps
+        # skipped by their conditions, and inputs the filters
+        # removed. Condition skips are designed outcomes, so
+        # they are excluded from the gap count below.
+        conditioned_steps = sum(1 for s in steps if s.condition_summary)
+        condition_skipped_steps = sum(1 for s in steps if is_condition_skip(s))
+        condition_filtered_inputs = sum(
+            (s.condition_summary or {}).get("filtered_count") or 0
+            for s in steps
+        )
         execution.summary = {
             "total_steps": len(steps),
             "succeeded": counts[FlowStepStatus.SUCCEEDED.value],
@@ -353,6 +383,9 @@ class FlowExecutionService(BaseService):
             "capped_steps": capped_steps,
             "skipped_inputs": skipped_inputs,
             "timed_out_steps": timed_out_steps,
+            "conditioned_steps": conditioned_steps,
+            "condition_skipped_steps": condition_skipped_steps,
+            "condition_filtered_inputs": condition_filtered_inputs,
             "created_nodes": created_nodes,
             "created_edges": created_edges,
         }
@@ -369,15 +402,19 @@ class FlowExecutionService(BaseService):
             gaps = (
                 counts[FlowStepStatus.FAILED.value]
                 + counts[FlowStepStatus.SKIPPED.value]
+                - condition_skipped_steps
                 + counts[FlowStepStatus.INCOMPLETE.value]
                 + capped_steps
                 + timed_out_steps
             )
-            if usable == 0:
+            if usable == 0 and gaps > 0:
                 execution.status = FlowExecutionStatus.FAILED.value
             elif gaps > 0:
                 execution.status = FlowExecutionStatus.PARTIAL.value
             else:
+                # Includes the all-condition-skips case: the
+                # recipe ran and correctly decided nothing
+                # needed to execute.
                 execution.status = FlowExecutionStatus.SUCCEEDED.value
         execution.completed_at = datetime.now(timezone.utc)
         self._commit()
@@ -594,6 +631,9 @@ class FlowStepRecorder:
         inputs: Any,
         skipped_inputs: Optional[List[Any]] = None,
         max_step_inputs: Optional[int] = None,
+        flow_step_id: Optional[str] = None,
+        step_label: Optional[str] = None,
+        condition_summary: Optional[Dict[str, Any]] = None,
     ) -> Optional[UUID]:
         """Open a step: create its job and snapshot the graph.
 
@@ -604,11 +644,16 @@ class FlowStepRecorder:
             enricher_name: Registry name of the enricher.
             depth: Position within the branch (0-based).
             inputs: The inputs the step will process (already
-                bounded by the per-step cap).
+                condition-filtered, then bounded by the cap).
             skipped_inputs: Items the cap held back from this
                 step; recorded on the step with reason
                 ``input_cap`` so they stay visible.
             max_step_inputs: The cap that applied.
+            flow_step_id: Stable step UUID from the schema.
+            step_label: Step display name snapshot.
+            condition_summary: The step's condition evaluation
+                (filters applied before the cap), when the
+                step carried conditions.
 
         Returns:
             The step id, or None when recording failed (the flow
@@ -645,6 +690,8 @@ class FlowStepRecorder:
             branch_id=branch_id,
             branch_name=branch_name,
             node_id=node_id,
+            flow_step_id=flow_step_id,
+            step_label=step_label,
             enricher_name=enricher_name,
             job_id=job.id,
             step_index=self._step_counter,
@@ -654,6 +701,7 @@ class FlowStepRecorder:
             input_summary=summary,
             skipped_input_count=len(skipped) if skipped else None,
             skipped_input_summary=skipped_summary,
+            condition_summary=condition_summary,
             started_at=datetime.now(timezone.utc),
         )
         self._step_counter += 1
@@ -666,6 +714,7 @@ class FlowStepRecorder:
             "edge_map_before": edge_map_before,
             "started": time.monotonic(),
             "skipped_summary": skipped_summary,
+            "condition_summary": condition_summary,
         }
         return step.id
 
@@ -675,13 +724,22 @@ class FlowStepRecorder:
         outputs: Any,
         enricher: Any = None,
         cache_hit: bool = False,
-    ) -> None:
-        """Close a step that executed (success or incomplete)."""
+    ) -> Optional[int]:
+        """Close a step that executed (success or incomplete).
+
+        Returns:
+            Graph nodes this step created (for the orchestrator's
+            ``if_new_nodes`` branch tracking). Cache hits report
+            the original step's created count — the shared
+            prefix did create those nodes — while the step row
+            itself records zero to avoid double-counting
+            execution totals. None when the step is unknown.
+        """
         if step_id is None:
-            return
+            return None
         step = self._get_step(step_id)
         if step is None:
-            return
+            return None
         open_state = self._open_steps.pop(step_id, {})
         outcome = getattr(enricher, "_job_outcome", None) if enricher else None
         incomplete = (
@@ -689,8 +747,7 @@ class FlowStepRecorder:
         )
         output_summary = summarize_items(outputs)
         if cache_hit:
-            self._finish_cache_hit(step, open_state, output_summary)
-            return
+            return self._finish_cache_hit(step, open_state, output_summary)
         created_nodes, created_edges, created_ids = self._finalize_job(
             step, open_state, outputs, outcome, incomplete
         )
@@ -707,6 +764,7 @@ class FlowStepRecorder:
         step.completed_at = datetime.now(timezone.utc)
         step.duration_ms = self._duration_ms(open_state)
         self._db.commit()
+        return created_nodes
 
     def step_failed(self, step_id: Optional[UUID], error: str) -> None:
         """Close a step whose enricher raised."""
@@ -736,21 +794,77 @@ class FlowStepRecorder:
         enricher_name: str,
         depth: int,
         reason: str,
+        flow_step_id: Optional[str] = None,
+        step_label: Optional[str] = None,
+        condition_summary: Optional[Dict[str, Any]] = None,
+        items_in: int = 0,
     ) -> None:
-        """Record a step that never ran (no inputs, or stopped)."""
+        """Record a step that never ran (no inputs, or stopped).
+
+        Condition skips pass ``condition_summary`` carrying the
+        machine ``skip_reason`` (``condition_*``) so finalize
+        can tell designed recipe outcomes from failure gaps;
+        ``items_in`` records how many inputs the conditions
+        evaluated.
+        """
         step = FlowStepExecution(
             execution_id=self._execution_id,
             branch_id=branch_id,
             branch_name=branch_name,
             node_id=node_id,
+            flow_step_id=flow_step_id,
+            step_label=step_label,
             enricher_name=enricher_name,
             job_id=None,
             step_index=self._step_counter,
             depth=depth,
             status=FlowStepStatus.SKIPPED.value,
-            items_in=0,
+            items_in=items_in,
             items_out=0,
+            condition_summary=condition_summary,
             error=reason,
+            completed_at=datetime.now(timezone.utc),
+            duration_ms=0,
+        )
+        self._step_counter += 1
+        self._db.add(step)
+        self._db.commit()
+
+    def condition_evaluated(
+        self,
+        branch_id: str,
+        branch_name: str,
+        node_id: str,
+        depth: int,
+        condition_summary: Dict[str, Any],
+        items_in: int,
+        items_out: int,
+        flow_step_id: Optional[str] = None,
+        step_label: Optional[str] = None,
+    ) -> None:
+        """Record an If (condition) step's routing decision.
+
+        Condition steps create no enrichment job — they only
+        route inputs — so the step row closes immediately as
+        succeeded with the evaluation summary (per-condition
+        counts and the track this branch took).
+        """
+        step = FlowStepExecution(
+            execution_id=self._execution_id,
+            branch_id=branch_id,
+            branch_name=branch_name,
+            node_id=node_id,
+            flow_step_id=flow_step_id,
+            step_label=step_label or "If",
+            enricher_name="flow_condition",
+            job_id=None,
+            step_index=self._step_counter,
+            depth=depth,
+            status=FlowStepStatus.SUCCEEDED.value,
+            items_in=items_in,
+            items_out=items_out,
+            condition_summary=condition_summary,
+            started_at=datetime.now(timezone.utc),
             completed_at=datetime.now(timezone.utc),
             duration_ms=0,
         )
@@ -806,12 +920,52 @@ class FlowStepRecorder:
         except Exception:
             pass
 
+    def _merge_condition_outcome(
+        self, job_service: Any, job_id: Any, open_state: Dict[str, Any]
+    ) -> None:
+        """Annotate a step job when conditions filtered its inputs.
+
+        Keeps lineage honest, mirroring the cap annotation: the
+        job processed the condition-filtered subset, and its
+        outcome records what the filters removed and why.
+        """
+        condition_summary = open_state.get("condition_summary")
+        if not condition_summary or job_id is None:
+            return
+        if not condition_summary.get("filtered_count"):
+            return
+        try:
+            job_service.merge_outcome(
+                job_id,
+                {
+                    "workflow": {
+                        "conditions": {
+                            "filtered": condition_summary.get(
+                                "filtered_count"
+                            ),
+                            "kept": condition_summary.get("kept_count"),
+                            "reasons": sorted(
+                                {
+                                    c.get("reason")
+                                    for c in condition_summary.get(
+                                        "conditions", []
+                                    )
+                                    if c.get("reason")
+                                }
+                            ),
+                        }
+                    }
+                },
+            )
+        except Exception:
+            pass
+
     def _finish_cache_hit(
         self,
         step: FlowStepExecution,
         open_state: Dict[str, Any],
         output_summary: Dict[str, Any],
-    ) -> None:
+    ) -> int:
         """Close a cache-hit step by linking the original step's job.
 
         The shared branch prefix already ran in this execution;
@@ -820,14 +974,27 @@ class FlowStepRecorder:
         bookkeeping: it is marked succeeded with zero records
         and annotated as a cache reuse, then the step links to
         the original job for lineage display.
+
+        Returns:
+            The original step's created-node count, for the
+            orchestrator's ``if_new_nodes`` branch tracking
+            (the step row itself records zero).
         """
         from . import create_enrichment_job_service
 
+        # Prefer the stable step identity; fall back to the
+        # editor node id for executions recorded before step
+        # IDs existed.
+        identity_filter = (
+            FlowStepExecution.flow_step_id == step.flow_step_id
+            if step.flow_step_id
+            else FlowStepExecution.node_id == step.node_id
+        )
         original = (
             self._db.query(FlowStepExecution)
             .filter(
                 FlowStepExecution.execution_id == self._execution_id,
-                FlowStepExecution.node_id == step.node_id,
+                identity_filter,
                 FlowStepExecution.id != step.id,
                 FlowStepExecution.status.in_(
                     [
@@ -852,6 +1019,9 @@ class FlowStepRecorder:
                 )}},
             )
             self._merge_cap_outcome(job_service, placeholder_job_id, open_state)
+            self._merge_condition_outcome(
+                job_service, placeholder_job_id, open_state
+            )
         output_summary = dict(output_summary)
         if original is not None:
             output_summary["reused_from_step"] = original.step_index
@@ -868,6 +1038,7 @@ class FlowStepRecorder:
         step.completed_at = datetime.now(timezone.utc)
         step.duration_ms = self._duration_ms(open_state)
         self._db.commit()
+        return (original.created_node_count or 0) if original else 0
 
     def _finalize_job(
         self,
@@ -925,6 +1096,7 @@ class FlowStepRecorder:
         if job is None:
             return len(created_ids), len(created_edge_ids), created_ids
         self._merge_cap_outcome(job_service, job.id, open_state)
+        self._merge_condition_outcome(job_service, job.id, open_state)
         try:
             job_service.merge_outcome(
                 job.id,

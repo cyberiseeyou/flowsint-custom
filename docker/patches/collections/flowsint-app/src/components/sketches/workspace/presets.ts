@@ -72,15 +72,14 @@ function buildReview(api: DockviewApi): void {
 
 function buildTimeline(api: DockviewApi): void {
   add(api, { id: 'graph' })
-  add(api, { id: 'entities', reference: 'graph', direction: 'left', width: 300 })
-  add(api, { id: 'collections', reference: 'entities', direction: 'within', inactive: true })
+  add(api, { id: 'timeline', reference: 'graph', direction: 'below', height: 320 })
+  add(api, { id: 'activity', reference: 'timeline', direction: 'within', inactive: true })
   add(api, { id: 'details', reference: 'graph', direction: 'right', width: 340 })
+  add(api, { id: 'entities', reference: 'details', direction: 'within', inactive: true })
   add(api, { id: 'review', reference: 'details', direction: 'within', inactive: true })
-  add(api, { id: 'activity', reference: 'graph', direction: 'below', height: 300 })
-  add(api, { id: 'enrichers', reference: 'activity', direction: 'within', inactive: true })
-  setGroupSize(api, 'entities', { width: 300 })
   setGroupSize(api, 'details', { width: 340 })
-  api.getPanel('graph')?.api.setActive()
+  setGroupSize(api, 'timeline', { height: 320 })
+  api.getPanel('timeline')?.api.setActive()
 }
 
 function buildDossier(api: DockviewApi): void {
@@ -91,6 +90,7 @@ function buildDossier(api: DockviewApi): void {
   add(api, { id: 'details', reference: 'notes', direction: 'within', inactive: true })
   add(api, { id: 'chat', reference: 'graph', direction: 'below', height: 320 })
   add(api, { id: 'activity', reference: 'chat', direction: 'within', inactive: true })
+  add(api, { id: 'timeline', reference: 'chat', direction: 'within', inactive: true })
   setGroupSize(api, 'analyses', { width: 300 })
   setGroupSize(api, 'notes', { width: 480 })
   api.getPanel('notes')?.api.setActive()

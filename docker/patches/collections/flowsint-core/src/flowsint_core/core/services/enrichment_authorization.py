@@ -81,7 +81,9 @@ class EnrichmentAuthorizationService(SketchScopedService):
             raise NotFoundError(
                 "No entities found with provided IDs: " + ", ".join(missing)
             )
-        views_by_id, edges = views_from_graph(graph)
+        views_by_id, edges = views_from_graph(
+            graph, effective_types=self._effective_types(user_id)
+        )
         verdicts = evaluate_targets(node_ids, views_by_id, edges)
         blocked = [v for v in verdicts if not v.allowed]
         if blocked:
@@ -116,16 +118,49 @@ class EnrichmentAuthorizationService(SketchScopedService):
         self._get_sketch_with_permission(sketch_id, user_id, ["update"])
         if graph is None:
             graph = self._get_graph(sketch_id)
-        views_by_id, edges = views_from_graph(graph)
+        effective_types = self._effective_types(user_id)
+        views_by_id, edges = views_from_graph(
+            graph, effective_types=effective_types
+        )
         allowed: List[GraphNode] = []
         blocked: List[GateVerdict] = []
         for node in targets:
-            verdict = gate_verdict(view_from_graph_node(node), views_by_id, edges)
+            override = effective_types.get(
+                str(node.nodeType or "").strip().lower(), ""
+            )
+            verdict = gate_verdict(
+                view_from_graph_node(node, effective_type=override),
+                views_by_id,
+                edges,
+            )
             if verdict.allowed:
                 allowed.append(node)
             else:
                 blocked.append(verdict)
         return allowed, blocked
+
+    def _effective_types(self, user_id: UUID) -> Dict[str, str]:
+        """Custom-type inheritance map for gate evaluation.
+
+        Individual-derived custom types must receive the same
+        fail-closed person treatment as Individuals, so the gate
+        needs each custom type's base. Fail-soft: node prop
+        stamps still apply when the registry is unavailable.
+
+        Args:
+            user_id: Launching user (visibility scope).
+
+        Returns:
+            ``{custom_name_lower: base_lower}`` mapping.
+        """
+        try:
+            from .type_registry_service import create_type_registry_service
+
+            return create_type_registry_service(
+                self._db
+            ).effective_type_map(user_id)
+        except Exception:  # noqa: BLE001 - stamps remain as fallback
+            return {}
 
 
 def create_enrichment_authorization_service(

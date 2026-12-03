@@ -19,7 +19,9 @@ import {
   ArrowDownLeft,
   ChevronDown,
   ChevronRight as ChevronRightIcon,
-  Lock
+  Lock,
+  NotebookPen,
+  Quote
 } from 'lucide-react'
 import LaunchFlow from '../launch-enricher'
 import { ExcludeWrongPersonButton } from '../exclude-wrong-person'
@@ -61,6 +63,11 @@ import { TagsInput } from '@/components/ui/tags-input'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { MinimalTiptapEditor } from '@/components/analyses/editor/minimal-tiptap'
 import type { Content } from '@tiptap/react'
+import {
+  useCoordinationStore,
+  type InspectorTab
+} from '@/stores/coordination-store'
+import { openPanel } from '@/components/sketches/workspace/workspace-actions'
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -215,11 +222,14 @@ function PropertyRow({
   label,
   copyValue,
   seeded = false,
+  onCite,
   children
 }: {
   label: string
   copyValue?: string
   seeded?: boolean
+  /** Insert this property as a cited fact into the dossier. */
+  onCite?: () => void
   children: React.ReactNode
 }) {
   return (
@@ -234,6 +244,15 @@ function PropertyRow({
       </span>
       <div className="min-w-0 text-sm flex items-center gap-1.5">
         <div className="min-w-0 flex-1">{children}</div>
+        {onCite && (
+          <button
+            onClick={onCite}
+            title="Add cited fact to dossier"
+            className="shrink-0 opacity-0 group-hover:opacity-70 hover:opacity-100 transition-opacity"
+          >
+            <Quote className="size-3.5" />
+          </button>
+        )}
         {copyValue && (
           <CopyButton
             content={copyValue}
@@ -438,6 +457,54 @@ const DetailsPanel = memo(() => {
     staleTime: 15_000
   })
   const seededFields = new Set(provenance?.node.seeded_fields ?? [])
+
+  // Inspector tab is coordinated: timeline/dossier actions can
+  // land the investigator on Evidence or History (Wave 3 F3).
+  const inspectorTab = useCoordinationStore((s) => s.inspectorTab)
+  const setInspectorTab = useCoordinationStore((s) => s.setInspectorTab)
+  const requestDossierInsert = useCoordinationStore((s) => s.requestDossierInsert)
+
+  const citeToDossier = useCallback(
+    (property: string | null, rawValue: unknown) => {
+      if (!node) return
+      const propProv = property
+        ? provenance?.properties.find((p) => p.property === property)
+        : undefined
+      const observation = propProv?.observations?.[0]
+      const value =
+        rawValue === null || rawValue === undefined
+          ? null
+          : Array.isArray(rawValue)
+            ? rawValue.map(String).join(', ')
+            : typeof rawValue === 'object'
+              ? JSON.stringify(rawValue)
+              : String(rawValue)
+      requestDossierInsert({
+        nodeId: node.id,
+        nodeUuid: node.uuid ?? null,
+        nodeLabel: formData.nodeLabel || node.nodeLabel,
+        nodeType: node.nodeType,
+        nodeIcon: (node.nodeIcon as string | null) ?? null,
+        nodeImage: node.nodeImage ?? null,
+        property,
+        value,
+        source:
+          observation?.source ??
+          propProv?.sources?.[0] ??
+          provenance?.node.sources?.[0] ??
+          null,
+        sourceReportedAt: observation?.source_reported_at ?? null,
+        collectedAt:
+          observation?.collected_at ??
+          provenance?.node.collected_at ??
+          (typeof node.nodeProperties?.collected_at === 'string'
+            ? node.nodeProperties.collected_at
+            : null)
+      })
+      openPanel('notes')
+    },
+    [node, provenance, formData.nodeLabel, requestDossierInsert]
+  )
 
   const updateNodeMutation = useMutation({
     mutationFn: async ({
@@ -668,6 +735,16 @@ const DetailsPanel = memo(() => {
               Enrich
             </Button>
           </LaunchFlow>
+          <Button
+            className="rounded-full h-8 gap-1.5 px-4 text-sm"
+            size="sm"
+            variant="outline"
+            title="Insert a cited fact for this entity into the current analysis"
+            onClick={() => citeToDossier(null, null)}
+          >
+            <NotebookPen className="size-3.5" strokeWidth={1.7} />
+            Add to dossier
+          </Button>
           {node.nodeType?.toLowerCase() === 'individual' &&
             String(formData.nodeProperties.investigation_role ?? '') !==
               'primary_subject' &&
@@ -682,7 +759,11 @@ const DetailsPanel = memo(() => {
       )}
 
       {/* Tabs: Details | Evidence | History (provenance inspector) */}
-      <Tabs defaultValue="details" className="flex-1 min-h-0 flex flex-col overflow-hidden gap-0">
+      <Tabs
+        value={inspectorTab}
+        onValueChange={(v) => setInspectorTab(v as InspectorTab)}
+        className="flex-1 min-h-0 flex flex-col overflow-hidden gap-0"
+      >
         <div className="px-3 pb-0 shrink-0 border-b">
           <TabsList className="w-full h-9 bg-transparent rounded-none p-0 gap-0">
             <TabsTrigger
@@ -721,6 +802,7 @@ const DetailsPanel = memo(() => {
                   label={key}
                   copyValue={copyField(value)}
                   seeded={seededFields.has(key)}
+                  onCite={canEdit ? () => citeToDossier(key, value) : undefined}
                 >
                   {typeof value === 'boolean' ? (
                     canEdit ? (

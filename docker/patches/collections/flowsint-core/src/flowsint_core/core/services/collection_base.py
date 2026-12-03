@@ -56,11 +56,48 @@ class SketchScopedService(BaseService):
         self._check_permission(user_id, sketch.investigation_id, actions)
         return sketch
 
+    def _type_resolver_for_sketch(self, sketch_id: UUID):
+        """Graph-parse type resolver bound to the sketch owner.
+
+        Stored nodes must stay readable regardless of who reads
+        the sketch: the resolver prefers types visible to the
+        sketch owner and falls back to any published type with
+        the node's type name (parse-only; see
+        ``TypeRegistryService.build_graph_type_resolver``).
+        Returns None when no resolver can be built (tests with
+        fake repositories), preserving legacy behavior.
+        """
+        try:
+            sketch = self._sketch_repo.get_by_id(sketch_id)
+            owner_id = getattr(sketch, "owner_id", None)
+            if owner_id is None:
+                return None
+            from .type_registry_service import (
+                create_type_registry_service,
+            )
+
+            return create_type_registry_service(
+                self._db
+            ).build_graph_type_resolver(owner_id)
+        except Exception:  # noqa: BLE001 - resolver is best-effort
+            return None
+
     def _get_graph(self, sketch_id: UUID) -> GraphData:
         """Read the sketch's Neo4j graph (nodes + edges with durable uuids)."""
         factory = self._graph_service_factory or create_graph_service
         try:
-            graph_service = factory(sketch_id=str(sketch_id), enable_batching=False)
+            resolver = self._type_resolver_for_sketch(sketch_id)
+            try:
+                graph_service = factory(
+                    sketch_id=str(sketch_id),
+                    enable_batching=False,
+                    type_resolver=resolver,
+                )
+            except TypeError:
+                # Injected test factories may not accept a resolver.
+                graph_service = factory(
+                    sketch_id=str(sketch_id), enable_batching=False
+                )
             return graph_service.get_sketch_graph()
         except Exception as e:
             raise DatabaseError(f"Failed to read sketch graph: {e}")

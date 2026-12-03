@@ -100,7 +100,7 @@ async def launch_enricher(
 
         # Retrieve nodes from Neo4J by their element IDs
         type_registry = create_type_registry_service(db)
-        resolver = type_registry.build_type_resolver(current_user.id)
+        resolver = type_registry.build_graph_type_resolver(current_user.id)
         graph_service = create_graph_service(sketch_id=payload.sketch_id, type_resolver=resolver)
         entities = graph_service.get_nodes_by_ids_for_task(payload.node_ids)
 

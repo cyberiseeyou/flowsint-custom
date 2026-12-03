@@ -122,11 +122,44 @@ class EnricherCatalogService(BaseService):
         db: Session,
         template_repo: Optional[EnricherTemplateRepository] = None,
         key_service: Any = None,
+        custom_type_repo: Any = None,
         **kwargs,
     ):
         super().__init__(db, **kwargs)
         self._template_repo = template_repo or EnricherTemplateRepository(db)
         self._key_service = key_service
+        if custom_type_repo is None:
+            from ..repositories import CustomTypeRepository
+
+            custom_type_repo = CustomTypeRepository(db)
+        self._custom_type_repo = custom_type_repo
+
+    def _inherited_custom_types(
+        self, user_id: UUID
+    ) -> Dict[str, List[Dict[str, str]]]:
+        """Custom types inheriting each base type's enrichers.
+
+        Args:
+            user_id: User whose custom-type visibility applies.
+
+        Returns:
+            ``{base_lower: [{name, via}]}`` for visible published
+            custom types that extend a base.
+        """
+        inherited: Dict[str, List[Dict[str, str]]] = {}
+        try:
+            custom_types = self._custom_type_repo.list_visible_published(
+                user_id
+            )
+        except Exception:  # noqa: BLE001 - catalog annotation is advisory
+            return inherited
+        for custom_type in custom_types:
+            base = getattr(custom_type, "base_type", None)
+            if base:
+                inherited.setdefault(str(base).lower(), []).append(
+                    {"name": custom_type.name, "via": str(base)}
+                )
+        return inherited
 
     # ----------------------------------------------------------
     # Public API
@@ -146,10 +179,11 @@ class EnricherCatalogService(BaseService):
         """
         vault_key_names = self._vault_key_names(user_id)
         stats = self._run_stats(user_id)
+        inherited = self._inherited_custom_types(user_id)
         entries: List[Dict[str, Any]] = []
         for meta in enricher_registry.list(exclude=["n8n_connector"]):
             entries.append(
-                self._registry_entry(meta, vault_key_names, stats)
+                self._registry_entry(meta, vault_key_names, stats, inherited)
             )
         for template in self._template_repo.get_by_owner(user_id):
             entries.append(self._template_entry(template, stats))
@@ -189,6 +223,7 @@ class EnricherCatalogService(BaseService):
         meta: Dict[str, Any],
         vault_key_names: set,
         stats: Dict[str, Dict[str, Any]],
+        inherited: Optional[Dict[str, List[Dict[str, str]]]] = None,
     ) -> Dict[str, Any]:
         """Enrich one registry metadata dict into a catalog entry."""
         name = meta.get("name", "")
@@ -196,6 +231,8 @@ class EnricherCatalogService(BaseService):
         required_keys = self._required_keys(
             meta.get("params_schema") or [], vault_key_names
         )
+        input_type = str((meta.get("inputs") or {}).get("type") or "")
+        inherited_types = (inherited or {}).get(input_type.lower(), [])
         return {
             "name": name,
             "class_name": meta.get("class_name"),
@@ -220,6 +257,7 @@ class EnricherCatalogService(BaseService):
             "posture_reviewed": posture["reviewed"] == "true",
             "required_keys": required_keys,
             "key_status": self._key_status(required_keys),
+            "inherited_custom_types": inherited_types,
             "stats": stats.get(name, self._empty_stats()),
         }
 

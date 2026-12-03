@@ -13,38 +13,54 @@ load_all_enrichers()
 class FakeRecorder:
     """Records orchestrator hook calls for assertions."""
 
-    def __init__(self, stopped=False):
+    def __init__(self, stopped=False, created_per_step=0):
         self.started = []
         self.started_inputs = []
         self.cap_skipped = []
+        self.condition_summaries = []
         self.finished = []
         self.failed = []
         self.skipped = []
+        self.skipped_summaries = []
+        self.condition_steps = []
         self._stopped = stopped
         self._counter = 0
+        # Created-node count reported per finished step
+        # (drives if_new_nodes branch tracking).
+        self.created_per_step = created_per_step
 
     def should_stop(self):
         return self._stopped
 
     def step_started(self, branch_id, branch_name, node_id, enricher_name,
                      depth, inputs, skipped_inputs=None,
-                     max_step_inputs=None):
+                     max_step_inputs=None, **kwargs):
         self._counter += 1
         self.started.append(enricher_name)
         self.started_inputs.append(inputs)
         self.cap_skipped.append(list(skipped_inputs or []))
+        self.condition_summaries.append(kwargs.get("condition_summary"))
         return uuid.uuid4()
 
     def step_finished(self, step_id, outputs, enricher=None, cache_hit=False):
         self.finished.append((len(outputs) if isinstance(outputs, list) else outputs,
                               cache_hit))
+        return self.created_per_step
 
     def step_failed(self, step_id, error):
         self.failed.append(error)
 
     def step_skipped(self, branch_id, branch_name, node_id, enricher_name,
-                     depth, reason):
+                     depth, reason, **kwargs):
         self.skipped.append((enricher_name, reason))
+        self.skipped_summaries.append(kwargs.get("condition_summary"))
+
+    def condition_evaluated(self, branch_id, branch_name, node_id, depth,
+                            condition_summary, items_in, items_out,
+                            **kwargs):
+        self.condition_steps.append(
+            (condition_summary.get("route"), items_in, items_out)
+        )
 
 
 def _step(node_id, step_type, depth):

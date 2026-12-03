@@ -157,6 +157,190 @@ def _truncate(text: str, limit: int) -> str:
     return text
 
 
+_ANCHOR_ADDRESS_KEYS = ("street", "city", "state", "zip", "period", "kind")
+_ANCHOR_PRIOR_KEYS = ("city", "state", "period")
+_ANCHOR_EMPLOYMENT_KEYS = ("employer", "role", "city", "state", "period")
+_ANCHOR_DESCRIPTOR_KEYS = ("sex", "gender", "height", "weight", "ethnicity")
+
+
+def _clean_anchor_entries(
+    value: Any, keys: Tuple[str, ...], label: str
+) -> List[Dict[str, Any]]:
+    """Validate a list of anchor entry dicts, keeping known keys only.
+
+    Args:
+        value: Raw tool argument (list of dicts, or None).
+        keys: Allowed string keys per entry.
+        label: Argument name for error messages.
+
+    Returns:
+        Cleaned entries (empty entries dropped).
+
+    Raises:
+        ValueError: The argument is not a list of objects.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list of objects")
+    entries: List[Dict[str, Any]] = []
+    for item in value[:10]:
+        if not isinstance(item, dict):
+            raise ValueError(f"{label} entries must be objects")
+        entry = {
+            key: _truncate(str(item[key]).strip(), 200)
+            for key in keys
+            if item.get(key) not in (None, "")
+        }
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def _clean_descriptors(value: Any) -> Dict[str, Any]:
+    """Validate a descriptors dict (sex/height/weight/ethnicity)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("descriptors must be an object")
+    return {
+        key: _truncate(str(value[key]).strip(), 100)
+        for key in _ANCHOR_DESCRIPTOR_KEYS
+        if value.get(key) not in (None, "")
+    }
+
+
+def _build_seed_anchors(
+    *,
+    middle_names: List[str],
+    known_addresses: List[Dict[str, Any]],
+    prior_cities: List[Dict[str, Any]],
+    employment: List[Dict[str, Any]],
+    descriptors: Dict[str, Any],
+    birth_date: Optional[str] = None,
+    age: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Assemble the structured seed-anchors dict for a subject.
+
+    Seed anchors are the investigator-stated facts the
+    person-verification gate checks candidates against (street
+    addresses, prior cities, employment, descriptors, middle
+    names). They persist as the ``seed_anchors`` JSON prop plus
+    individual structured props, with source investigator_seed —
+    prose notes alone are not checkable (Farrah E wrong-match,
+    2026-12-02).
+    """
+    anchors: Dict[str, Any] = {
+        "middle_names": middle_names,
+        "addresses": known_addresses,
+        "prior_cities": prior_cities,
+        "employment": employment,
+        "descriptors": descriptors,
+    }
+    if birth_date:
+        anchors["birth_date"] = birth_date
+        year_match = re.search(r"(\d{4})", birth_date)
+        if year_match:
+            anchors["birth_year"] = int(year_match.group(1))
+            anchors["birth_year_exact"] = True
+        month_match = re.search(r"\d{4}[-/](0?[1-9]|1[0-2])\b", birth_date)
+        if month_match:
+            anchors["birth_month"] = int(month_match.group(1))
+    if age is not None:
+        anchors["age"] = age
+    return anchors
+
+
+def _anchor_props(anchors: Dict[str, Any]) -> Dict[str, Any]:
+    """Node props persisting seed anchors (JSON + structured fields)."""
+    props: Dict[str, Any] = {
+        "seed_anchors": _truncate(
+            json.dumps(anchors, default=str), _MAX_STRING_VALUE
+        ),
+    }
+    middles = anchors.get("middle_names") or []
+    if middles:
+        props["middle_name"] = " ".join(middles)
+    addresses = anchors.get("addresses") or []
+    if addresses:
+        props["known_addresses"] = _truncate(
+            json.dumps(addresses, default=str), _MAX_STRING_VALUE
+        )
+        first = addresses[0]
+        street = str(first.get("street") or "").strip()
+        city = str(first.get("city") or "").strip()
+        state = str(first.get("state") or "").strip()
+        zip_code = str(first.get("zip") or "").strip()
+        formatted = ", ".join(p for p in (street, city) if p)
+        if state:
+            formatted = f"{formatted}, {state}" if formatted else state
+        if zip_code:
+            formatted = f"{formatted} {zip_code}".strip()
+        if formatted:
+            props["current_address"] = formatted
+    if anchors.get("prior_cities"):
+        props["prior_cities"] = _truncate(
+            json.dumps(anchors["prior_cities"], default=str),
+            _MAX_STRING_VALUE,
+        )
+    if anchors.get("employment"):
+        props["employment"] = _truncate(
+            json.dumps(anchors["employment"], default=str),
+            _MAX_STRING_VALUE,
+        )
+    if anchors.get("descriptors"):
+        props["descriptors"] = _truncate(
+            json.dumps(anchors["descriptors"], default=str),
+            _MAX_STRING_VALUE,
+        )
+        for key in ("sex", "height", "weight", "ethnicity"):
+            if anchors["descriptors"].get(key):
+                props[key] = anchors["descriptors"][key]
+    return props
+
+
+def _summarize_tool_args(args: Dict[str, Any]) -> str:
+    """Compact one-line summary of tool arguments for the activity feed.
+
+    Args:
+        args: Parsed tool-call arguments.
+
+    Returns:
+        ``key=value`` pairs with long values truncated, or an empty
+        string when the call takes no arguments.
+    """
+    parts: List[str] = []
+    for key, value in list((args or {}).items())[:6]:
+        if isinstance(value, (dict, list)):
+            rendered = _truncate(json.dumps(value, default=str), 80)
+        else:
+            rendered = _truncate(str(value), 80)
+        parts.append(f"{key}={rendered}")
+    return ", ".join(parts)
+
+
+def _summarize_tool_result(result: Dict[str, Any], ok: bool) -> str:
+    """Compact outcome summary of a tool result for the activity feed.
+
+    Args:
+        result: The tool's result dict.
+        ok: Whether the tool succeeded.
+
+    Returns:
+        Short human-readable outcome (error text on failure).
+    """
+    if not ok:
+        return _truncate(str(result.get("error") or "tool failed"), 300)
+    bits: List[str] = []
+    for key in ("status", "count", "job_id", "message", "summary"):
+        value = result.get(key)
+        if value not in (None, "", [], {}):
+            bits.append(f"{key}: {_truncate(str(value), 160)}")
+    if not bits:
+        bits.append(_truncate(json.dumps(result, default=str), 300))
+    return " · ".join(bits)
+
+
 # -- display palettes (mirror flowsint-app node-display-settings) ----------
 
 # Fixed cluster/row order for layouts; other types follow alphabetically.
@@ -935,6 +1119,13 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "node yet. Seed values must come ONLY from what the "
                 "user stated — never invent a residence, age, phone, "
                 "or email. If the user gave no residence, omit it. "
+                "Extract EVERY identifying fact the user stated into "
+                "the structured anchor arguments (middle_name, "
+                "known_addresses, prior_cities, employment, "
+                "descriptors, birth_date/age, phone, email): the "
+                "verification gate checks candidates against these "
+                "anchors, and facts left only in notes cannot "
+                "prevent a wrong-person match. "
                 "Returns the new node_id and suggested people-search "
                 "enrichers to run next with run_enrichers. If a person "
                 "with the same name already exists, that node is "
@@ -977,7 +1168,60 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                     "notes": {
                         "type": "string",
-                        "description": "Investigator context from the user's request",
+                        "description": "Investigator context from the user's request (keep the prose here too)",
+                    },
+                    "middle_name": {
+                        "type": "string",
+                        "description": "Middle name or initial if stated (e.g. 'L' or 'Lynn'); a wrong middle initial rejects a candidate",
+                    },
+                    "known_addresses": {
+                        "type": "array",
+                        "description": "Every street address the user stated for the subject, most recent first",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "street": {"type": "string"},
+                                "city": {"type": "string"},
+                                "state": {"type": "string"},
+                                "zip": {"type": "string"},
+                                "period": {"type": "string", "description": "When they lived there, as stated"},
+                            },
+                        },
+                    },
+                    "prior_cities": {
+                        "type": "array",
+                        "description": "Cities/states the user said the subject previously lived in",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "state": {"type": "string"},
+                                "period": {"type": "string"},
+                            },
+                        },
+                    },
+                    "employment": {
+                        "type": "array",
+                        "description": "Employers the user stated for the subject",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "employer": {"type": "string"},
+                                "role": {"type": "string"},
+                                "city": {"type": "string"},
+                                "period": {"type": "string", "description": "Employment dates as stated"},
+                            },
+                        },
+                    },
+                    "descriptors": {
+                        "type": "object",
+                        "description": "Physical descriptors the user stated",
+                        "properties": {
+                            "sex": {"type": "string"},
+                            "height": {"type": "string"},
+                            "weight": {"type": "string"},
+                            "ethnicity": {"type": "string"},
+                        },
                     },
                 },
                 "required": ["full_name"],
@@ -1055,6 +1299,38 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                 },
                 "required": ["source_node_id", "target_node_id", "label"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exclude_candidate",
+            "description": (
+                "Exclude a wrong-person candidate: when the user "
+                "says a matched person is NOT the subject (wrong "
+                "individual, namesake, wrong city/person), call "
+                "this with that person's node_id. It records a "
+                "fingerprint so the verification gate blocks that "
+                "person permanently, and soft-deletes the "
+                "candidate plus nodes sourced only from its "
+                "fan-out (restorable). Never exclude the primary "
+                "subject. After excluding, re-run people-search "
+                "enrichers on the subject."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the wrong-person Individual",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why this is the wrong person, in the user's terms",
+                    },
+                },
+                "required": ["node_id", "reason"],
             },
         },
     },
@@ -1166,6 +1442,83 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "resolve_all_merges",
+            "description": (
+                "Sketch-wide duplicate check: run merge resolution "
+                "for EVERY person in the active sketch (authorized "
+                "subjects and family first). Matches become merge "
+                "candidates for the investigator to approve in the "
+                "Review tab — this tool never merges or deletes "
+                "anything itself. Use it when the user asks to find "
+                "or clean up duplicates across the whole sketch, or "
+                "after a large enrichment fan-out. Returns counts "
+                "of people checked and candidates created/existing."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "geocode_all_addresses",
+            "description": (
+                "Sketch-wide: launch geocoding for every Location "
+                "node that lacks latitude/longitude, adding "
+                "coordinates (with precision and source) to each "
+                "address. Addresses that already have coordinates "
+                "are skipped. Returns launched/skipped counts; the "
+                "jobs run in the background and appear in the "
+                "Activity panel."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_imagery_all",
+            "description": (
+                "Sketch-wide: capture map imagery (satellite "
+                "overhead, map overhead, and Street View) for "
+                "every Location with a street address, stored as "
+                "Image nodes linked to the address. Addresses that "
+                "already have all three imagery kinds are skipped; "
+                "missing coordinates are geocoded first. Returns "
+                "launched/skipped counts; jobs run in the "
+                "background."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "export_sketch",
+            "description": (
+                "Produce a structured export of the active sketch: "
+                "entities grouped by type (people, phones, "
+                "emails, usernames, locations, documents, images, "
+                "court cases) with key fields and provenance, "
+                "plus all relationships. Returns per-type counts "
+                "and a download URL the investigator can open to "
+                "save the file (JSON, or a CSV zip with one CSV "
+                "per type when format=csv)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "description": "'json' (default) or 'csv' (zip of per-type CSVs)",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_enricher",
             "description": (
                 "Run a named enricher on a node immediately (no "
@@ -1203,6 +1556,16 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                             "enrichment runs immediately"
                         ),
                     },
+                    "force": {
+                        "type": "boolean",
+                        "description": (
+                            "Bypass the duplicate-run guard. A tool "
+                            "that already ran on this node with the "
+                            "same inputs returns already_run; only "
+                            "set force=true when the investigator "
+                            "explicitly asked to re-run it."
+                        ),
+                    },
                 },
                 "required": ["enricher_name", "node_id"],
             },
@@ -1232,6 +1595,15 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                             "properties": {
                                 "enricher_name": {"type": "string"},
                                 "node_id": {"type": "string"},
+                                "force": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Bypass the duplicate-run "
+                                        "guard for this run; only "
+                                        "when the investigator "
+                                        "explicitly asked to re-run."
+                                    ),
+                                },
                             },
                             "required": ["enricher_name", "node_id"],
                         },
@@ -1591,6 +1963,45 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                         "type": "string",
                         "description": "Optional analysis title",
                     }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "export_to_obsidian",
+            "description": (
+                "Export this sketch to Obsidian vault-format notes "
+                "(one Markdown note per entity with provenance, "
+                "wikilinked relationships, plus an index note). "
+                "One-way export; re-exporting preserves hand-written "
+                "note content outside the flowsint markers. Use it "
+                "when the user asks to export to Obsidian or wants "
+                "the investigation as vault notes. Returns notes "
+                "written, filename collisions, and either a zip "
+                "download path (mode=zip) or the server folder "
+                "(mode=path)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["zip", "path"],
+                        "description": (
+                            "zip = downloadable archive (default); "
+                            "path = write under the server exports root"
+                        ),
+                    },
+                    "subdir": {
+                        "type": "string",
+                        "description": (
+                            "Optional exports-root subdirectory for "
+                            "path mode (defaults to the sketch name)"
+                        ),
+                    },
                 },
                 "required": [],
             },
@@ -2244,16 +2655,27 @@ class ChatToolExecutor:
         phone: Optional[str] = None,
         email: Optional[str] = None,
         notes: Optional[str] = None,
+        middle_name: Optional[str] = None,
+        known_addresses: Optional[List[Dict[str, Any]]] = None,
+        prior_cities: Optional[List[Dict[str, Any]]] = None,
+        employment: Optional[List[Dict[str, Any]]] = None,
+        descriptors: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Seed the investigation subject and designate primary_subject.
 
         Seed facts come only from the structured arguments (what the
-        investigator stated); nothing is inferred. The node is
-        designated through the subject service (PostgreSQL record +
-        audit) exactly like set_investigation_role, so enrichment is
-        allowed immediately. An existing Individual with the same
-        normalized name is reused and designated instead of creating
-        a duplicate.
+        investigator stated); nothing is inferred. Every stated
+        identifying fact must be passed as a structured anchor
+        (known_addresses, prior_cities, employment, descriptors,
+        middle_name) — the person-verification gate checks
+        candidates against these anchors, and facts left only in
+        notes prose cannot prevent a wrong-person match. The node
+        is designated through the subject service (PostgreSQL
+        record + audit) exactly like set_investigation_role, so
+        enrichment is allowed immediately. An existing Individual
+        with the same normalized name is reused and designated
+        instead of creating a duplicate; newly stated anchors are
+        merged onto it.
 
         Returns:
             Creation outcome with node_id, uuid, role, the seed
@@ -2305,8 +2727,41 @@ class ChatToolExecutor:
             email_v = str(email).strip()
             if "@" not in email_v:
                 raise ValueError("email must contain '@'")
+        addresses_v = _clean_anchor_entries(
+            known_addresses, _ANCHOR_ADDRESS_KEYS, "known_addresses"
+        )
+        priors_v = _clean_anchor_entries(
+            prior_cities, _ANCHOR_PRIOR_KEYS, "prior_cities"
+        )
+        employment_v = _clean_anchor_entries(
+            employment, _ANCHOR_EMPLOYMENT_KEYS, "employment"
+        )
+        descriptors_v = _clean_descriptors(descriptors)
 
         tokens = name.split(" ")
+        middle_names: List[str] = []
+        if middle_name:
+            middle_names = [
+                t for t in re.split(r"\s+", str(middle_name).strip()) if t
+            ]
+        elif len(tokens) >= 3:
+            middle_names = tokens[1:-1]
+        anchors = _build_seed_anchors(
+            middle_names=middle_names,
+            known_addresses=addresses_v,
+            prior_cities=priors_v,
+            employment=employment_v,
+            descriptors=descriptors_v,
+            birth_date=birth_v,
+            age=age_v,
+        )
+        if addresses_v:
+            first_addr = addresses_v[0]
+            city_v = city_v or (str(first_addr["city"]) if first_addr.get("city") else None)
+            state_v = state_v or (str(first_addr["state"]) if first_addr.get("state") else None)
+            if not residence and city_v and state_v:
+                residence = f"{city_v}, {state_v}"
+
         props: Dict[str, Any] = {
             "full_name": name,
             "first_name": tokens[0],
@@ -2317,6 +2772,7 @@ class ChatToolExecutor:
         }
         if len(tokens) > 1:
             props["last_name"] = tokens[-1]
+        props.update(_anchor_props(anchors))
         if residence:
             props["place_of_residence"] = residence
         if city_v:
@@ -2343,6 +2799,27 @@ class ChatToolExecutor:
         existing = self._find_node_by_type_label("individual", name)
         if existing:
             node_id = str(existing.get("id"))
+            # Merge newly stated seed anchors onto the existing
+            # node (investigator facts from this request carry the
+            # same trust as creation; source marks them seed).
+            existing_props = existing.get("nodeProperties") or {}
+            anchor_update = {
+                key: value
+                for key, value in props.items()
+                if key not in ("full_name", "first_name", "last_name",
+                               "preferred_name")
+                and existing_props.get(key) != value
+            }
+            if anchor_update:
+                anchor_update["collected_at"] = _now_iso()
+                anchor_update["source"] = "investigator_seed"
+                sketch_id = self._require_sketch()
+                self._sketch_service().update_node(
+                    UUID(sketch_id),
+                    self._user_id,
+                    node_id,
+                    {"nodeProperties": anchor_update},
+                )
             role_result = self.set_investigation_role(
                 node_id, "primary_subject"
             )
@@ -2354,6 +2831,7 @@ class ChatToolExecutor:
                 "node_type": "individual",
                 "investigation_role": role_result["investigation_role"],
                 "enrichment_allowed": role_result["enrichment_allowed"],
+                "anchors_set": sorted(anchor_update.keys()),
                 "suggested_enrichers": suggested,
                 "note": (
                     "Existing person node reused and designated "
@@ -2429,6 +2907,65 @@ class ChatToolExecutor:
         cleaned = self._clean_creation_properties(props_in)
         cleaned["collected_at"] = _now_iso()
         cleaned.setdefault("source", "ai_assistant")
+        if canonical == "individual":
+            # Investigator-stated identifying facts become seed
+            # anchors so the verification gate can check
+            # candidates against them (never prose-only).
+            middle_raw = props_in.get("middle_name") or props_in.get(
+                "middle_names"
+            )
+            if isinstance(middle_raw, (list, tuple)):
+                node_middles = [str(v) for v in middle_raw if str(v).strip()]
+            elif middle_raw:
+                node_middles = [
+                    t for t in re.split(r"\s+", str(middle_raw).strip()) if t
+                ]
+            else:
+                label_tokens = label_v.split(" ")
+                node_middles = (
+                    label_tokens[1:-1] if len(label_tokens) >= 3 else []
+                )
+            node_anchors = _build_seed_anchors(
+                middle_names=node_middles,
+                known_addresses=_clean_anchor_entries(
+                    props_in.get("known_addresses") or props_in.get("addresses"),
+                    _ANCHOR_ADDRESS_KEYS, "known_addresses",
+                ),
+                prior_cities=_clean_anchor_entries(
+                    props_in.get("prior_cities"),
+                    _ANCHOR_PRIOR_KEYS, "prior_cities",
+                ),
+                employment=_clean_anchor_entries(
+                    props_in.get("employment"),
+                    _ANCHOR_EMPLOYMENT_KEYS, "employment",
+                ),
+                descriptors=_clean_descriptors(props_in.get("descriptors")),
+                birth_date=(
+                    str(props_in["birth_date"])
+                    if props_in.get("birth_date")
+                    else None
+                ),
+                age=(
+                    int(props_in["age"])
+                    if isinstance(props_in.get("age"), int)
+                    else None
+                ),
+            )
+            has_anchor_facts = bool(
+                node_anchors["addresses"]
+                or node_anchors["prior_cities"]
+                or node_anchors["employment"]
+                or node_anchors["descriptors"]
+                or node_anchors["middle_names"]
+            )
+            if has_anchor_facts:
+                cleaned.update(_anchor_props(node_anchors))
+                # Only investigator-designated people (a role was
+                # given, or the caller marked the seed source)
+                # get seed-field protection; tool-established
+                # facts stay ai_assistant-sourced.
+                if role_v or props_in.get("source") == "investigator_seed":
+                    cleaned["source"] = "investigator_seed"
 
         existing = self._find_node_by_type_label(canonical, label_v)
         if existing:
@@ -2521,6 +3058,70 @@ class ChatToolExecutor:
             "target": target.get("nodeLabel"),
             "label": label_v,
             "edge": _truncate(json.dumps(edge_value, default=str), 300),
+        }
+
+    def exclude_candidate(
+        self,
+        node_id: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Exclude a wrong-person candidate and remediate its fan-out.
+
+        Call this when the investigator says a matched person is
+        the wrong individual. The candidate's fingerprint is
+        recorded so the verification gate blocks that person
+        forever, and the candidate node plus nodes sourced only
+        from its fan-out are soft-deleted (snapshot retained;
+        revoking the exclusion restores them). The seed subject
+        and corroborated nodes are never deleted.
+
+        Args:
+            node_id: Element id of the wrong-person Individual.
+            reason: Why this is the wrong person (investigator's
+                words).
+
+        Returns:
+            Exclusion record with deleted-node summary.
+
+        Raises:
+            ValueError: Node missing/not an individual, or the
+                node is the primary subject.
+        """
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        props = node.get("nodeProperties") or {}
+        if str(props.get("investigation_role") or "") == "primary_subject":
+            raise ValueError(
+                "the primary subject cannot be excluded; correct the "
+                "seed anchors instead"
+            )
+        reason_v = _truncate(str(reason or "").strip(), 1000)
+        if not reason_v:
+            raise ValueError("reason is required for an exclusion")
+        from .exclusion_service import create_exclusion_service
+
+        sketch_id = self._require_sketch()
+        result = create_exclusion_service(self._db).create_exclusion(
+            UUID(sketch_id),
+            self._user_id,
+            node_id=str(node_id),
+            reason=reason_v,
+        )
+        return {
+            "status": "excluded",
+            "exclusion_id": result["id"],
+            "fingerprint": result["fingerprint"],
+            "deleted_node_count": result["deleted_node_count"],
+            "deleted_edge_count": result["deleted_edge_count"],
+            "deleted_nodes": result.get("deleted_nodes") or [],
+            "wrong_sources": result.get("wrong_sources") or [],
+            "note": (
+                "Wrong-person fan-out soft-deleted and the "
+                "fingerprint now blocks this candidate in the "
+                "verification gate. Re-run people-search enrichers "
+                "on the subject to find the correct person."
+            ),
         }
 
     def create_sketch(
@@ -2644,101 +3245,303 @@ class ChatToolExecutor:
             raise ValueError(f"merge failed: {result.get('error')}")
         return result
 
+    def _commands_service(self):
+        from flowsint_core.core.services import create_sketch_commands_service
+
+        return create_sketch_commands_service(self._db)
+
+    def resolve_all_merges(self) -> Dict[str, Any]:
+        """Check every person in the sketch for duplicates.
+
+        Review-first: matches become merge candidates for the
+        investigator; nothing merges automatically.
+
+        Returns:
+            The command summary (checked/created/existing/errors).
+        """
+        sketch_id = self._require_sketch()
+        summary = self._commands_service().resolve_all_merges(
+            UUID(sketch_id), self._user_id
+        )
+        summary["note"] = (
+            "Merge candidates await investigator approval in the "
+            "Review tab; no nodes were merged or deleted."
+        )
+        return summary
+
+    def geocode_all_addresses(self) -> Dict[str, Any]:
+        """Geocode every address missing coordinates.
+
+        Returns:
+            The command summary (launched/skipped/job ids).
+        """
+        sketch_id = self._require_sketch()
+        return self._commands_service().geocode_all(
+            UUID(sketch_id), self._user_id
+        )
+
+    def capture_imagery_all(self) -> Dict[str, Any]:
+        """Capture map imagery for every street address.
+
+        Returns:
+            The command summary (launched/skipped/job ids).
+        """
+        sketch_id = self._require_sketch()
+        return self._commands_service().imagery_all(
+            UUID(sketch_id), self._user_id
+        )
+
+    def export_sketch(
+        self, export_format: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Build the structured sketch export summary + download URL.
+
+        Args:
+            export_format: "json" (default) or "csv".
+
+        Returns:
+            Per-type counts and the download path for the file.
+        """
+        sketch_id = self._require_sketch()
+        fmt = (export_format or "json").strip().lower()
+        if fmt not in ("json", "csv"):
+            raise ValueError("format must be 'json' or 'csv'")
+        export = self._commands_service().build_export(
+            UUID(sketch_id), self._user_id
+        )
+        return {
+            "format": fmt,
+            "generated_at": export["generated_at"],
+            "counts": export["counts"],
+            "download_url": (
+                f"/api/sketches/{sketch_id}/export/structured"
+                f"?format={fmt}"
+            ),
+            "note": (
+                "Give the investigator the download_url to save "
+                "the export file."
+            ),
+        }
+
+    @staticmethod
+    def _gate_module() -> Any:
+        """Load the shared enrichment-gate module.
+
+        The gate verdicts live in ``enrichment_gate`` so chat and
+        the REST launch endpoints enforce identical semantics.
+        Falls back to loading the sibling file when this module is
+        imported standalone (tests).
+        """
+        try:
+            from . import enrichment_gate
+
+            return enrichment_gate
+        except Exception:
+            import importlib.util
+            import sys
+            from pathlib import Path
+
+            path = Path(__file__).with_name("enrichment_gate.py")
+            spec = importlib.util.spec_from_file_location(
+                "enrichment_gate", path
+            )
+            module = importlib.util.module_from_spec(spec)
+            # Register before exec: dataclasses resolve string
+            # annotations through sys.modules[cls.__module__].
+            sys.modules.setdefault(spec.name, module)
+            spec.loader.exec_module(module)  # type: ignore[union-attr]
+            return module
+
+    def _gate_views(
+        self,
+    ) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+        """Normalized gate views + edge pairs for the sketch graph."""
+        gate = self._gate_module()
+        graph = self._get_graph_raw()
+        views = {}
+        for node in graph.get("nds", []):
+            view = gate.view_from_raw_dict(node)
+            views[view.node_id] = view
+        edges = [
+            (str(edge.get("source")), str(edge.get("target")))
+            for edge in graph.get("rls", [])
+        ]
+        return views, edges
+
     def _individual_neighbors(
         self, node_id: str
     ) -> List[Tuple[str, bool]]:
         """(label, authorized) for each Individual adjacent to a node."""
-        graph = self._get_graph_raw()
-        by_id = {n.get("id"): n for n in graph.get("nds", [])}
-        neighbors: List[Tuple[str, bool]] = []
-        seen = set()
-        for edge in graph.get("rls", []):
-            other_id = None
-            if edge.get("source") == node_id:
-                other_id = edge.get("target")
-            elif edge.get("target") == node_id:
-                other_id = edge.get("source")
-            if not other_id or other_id in seen:
-                continue
-            seen.add(other_id)
-            other = by_id.get(other_id)
-            if not other or not _is_individual(other):
-                continue
-            props = _props_of(other)
-            role = str(props.get("investigation_role") or "").strip().lower()
-            authorized = (
-                role in _AUTHORIZED_ROLES
-                and _enrichment_allowed(props.get("enrichment_allowed"))
-            )
-            neighbors.append((_node_label(other), authorized))
-        return neighbors
+        gate = self._gate_module()
+        views, edges = self._gate_views()
+        return gate.individual_neighbors(str(node_id), views, edges)
 
     def _enrichment_gate_error(
         self, node: Dict[str, Any]
     ) -> Optional[str]:
         """Gate verdict for an enrichment target; None means allowed.
 
-        Individuals: fail-closed — primary_subject or family_member
-        with enrichment_allowed=true only (relatives unrestricted,
-        associates restricted).
-
-        Identifiers and other non-Individual nodes (Phone, Email,
-        Username, Location, ...): authorized through their owner.
-        Allowed when enrichment_allowed is not explicitly false and
-        either an adjacent Individual is authorized, or no Individual
-        is adjacent at all (an orphan identifier — enriching it is
-        how its owner is found). Blocked when every adjacent
-        Individual is restricted: deepening a restricted person's
-        identifiers would enrich them through the back door.
+        Delegates to the shared gate in ``enrichment_gate`` (the
+        same verdicts the REST launch endpoints enforce) and adds
+        chat-specific promotion guidance pointing at
+        ``set_investigation_role``.
         """
-        properties = _props_of(node)
-        label = (
-            properties.get("full_name") or node.get("nodeLabel") or node.get("id")
-        )
-        if _is_individual(node):
-            role = str(
-                properties.get("investigation_role") or ""
-            ).strip().lower()
-            if (
-                _enrichment_allowed(properties.get("enrichment_allowed"))
-                and role in _AUTHORIZED_ROLES
-            ):
-                return None
+        gate = self._gate_module()
+        views, edges = self._gate_views()
+        view = gate.view_from_raw_dict(node)
+        verdict = gate.gate_verdict(view, views, edges)
+        if verdict.allowed:
+            return None
+        if verdict.code == gate.CODE_RESTRICTED_INDIVIDUAL:
             return (
-                f"enrichment is blocked for '{label}': investigation_role "
-                f"is '{role or 'unspecified'}' and enrichment_allowed is "
-                f"{properties.get('enrichment_allowed')!r}. Only "
-                "primary_subject and family_member with "
-                "enrichment_allowed=true can be enriched. If the user's "
-                "task implies investigating this person, or the data "
-                "identifies them as family of a subject, call "
-                "set_investigation_role to promote them, then retry "
-                "this enrichment."
+                verdict.reason
+                + " If the user's task implies investigating this "
+                "person, or the data identifies them as family of "
+                "a subject, call set_investigation_role to promote "
+                "them, then retry this enrichment."
             )
-        allowed_value = properties.get("enrichment_allowed")
-        if allowed_value is False or (
-            isinstance(allowed_value, str)
-            and allowed_value.strip().lower() == "false"
-        ):
+        if verdict.code == gate.CODE_IDENTIFIER_RESTRICTED_OWNER:
             return (
-                f"enrichment is blocked for '{label}': enrichment_allowed "
-                "is explicitly false on this node."
-            )
-        owners = self._individual_neighbors(str(node.get("id")))
-        if owners and not any(authorized for _name, authorized in owners):
-            names = ", ".join(name for name, _a in owners)
-            return (
-                f"enrichment is blocked for '{label}': it belongs to "
-                f"restricted person(s) ({names}) who are not authorized "
-                "for enrichment. If the user's task implies "
-                "investigating the owner, or the data identifies them "
-                "as family of a subject, promote the owner with "
+                verdict.reason
+                + " If the user's task implies investigating the "
+                "owner, or the data identifies them as family of a "
+                "subject, promote the owner with "
                 "set_investigation_role, then retry."
             )
+        return verdict.reason
+
+    def _run_ledger(self) -> Tuple[Dict[Tuple[str, str], Any], Dict[str, str], Dict[str, Dict[str, Any]]]:
+        """(ledger, aliases, phasing nodes) for the active sketch.
+
+        Fail-soft: any error returns empty structures so the
+        ledger guard degrades to legacy behavior instead of
+        blocking enrichment.
+        """
+        try:
+            from flowsint_core.core.repositories import (
+                EnrichmentJobRepository,
+            )
+            from flowsint_core.core.services.run_ledger import (
+                build_ledger,
+                canonical_uuid_map,
+            )
+
+            sketch_id = self._require_sketch()
+            graph = self._get_graph_raw()
+            uuid_by_id: Dict[str, str] = {}
+            nodes: Dict[str, Dict[str, Any]] = {}
+            for node in graph.get("nds", []):
+                props = _props_of(node)
+                node_uuid = str(
+                    node.get("uuid") or props.get("uuid") or ""
+                )
+                if not node_uuid:
+                    continue
+                uuid_by_id[str(node.get("id"))] = node_uuid
+                nodes[node_uuid] = {
+                    "label": node.get("nodeLabel") or "",
+                    "type": str(node.get("nodeType") or "").lower(),
+                    "props": props,
+                }
+            edges = []
+            for edge in graph.get("rls", []):
+                source = uuid_by_id.get(str(edge.get("source")))
+                target = uuid_by_id.get(str(edge.get("target")))
+                if source and target:
+                    edges.append({
+                        "source": source, "target": target,
+                        "label": str(edge.get("label") or "").upper(),
+                        "props": {},
+                    })
+            jobs = EnrichmentJobRepository(self._db).get_by_sketch(
+                UUID(sketch_id), limit=500
+            )
+            return (
+                build_ledger(jobs, nodes, edges),
+                canonical_uuid_map(nodes),
+                nodes,
+            )
+        except Exception:  # noqa: BLE001 - guard must not block runs
+            return {}, {}, {}
+
+    def _ledger_refusal(
+        self, enricher_name: str, node: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Duplicate-run refusal for one launch, or None to proceed.
+
+        Mat's rule (2026-12-02): a tool that already ran on a
+        person with the same inputs must not be called again.
+        The refusal tells the model when it ran and what new
+        input would justify a re-run.
+        """
+        try:
+            from flowsint_core.core.services.run_ledger import (
+                STATE_ACTIVE,
+                STATE_BLOCKED,
+                STATE_DONE,
+                STATE_RERUN,
+                resolve_canonical,
+            )
+        except Exception:  # noqa: BLE001 - guard must not block runs
+            return None
+
+        ledger, aliases, _nodes = self._run_ledger()
+        if not ledger:
+            return None
+        props = _props_of(node)
+        node_uuid = str(node.get("uuid") or props.get("uuid") or "")
+        if not node_uuid:
+            return None
+        entry = ledger.get((
+            enricher_name, resolve_canonical(node_uuid, aliases)
+        ))
+        if entry is None:
+            return None
+        label = props.get("full_name") or node.get("nodeLabel") or node_uuid
+        if entry.state == STATE_DONE:
+            return {
+                "status": "already_run",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "last_run_at": entry.finished_at,
+                "last_job_id": entry.last_job_id,
+                "note": (
+                    f"{enricher_name} already ran on {label} "
+                    f"({str(entry.finished_at or '')[:10]}) and its "
+                    "sources were checked; no new identifiers or "
+                    "anchors have appeared since, so re-running "
+                    "would duplicate that work. Call get_next_steps "
+                    "for what is actually outstanding, or pass "
+                    "force=true only if the investigator explicitly "
+                    "asked to re-run it."
+                ),
+            }
+        if entry.state == STATE_ACTIVE:
+            return {
+                "status": "running",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "duplicate": True,
+                "note": "an identical enrichment is already running",
+            }
+        if entry.state == STATE_BLOCKED:
+            return {
+                "status": "blocked",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "note": (
+                    f"{enricher_name} on {label} is blocked: "
+                    f"{entry.blocking or 'prerequisite not run'} "
+                    "Run the prerequisite first (see get_next_steps)."
+                ),
+            }
+        if entry.state == STATE_RERUN:
+            return None  # justified; run_enricher notes it
         return None
 
     def run_enricher(
-        self, enricher_name: str, node_id: str, approved: bool = False
+        self, enricher_name: str, node_id: str, approved: bool = False,
+        force: bool = False,
     ) -> Dict[str, Any]:
         """Run an enricher immediately (autonomous; no confirmation).
 
@@ -2746,10 +3549,14 @@ class ChatToolExecutor:
             enricher_name: Exact enricher name from the catalog.
             node_id: Graph element id of the node to enrich.
             approved: Accepted for backward compatibility; ignored.
+            force: Bypass the run-ledger duplicate guard. Only
+                for explicit investigator re-run requests; the
+                forced run is logged.
 
         Returns:
-            The run outcome: completed (with graph deltas), failed,
-            or running (task still in flight after the poll window).
+            The run outcome: completed (with graph deltas),
+            failed, running, already_run (ledger refusal), or
+            blocked (prerequisite outstanding).
 
         Raises:
             ValueError: Unknown enricher, missing node, or the
@@ -2773,6 +3580,36 @@ class ChatToolExecutor:
         gate_error = self._enrichment_gate_error(node)
         if gate_error:
             raise ValueError(gate_error)
+        # Run-ledger duplicate guard (Mat, 2026-12-02): a tool
+        # that already ran on this target with the same inputs
+        # is not called again. force=true is the investigator's
+        # explicit override and is logged on the job outcome.
+        rerun_note: Optional[str] = None
+        if not force:
+            refusal = self._ledger_refusal(enricher_name, node)
+            if refusal is not None:
+                return refusal
+            try:
+                from flowsint_core.core.services.run_ledger import (
+                    STATE_RERUN,
+                    resolve_canonical,
+                )
+
+                ledger, aliases, _n = self._run_ledger()
+                node_uuid_early = str(
+                    node.get("uuid") or properties.get("uuid") or ""
+                )
+                entry = ledger.get((
+                    enricher_name,
+                    resolve_canonical(node_uuid_early, aliases),
+                )) if ledger and node_uuid_early else None
+                if entry is not None and entry.state == STATE_RERUN:
+                    rerun_note = (
+                        f"Re-run justified: {entry.rerun_justification} "
+                        f"(last run {str(entry.finished_at or '')[:10]})."
+                    )
+            except Exception:  # noqa: BLE001 - note is best-effort
+                rerun_note = None
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
@@ -2783,7 +3620,7 @@ class ChatToolExecutor:
         )
 
         type_registry = create_type_registry_service(self._db)
-        resolver = type_registry.build_type_resolver(self._user_id)
+        resolver = type_registry.build_graph_type_resolver(self._user_id)
         graph_service = create_graph_service(
             sketch_id=sketch_id, type_resolver=resolver
         )
@@ -2815,6 +3652,13 @@ class ChatToolExecutor:
                 "duplicate": True,
                 "note": "an identical enrichment is already running",
             }
+        if force or rerun_note:
+            job_service.merge_outcome(job.id, {
+                "ledger": {
+                    "forced": bool(force),
+                    "rerun_justification": rerun_note,
+                },
+            })
         task = celery.send_task(
             "run_enricher",
             args=[enricher_name, entities, sketch_id, str(self._user_id)],
@@ -2888,7 +3732,10 @@ class ChatToolExecutor:
                 f"{MAX_BATCH_RUNS} or fewer"
             )
         results: List[Dict[str, Any]] = []
-        counts = {"completed": 0, "running": 0, "failed": 0, "error": 0}
+        counts = {
+            "completed": 0, "running": 0, "failed": 0, "error": 0,
+            "already_run": 0, "blocked": 0,
+        }
         for run in runs:
             if not isinstance(run, dict):
                 counts["error"] += 1
@@ -2903,7 +3750,10 @@ class ChatToolExecutor:
             enricher_name = str(run.get("enricher_name") or "")
             node_id = str(run.get("node_id") or "")
             try:
-                outcome = self.run_enricher(enricher_name, node_id)
+                outcome = self.run_enricher(
+                    enricher_name, node_id,
+                    force=bool(run.get("force")),
+                )
             except ValueError as exc:
                 outcome = {
                     "status": "error",
@@ -3064,14 +3914,29 @@ class ChatToolExecutor:
                 "node_uuid": step.get("node_uuid"),
                 "label": step.get("label"),
                 "action": step.get("action"),
+                "rerun_justification": step.get("rerun_justification"),
             })
+        # The ledger tells the model what NOT to repeat: tools
+        # already run on each target with unchanged inputs.
+        try:
+            from flowsint_core.core.services.run_ledger import (
+                already_run_summary,
+            )
+
+            ledger, _aliases, ledger_nodes = self._run_ledger()
+            already_run = already_run_summary(ledger, ledger_nodes)
+        except Exception:  # noqa: BLE001 - context is best-effort
+            already_run = []
         return {
             "next_steps": compact,
             "count": len(steps),
             "shown": len(compact),
+            "already_run": already_run,
             "note": (
                 "Top steps by priority. Execute launch_enricher actions "
-                "with run_enricher or run_enrichers."
+                "with run_enricher or run_enrichers. Tools listed in "
+                "already_run with state=done must not be re-run "
+                "unless the investigator explicitly asks (force=true)."
             ),
         }
 
@@ -3529,6 +4394,62 @@ class ChatToolExecutor:
             "title": analysis.title,
         }
 
+    def export_to_obsidian(
+        self, mode: str = "zip", subdir: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Export the sketch to Obsidian vault-format notes.
+
+        Launches the export job and waits for it (bounded), so the
+        investigator gets the outcome in this conversation. The
+        export is one-way and non-destructive; hand-written note
+        content outside the flowsint markers survives re-export.
+
+        Args:
+            mode: ``"zip"`` for a downloadable archive, ``"path"``
+                to write under the server exports root.
+            subdir: Optional exports-root subdirectory (path mode).
+
+        Returns:
+            Export summary: notes_written, collisions, and either
+            ``download_path`` (zip mode) or ``target`` (path mode).
+            When the job outlives the wait bound, returns
+            ``{"status": "running", "task_id": ...}`` instead.
+
+        Raises:
+            ValueError: Invalid mode or no sketch in context.
+        """
+        if mode not in ("zip", "path"):
+            raise ValueError("mode must be 'zip' or 'path'")
+        sketch_id = self._require_sketch()
+        from flowsint_core.core.services.obsidian_export_service import (
+            create_obsidian_export_service,
+        )
+
+        service = create_obsidian_export_service(self._db)
+        launched = service.launch_export(
+            UUID(sketch_id), self._user_id, mode=mode, subdir=subdir
+        )
+        task_id = launched["task_id"]
+        import time
+
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            status = service.export_status(UUID(sketch_id), self._user_id, task_id)
+            if status["status"] == "success":
+                summary = dict(status.get("summary") or {})
+                summary["status"] = "exported"
+                summary["task_id"] = task_id
+                if mode == "zip":
+                    summary["download_path"] = (
+                        f"/api/sketches/{sketch_id}/export/obsidian/"
+                        f"{task_id}/download"
+                    )
+                return summary
+            if status["status"] == "failure":
+                return {"error": f"obsidian export failed: {status.get('error')}"}
+            time.sleep(2)
+        return {"status": "running", "task_id": task_id, "mode": mode}
+
     # -- removal tools (the only two-step tools) ----------------------------
 
     def delete_nodes(
@@ -3666,11 +4587,47 @@ class ChatToolExecutor:
             "relationships": listing,
         }
 
+    def _record_tool_activity(
+        self,
+        kind: str,
+        name: str,
+        title: str,
+        detail: Optional[str],
+        meta: Dict[str, Any],
+        status: str,
+    ) -> None:
+        """Record one tool-call activity event (fail-soft).
+
+        Skipped when no sketch is resolved yet (e.g. the call that
+        creates the sketch); the result event after such a call
+        resolves the new sketch and records normally.
+        """
+        try:
+            sketch_id = self.resolve_sketch()
+            if not sketch_id:
+                return
+            from .activity_service import record_activity
+
+            record_activity(
+                sketch_id,
+                kind,
+                "ai_assistant",
+                title,
+                detail=detail,
+                meta=meta,
+                status=status,
+            )
+        except Exception:
+            pass
+
     def execute(self, name: str, arguments: str) -> str:
         """Run one tool call and return its result as a JSON string.
 
         Never raises: failures are returned as {"error": ...} so the model
-        can react to them instead of the whole chat breaking.
+        can react to them instead of the whole chat breaking. Every
+        call is mirrored to the sketch activity feed (tool_call
+        before execution, tool_result after) so the investigator
+        can watch the assistant work live.
         """
         try:
             args = json.loads(arguments) if arguments else {}
@@ -3678,6 +4635,15 @@ class ChatToolExecutor:
             result: Dict[str, Any] = {"error": "tool arguments were not valid JSON"}
             self._log_call(name, arguments, result, ok=False)
             return _truncate(json.dumps(result), MAX_TOOL_RESULT_CHARS)
+        args_summary = _summarize_tool_args(args if isinstance(args, dict) else {})
+        self._record_tool_activity(
+            "tool_call",
+            name,
+            f"AI tool call: {name}",
+            args_summary or None,
+            {"tool": name, "args_summary": args_summary},
+            "running",
+        )
         # Attribute graph writes made by tools to the AI assistant in
         # the observation record.
         try:
@@ -3719,6 +4685,29 @@ class ChatToolExecutor:
                     phone=str(args["phone"]) if args.get("phone") else None,
                     email=str(args["email"]) if args.get("email") else None,
                     notes=str(args["notes"]) if args.get("notes") else None,
+                    middle_name=(
+                        str(args["middle_name"]) if args.get("middle_name") else None
+                    ),
+                    known_addresses=(
+                        list(args["known_addresses"])
+                        if isinstance(args.get("known_addresses"), list)
+                        else None
+                    ),
+                    prior_cities=(
+                        list(args["prior_cities"])
+                        if isinstance(args.get("prior_cities"), list)
+                        else None
+                    ),
+                    employment=(
+                        list(args["employment"])
+                        if isinstance(args.get("employment"), list)
+                        else None
+                    ),
+                    descriptors=(
+                        dict(args["descriptors"])
+                        if isinstance(args.get("descriptors"), dict)
+                        else None
+                    ),
                 )
             elif name == "create_node":
                 result = self.create_node(
@@ -3737,6 +4726,11 @@ class ChatToolExecutor:
                     str(args["target_node_id"]),
                     str(args["label"]),
                 )
+            elif name == "exclude_candidate":
+                result = self.exclude_candidate(
+                    str(args["node_id"]),
+                    str(args["reason"]),
+                )
             elif name == "create_sketch":
                 result = self.create_sketch(
                     str(args["title"]),
@@ -3751,6 +4745,16 @@ class ChatToolExecutor:
             elif name == "merge_nodes":
                 node_id = args.get("node_id")
                 result = self.merge_nodes(str(node_id) if node_id else None)
+            elif name == "resolve_all_merges":
+                result = self.resolve_all_merges()
+            elif name == "geocode_all_addresses":
+                result = self.geocode_all_addresses()
+            elif name == "capture_imagery_all":
+                result = self.capture_imagery_all()
+            elif name == "export_sketch":
+                result = self.export_sketch(
+                    str(args["format"]) if args.get("format") else None
+                )
             elif name == "set_investigation_role":
                 result = self.set_investigation_role(
                     str(args["node_id"]),
@@ -3762,6 +4766,7 @@ class ChatToolExecutor:
                     str(args["enricher_name"]),
                     str(args["node_id"]),
                     bool(args.get("approved", False)),
+                    force=bool(args.get("force", False)),
                 )
             elif name == "run_enrichers":
                 result = self.run_enrichers(list(args["runs"]))
@@ -3812,6 +4817,11 @@ class ChatToolExecutor:
                 result = self.create_analysis(
                     str(args["title"]) if args.get("title") else None
                 )
+            elif name == "export_to_obsidian":
+                result = self.export_to_obsidian(
+                    str(args.get("mode") or "zip"),
+                    str(args["subdir"]) if args.get("subdir") else None,
+                )
             elif name == "delete_nodes":
                 result = self.delete_nodes(
                     [str(n) for n in args["node_ids"]],
@@ -3836,6 +4846,19 @@ class ChatToolExecutor:
         if ok:
             self._audit_tool(name, result)
         self._log_call(name, arguments, result, ok=ok)
+        self._record_tool_activity(
+            "tool_result",
+            name,
+            f"AI tool result: {name}" + ("" if ok else " (failed)"),
+            _summarize_tool_result(result, ok),
+            {
+                "tool": name,
+                "ok": ok,
+                "args_summary": args_summary,
+                "job_id": result.get("job_id"),
+            },
+            "done" if ok else "failed",
+        )
         return _serialize_tool_result(result)
 
     def _log_call(

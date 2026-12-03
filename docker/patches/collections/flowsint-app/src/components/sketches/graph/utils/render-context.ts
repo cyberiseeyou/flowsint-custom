@@ -32,6 +32,12 @@ export interface RenderContext {
   selectionEdgesOnly: boolean
   /** Selected node ids (for selectionEdgesOnly). */
   selectedNodeIds: Set<string>
+  /** True when a timeline brush is active (temporal focus+context). */
+  temporalActive: boolean
+  /** Node ids active inside the brush window (full strength). */
+  temporalNodeIds: Set<string>
+  /** Link keys active inside the brush window (full strength). */
+  temporalLinkKeys: Set<string>
   /**
    * Semantic zoom tier: overview = important labels only;
    * mid = important labels + mock labels; detail = everything.
@@ -60,6 +66,9 @@ export interface DeclutterRenderState {
   hiddenEdgeTypes: Set<string>
   selectionEdgesOnly: boolean
   selectedNodeIds: Set<string>
+  temporalActive: boolean
+  temporalNodeIds: Set<string>
+  temporalLinkKeys: Set<string>
 }
 
 const EMPTY_DECLUTTER: DeclutterRenderState = {
@@ -69,7 +78,10 @@ const EMPTY_DECLUTTER: DeclutterRenderState = {
   pathLinkKeys: new Set(),
   hiddenEdgeTypes: new Set(),
   selectionEdgesOnly: false,
-  selectedNodeIds: new Set()
+  selectedNodeIds: new Set(),
+  temporalActive: false,
+  temporalNodeIds: new Set(),
+  temporalLinkKeys: new Set()
 }
 
 /** Zoom below this = overview tier (important labels only). */
@@ -99,6 +111,9 @@ export const createRenderContext = (
     hiddenEdgeTypes: declutter.hiddenEdgeTypes,
     selectionEdgesOnly: declutter.selectionEdgesOnly,
     selectedNodeIds: declutter.selectedNodeIds,
+    temporalActive: declutter.temporalActive,
+    temporalNodeIds: declutter.temporalNodeIds,
+    temporalLinkKeys: declutter.temporalLinkKeys,
     labelTier:
       globalScale > CONSTANTS.ZOOM_NODE_DETAIL_THRESHOLD
         ? 'detail'

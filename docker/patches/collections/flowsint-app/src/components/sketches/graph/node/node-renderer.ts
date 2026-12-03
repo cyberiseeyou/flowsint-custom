@@ -315,9 +315,14 @@ const isImportantNode = (node: GraphNode, rc: RenderContext, isHighlighted: bool
   (typeof node.nodeProperties?.__subtreeCollapsedCount === 'number' &&
     (node.nodeProperties.__subtreeCollapsedCount as number) > 0)
 
-/** True when focus mode dims this node (outside ego network and off-path). */
+/**
+ * True when declutter dims this node: outside the focus ego
+ * network, or outside the timeline brush window (temporal
+ * focus+context reuses the same ghost treatment).
+ */
 const isFocusDimmed = (node: GraphNode, rc: RenderContext): boolean =>
-  rc.focusActive && !rc.egoNodeIds.has(node.id) && !rc.pathNodeIds.has(node.id)
+  (rc.focusActive && !rc.egoNodeIds.has(node.id) && !rc.pathNodeIds.has(node.id)) ||
+  (rc.temporalActive && !rc.temporalNodeIds.has(node.id))
 
 /** Count pill for cluster supernodes (`42`) and subtree roots (`+17`). */
 const drawCountBadge = (

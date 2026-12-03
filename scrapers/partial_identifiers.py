@@ -596,6 +596,29 @@ def partials_from_props(
             parsed = parse_partial_email(raw)
             if parsed:
                 emails.append(parsed)
+    # Semantically mapped custom fields: a field mapped to phone/
+    # email on a custom type carries masked values the same way
+    # canonical props do. Only mapped fields are scanned — an
+    # unmapped text field is never promoted to an identifier.
+    semantic_map = props.get("semantic_map")
+    if isinstance(semantic_map, str) and semantic_map.strip():
+        try:
+            semantic_map = json.loads(semantic_map)
+        except ValueError:
+            semantic_map = None
+    if isinstance(semantic_map, dict):
+        for field, meaning in semantic_map.items():
+            if meaning not in ("phone", "email"):
+                continue
+            for raw in _raw_list(props.get(field)):
+                if meaning == "phone":
+                    parsed = parse_partial_phone(raw)
+                    if parsed and not parsed.get("complete"):
+                        phones.append(parsed)
+                else:
+                    parsed = parse_partial_email(raw)
+                    if parsed and not parsed.get("complete"):
+                        emails.append(parsed)
     # Re-parse stored dicts that lack a pattern (defensive).
     fixed_phones: List[Dict[str, Any]] = []
     for entry in phones:

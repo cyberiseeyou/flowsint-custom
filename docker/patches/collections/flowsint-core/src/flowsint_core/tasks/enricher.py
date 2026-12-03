@@ -109,6 +109,56 @@ def _job_was_cancelled(session, task_id: str) -> bool:
         return False
 
 
+def _stamp_input_fingerprint(session, job, sketch_id, before, edges_before):
+    """Record per-target input fingerprints on the job outcome.
+
+    Fingerprints hash the anchor set the run consumed, computed
+    from the pre-run snapshot (``before`` props + ``edges_before``)
+    with node types/labels from the current graph. The run
+    ledger compares them against today's inputs to decide
+    whether a re-run is justified.
+    """
+    from ..core.graph import create_graph_service
+    from ..core.services.run_ledger import current_fingerprint
+
+    targets = [str(t) for t in (job.target_node_uuids or []) if t]
+    if not targets or not sketch_id:
+        return
+    graph = create_graph_service(
+        sketch_id=sketch_id, enable_batching=False
+    ).get_sketch_graph()
+    nodes = {}
+    for node in graph.nodes:
+        if not node.uuid:
+            continue
+        nodes[node.uuid] = {
+            "label": node.nodeLabel or "",
+            "type": str(node.nodeType or "").lower(),
+            # Pre-run props for nodes that existed; current props
+            # only as a fallback for snapshot gaps.
+            "props": before.get(node.uuid) or node_props_dict(node),
+        }
+    edges = [
+        {"source": src, "target": tgt, "label": label, "props": {}}
+        for src, tgt, label in (edges_before or {}).values()
+    ]
+    fingerprints = {}
+    summaries = {}
+    for target in targets:
+        if target not in nodes:
+            continue
+        fingerprint, summary = current_fingerprint(target, nodes, edges)
+        fingerprints[target] = fingerprint
+        summaries[target] = summary
+    if not fingerprints:
+        return
+    create_enrichment_job_service(session).merge_outcome(job.id, {
+        "input_fingerprint": next(iter(fingerprints.values())),
+        "input_fingerprints": fingerprints,
+        "input_summaries": summaries,
+    })
+
+
 def _finalize_job(session, task_id: str, sketch_id, owner_id,
                   enricher_name: str, results, before, counts_before,
                   outcome=None, edges_before=None):
@@ -167,6 +217,17 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
     except Exception as exc:
         Logger.error(
             sketch_id, {"message": f"Graph delta recording failed: {exc}"}
+        )
+    # Stamp the input fingerprint the run consumed (pre-run graph
+    # state) so the run ledger can tell "already ran with these
+    # inputs" from "new inputs justify a re-run" (Mat, 2026-12-02).
+    try:
+        _stamp_input_fingerprint(
+            session, job, sketch_id, before or {}, edges_before or {}
+        )
+    except Exception as exc:
+        Logger.error(
+            sketch_id, {"message": f"Input fingerprint failed: {exc}"}
         )
     sketch_uuid = uuid.UUID(sketch_id)
     evidence = None
@@ -309,6 +370,36 @@ def run_enricher(
             scan_id=scan_id,
             vault=vault,
         )
+
+        # Custom-type inheritance: project derived-type entities
+        # onto the enricher's base schema using the authoritative
+        # type definition (the enricher base re-projects from
+        # node stamps as a safety net). Fail-soft: a projection
+        # error must not break the run.
+        if owner_id:
+            try:
+                from ..core.services.type_registry_service import (
+                    create_type_registry_service,
+                )
+
+                input_type = getattr(type(enricher), "InputType", None)
+                input_name = (
+                    input_type.__name__
+                    if isinstance(input_type, type)
+                    else None
+                )
+                serialized_objects = create_type_registry_service(
+                    session
+                ).project_entities_for_enricher(
+                    serialized_objects,
+                    input_name,
+                    uuid.UUID(owner_id),
+                )
+            except Exception as exc:  # noqa: BLE001 - additive step
+                Logger.error(
+                    sketch_id,
+                    {"message": f"Custom-type projection failed: {exc}"},
+                )
 
         # Deserialize objects back into Pydantic models
         # The preprocess method in Enricher will handle these already-parsed objects

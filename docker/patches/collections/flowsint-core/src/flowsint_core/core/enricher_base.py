@@ -476,18 +476,91 @@ class Enricher(ABC):
 
     @staticmethod
     def _is_individual(item: Any) -> bool:
-        """True when the input represents a person (Individual)."""
-        if type(item).__name__ == "Individual":
+        """True when the input represents a person (Individual).
+
+        Custom types extending Individual count: dynamic subclasses
+        carry ``Individual`` in their MRO, and serialized dicts
+        carry the ``custom_base_type`` stamp. Person treatment is
+        fail-closed, so derived types never slip past the role
+        gate by wearing a different type name.
+        """
+        if any(cls.__name__ == "Individual" for cls in type(item).__mro__):
+            return True
+        stamped_base = Enricher._prop(item, "custom_base_type")
+        if str(stamped_base or "").strip().lower() == "individual":
             return True
         if isinstance(item, dict):
             node_type = (
                 item.get("type") or item.get("nodeType") or item.get("node_type")
             )
-            if node_type == "Individual":
+            if str(node_type or "").strip().lower() == "individual":
                 return True
             props = item.get("nodeProperties") or {}
             return "full_name" in props or "full_name" in item
         return False
+
+    def _project_inherited_inputs(self, values: List[Any]) -> List[Any]:
+        """Project custom-type inputs onto this enricher's InputType.
+
+        A node of a custom type extending this enricher's base
+        type (e.g. PersonOfInterest -> Individual) arrives with
+        custom field names (``dob``, ``cell``). Semantic
+        projection fills the base schema's canonical fields
+        (``birth_date``, ``phone_numbers``) plus gate anchors, so
+        preprocess/scan see the shape they were written for.
+        Projection is additive and fail-soft per item: on any
+        error the original item continues (the role gate still
+        treats stamped derived persons as persons).
+
+        Args:
+            values: Raw execute() inputs (dicts, models, strings).
+
+        Returns:
+            Inputs with matching custom-type items projected.
+        """
+        input_type = self.InputType
+        if input_type is NotImplemented or not isinstance(input_type, type):
+            return values
+        wanted = input_type.__name__.lower()
+        try:
+            from .custom_type_projection import project_serialized_entity
+        except Exception:  # noqa: BLE001 - projection is additive
+            return values
+        projected: List[Any] = []
+        for item in values or []:
+            try:
+                if isinstance(item, dict):
+                    stamped = str(
+                        item.get("custom_base_type") or ""
+                    ).strip().lower()
+                    if stamped == wanted:
+                        projected.append(project_serialized_entity(item))
+                    else:
+                        projected.append(item)
+                elif isinstance(item, BaseModel):
+                    stamped = str(
+                        getattr(item, "custom_base_type", "") or ""
+                    ).strip().lower()
+                    if stamped == wanted and type(item) is not input_type:
+                        dumped = item.model_dump(
+                            mode="json", serialize_as_any=True
+                        )
+                        projected.append(project_serialized_entity(dumped))
+                    else:
+                        projected.append(item)
+                else:
+                    projected.append(item)
+            except Exception as exc:  # noqa: BLE001 - keep original
+                Logger.warn(
+                    self.sketch_id,
+                    {"message": (
+                        f"Enricher {self.name()}: custom-type "
+                        f"projection failed ({exc}); using the "
+                        "unprojected input."
+                    )},
+                )
+                projected.append(item)
+        return projected
 
     def _primary_field_name(self) -> Optional[str]:
         """Primary input field name for this enricher's InputType.
@@ -626,6 +699,11 @@ class Enricher(ABC):
             Logger.info(self.sketch_id, {"message": f"Enricher {self.name()} started."})
         try:
             await self.async_init()
+            # Custom-type inheritance: project derived-type inputs
+            # (PersonOfInterest -> Individual) onto the base schema
+            # before preprocess so canonical fields and gate
+            # anchors are present.
+            values = self._project_inherited_inputs(values)
             preprocessed = self.preprocess(values)
             # Empty-primary guard: inputs with no primary value
             # (e.g. a Username node whose `value` is blank) can

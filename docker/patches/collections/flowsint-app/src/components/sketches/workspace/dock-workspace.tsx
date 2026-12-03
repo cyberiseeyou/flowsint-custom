@@ -43,8 +43,10 @@ import {
   NotesPanelView,
   RelationshipsPanelView,
   ReviewPanelView,
-  TablePanelView
+  TablePanelView,
+  TimelinePanelView
 } from './panels'
+import { BriefingMode } from '@/components/sketches/timeline/briefing-mode'
 
 /** Left-stack tabs mirrored into layout-store `activeTab`. */
 const TAB_PANELS: Record<string, PanelId> = {
@@ -157,7 +159,8 @@ export const DockWorkspace = ({ sketchId, isLoading }: DockWorkspaceProps) => {
       chat: () => <ChatPanelView />,
       console: () => <ConsolePanelView />,
       analyses: () => <AnalysesPanelView />,
-      flows: () => <FlowsPanelView />
+      flows: () => <FlowsPanelView />,
+      timeline: () => <TimelinePanelView />
     }),
     [isLoading]
   )
@@ -339,14 +342,17 @@ export const DockWorkspace = ({ sketchId, isLoading }: DockWorkspaceProps) => {
   useKeyboardShortcut({ key: '5', alt: true, callback: () => applyPreset('Automate') })
 
   return (
-    <DockviewReact
-      className="dockview-theme-flowsint h-full w-full"
-      theme={resolvedTheme}
-      components={components}
-      onReady={onReady}
-      defaultRenderer="always"
-      watermarkComponent={Watermark}
-      rightHeaderActionsComponent={HeaderActions}
-    />
+    <div className="relative h-full w-full">
+      <DockviewReact
+        className="dockview-theme-flowsint h-full w-full"
+        theme={resolvedTheme}
+        components={components}
+        onReady={onReady}
+        defaultRenderer="always"
+        watermarkComponent={Watermark}
+        rightHeaderActionsComponent={HeaderActions}
+      />
+      <BriefingMode />
+    </div>
   )
 }

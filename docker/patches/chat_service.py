@@ -65,6 +65,29 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "Seed facts come only from the user's words — if they name a "
     "subject without a residence, create the subject with the "
     "name alone and say the location is unknown.\n"
+    "- Seeding anchors (wrong-person prevention): when the user "
+    "describes a subject with identifying facts — a street "
+    "address, a prior city, an employer with dates, age or birth "
+    "date, a middle name or initial, physical descriptors, a "
+    "phone or email — pass EVERY one of them as structured "
+    "create_primary_subject anchor arguments (known_addresses, "
+    "prior_cities, employment, descriptors, middle_name, "
+    "birth_date/age, phone, email), never only in notes. The "
+    "verification gate matches candidates against these anchors; "
+    "facts left in prose cannot stop enrichers from matching a "
+    "same-named stranger. If a run reports leads instead of a "
+    "verified match, tell the user which anchors each lead "
+    "matched or contradicted and ask for any additional "
+    "identifying facts before re-running.\n"
+    "- Wrong-person matches: if the user says a matched person is "
+    "the wrong individual (or a verification scorecard shows hard "
+    "contradictions — middle-name conflict, state mismatch — and "
+    "the user confirms), call exclude_candidate on that person's "
+    "node_id with the reason. It blocks that fingerprint in the "
+    "gate permanently and soft-deletes the wrong fan-out; then "
+    "re-run the people-search enrichers on the subject and "
+    "report what verified and what was rejected, with the "
+    "anchor evidence.\n"
     "- Finding people in the graph: whenever the user names or tags "
     "a person or entity, call search_nodes with that name FIRST and "
     "answer from the result. The graph summary and get_graph are "
@@ -99,6 +122,15 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "implies the work, run those steps instead of only listing them. "
     "Steps from get_next_steps with an enricher and node_id can be "
     "executed directly with run_enricher or run_enrichers.\n"
+    "- No duplicate runs: a tool that already ran on a person must "
+    "not be called again. get_next_steps returns already_run — "
+    "tools with state=done are finished for that target; run_enricher "
+    "refuses them with already_run. A re-run is justified only when "
+    "new inputs appeared (the step says 'Re-run justified: …') or "
+    "the investigator explicitly asks to re-run (force=true). After "
+    "a run, the AI review validates the data references the correct "
+    "person and records significant findings as notes — report its "
+    "flags instead of re-running tools to check.\n"
     "- Contradictions: find_contradictions lists conflicts with "
     "stable keys; review_contradictions AI-reviews one (by key) or "
     "all of them, producing an evidence-based verdict and a "
@@ -111,7 +143,15 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "alone never change graph data.\n"
     "- Enrichment: use list_enrichers to find the right enricher for "
     "a node type, run_enricher for one run, run_enrichers for a "
-    "batch. Only primary_subject and family_member nodes with "
+    "batch. Sketch-wide batch commands: resolve_all_merges checks "
+    "every person for duplicates (candidates only — approval stays "
+    "with the investigator), geocode_all_addresses adds "
+    "coordinates to every address missing them, "
+    "capture_imagery_all captures satellite/map/Street View "
+    "imagery for every street address, and export_sketch "
+    "produces the structured data export with a download URL. "
+    "Prefer these over launching the same enricher node by node. "
+    "Only primary_subject and family_member nodes with "
     "enrichment_allowed=true can be enriched. You may set "
     "family_member for people the data identifies as family of a "
     "subject while carrying out the user's task, and primary_subject "
@@ -158,6 +198,65 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
 )
 
 MAX_TOOL_ROUNDS = 12
+
+_MAX_REASONING_CHARS = 1200
+
+
+def _executor_sketch_id(tool_executor: ChatToolExecutor) -> Optional[str]:
+    """Resolve the executor's sketch id, or None (fail-soft)."""
+    try:
+        return tool_executor.resolve_sketch()
+    except Exception:
+        return None
+
+
+def _clear_stop_for_executor(tool_executor: ChatToolExecutor) -> None:
+    """Clear the sketch stop flag for a new chat message (fail-soft)."""
+    sketch_id = _executor_sketch_id(tool_executor)
+    if not sketch_id:
+        return
+    from .activity_service import clear_stop_flag
+
+    clear_stop_flag(sketch_id)
+
+
+def _stop_requested_for_executor(tool_executor: ChatToolExecutor) -> bool:
+    """True when AI work was stopped on the executor's sketch."""
+    sketch_id = _executor_sketch_id(tool_executor)
+    if not sketch_id:
+        return False
+    from .activity_service import is_stop_requested
+
+    return is_stop_requested(sketch_id)
+
+
+def _record_reasoning(
+    tool_executor: ChatToolExecutor, narration: str, round_number: int
+) -> None:
+    """Mirror assistant narration to the activity feed (fail-soft).
+
+    Args:
+        tool_executor: Executor owning the active sketch.
+        narration: Assistant text emitted alongside tool calls.
+        round_number: 1-based tool-loop round.
+    """
+    sketch_id = _executor_sketch_id(tool_executor)
+    if not sketch_id:
+        return
+    from .activity_service import record_activity
+
+    text = narration.strip()
+    if len(text) > _MAX_REASONING_CHARS:
+        text = text[:_MAX_REASONING_CHARS] + "..."
+    record_activity(
+        sketch_id,
+        "ai_reasoning",
+        "ai_assistant",
+        "AI reasoning",
+        detail=text,
+        meta={"round": round_number},
+        status="info",
+    )
 
 
 class ChatService(BaseService):
@@ -377,8 +476,22 @@ class ChatService(BaseService):
         if complete_with_tools is None:
             raise AttributeError("provider does not support tool calling")
 
+        # A new chat message is a manual start: clear any stop flag
+        # left by an earlier "stop all AI work" so this conversation
+        # can work. The loop re-checks the flag every round, so a
+        # stop pressed mid-conversation still halts it.
+        await asyncio.to_thread(_clear_stop_for_executor, tool_executor)
+
         final_text: Optional[str] = None
         for _round in range(MAX_TOOL_ROUNDS):
+            if await asyncio.to_thread(_stop_requested_for_executor, tool_executor):
+                final_text = (
+                    "Stopped: AI work on this sketch was halted from "
+                    "the Activity panel, so I stopped before running "
+                    "more tools. Send a new message when you want me "
+                    "to continue."
+                )
+                break
             try:
                 result = await complete_with_tools(tool_messages, CHAT_TOOL_SCHEMAS)
             except Exception as exc:  # noqa: BLE001 - FLM NPU flakiness: retry once
@@ -391,6 +504,14 @@ class ChatService(BaseService):
                 final_text = result.get("content") or ""
                 break
 
+            # The model's between-round narration is its visible
+            # reasoning: mirror it to the activity feed so the
+            # investigator can follow what it is doing and why.
+            narration = str(result.get("content") or "").strip()
+            if narration:
+                await asyncio.to_thread(
+                    _record_reasoning, tool_executor, narration, _round + 1
+                )
             tool_messages.append(
                 LLMChatMessage(
                     role=MessageRole.ASSISTANT,

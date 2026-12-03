@@ -474,6 +474,10 @@ const GraphMain = () => {
     useDeclutterStore.getState().setCollapsedTypes(sketchId, types)
   }, [sketchId, filteredNodes])
 
+  const temporalBrush = useDeclutterStore((s) =>
+    sketchId ? s.temporalBySketch[sketchId] : null
+  )
+
   return (
     <div ref={containerRef} className="relative h-full w-full bg-background">
       <GraphViewer
@@ -531,6 +535,27 @@ const GraphMain = () => {
             className="h-6 w-6 px-0"
             title="Exit focus (Esc)"
             onClick={() => useDeclutterStore.getState().setFocus(sketchId, null)}
+          >
+            <X className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      )}
+
+      {/* Timeline brush chip: window label + clear (temporal focus). */}
+      {temporalBrush && sketchId && (
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-lg border bg-card px-2.5 py-1.5 shadow-sm">
+          <span className="text-xs">
+            Timeline: <span className="font-medium">{temporalBrush.label}</span>
+          </span>
+          <span className="text-[11px] text-muted-foreground">
+            {temporalBrush.nodeIds.length} active
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 w-6 px-0"
+            title="Clear timeline brush"
+            onClick={() => useDeclutterStore.getState().setTemporalBrush(sketchId, null)}
           >
             <X className="h-3.5 w-3.5" />
           </Button>

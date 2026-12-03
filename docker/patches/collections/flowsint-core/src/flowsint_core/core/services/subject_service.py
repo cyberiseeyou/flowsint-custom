@@ -13,13 +13,14 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from ..enums import AuditActorType, InvestigationRole
+from ..enums import ActivityKind, ActivityStatus, AuditActorType, InvestigationRole
 from ..graph.types import node_props_dict
 from ..models import PrimarySubject
 from ..repositories import (
     PrimarySubjectRepository,
     SketchRepository,
 )
+from .activity_service import record_activity
 from .audit_service import AuditService
 from .collection_base import SketchScopedService
 from .exceptions import NotFoundError, ValidationError
@@ -111,9 +112,17 @@ class SubjectService(SketchScopedService):
         factory = self._graph_service_factory
         from ..graph import create_graph_service
 
-        graph_service = (factory or create_graph_service)(
-            sketch_id=str(sketch_id), enable_batching=False
-        )
+        resolver = self._type_resolver_for_sketch(sketch_id)
+        try:
+            graph_service = (factory or create_graph_service)(
+                sketch_id=str(sketch_id),
+                enable_batching=False,
+                type_resolver=resolver,
+            )
+        except TypeError:
+            graph_service = (factory or create_graph_service)(
+                sketch_id=str(sketch_id), enable_batching=False
+            )
         graph_service.update_node(
             node.id,
             {
@@ -141,6 +150,26 @@ class SubjectService(SketchScopedService):
                 "via": via,
                 "node_label": node.nodeLabel,
             },
+        )
+        record_activity(
+            sketch_id,
+            ActivityKind.INFO,
+            "investigator",
+            (
+                f"Role designated: {node.nodeLabel or node_uuid} → "
+                f"{role.value.replace('_', ' ')}"
+            ),
+            detail=notes,
+            meta={
+                "triage": True,
+                "decision": "role_designated",
+                "node_uuid": node_uuid,
+                "previous_role": previous_role,
+                "role": role.value,
+                "enrichment_allowed": allowed,
+                "via": via,
+            },
+            status=ActivityStatus.DONE,
         )
         return record
 

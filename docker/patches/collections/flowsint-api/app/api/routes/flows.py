@@ -4,6 +4,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from flowsint_core.core.celery import celery
 from flowsint_core.core.flow_limits import resolve_max_step_inputs
+from flowsint_core.core.flow_schema import (
+    ensure_step_ids,
+    validate_flow_conditions,
+)
 from flowsint_core.core.graph import create_graph_service
 from flowsint_core.core.models import Profile
 from flowsint_core.core.postgre_db import get_db
@@ -91,7 +95,7 @@ def _flow_list_fields(flow) -> Dict[str, Any]:
             input_type = (data.get("outputs") or {}).get("type") or data.get(
                 "name"
             )
-        elif data.get("type") == "enricher":
+        elif data.get("type") in ("enricher", "condition"):
             step_count += 1
     if input_type is None and flow.category:
         input_type = flow.category[0]
@@ -262,13 +266,16 @@ def create_flow(
     current_user: Profile = Depends(get_current_user),
 ):
     service = create_flow_service(db)
-    return service.create(
-        name=payload.name,
-        description=payload.description,
-        category=payload.category,
-        flow_schema=payload.flow_schema,
-        max_step_inputs=payload.max_step_inputs,
-    )
+    try:
+        return service.create(
+            name=payload.name,
+            description=payload.description,
+            category=payload.category,
+            flow_schema=payload.flow_schema,
+            max_step_inputs=payload.max_step_inputs,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/{flow_id}", response_model=FlowRead)
@@ -296,6 +303,8 @@ def update_flow(
         return service.update(flow_id, payload.model_dump(exclude_unset=True))
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Flow not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.delete("/{flow_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -322,6 +331,17 @@ async def launch_flow(
     service = create_flow_service(db)
     try:
         flow = service.get_by_id(UUID(flow_id))
+        # Legacy flows get stable step IDs persisted on first
+        # launch; invalid conditions fail the launch loudly
+        # instead of running unconditioned.
+        flow = service.normalize_for_launch(flow)
+        condition_problems = validate_flow_conditions(flow.flow_schema)
+        if condition_problems:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid flow conditions: "
+                + "; ".join(condition_problems),
+            )
         service.get_sketch_for_launch(payload.sketch_id, current_user.id)
 
         # Launch authorization parity with the chat tools: every
@@ -398,6 +418,8 @@ async def launch_flow(
         execution_service.attach_task(execution.id, task.id)
         return {"id": task.id, "execution_id": str(execution.id)}
 
+    except HTTPException:
+        raise
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionDeniedError as e:
@@ -411,8 +433,23 @@ async def launch_flow(
 def compute_flows(
     request: FlowComputationRequest, current_user: Profile = Depends(get_current_user)
 ):
+    # Validate conditions and backfill step IDs in-memory so
+    # the preview shows the same steps a launch would run.
+    schema_preview = {
+        "nodes": [node.model_dump() for node in request.nodes],
+        "edges": [edge.model_dump() for edge in request.edges],
+    }
+    condition_problems = validate_flow_conditions(schema_preview)
+    if condition_problems:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid flow conditions: "
+            + "; ".join(condition_problems),
+        )
+    ensure_step_ids(schema_preview)
+    nodes = [FlowNode(**node) for node in schema_preview["nodes"]]
     initial_data = generate_sample_data(request.inputType or "string")
-    flow_branches = compute_flow_branches(initial_data, request.nodes, request.edges)
+    flow_branches = compute_flow_branches(initial_data, nodes, request.edges)
     return FlowComputationResponse(flowBranches=flow_branches, initialData=initial_data)
 
 
@@ -498,13 +535,24 @@ def compute_flow_branches(
         is_input_node: bool,
         outputs: Dict[str, Any],
         node_params: Optional[Dict[str, Any]] = None,
+        node_data: Optional[Dict[str, Any]] = None,
     ) -> FlowStep:
+        data = node_data or {}
+        if is_input_node:
+            step_type = "type"
+        elif data.get("type") == "condition":
+            step_type = "condition"
+        else:
+            step_type = "enricher"
         return FlowStep(
             nodeId=node_id,
+            step_id=data.get("step_id"),
+            label=data.get("label"),
+            conditions=data.get("conditions"),
             params=node_params,
             inputs={} if is_input_node else input_data,
             outputs=outputs,
-            type="type" if is_input_node else "enricher",
+            type=step_type,
             status="pending",
             branchId=branch_id,
             depth=depth,
@@ -545,6 +593,7 @@ def compute_flow_branches(
                 enricher_outputs[current_node_id] = current_outputs
 
         node_params = current_node.data.get("params", {})
+        is_condition_node = current_node.data.get("type") == "condition"
 
         current_step = create_step(
             current_node_id,
@@ -554,6 +603,7 @@ def compute_flow_branches(
             is_input_node,
             current_outputs,
             node_params,
+            current_node.data,
         )
         steps.append(current_step)
         path.append(current_node_id)
@@ -580,7 +630,24 @@ def compute_flow_branches(
 
                 next_input = {edge.targetHandle or "input": output_value}
 
+                # Condition (If) nodes route per outgoing edge:
+                # the edge's handle (pass/fail) stamps the
+                # condition step copy this branch carries, so
+                # the orchestrator sends each branch only its
+                # track's inputs.
+                routed_step = current_step
+                if is_condition_node:
+                    route = (
+                        edge.sourceHandle
+                        if edge.sourceHandle in ("pass", "fail")
+                        else "pass"
+                    )
+                    routed_step = current_step.model_copy(
+                        update={"route": route}
+                    )
+
                 if i == 0:
+                    steps[-1] = routed_step
                     explore_branch(
                         edge.target,
                         branch_id,
@@ -592,11 +659,19 @@ def compute_flow_branches(
                         steps,
                         current_outputs,
                     )
+                    steps[-1] = current_step
                 else:
                     branch_counter += 1
                     new_branch_id = f"{branch_id}-{branch_counter}"
-                    new_branch_name = f"{branch_name} (Branch {branch_counter})"
-                    new_steps = steps[: len(steps)]
+                    if is_condition_node:
+                        new_branch_name = (
+                            f"{branch_name} ({routed_step.route} track)"
+                        )
+                    else:
+                        new_branch_name = (
+                            f"{branch_name} (Branch {branch_counter})"
+                        )
+                    new_steps = steps[: len(steps) - 1] + [routed_step]
                     new_branch_visited = branch_visited.copy()
                     explore_branch(
                         edge.target,

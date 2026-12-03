@@ -21,7 +21,8 @@ export const PANEL_IDS = [
   'chat',
   'console',
   'analyses',
-  'flows'
+  'flows',
+  'timeline'
 ] as const
 
 export type PanelId = (typeof PANEL_IDS)[number]
@@ -53,7 +54,8 @@ export const PANEL_DEFS: Record<PanelId, PanelDef> = {
   chat: { id: 'chat', title: 'Assistant', openDirection: 'right', initialWidth: 400 },
   console: { id: 'console', title: 'Console', openDirection: 'below', initialHeight: 240 },
   analyses: { id: 'analyses', title: 'Analyses', openDirection: 'left', initialWidth: 320 },
-  flows: { id: 'flows', title: 'Flows', openDirection: 'left', initialWidth: 320 }
+  flows: { id: 'flows', title: 'Flows', openDirection: 'left', initialWidth: 320 },
+  timeline: { id: 'timeline', title: 'Timeline', openDirection: 'below', initialHeight: 320 }
 }
 
 /** Panels shown in the Panels menu / palette, in display order. */
@@ -73,7 +75,8 @@ export const PANEL_MENU_ORDER: PanelId[] = [
   'chat',
   'console',
   'analyses',
-  'flows'
+  'flows',
+  'timeline'
 ]
 
 export const PRESET_NAMES = ['Investigate', 'Review', 'Timeline', 'Dossier', 'Automate'] as const

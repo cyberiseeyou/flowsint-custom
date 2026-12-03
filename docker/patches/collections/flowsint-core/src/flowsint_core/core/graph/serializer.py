@@ -8,7 +8,7 @@ into Neo4j-compatible primitive types, following the Single Responsibility Princ
 from typing import Any, Callable, Dict, List, Optional, Type
 
 from flowsint_types import FlowsintType
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, create_model
 
 from flowsint_core.utils import flatten, unflatten
 
@@ -16,6 +16,44 @@ from .types import GraphEdge, GraphNode, NodeMetadata
 
 # Callable that resolves a type name to a FlowsintType subclass (or None).
 TypeResolver = Callable[[str], Optional[Type[FlowsintType]]]
+
+#: Generic models built for type names no resolver knows (custom
+#: types read without a DB-backed resolver). Cached per name so
+#: isinstance checks stay stable within a process.
+_GENERIC_MODELS: Dict[str, Type[FlowsintType]] = {}
+
+
+def _generic_model_for(node_type: str) -> Type[FlowsintType]:
+    """Build (or reuse) a generic model for an unresolved type.
+
+    Stored nodes must remain readable even when the reading path
+    has no DB-backed type resolver (or the type is another
+    user's private type): the generic model preserves every
+    property as an extra and round-trips the type name, so
+    graph reads degrade to untyped data instead of failing.
+
+    Args:
+        node_type: Stored node type name.
+
+    Returns:
+        A FlowsintType subclass named after the type.
+    """
+    import logging
+    import re
+
+    name = re.sub(r"[^0-9a-zA-Z_]", "_", str(node_type or "Unknown"))
+    if not name or name[0].isdigit():
+        name = f"T_{name}"
+    model = _GENERIC_MODELS.get(name)
+    if model is None:
+        logging.getLogger(__name__).warning(
+            "Unknown type %r parsed as generic model; "
+            "a DB-backed type resolver was not available",
+            node_type,
+        )
+        model = create_model(name, __base__=FlowsintType)
+        _GENERIC_MODELS[name] = model
+    return model
 
 
 class GraphSerializer:
@@ -69,7 +107,13 @@ class GraphSerializer:
             type_resolver = local_type_resolver
         DetectedType = type_resolver(nodeType)
         if not DetectedType:
-            raise ValueError(f"Unknown type: {nodeType}")
+            # Never fail a graph read because a stored node's type
+            # could not be resolved (custom type read without a
+            # DB-backed resolver, or another user's private type):
+            # parse generically, preserving all properties. Typed
+            # paths (enricher launch) pass a real resolver and are
+            # unaffected.
+            DetectedType = _generic_model_for(nodeType)
         properties = GraphSerializer._clean_empty_values(entity)
         try:
             return DetectedType(**properties)
