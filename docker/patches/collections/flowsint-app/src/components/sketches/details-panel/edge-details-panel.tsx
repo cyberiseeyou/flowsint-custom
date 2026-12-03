@@ -15,6 +15,16 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { ClassificationPanel } from './classification-panel'
 import { EvidencePanel } from './evidence-panel'
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { provenanceService } from '@/api/provenance-service'
+import {
+  EvidenceLinksList,
+  HistoryList,
+  formatDateTime,
+  formatProvValue,
+  openWorkspacePanel
+} from './provenance-sections'
 
 const EdgeDetailsPanel = memo(() => {
   const { canEdit } = usePermissions()
@@ -27,6 +37,19 @@ const EdgeDetailsPanel = memo(() => {
   const { confirm } = useConfirm()
   const labelRef = useRef<HTMLInputElement>(null)
   const edge = useGraphStore((s) => s.getCurrentEdge())
+  const queryClient = useQueryClient()
+
+  const provenanceEdgeId = edge?.uuid ?? edge?.id
+  const { data: provenance, isLoading: provenanceLoading } = useQuery({
+    queryKey: ['provenance-edge', sketchId, provenanceEdgeId],
+    queryFn: () =>
+      provenanceService.getEdgeProvenance(
+        sketchId as string,
+        provenanceEdgeId as string
+      ),
+    enabled: !!sketchId && !!provenanceEdgeId,
+    staleTime: 15_000
+  })
 
   // Find source and target nodes
   const sourceNode = edge ? nodes.find((n) => n.id === edge.source) : null
@@ -66,6 +89,8 @@ const EdgeDetailsPanel = memo(() => {
           })
         )
         toast.success('Relationship updated successfully.')
+        queryClient.invalidateQueries({ queryKey: ['provenance-edge', sketchId] })
+        queryClient.invalidateQueries({ queryKey: ['undo-stack', sketchId] })
       } catch (error) {
         // Rollback on error
         updateEdge(edge.id, { label: previousLabel })
@@ -87,7 +112,7 @@ const EdgeDetailsPanel = memo(() => {
     if (
       !(await confirm({
         title: 'You are about to delete this relationship?',
-        message: 'The action is irreversible.'
+        message: 'You can undo this with Ctrl+Z.'
       }))
     ) {
       return
@@ -178,8 +203,32 @@ const EdgeDetailsPanel = memo(() => {
         )}
       </div>
 
-      {/* Content */}
-      <div className="flex-1 overflow-x-hidden">
+      {/* Tabs: Details | Evidence | History */}
+      <Tabs defaultValue="details" className="flex-1 min-h-0 flex flex-col overflow-hidden gap-0">
+        <div className="px-3 pb-0 shrink-0 border-b">
+          <TabsList className="w-full h-9 bg-transparent rounded-none p-0 gap-0">
+            <TabsTrigger
+              value="details"
+              className="flex-1 rounded-none border-0 border-b-2 border-transparent data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none text-xs h-full"
+            >
+              Details
+            </TabsTrigger>
+            <TabsTrigger
+              value="evidence"
+              className="flex-1 rounded-none border-0 border-b-2 border-transparent data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none text-xs h-full"
+            >
+              Evidence
+            </TabsTrigger>
+            <TabsTrigger
+              value="history"
+              className="flex-1 rounded-none border-0 border-b-2 border-transparent data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none text-xs h-full"
+            >
+              History
+            </TabsTrigger>
+          </TabsList>
+        </div>
+
+        <TabsContent value="details" className="flex-1 min-h-0 overflow-y-auto mt-0">
         {/* Connection Flow */}
         <div className="px-3 py-3 border-b border-border">
           <div className="flex items-center gap-2">
@@ -319,14 +368,119 @@ const EdgeDetailsPanel = memo(() => {
 
         {/* Classification (Advanced Collections) */}
         <ClassificationPanel edge={edge} />
+        </TabsContent>
 
-        {/* Evidence linked to this relationship */}
-        <EvidencePanel
-          targetType="relationship"
-          targetUuid={edge.uuid ?? ''}
-          targetLabel={edge.label || 'this relationship'}
-        />
-      </div>
+        {/* Evidence tab: edge provenance + linked evidence */}
+        <TabsContent value="evidence" className="flex-1 min-h-0 overflow-y-auto mt-0 pb-6">
+          {provenanceLoading && (
+            <p className="px-4 py-4 text-xs text-muted-foreground">
+              Loading provenance…
+            </p>
+          )}
+          {provenance && (
+            <div className="px-4 pt-3 space-y-3">
+              <div className="rounded-lg border bg-card px-3 py-2.5 space-y-1.5">
+                <p className="text-xs font-medium">
+                  {provenance.edge.created_by
+                    ? `Created by ${provenance.edge.created_by.enricher}`
+                    : `Source: ${provenance.edge.source_tag ?? 'investigator'}`}
+                </p>
+                <p className="text-[11px] text-muted-foreground flex flex-wrap gap-x-2">
+                  {provenance.edge.created_by && (
+                    <span>basis: {provenance.edge.created_by.basis}</span>
+                  )}
+                  <span>
+                    collected {formatDateTime(provenance.edge.collected_at)}
+                  </span>
+                  {provenance.edge.grade && (
+                    <span>Admiralty grade {provenance.edge.grade}</span>
+                  )}
+                </p>
+                {provenance.edge.classification && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Classified {provenance.edge.classification.classification} ·{' '}
+                    {provenance.edge.classification.verification_status}
+                    {provenance.edge.classification.valid_from ||
+                    provenance.edge.classification.valid_until
+                      ? ` · valid ${formatDateTime(provenance.edge.classification.valid_from)} → ${formatDateTime(provenance.edge.classification.valid_until)}`
+                      : ''}
+                  </p>
+                )}
+                {provenance.edge.created_by?.job_id && (
+                  <button
+                    onClick={() => openWorkspacePanel('activity')}
+                    className="text-[11px] text-primary hover:underline"
+                  >
+                    View creating job in Activity
+                  </button>
+                )}
+              </div>
+              {Object.keys(provenance.edge.properties).length > 0 && (
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground pb-1">
+                    Edge properties
+                  </p>
+                  {Object.entries(provenance.edge.properties).map(([k, v]) => (
+                    <p key={k} className="text-[11px] leading-relaxed">
+                      <span className="font-medium">{k}:</span>{' '}
+                      <span className="text-muted-foreground">
+                        {formatProvValue(v)}
+                      </span>
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {provenance && <EvidenceLinksList evidence={provenance.evidence} />}
+          {!provenanceLoading && !provenance && (
+            <p className="px-4 py-4 text-xs text-muted-foreground">
+              Provenance unavailable for this relationship.
+            </p>
+          )}
+          <EvidencePanel
+            targetType="relationship"
+            targetUuid={edge.uuid ?? ''}
+            targetLabel={edge.label || 'this relationship'}
+          />
+        </TabsContent>
+
+        {/* History tab */}
+        <TabsContent value="history" className="flex-1 min-h-0 overflow-y-auto mt-0 pb-6">
+          {provenanceLoading && (
+            <p className="px-4 py-4 text-xs text-muted-foreground">
+              Loading history…
+            </p>
+          )}
+          {provenance && (
+            <>
+              <div className="px-4 pt-3">
+                <div className="rounded-lg border bg-card px-3 py-2.5 space-y-1">
+                  <p className="text-xs font-medium">Coverage</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    {provenance.coverage.classified
+                      ? `Classified · grade ${provenance.coverage.grade ?? '—'} · ${provenance.coverage.verification_status ?? ''}`
+                      : 'Not yet classified'}
+                  </p>
+                  {(provenance.coverage.valid_from ||
+                    provenance.coverage.valid_until) && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Valid {formatDateTime(provenance.coverage.valid_from)} →{' '}
+                      {formatDateTime(provenance.coverage.valid_until)}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <HistoryList events={provenance.history} />
+            </>
+          )}
+          {!provenanceLoading && !provenance && (
+            <p className="px-4 py-4 text-xs text-muted-foreground">
+              History unavailable for this relationship.
+            </p>
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   )
 })

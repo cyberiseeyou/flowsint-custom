@@ -13,6 +13,10 @@ export interface Flow {
   created_at: string
   last_updated_at: string
   wobblyType?: boolean
+  /** Per-step input cap setting (null = default 200, 0 = unlimited). */
+  max_step_inputs?: number | null
+  /** Cap that will apply at launch, resolved server-side. */
+  effective_max_step_inputs?: number | null
 }
 
 // ================================
@@ -64,6 +68,15 @@ export interface FlowStepSummary {
   reused_from_step?: number
 }
 
+/** Inputs held back from a step by the per-step input cap. */
+export interface FlowSkippedInputSummary {
+  reason: 'input_cap'
+  cap: number | null
+  count: number
+  labels: string[]
+  truncated?: boolean
+}
+
 export interface FlowStepExecution {
   id: string
   branch_id: string
@@ -82,6 +95,10 @@ export interface FlowStepExecution {
   created_node_ids: string[]
   input_summary: FlowStepSummary | null
   output_summary: FlowStepSummary | null
+  skipped_input_count: number | null
+  skipped_input_summary: FlowSkippedInputSummary | null
+  /** Derived server-side: step ran past the 20-minute budget. */
+  timed_out: boolean
   error: string | null
   started_at: string | null
   completed_at: string | null
@@ -94,6 +111,9 @@ export interface FlowExecutionSummary {
   incomplete: number
   failed: number
   skipped: number
+  capped_steps?: number
+  skipped_inputs?: number
+  timed_out_steps?: number
   created_nodes: number
   created_edges: number
 }
@@ -108,6 +128,8 @@ export interface FlowExecution {
   status: FlowExecutionStatus
   target_node_uuids: string[]
   target_labels: string[]
+  /** Effective per-step input cap snapshotted at launch. */
+  max_step_inputs: number | null
   summary: FlowExecutionSummary | null
   error: string | null
   created_by: string | null
@@ -125,6 +147,8 @@ export interface FlowListItem {
   description: string | null
   category: string[] | null
   flow_schema: { nodes?: unknown[]; edges?: unknown[]; seeded?: boolean } | null
+  max_step_inputs: number | null
+  effective_max_step_inputs: number | null
   created_at: string
   last_updated_at: string
   input_type: string | null

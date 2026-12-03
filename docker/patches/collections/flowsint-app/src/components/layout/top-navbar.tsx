@@ -1,4 +1,5 @@
 import { Command } from '../command'
+import { GlobalSearch } from '../global-search'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import InvestigationSelector from './investigation-selector'
 import SketchSelector from './sketch-selector'
@@ -70,6 +71,7 @@ export const TopNavbar = memo(() => {
       <div className="grow flex items-center justify-center">
         <div>
           <Command />
+          <GlobalSearch />
         </div>
       </div>
       <div className="flex items-center gap-3">

@@ -247,6 +247,7 @@ class MergeExecutionService(BaseService):
         user_id: UUID,
         merged_properties: Optional[Dict[str, Any]] = None,
         actor_type: AuditActorType = AuditActorType.INVESTIGATOR,
+        record_undo: bool = True,
     ) -> Dict[str, Any]:
         """Merge ``duplicate_uuid`` into ``canonical_uuid``.
 
@@ -258,10 +259,14 @@ class MergeExecutionService(BaseService):
             merged_properties: Host-computed merged properties;
                 computed losslessly here when omitted.
             actor_type: Audit actor classification.
+            record_undo: Record a Ctrl+Z undo action for this merge
+                (False when redo re-executes an undone merge).
 
         Returns:
             Execution report with status, operation id, transfer
-            counts, warnings, and the duplicate snapshot.
+            counts, warnings, the duplicate snapshot, and an
+            ``undo_payload`` capturing everything needed to reverse
+            the merge.
         """
         operation_id = f"merge-{uuid.uuid4().hex[:12]}"
         report: Dict[str, Any] = {
@@ -339,6 +344,27 @@ class MergeExecutionService(BaseService):
         }
         report["snapshot"] = snapshot
 
+        # Undo payload: everything needed to reverse this merge.
+        undo_payload: Dict[str, Any] = {
+            "canonical_uuid": canonical_uuid,
+            "canonical_element_id": str(canonical.id),
+            "canonical_label": canonical.nodeLabel,
+            "duplicate_uuid": duplicate_uuid,
+            "duplicate_element_id": str(duplicate.id),
+            "duplicate_label": duplicate.nodeLabel,
+            "duplicate_edge_ids": [str(e.id) for e in dup_edges],
+            "canonical_restore_props": {},
+            "created_edge_uuids": [],
+            "modified_edges": [],
+            "observation_ids": [],
+            "marker_observation_id": None,
+            "collections_moved_ids": [],
+            "collections_deleted_rows": [],
+            "subject": None,
+            "classifications": [],
+            "merged_properties": None,
+        }
+
         warnings: List[Dict[str, str]] = report["warnings"]
 
         # 1. Canonical properties.
@@ -362,6 +388,12 @@ class MergeExecutionService(BaseService):
         })
         merged_props["merged_from"] = json.dumps(merged_from)
         merged_props["collected_at"] = _now_iso()
+        # Undo: restoring these keys (None removes merge-added keys)
+        # returns the canonical node to its pre-merge properties.
+        undo_payload["canonical_restore_props"] = {
+            k: canon_props.get(k) for k in merged_props
+        }
+        undo_payload["merged_properties"] = dict(merged_props)
         try:
             graph_service.update_node(
                 element_id=canonical.id,
@@ -412,13 +444,19 @@ class MergeExecutionService(BaseService):
                     new_edge_uuid = (created or {}).get("uuid")
                 elif key in existing:
                     target_edge = existing[key]
+                    prior_edge_props = dict(target_edge.properties or {})
                     merged_edge_props = _merge_edge_properties(
-                        dict(target_edge.properties or {}), props
+                        prior_edge_props, props
                     )
                     graph_service.update_relationship(
                         element_id=target_edge.id,
                         properties=merged_edge_props,
                     )
+                    undo_payload["modified_edges"].append({
+                        "element_id": str(target_edge.id),
+                        "prior_props": prior_edge_props,
+                        "applied_props": merged_edge_props,
+                    })
                     report["edges_merged"] += 1
                     new_edge_uuid = (target_edge.properties or {}).get("uuid")
                 else:
@@ -431,12 +469,17 @@ class MergeExecutionService(BaseService):
                     report["edges_moved"] += 1
                     created_props[key] = props
                     new_edge_uuid = (created or {}).get("uuid")
+                    if new_edge_uuid:
+                        undo_payload["created_edge_uuids"].append(
+                            str(new_edge_uuid)
+                        )
                 old_edge_uuid = (edge.properties or {}).get("uuid")
                 if old_edge_uuid and new_edge_uuid:
-                    moved = self._repoint_classifications(
+                    moved_rows = self._repoint_classifications(
                         str(old_edge_uuid), str(new_edge_uuid)
                     )
-                    report["classifications_moved"] += moved
+                    report["classifications_moved"] += len(moved_rows)
+                    undo_payload["classifications"].extend(moved_rows)
             except Exception as exc:  # noqa: BLE001
                 warnings.append({
                     "operation": "move_relationship",
@@ -446,22 +489,32 @@ class MergeExecutionService(BaseService):
 
         # 3. PostgreSQL records re-point to the canonical node.
         try:
-            report["observations_moved"] = self._repoint_observations(
+            obs_result = self._repoint_observations(
                 sketch_id, duplicate_uuid, canonical_uuid, operation_id
             )
+            report["observations_moved"] = obs_result["moved"]
+            undo_payload["observation_ids"] = obs_result["ids"]
+            undo_payload["marker_observation_id"] = obs_result["marker_id"]
         except Exception as exc:  # noqa: BLE001
             warnings.append({"operation": "repoint_observations",
                              "error": str(exc)})
         try:
-            report["subject_transferred"] = self._transfer_subject(
+            subject_result = self._transfer_subject(
                 sketch_id, duplicate_uuid, canonical_uuid, canonical
             )
+            report["subject_transferred"] = subject_result["transferred"]
+            undo_payload["subject"] = subject_result["undo"]
         except Exception as exc:  # noqa: BLE001
             warnings.append({"operation": "transfer_subject",
                              "error": str(exc)})
         try:
-            report["collections_moved"] = self._repoint_collections(
+            collections_result = self._repoint_collections(
                 duplicate_uuid, canonical_uuid
+            )
+            report["collections_moved"] = collections_result["moved"]
+            undo_payload["collections_moved_ids"] = collections_result["moved_ids"]
+            undo_payload["collections_deleted_rows"] = (
+                collections_result["deleted_rows"]
             )
         except Exception as exc:  # noqa: BLE001
             warnings.append({"operation": "repoint_collections",
@@ -495,6 +548,28 @@ class MergeExecutionService(BaseService):
             warnings.append({"operation": "verify", "error": str(exc)})
 
         report["status"] = "partial_failure" if warnings else "success"
+        # Resolve created-edge element ids for undo (uuids were
+        # captured during the move; element ids are what delete
+        # needs).
+        try:
+            after_graph = graph_service.get_sketch_graph()
+            created_uuids = set(undo_payload["created_edge_uuids"])
+            undo_payload["created_edge_ids"] = [
+                str(e.id) for e in after_graph.edges
+                if str(e.uuid or "") in created_uuids
+            ]
+        except Exception:  # noqa: BLE001 - undo degrades, merge stands
+            undo_payload["created_edge_ids"] = []
+        report["undo_payload"] = undo_payload
+        if record_undo:
+            from .undo_service import record_undo_action_safe
+
+            record_undo_action_safe(
+                self._db, sketch_id, user_id, "merge_execution",
+                f"Merge '{duplicate.nodeLabel}' into "
+                f"'{canonical.nodeLabel}'",
+                undo_payload,
+            )
         if self._audit:
             self._audit.record(
                 action=f"merge.{report['status']}",
@@ -524,8 +599,13 @@ class MergeExecutionService(BaseService):
         duplicate_uuid: str,
         canonical_uuid: str,
         operation_id: str,
-    ) -> int:
-        """Move the duplicate's observations onto the canonical node."""
+    ) -> Dict[str, Any]:
+        """Move the duplicate's observations onto the canonical node.
+
+        Returns:
+            ``{moved, ids, marker_id}`` — the moved observation ids
+            and the merge-marker observation id, for undo.
+        """
         rows = (
             self._db.query(Observation)
             .filter(
@@ -534,19 +614,26 @@ class MergeExecutionService(BaseService):
             )
             .all()
         )
+        moved_ids = [str(row.id) for row in rows]
         for row in rows:
             row.node_uuid = canonical_uuid
         # Provenance marker: the merge itself is an observation.
-        self._db.add(Observation(
+        marker = Observation(
             sketch_id=sketch_id,
             node_uuid=canonical_uuid,
             property_name="merged_from",
             value_text=duplicate_uuid,
             value_json={"merge_operation_id": operation_id},
             source="merge_execution",
-        ))
+        )
+        self._db.add(marker)
         self._db.commit()
-        return len(rows)
+        self._db.refresh(marker)
+        return {
+            "moved": len(rows),
+            "ids": moved_ids,
+            "marker_id": str(marker.id),
+        }
 
     def _transfer_subject(
         self,
@@ -554,8 +641,16 @@ class MergeExecutionService(BaseService):
         duplicate_uuid: str,
         canonical_uuid: str,
         canonical_node: Any,
-    ) -> bool:
-        """Transfer/merge the duplicate's subject designation."""
+    ) -> Dict[str, Any]:
+        """Transfer/merge the duplicate's subject designation.
+
+        Returns:
+            ``{transferred, undo}`` where ``undo`` describes how to
+            reverse the transfer (mode ``moved``: the duplicate's
+            row now points at the canonical node; mode ``merged``:
+            both were designated, the duplicate row was deleted and
+            the canonical row absorbed its role/flags).
+        """
         dup_subject = (
             self._db.query(PrimarySubject)
             .filter(
@@ -565,7 +660,20 @@ class MergeExecutionService(BaseService):
             .first()
         )
         if dup_subject is None:
-            return False
+            return {"transferred": False, "undo": None}
+        dup_snapshot = {
+            "id": str(dup_subject.id),
+            "role": str(getattr(dup_subject.role, "value", dup_subject.role)),
+            "enrichment_allowed": bool(dup_subject.enrichment_allowed),
+            "node_label": dup_subject.node_label,
+            "designated_by": (
+                str(dup_subject.designated_by) if dup_subject.designated_by else None
+            ),
+            "investigation_id": (
+                str(dup_subject.investigation_id)
+                if dup_subject.investigation_id else None
+            ),
+        }
         canon_subject = (
             self._db.query(PrimarySubject)
             .filter(
@@ -578,8 +686,15 @@ class MergeExecutionService(BaseService):
             dup_subject.node_uuid = canonical_uuid
             dup_subject.node_label = canonical_node.nodeLabel
             self._db.commit()
-            return True
+            return {
+                "transferred": True,
+                "undo": {"mode": "moved", "dup": dup_snapshot},
+            }
         # Both designated: keep the stronger role, OR the flags.
+        canon_prior = {
+            "role": str(getattr(canon_subject.role, "value", canon_subject.role)),
+            "enrichment_allowed": bool(canon_subject.enrichment_allowed),
+        }
         dup_rank = _ROLE_RANK.get(str(dup_subject.role.value), 0)
         canon_rank = _ROLE_RANK.get(str(canon_subject.role.value), 0)
         if dup_rank > canon_rank:
@@ -589,12 +704,25 @@ class MergeExecutionService(BaseService):
         )
         self._db.delete(dup_subject)
         self._db.commit()
-        return True
+        return {
+            "transferred": True,
+            "undo": {
+                "mode": "merged",
+                "dup": dup_snapshot,
+                "canon_prior": canon_prior,
+            },
+        }
 
     def _repoint_collections(
         self, duplicate_uuid: str, canonical_uuid: str
-    ) -> int:
-        """Move collection memberships to the canonical node."""
+    ) -> Dict[str, Any]:
+        """Move collection memberships to the canonical node.
+
+        Returns:
+            ``{moved, moved_ids, deleted_rows}`` — deleted rows are
+            clash duplicates (canonical already a member), snapshotted
+            so undo can recreate them.
+        """
         rows = (
             self._db.query(CollectionMember)
             .filter(
@@ -603,7 +731,8 @@ class MergeExecutionService(BaseService):
             )
             .all()
         )
-        moved = 0
+        moved_ids: List[str] = []
+        deleted_rows: List[Dict[str, Any]] = []
         for row in rows:
             clash = (
                 self._db.query(CollectionMember)
@@ -615,17 +744,30 @@ class MergeExecutionService(BaseService):
                 .first()
             )
             if clash is not None:
+                deleted_rows.append({
+                    "collection_id": str(row.collection_id),
+                    "member_id": row.member_id,
+                    "added_by": str(row.added_by) if row.added_by else None,
+                })
                 self._db.delete(row)
             else:
                 row.member_id = canonical_uuid
-                moved += 1
+                moved_ids.append(str(row.id))
         self._db.commit()
-        return moved
+        return {
+            "moved": len(moved_ids),
+            "moved_ids": moved_ids,
+            "deleted_rows": deleted_rows,
+        }
 
     def _repoint_classifications(
         self, old_relationship_uuid: str, new_relationship_uuid: str
-    ) -> int:
-        """Move investigator classifications to a replacement edge."""
+    ) -> List[Dict[str, Any]]:
+        """Move investigator classifications to a replacement edge.
+
+        Returns:
+            One ``{id, old_uuid, new_uuid}`` per moved row (for undo).
+        """
         from ..models import RelationshipClassification
 
         rows = (
@@ -636,11 +778,204 @@ class MergeExecutionService(BaseService):
             )
             .all()
         )
+        moved = [
+            {
+                "id": str(row.id),
+                "old_uuid": old_relationship_uuid,
+                "new_uuid": new_relationship_uuid,
+            }
+            for row in rows
+        ]
         for row in rows:
             row.relationship_uuid = new_relationship_uuid
         if rows:
             self._db.commit()
-        return len(rows)
+        return moved
+
+
+def undo_merge_execution(
+    db: Session,
+    sketch_id: UUID,
+    payload: Dict[str, Any],
+    user_id: UUID,
+    graph_service_factory: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Reverse one executed merge from its captured undo payload.
+
+    Restores the duplicate node and its original edges, removes
+    edges the merge created on the canonical node, restores merged
+    edge properties and the canonical node's prior properties, and
+    re-points observations, collections, subject designation, and
+    classifications back to the duplicate. The caller
+    (``UndoService``) has already permission-checked the user.
+
+    Args:
+        db: Database session.
+        sketch_id: Sketch holding the merge.
+        payload: ``undo_payload`` captured by ``execute_merge``.
+        user_id: Acting user (for audit symmetry; unused for checks).
+        graph_service_factory: Injectable graph factory for tests.
+
+    Returns:
+        Counts of everything restored.
+    """
+    from ..enums import InvestigationRole
+    from ..models import RelationshipClassification
+
+    factory = graph_service_factory or create_graph_service
+    graph_service = factory(sketch_id=str(sketch_id), enable_batching=False)
+    result: Dict[str, Any] = {
+        "restored_nodes": 0,
+        "restored_edges": 0,
+        "removed_created_edges": 0,
+        "restored_edge_props": 0,
+        "observations_restored": 0,
+        "collections_restored": 0,
+        "classifications_restored": 0,
+        "subject_restored": False,
+    }
+    canonical_uuid = str(payload.get("canonical_uuid") or "")
+    duplicate_uuid = str(payload.get("duplicate_uuid") or "")
+
+    # 1. Duplicate node + its original edges back.
+    dup_element_id = str(payload.get("duplicate_element_id") or "")
+    if dup_element_id:
+        result["restored_nodes"] = graph_service.restore_nodes([dup_element_id])
+    dup_edge_ids = [str(e) for e in payload.get("duplicate_edge_ids") or []]
+    if dup_edge_ids:
+        result["restored_edges"] = graph_service.restore_relationships(dup_edge_ids)
+
+    # 2. Edges the merge created on the canonical node go away.
+    created_ids = [str(e) for e in payload.get("created_edge_ids") or []]
+    if created_ids:
+        result["removed_created_edges"] = graph_service.delete_relationships(
+            created_ids
+        )
+
+    # 3. Edges whose properties were merged get their prior props back.
+    for entry in payload.get("modified_edges") or []:
+        prior = entry.get("prior_props") or {}
+        applied = entry.get("applied_props") or {}
+        restore = {
+            k: prior.get(k)
+            for k in set(prior) | set(applied)
+            if prior.get(k) != applied.get(k)
+        }
+        if restore:
+            graph_service.update_relationship(
+                element_id=str(entry.get("element_id")), properties=restore
+            )
+            result["restored_edge_props"] += 1
+
+    # 4. Canonical properties back to pre-merge values.
+    restore_props = payload.get("canonical_restore_props") or {}
+    canonical_element_id = str(payload.get("canonical_element_id") or "")
+    if restore_props and canonical_element_id:
+        graph_service.update_node(
+            element_id=canonical_element_id,
+            updates={"nodeProperties": restore_props},
+        )
+
+    # 5. Observations back to the duplicate; drop the merge marker.
+    observation_ids = [
+        UUID(str(i)) for i in payload.get("observation_ids") or []
+    ]
+    if observation_ids:
+        rows = (
+            db.query(Observation)
+            .filter(Observation.id.in_(observation_ids))
+            .all()
+        )
+        for row in rows:
+            row.node_uuid = duplicate_uuid
+        result["observations_restored"] = len(rows)
+    marker_id = payload.get("marker_observation_id")
+    if marker_id:
+        marker = db.query(Observation).filter(
+            Observation.id == UUID(str(marker_id))
+        ).first()
+        if marker is not None:
+            db.delete(marker)
+
+    # 6. Collections: moved memberships back; clash-deleted rows recreated.
+    moved_ids = [
+        UUID(str(i)) for i in payload.get("collections_moved_ids") or []
+    ]
+    if moved_ids:
+        rows = (
+            db.query(CollectionMember)
+            .filter(CollectionMember.id.in_(moved_ids))
+            .all()
+        )
+        for row in rows:
+            row.member_id = duplicate_uuid
+        result["collections_restored"] += len(rows)
+    for snapshot in payload.get("collections_deleted_rows") or []:
+        db.add(CollectionMember(
+            collection_id=UUID(str(snapshot["collection_id"])),
+            member_type=CollectionMemberType.NODE,
+            member_id=str(snapshot.get("member_id") or duplicate_uuid),
+            added_by=(
+                UUID(str(snapshot["added_by"]))
+                if snapshot.get("added_by") else None
+            ),
+        ))
+        result["collections_restored"] += 1
+
+    # 7. Subject designation back.
+    subject_undo = payload.get("subject") or {}
+    dup_snapshot = subject_undo.get("dup") or {}
+    if subject_undo.get("mode") == "moved" and dup_snapshot.get("id"):
+        row = db.query(PrimarySubject).filter(
+            PrimarySubject.id == UUID(str(dup_snapshot["id"]))
+        ).first()
+        if row is not None:
+            row.node_uuid = duplicate_uuid
+            row.node_label = dup_snapshot.get("node_label")
+            result["subject_restored"] = True
+    elif subject_undo.get("mode") == "merged" and dup_snapshot:
+        canon_row = (
+            db.query(PrimarySubject)
+            .filter(
+                PrimarySubject.sketch_id == sketch_id,
+                PrimarySubject.node_uuid == canonical_uuid,
+            )
+            .first()
+        )
+        canon_prior = subject_undo.get("canon_prior") or {}
+        if canon_row is not None and canon_prior:
+            canon_row.role = InvestigationRole(canon_prior["role"])
+            canon_row.enrichment_allowed = bool(
+                canon_prior.get("enrichment_allowed")
+            )
+        db.add(PrimarySubject(
+            sketch_id=sketch_id,
+            investigation_id=(
+                UUID(str(dup_snapshot["investigation_id"]))
+                if dup_snapshot.get("investigation_id") else None
+            ),
+            node_uuid=duplicate_uuid,
+            node_label=dup_snapshot.get("node_label"),
+            role=InvestigationRole(dup_snapshot["role"]),
+            enrichment_allowed=bool(dup_snapshot.get("enrichment_allowed")),
+            designated_by=(
+                UUID(str(dup_snapshot["designated_by"]))
+                if dup_snapshot.get("designated_by") else None
+            ),
+        ))
+        result["subject_restored"] = True
+
+    # 8. Classifications back to the original edges.
+    for entry in payload.get("classifications") or []:
+        row = db.query(RelationshipClassification).filter(
+            RelationshipClassification.id == UUID(str(entry["id"]))
+        ).first()
+        if row is not None:
+            row.relationship_uuid = str(entry.get("old_uuid"))
+            result["classifications_restored"] += 1
+
+    db.commit()
+    return result
 
 
 def create_merge_execution_service(db: Session) -> MergeExecutionService:

@@ -60,6 +60,27 @@ export const useGraphInitialization = ({
           }
         }
       },
+      getCamera: () => {
+        if (!graphRef.current) return null
+        try {
+          const center =
+            typeof graphRef.current.centerAt === 'function' ? graphRef.current.centerAt() : null
+          const k = typeof graphRef.current.zoom === 'function' ? graphRef.current.zoom() : null
+          if (!center || typeof k !== 'number') return null
+          return { x: center.x ?? 0, y: center.y ?? 0, k }
+        } catch {
+          return null
+        }
+      },
+      setCamera: (camera: { x: number; y: number; k: number }) => {
+        if (!graphRef.current) return
+        if (typeof graphRef.current.centerAt === 'function') {
+          graphRef.current.centerAt(camera.x, camera.y, 400)
+        }
+        if (typeof graphRef.current.zoom === 'function') {
+          graphRef.current.zoom(camera.k, 400)
+        }
+      },
       regenerateLayout: (layoutType: 'force' | 'hierarchy' | 'flow') => {
         regenerateLayoutRef.current(layoutType)
       },
@@ -83,6 +104,8 @@ export const useGraphInitialization = ({
         zoomToFit: () => {},
         zoomToSelection: () => {},
         centerOnNode: () => {},
+        getCamera: () => null,
+        setCamera: () => {},
         regenerateLayout: () => {},
         getViewportCenter: () => null
       })

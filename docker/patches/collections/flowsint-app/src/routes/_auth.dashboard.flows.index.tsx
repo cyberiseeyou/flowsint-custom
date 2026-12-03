@@ -68,6 +68,20 @@ function FlowCard({
               {flow.step_count} step{flow.step_count === 1 ? '' : 's'}
             </Badge>
           )}
+          {flow.effective_max_step_inputs !== null &&
+            flow.effective_max_step_inputs !== undefined &&
+            (flow.effective_max_step_inputs > 0 ? (
+              <Badge variant="outline">
+                Cap {flow.effective_max_step_inputs}/step
+              </Badge>
+            ) : (
+              <Badge
+                variant="outline"
+                className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+              >
+                No input cap
+              </Badge>
+            ))}
           {flow.seeded && (
             <Badge
               variant="outline"

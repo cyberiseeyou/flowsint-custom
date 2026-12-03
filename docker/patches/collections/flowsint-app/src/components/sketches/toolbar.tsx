@@ -41,7 +41,9 @@ import { useParams } from '@tanstack/react-router'
 import { exportToPNG } from './graph/utils/export-to-png'
 import { PathFinder } from './graph/actions/path-finder'
 import { WorkspaceMenu } from './workspace/workspace-menu'
+import { UndoControls } from './undo/undo-controls'
 import { openPanel } from './workspace/workspace-actions'
+import { DeclutterMenu } from './graph/components/declutter-menu'
 
 // Tooltip wrapper component to avoid repetition
 export const ToolbarButton = memo(function ToolbarButton({
@@ -393,6 +395,8 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
             onClick={handleApplyFlowLayout}
             disabled={!canEdit || isLoading || view !== 'graph'}
           />
+          <Separator className="w-full" />
+          <DeclutterMenu />
         </FloatingBar>
       )}
 
@@ -412,6 +416,7 @@ export const Toolbar = memo(function Toolbar({ isLoading }: { isLoading: boolean
       {/* Top right: Status, Export, Reload */}
       <FloatingBar className="top-3 right-3">
         <AiWorkingIndicator sketchId={sketchId} />
+        <UndoControls />
         <SaveStatusIndicator />
         {sketchId && <WorkspaceMenu sketchId={sketchId} />}
         <DropdownMenu>

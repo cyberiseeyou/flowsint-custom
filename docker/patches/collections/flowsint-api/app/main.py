@@ -27,6 +27,9 @@ from app.api.routes import commands
 from app.api.routes import obsidian_export
 from app.api.routes import media
 from app.api.routes import lineage
+from app.api.routes import provenance
+from app.api.routes import search
+from app.api.routes import undo
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
 # Falls back to localhost dev origin when unset. Never use "*" with allow_credentials=True.
@@ -118,4 +121,19 @@ app.include_router(
     lineage.router,
     prefix="/api/sketches",
     tags=["lineage"],
+)
+app.include_router(
+    provenance.router,
+    prefix="/api/sketches",
+    tags=["provenance"],
+)
+app.include_router(
+    undo.router,
+    prefix="/api/sketches",
+    tags=["undo"],
+)
+app.include_router(
+    search.router,
+    prefix="/api/search",
+    tags=["search"],
 )

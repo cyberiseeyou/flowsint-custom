@@ -57,6 +57,25 @@ export const renderLink = ({
   const isHighlighted = highlightLinks.has(linkKey)
   const isSelected = rc.selectedEdgeIds.has(link.id)
   const isCurrent = currentEdge?.id === link.id
+
+  // Declutter: edge-type toggles hide whole relationship types.
+  if (rc.hiddenEdgeTypes.has(link.label ?? '')) return
+
+  // Declutter: selection-edges-only keeps the canvas to the selected
+  // subgraph (selected/current edges always survive).
+  if (
+    rc.selectionEdgesOnly &&
+    !isSelected &&
+    !isCurrent &&
+    !(rc.selectedNodeIds.has(start.id) && rc.selectedNodeIds.has(end.id))
+  ) {
+    return
+  }
+
+  const isPathLink = rc.pathLinkKeys.has(linkKey)
+  const focusDimmed =
+    rc.focusActive && !isPathLink && !(rc.egoNodeIds.has(start.id) && rc.egoNodeIds.has(end.id))
+
   let linkWidthBase = forceSettings?.linkWidth?.value ?? 2
 
   const linkWidth = rc.shouldRenderDetails
@@ -75,6 +94,16 @@ export const renderLink = ({
     strokeStyle = 'rgba(59, 130, 246, 0.95)'
     fillStyle = strokeStyle
     lineWidth = CONSTANTS.LINK_WIDTH * (linkWidth / 2.3)
+  } else if (isPathLink) {
+    // Focus mode: the path back to the primary subject reads strongest.
+    strokeStyle = GRAPH_COLORS.LINK_HIGHLIGHTED
+    fillStyle = strokeStyle
+    lineWidth = CONSTANTS.LINK_WIDTH * (linkWidth / 2.2)
+  } else if (focusDimmed) {
+    // Focus mode: outside the ego network — faint ghost edge.
+    strokeStyle = 'rgba(133, 133, 133, 0.08)'
+    fillStyle = strokeStyle
+    lineWidth = CONSTANTS.LINK_WIDTH * (linkWidth / 8)
   } else if (isSelected) {
     strokeStyle = autoColorLinksByNodeType ? targetNodeColor : GRAPH_COLORS.LINK_HIGHLIGHTED
     fillStyle = strokeStyle
@@ -187,8 +216,8 @@ export const renderLink = ({
 
   if (!link.label) return
 
-  // Label (only for highlighted links when zoomed in)
-  if (isHighlighted && globalScale > CONSTANTS.ZOOM_EDGE_DETAIL_THRESHOLD) {
+  // Label (highlighted or focus-path links when zoomed in)
+  if ((isHighlighted || isPathLink) && globalScale > CONSTANTS.ZOOM_EDGE_DETAIL_THRESHOLD) {
     let textAngle: number
     if (isCurved) {
       const t = 0.5

@@ -21,6 +21,10 @@ type GraphControlsStore = {
   zoomOut: () => void
   zoomToSelection: () => void
   centerOnNode: (x: number, y: number) => void
+  /** Current camera (center + zoom) for saved views; null when no graph is mounted. */
+  getCamera: () => { x: number; y: number; k: number } | null
+  /** Restore a saved-view camera. */
+  setCamera: (camera: { x: number; y: number; k: number }) => void
   onLayout: (layout: any) => void
   setActions: (actions: Partial<GraphControlsStore>) => void
   refetchGraph: (onSuccess?: () => void) => void
@@ -46,9 +50,11 @@ export const useGraphControls = create<GraphControlsStore>()(
       zoomOut: () => {},
       zoomToSelection: () => {},
       centerOnNode: () => {},
+      getCamera: () => null,
+      setCamera: () => {},
       onLayout: () => {},
       setActions: (actions) => set(actions),
-      refetchGraph: (onSuccess) => {},
+      refetchGraph: () => {},
       regenerateLayout: () => {},
       getViewportCenter: () => null,
       setCurrentLayoutType: (layoutType) => set({ currentLayoutType: layoutType }),

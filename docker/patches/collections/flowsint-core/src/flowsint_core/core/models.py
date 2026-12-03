@@ -224,6 +224,11 @@ class Flow(Base):
     description = mapped_column(Text, nullable=True)
     category = mapped_column(JSON, nullable=True)
     flow_schema = mapped_column(JSON, nullable=True)
+    # Per-step input cap: a step processes at most this many
+    # input items; the rest are recorded as skipped (reason
+    # input_cap). NULL falls back to the FLOW_MAX_STEP_INPUTS
+    # env default (200); 0 means unlimited.
+    max_step_inputs = mapped_column(Integer, nullable=True)
     created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_updated_at = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -264,11 +269,22 @@ class FlowExecution(Base):
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="queued"
     )
-    target_node_uuids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    target_labels: Mapped[list] = mapped_column(JSON, nullable=True)
+    target_node_uuids: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=list
+    )
+    target_labels: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
+    # Effective per-step input cap snapshotted at launch (0 =
+    # unlimited), so the execution view shows the cap that
+    # actually applied even after the flow is edited. NULL on
+    # executions recorded before caps existed.
+    max_step_inputs: Mapped[int] = mapped_column(Integer, nullable=True)
     # Terminal roll-up: step counts by status, total created
     # nodes/edges, total duration. Written once at finalize.
-    summary: Mapped[dict] = mapped_column(JSON, nullable=True)
+    summary: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
     error: Mapped[str] = mapped_column(Text, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
@@ -284,6 +300,14 @@ class FlowExecution(Base):
         back_populates="execution",
         cascade="all, delete-orphan",
         order_by="FlowStepExecution.step_index",
+    )
+
+    # Declared to match migration d9e0f1a2b3c4 (JSONB columns +
+    # ix_ indexes) so autogenerate never proposes dropping them.
+    __table_args__ = (
+        Index("ix_flow_executions_created_at", "created_at"),
+        Index("ix_flow_executions_flow_id", "flow_id"),
+        Index("ix_flow_executions_sketch_id", "sketch_id"),
     )
 
 
@@ -330,18 +354,39 @@ class FlowStepExecution(Base):
     items_out: Mapped[int] = mapped_column(Integer, nullable=True)
     created_node_count: Mapped[int] = mapped_column(Integer, nullable=True)
     created_edge_count: Mapped[int] = mapped_column(Integer, nullable=True)
-    created_node_ids: Mapped[list] = mapped_column(JSON, nullable=True)
+    created_node_ids: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
     # Bounded, JSON-serializable summaries for the execution view
     # (item labels + first items, truncated) — never raw payloads
     # of unbounded size.
-    input_summary: Mapped[dict] = mapped_column(JSON, nullable=True)
-    output_summary: Mapped[dict] = mapped_column(JSON, nullable=True)
+    input_summary: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
+    output_summary: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
+    # Inputs the per-step cap held back from this step: count
+    # plus a bounded summary (reason input_cap, cap value,
+    # sample labels). The skipped items' nodes stay in the
+    # graph; only this step's processing was capped.
+    skipped_input_count: Mapped[int] = mapped_column(Integer, nullable=True)
+    skipped_input_summary: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
     error: Mapped[str] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer, nullable=True)
 
     execution = relationship("FlowExecution", back_populates="steps")
+
+    # Declared to match migration d9e0f1a2b3c4 (JSONB columns +
+    # ix_ indexes) so autogenerate never proposes dropping them.
+    __table_args__ = (
+        Index("ix_flow_step_executions_execution_id", "execution_id"),
+        Index("ix_flow_step_executions_job_id", "job_id"),
+    )
 
 
 class Analysis(Base):
@@ -1115,6 +1160,55 @@ class CandidateExclusion(Base):
     __table_args__ = (
         Index("idx_candidate_exclusions_sketch_id", "sketch_id"),
         Index("idx_candidate_exclusions_status", "status"),
+    )
+
+
+class UndoAction(Base):
+    """One undoable graph edit recorded for Ctrl+Z / Ctrl+Shift+Z.
+
+    Every investigator graph edit that has a safe inverse (node or
+    edge delete, node or edge property edit, UI merge, merge
+    execution, wrong-person exclusion) writes one row holding the
+    restore payload captured *before* the edit and the redo payload
+    captured after it. ``state`` is ``done`` while the edit stands
+    and ``undone`` after an undo; redo flips it back. Undo never
+    deletes the record: the stack is itself provenance, and undo
+    actions are also written to the Activity feed.
+    """
+
+    __tablename__ = "undo_actions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    kind: Mapped[str] = mapped_column(String(48), nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="done"
+    )
+    payload = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    undone_at = mapped_column(DateTime(timezone=True), nullable=True)
+    undone_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        Index("idx_undo_actions_sketch_id", "sketch_id"),
+        Index("idx_undo_actions_sketch_state", "sketch_id", "state"),
+        Index("idx_undo_actions_created_at", "created_at"),
     )
 
 

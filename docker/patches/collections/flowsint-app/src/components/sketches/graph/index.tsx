@@ -30,6 +30,9 @@ import {
   virtualNodeId
 } from './utils/collection-graph-projection'
 import { useCollectionStore } from '@/stores/collection-store'
+import { useDeclutterStore, useSketchDeclutter } from '@/stores/graph-declutter-store'
+import { computeFocusSets } from './utils/focus'
+import { clusterMemberIds, clusterNodeType, isClusterNode } from './utils/cluster-projection'
 import { useGraphLayout } from './hooks/use-graph-layout'
 import { useGraphEvents } from './hooks/use-graph-events'
 import { useGraphInitialization } from './hooks/use-graph-initialization'
@@ -135,11 +138,13 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
   // The selected collection's virtual node renders highlighted like a
   // selected graph node, even though it is not in selectedNodes.
   const selectedCollectionId = useCollectionStore((s) => s.selectedCollectionId)
+  const selectedClusterId = useDeclutterStore((s) => s.selectedClusterId)
   const selectedNodeIds = useMemo(() => {
     const ids = new Set(selectedNodes.map((n) => n.id))
     if (selectedCollectionId) ids.add(virtualNodeId(selectedCollectionId))
+    if (selectedClusterId) ids.add(selectedClusterId)
     return ids
-  }, [selectedNodes, selectedCollectionId])
+  }, [selectedNodes, selectedCollectionId, selectedClusterId])
 
   const selectedNodeIdsRef = useRef(selectedNodeIds)
   useEffect(() => {
@@ -290,32 +295,125 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
   const { highlightNodes: pathHighlightNodes, highlightLinks: pathHighlightLinks } =
     useComputedHighlights(highlightedNodeIds, edges)
 
-  // Merge: hover is prioritary over persistent highlights
+  // --- Declutter: focus mode ego network + primary paths ---
+  const declutter = useSketchDeclutter(sketchId)
+  const representatives = useDeclutterStore((s) =>
+    sketchId ? s.representativesBySketch[sketchId] : undefined
+  )
+  const primaryIds = useMemo(
+    () =>
+      nodes
+        .filter((n) => n.nodeProperties?.investigation_role === 'primary_subject')
+        .map((n) => n.id),
+    [nodes]
+  )
+  const focusSets = useMemo(() => {
+    if (!declutter.focus) return null
+    const sets = computeFocusSets(
+      graphData.nodes,
+      graphData.links,
+      declutter.focus.nodeId,
+      declutter.focus.depth,
+      primaryIds,
+      representatives ?? {}
+    )
+    return sets.rootId ? sets : null
+  }, [declutter.focus, graphData, primaryIds, representatives])
+
+  // Center the camera on the focus node when focus engages or moves
+  // (depth changes keep the camera where the investigator put it).
+  const lastFocusRootRef = useRef<string | null>(null)
+  useEffect(() => {
+    const rootId = focusSets?.rootId ?? null
+    if (rootId && rootId !== lastFocusRootRef.current) {
+      const node = graphData.nodes.find((n: any) => n.id === rootId)
+      if (node && typeof node.x === 'number' && typeof node.y === 'number') {
+        graphRef.current?.centerAt(node.x, node.y, 600)
+      }
+    }
+    lastFocusRootRef.current = rootId
+  }, [focusSets?.rootId, graphData.nodes])
+
+  // --- Declutter: table -> graph hover sync ---
+  const externalHoverId = useDeclutterStore((s) =>
+    s.hoverSource === 'table' ? s.hoverNodeId : null
+  )
+  const tableHoverSets = useMemo(() => {
+    const nodeSet = new Set<string>()
+    const linkSet = new Set<string>()
+    if (!externalHoverId) return { nodes: nodeSet, links: linkSet }
+    // A hovered node folded into a cluster highlights its representative.
+    let targetId = externalHoverId
+    const reps = representatives ?? {}
+    const visibleIds = new Set(graphData.nodes.map((n: any) => n.id))
+    const guard = new Set<string>()
+    while (!visibleIds.has(targetId) && reps[targetId] && !guard.has(targetId)) {
+      guard.add(targetId)
+      targetId = reps[targetId]
+    }
+    const target = graphData.nodes.find((n: any) => n.id === targetId)
+    if (!target) return { nodes: nodeSet, links: linkSet }
+    nodeSet.add(target.id)
+    ;(target.neighbors ?? []).forEach((neighbor: any) => nodeSet.add(neighbor.id))
+    ;(target.links ?? []).forEach((link: any) => {
+      const a = typeof link.source === 'object' ? link.source.id : link.source
+      const b = typeof link.target === 'object' ? link.target.id : link.target
+      linkSet.add(`${a}-${b}`)
+    })
+    return { nodes: nodeSet, links: linkSet }
+  }, [externalHoverId, graphData, representatives])
+
+  // Merge: canvas hover first, then table hover, then persistent highlights
   const highlightNodes = useMemo(() => {
     if (hoverHighlightNodes.size > 0) return hoverHighlightNodes
+    if (tableHoverSets.nodes.size > 0) return tableHoverSets.nodes
     const merged = new Set<string>(currentNodeHighlights.nodes)
     pathHighlightNodes.forEach((id) => merged.add(id))
     return merged
-  }, [hoverHighlightNodes, currentNodeHighlights.nodes, pathHighlightNodes])
+  }, [hoverHighlightNodes, tableHoverSets.nodes, currentNodeHighlights.nodes, pathHighlightNodes])
 
   const highlightLinks = useMemo(() => {
     if (hoverHighlightLinks.size > 0) return hoverHighlightLinks
+    if (tableHoverSets.links.size > 0) return tableHoverSets.links
     const merged = new Set<string>(currentNodeHighlights.links)
     pathHighlightLinks.forEach((id) => merged.add(id))
     return merged
-  }, [hoverHighlightLinks, currentNodeHighlights.links, pathHighlightLinks])
+  }, [hoverHighlightLinks, tableHoverSets.links, currentNodeHighlights.links, pathHighlightLinks])
 
   const { tooltip, showTooltip, showCollectionTooltip, hideTooltip } = useTooltip(graphRef)
 
   const handleNodeHoverWithTooltip = useCallback(
     (node: any) => {
+      // Graph -> table hover sync (the table highlights the hovered row).
+      const declutterState = useDeclutterStore.getState()
       if (node) {
-        // Collapsed collection (virtual) node: Maltego-style hover card
-        // listing every member, instead of the plain node tooltip.
-        // Stores are read with getState() at hover time (no extra
-        // subscriptions): members come from the collection store, labels
-        // from the unprojected graph nodes.
-        if (isVirtualCollectionNode(node)) {
+        if (declutterState.hoverNodeId !== node.id) {
+          declutterState.setHover(node.id, 'graph')
+        }
+      } else if (declutterState.hoverSource === 'graph') {
+        declutterState.setHover(null, null)
+      }
+
+      if (node) {
+        // Cluster supernode: member-list hover card, like collections.
+        if (isClusterNode(node)) {
+          const memberIds = clusterMemberIds(node)
+          const graphNodes = useGraphStore.getState().nodes
+          const byId = new Map(graphNodes.map((n) => [n.id, n]))
+          const members = memberIds
+            .map((id) => byId.get(id))
+            .filter(Boolean)
+            .map((n) => ({ label: n!.nodeLabel ?? n!.id, type: n!.nodeType }))
+            .sort((a, b) => a.label.localeCompare(b.label))
+          const type = clusterNodeType(node) ?? node.nodeType
+          showCollectionTooltip(node, {
+            name: `${members.length} ${type} nodes`,
+            color: node.nodeColor,
+            members,
+            memberTypes: { [type]: members.length },
+            relationshipCount: 0
+          })
+        } else if (isVirtualCollectionNode(node)) {
           const collectionId = virtualNodeCollectionId(node)
           const collectionState = useCollectionStore.getState()
           const collection = collectionId
@@ -439,7 +537,16 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     rcRef.current.depsVersion++
     return rcRef.current.depsVersion
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [highlightNodes, highlightLinks, selectedEdges, theme])
+  }, [
+    highlightNodes,
+    highlightLinks,
+    selectedEdges,
+    theme,
+    focusSets,
+    declutter.hiddenEdgeTypes,
+    declutter.selectionEdgesOnly,
+    selectedNodeIds
+  ])
 
   const getOrCreateRC = useCallback(
     (globalScale: number): RenderContext => {
@@ -450,13 +557,32 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
           highlightNodes,
           highlightLinks,
           selectedEdges,
-          theme
+          theme,
+          {
+            focusActive: !!focusSets,
+            egoNodeIds: focusSets?.egoNodes ?? new Set(),
+            pathNodeIds: focusSets?.pathNodes ?? new Set(),
+            pathLinkKeys: focusSets?.pathLinks ?? new Set(),
+            hiddenEdgeTypes: new Set(declutter.hiddenEdgeTypes),
+            selectionEdgesOnly: declutter.selectionEdgesOnly,
+            selectedNodeIds
+          }
         )
         rcRef.current.frameKey = frameKey
       }
       return rcRef.current.rc
     },
-    [highlightNodes, highlightLinks, selectedEdges, theme, rcDepsVersion]
+    [
+      highlightNodes,
+      highlightLinks,
+      selectedEdges,
+      theme,
+      rcDepsVersion,
+      focusSets,
+      declutter.hiddenEdgeTypes,
+      declutter.selectionEdgesOnly,
+      selectedNodeIds
+    ]
   )
 
   const renderNodeCallback = useCallback(
@@ -617,14 +743,17 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
           sourceNode={linkCreationProp.sourceNode}
         />
       )}
-      {(showMinimap ?? showMinimapSetting) && graphData.nodes.length > 0 && (
-        <MinimapCanvas
-          nodes={graphData.nodes}
-          graphRef={graphRef}
-          canvasWidth={containerSize.width}
-          canvasHeight={containerSize.height}
-        />
-      )}
+      {(showMinimap ?? declutter.minimapVisible ?? showMinimapSetting) &&
+        graphData.nodes.length > 0 && (
+          <MinimapCanvas
+            nodes={graphData.nodes}
+            graphRef={graphRef}
+            canvasWidth={containerSize.width}
+            canvasHeight={containerSize.height}
+            egoNodeIds={focusSets?.egoNodes}
+            pathNodeIds={focusSets?.pathNodes}
+          />
+        )}
       {showMinimalControls && (
         <div className="absolute top-1 right-1">
           <Button

@@ -264,6 +264,10 @@ class FlowSeedService(BaseService):
                 description=definition["description"],
                 category=[definition["input_type"]],
                 flow_schema=schema,
+                # Seeded recipes carry the recommended cap
+                # explicitly so an env change cannot silently
+                # unbound them.
+                max_step_inputs=200,
             )
             self._flow_repo.add(flow)
             self._commit()

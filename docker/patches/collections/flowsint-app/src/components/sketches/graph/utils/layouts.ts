@@ -391,6 +391,20 @@ export const layoutFlow = (
     }
     for (const node of nodes) {
       if (!depthOf.has(node.id)) {
+        // Cluster supernodes (Wave 2 declutter) sit at the shallowest
+        // layer of their members so they participate in the flow
+        // layout instead of dropping to the orphan layer.
+        const memberUuids = node.nodeProperties?.memberUuids
+        if (node.nodeProperties?.__clusterVirtual === true && Array.isArray(memberUuids)) {
+          const memberDepths = memberUuids
+            .map((uuid) => lineage.nodes[String(uuid)]?.depth)
+            .filter((d): d is number => typeof d === 'number')
+          if (memberDepths.length > 0) {
+            depthOf.set(node.id, Math.min(...memberDepths))
+            parentOf.set(node.id, null)
+            continue
+          }
+        }
         depthOf.set(node.id, maxDepth + 1)
         parentOf.set(node.id, null)
       }
