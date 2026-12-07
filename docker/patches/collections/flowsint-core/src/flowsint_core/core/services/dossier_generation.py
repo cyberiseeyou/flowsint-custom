@@ -2414,10 +2414,16 @@ def derive_kinship(factset: Dict[str, Any]) -> Dict[str, List[str]]:
             str(case.get(key) or "")
             for key in ("case_type", "summary", "parties")
         ).lower()
-        if "divorce" in case_text or "dissolution" in case_text:
+        if any(
+            marker in case_text
+            for marker in ("divorce", "dissolution", "domestic relations")
+        ):
             parties = str(case.get("parties") or "").lower()
             for name in groups["spouse"]:
-                if name.lower() in parties:
+                tokens = [t for t in name.lower().split() if len(t) > 1]
+                # Party lists are often "Surname, First" — match
+                # on name tokens, not the full-name substring.
+                if tokens and all(t in parties for t in tokens):
                     divorce_parties.add(name)
     for name in sorted(divorce_parties):
         groups["spouse"].remove(name)
@@ -2456,7 +2462,7 @@ def derive_marital_status(factset: Dict[str, Any]) -> Optional[str]:
                 str(case.get(key) or "")
                 for key in ("case_type", "summary", "parties")
             ).lower()
-            for marker in ("divorce", "dissolution")
+            for marker in ("divorce", "dissolution", "domestic relations")
         )
     ]
     if kinship["ex_spouse"]:
