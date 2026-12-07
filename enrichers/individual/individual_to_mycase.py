@@ -33,8 +33,11 @@ from flowsint_enrichers.osint_common import (
     ROLE_ORGANIZATION_CONTACT,
     ROLE_RELATED_PERSON,
     RelationshipTracker,
+    add_name_variant,
+    alternate_surnames_for,
     attach_record_url,
     direct_url_for,
+    graph_subject_facts,
     host_api_post,
     mark_family,
     mark_related,
@@ -48,6 +51,7 @@ from flowsint_enrichers.osint_common import (
     stamp,
     individual_from_name_string,
     name_parts_for,
+    variant_name_forms_for,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -132,10 +136,125 @@ def _same_person(a: str, b: str) -> bool:
         return False
     if fa == fb:
         return True
-    return (
-        NICKNAME_TO_FORMAL.get(fa) == fb
-        or NICKNAME_TO_FORMAL.get(fb) == fa
-    )
+    # Nickname map values are capitalized formal names; compare
+    # casefolded (the raw comparison never fired).
+    formal_a = str(NICKNAME_TO_FORMAL.get(fa) or fa).lower()
+    formal_b = str(NICKNAME_TO_FORMAL.get(fb) or fb).lower()
+    return formal_a == formal_b
+
+
+def _party_name_parts(name: str) -> tuple:
+    """(first, surname, suffix) lowercase tokens of a party name."""
+    tokens = re.findall(r"[a-z]+", _normalize_party_name(name).lower())
+    suffix = tokens[-1] if tokens and tokens[-1] in _NAME_SUFFIXES else ""
+    core = [t for t in tokens if t not in _NAME_SUFFIXES]
+    if not core:
+        return "", "", suffix
+    return core[0], core[-1], suffix
+
+
+def _first_agrees(a: str, b: str) -> bool:
+    """First-name agreement: exact or nickname-equivalent."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    formal_a = str(NICKNAME_TO_FORMAL.get(a) or a).lower()
+    formal_b = str(NICKNAME_TO_FORMAL.get(b) or b).lower()
+    return formal_a == formal_b
+
+
+def _subject_surname_keys(
+    individual: Any, case_data: Dict[str, Any]
+) -> set:
+    """Surname keys the subject is known by (variants + searched).
+
+    Excludes the primary surname (handled by _same_person).
+    Includes stored variants, variant name forms, alias
+    surnames whose first name agrees, and the surname whose
+    host search produced this case.
+    """
+    parts = name_parts_for(individual)
+    subject_first = (parts.get("first") or "").lower()
+    primary = (parts.get("last") or "").lower()
+    keys: set = set()
+
+    def _add(surname: str) -> None:
+        key = (surname or "").strip().lower()
+        if key and key != primary:
+            keys.add(key)
+
+    for surname in alternate_surnames_for(individual):
+        _add(surname)
+    for form in variant_name_forms_for(individual):
+        _add(_party_name_parts(form)[1])
+    _add(str(case_data.get("searched_surname") or ""))
+    aliases = getattr(individual, "aliases", None) or []
+    if isinstance(aliases, (list, tuple)):
+        for alias in aliases:
+            a_first, a_surname, _sfx = _party_name_parts(str(alias))
+            if a_surname and _first_agrees(a_first, subject_first):
+                _add(a_surname)
+    return keys
+
+
+def _identify_subject_party(
+    case_data: Dict[str, Any],
+    individual: Any,
+    is_dissolution_or_marriage: bool,
+) -> tuple:
+    """(subject party raw name, basis) or (None, "").
+
+    Bases, strongest first:
+    - "primary": _same_person (surname + first + suffix rules).
+    - "variant": first-name agreement + a known variant /
+      searched surname, suffix-compatible.
+    - "dissolution_context": in a dissolution/marriage case
+      with no primary/variant match, the unique party whose
+      first name agrees (suffix-compatible) under a different
+      surname — the subject's own party entry under a married
+      or former name (e.g. seeded "Racheal Kimberling", party
+      "STRICKLAND, RACHEAL" in "Strickland v. Strickland").
+      The counterparty alone never identifies the subject:
+      this basis requires the party's own first name to agree.
+    """
+    subject_name = individual.full_name or ""
+    parties = [
+        str(p.get("name") or "")
+        for p in case_data.get("party_details") or []
+        if p.get("name")
+    ]
+    for raw in parties:
+        if _same_person(raw, subject_name):
+            return raw, "primary"
+    parts = name_parts_for(individual)
+    subject_first = (parts.get("first") or "").lower()
+    _sf, _sl, subject_suffix = _party_name_parts(subject_name)
+    variant_keys = _subject_surname_keys(individual, case_data)
+    for raw in parties:
+        p_first, p_surname, p_suffix = _party_name_parts(raw)
+        if p_surname not in variant_keys:
+            continue
+        if p_suffix != subject_suffix:
+            continue
+        if _first_agrees(p_first, subject_first):
+            return raw, "variant"
+    if is_dissolution_or_marriage:
+        primary = (parts.get("last") or "").lower()
+        candidates = []
+        for raw in parties:
+            if not _looks_like_person(raw):
+                continue
+            p_first, p_surname, p_suffix = _party_name_parts(raw)
+            if not p_surname or p_surname == primary:
+                continue
+            if p_suffix != subject_suffix:
+                continue
+            if _first_agrees(p_first, subject_first):
+                candidates.append(raw)
+        if len(candidates) == 1:
+            return candidates[0], "dissolution_context"
+    return None, ""
 
 
 def _looks_like_person(name: str) -> bool:
@@ -244,6 +363,10 @@ class IndividualToMyCaseEnricher(Enricher):
             payload["first"] = payload["first"] or parts["first"]
             payload["last"] = payload["last"] or parts["last"]
 
+        # Subject facts carry surname variants so the host
+        # searches every known surname form (Track J).
+        payload["subject_facts"] = graph_subject_facts(self, individual)
+
         stored_url = direct_url_for(
             individual, enricher="individual_to_mycase", source=SOURCE
         )
@@ -331,6 +454,17 @@ class IndividualToMyCaseEnricher(Enricher):
                     source=SOURCE,
                     source_reported_at=case_data.get("filing_date") or None,
                 )
+                # Track J: record which surname form produced
+                # this case so the evidence trail shows the
+                # variant search that found it.
+                if case_data.get("searched_surname"):
+                    case_obj.searched_surname = str(
+                        case_data["searched_surname"]
+                    )
+                if case_data.get("variant_source"):
+                    case_obj.variant_source = str(
+                        case_data["variant_source"]
+                    )
                 cases.append(case_obj)
                 self._extracted_data.append(
                     {
@@ -342,12 +476,54 @@ class IndividualToMyCaseEnricher(Enricher):
 
         return cases
 
+    def _note_variant_added(self, note: Dict[str, Any]) -> None:
+        """Record a newly added surname variant for the job outcome."""
+        added = getattr(self, "_name_variants_added", None)
+        if added is None:
+            added = []
+            self._name_variants_added = added
+        added.append(note)
+        Logger.info(
+            self.sketch_id,
+            {"message": (
+                f"[MyCase] Added surname variant {note['surname']!r} "
+                f"({note['source']}): {note['citation']}"
+            )},
+        )
+
+    def _record_variant_outcome(self) -> None:
+        """Fold added surname variants into the job outcome notes."""
+        added = getattr(self, "_name_variants_added", None) or []
+        if not added:
+            return
+        summary = "; ".join(
+            f"{n['surname']} ({n['source']})" for n in added
+        )
+        existing = getattr(self, "_job_outcome", None)
+        if isinstance(existing, dict):
+            existing.setdefault("name_variants_added", []).extend(added)
+            reason = str(existing.get("reason") or "")
+            existing["reason"] = (
+                f"{reason}; surname variant(s) added: {summary}"
+                if reason else f"surname variant(s) added: {summary}"
+            )
+        else:
+            self._job_outcome = {
+                "status": "succeeded",
+                "reason": f"surname variant(s) added: {summary}",
+                "name_variants_added": added,
+                "sources_checked": [SOURCE],
+                "sources_unchecked": [],
+                "suggested_prerequisites": [],
+            }
+
     def postprocess(self, results: List[OutputType], original_input: List[InputType]) -> List[OutputType]:
         if not self._graph_service:
             return results
 
         tracker = RelationshipTracker()
         prov = provenance(SOURCE)
+        variant_writeback: Dict[str, Any] = {}
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             case = extraction["case"]
@@ -357,15 +533,73 @@ class IndividualToMyCaseEnricher(Enricher):
                 individual.full_name or "", getattr(individual, "age", None)
             )
             case_key = f"case:{case.case_number}"
-            # Court records are the source of truth for legal name:
-            # the subject's own party entry carries it.
-            for party in case_data.get("party_details") or []:
-                raw_name = party.get("name") or ""
-                if raw_name and _same_person(raw_name, individual.full_name or ""):
-                    set_legal_name(
-                        individual, _normalize_party_name(raw_name), "mycase"
+            case_type_text = (
+                f"{case_data.get('case_type') or ''} {case_data.get('subtype') or ''}"
+            ).lower()
+            is_dissolution = any(h in case_type_text for h in _DISSOLUTION_HINTS)
+            # Identify the subject's own party entry (variant-
+            # aware: the entry may carry a married/former
+            # surname). Court records are the source of truth
+            # for legal name: the subject's party entry carries it.
+            subject_party, party_basis = _identify_subject_party(
+                case_data, individual, is_dissolution
+            )
+            if subject_party:
+                set_legal_name(
+                    individual,
+                    _normalize_party_name(subject_party),
+                    "mycase",
+                )
+                # Automatic variant discovery (Track J): in a
+                # dissolution/divorce or marriage case, the
+                # subject's own party entry under a different
+                # surname is direct evidence of that variant.
+                # The counterparty's surname alone never adds
+                # one — the subject's party entry is the evidence.
+                _pf, party_surname_key, _ps = _party_name_parts(subject_party)
+                primary_surname = (
+                    name_parts_for(individual).get("last") or ""
+                )
+                if (
+                    is_dissolution
+                    and party_surname_key
+                    and party_surname_key != primary_surname.lower()
+                ):
+                    if "dissolution" in case_type_text or "divorce" in case_type_text:
+                        variant_source = "mycase_dissolution"
+                    else:
+                        variant_source = "mycase_marriage"
+                    party_display = _normalize_party_name(subject_party)
+                    _df, party_surname, _ds = _party_name_parts(party_display)
+                    party_surname = party_surname.title()
+                    citation = (
+                        f"MyCase case {case.case_number} "
+                        f"({case_data.get('case_type') or 'court case'}) "
+                        f"lists the subject as party '{party_display}'"
                     )
-                    break
+                    if add_name_variant(
+                        individual,
+                        party_surname,
+                        variant_source,
+                        full_name=party_display,
+                        source_url=(
+                            case_data.get("record_url")
+                            or case_data.get("detail_url")
+                            or ""
+                        ),
+                        citation=citation,
+                        inferred=False,
+                    ):
+                        self._note_variant_added({
+                            "surname": party_surname,
+                            "source": variant_source,
+                            "inferred": False,
+                            "citation": citation,
+                            "case_number": str(case.case_number),
+                            "identification_basis": party_basis,
+                        })
+                        if tracker.node_seen(seed_key):
+                            variant_writeback[seed_key] = individual
             if not tracker.node_seen(seed_key):
                 tracker.mark_node(seed_key)
                 self.create_node(stamp(individual, source=SOURCE))
@@ -380,10 +614,9 @@ class IndividualToMyCaseEnricher(Enricher):
             # Other parties become related people (attorneys are
             # organization contacts), each linked to the case.
             subject_name = individual.full_name or ""
-            case_type_text = (
-                f"{case_data.get('case_type') or ''} {case_data.get('subtype') or ''}"
-            ).lower()
-            is_dissolution = any(h in case_type_text for h in _DISSOLUTION_HINTS)
+            subject_party_norm = (
+                _normalize_party_name(subject_party) if subject_party else ""
+            )
             children_indicators = (
                 _children_indicators(case_data) if is_dissolution else []
             )
@@ -391,6 +624,13 @@ class IndividualToMyCaseEnricher(Enricher):
             for party in case_data.get("party_details") or []:
                 raw_name = party.get("name") or ""
                 if not raw_name or _same_person(raw_name, subject_name):
+                    continue
+                # The subject's own party entry under a variant
+                # surname is the subject, not a related person.
+                if subject_party and (
+                    _normalize_party_name(raw_name) == subject_party_norm
+                    or _same_person(raw_name, subject_party)
+                ):
                     continue
                 party_name = _normalize_party_name(raw_name)
                 party_role = (party.get("role") or "").lower()
@@ -523,5 +763,12 @@ class IndividualToMyCaseEnricher(Enricher):
                     self.create_relationship(
                         doc, case, "DOCUMENTS", properties=prov
                     )
+
+        # Write back subjects whose surname variants changed
+        # after their node was first created, so the variant
+        # props persist; then note the additions in the outcome.
+        for individual in variant_writeback.values():
+            self.create_node(stamp(individual, source=SOURCE))
+        self._record_variant_outcome()
 
         return results

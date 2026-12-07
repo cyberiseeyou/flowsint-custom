@@ -139,17 +139,30 @@ def executed_entries_for(
     aliases: Dict[str, str],
     enricher: str,
     target_uuids: Sequence[str],
+    nodes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[LedgerEntry]:
-    """Executed entries among one enricher's candidate targets."""
+    """Blocking executed entries among one enricher's targets.
+
+    Track J3: a pair re-eligible through a new surname variant
+    (``run_ledger.variant_reeligibility``) is launchable, not
+    blocking, and is excluded here. Without ``nodes`` the
+    variant check cannot run and every executed pair blocks
+    (fail-closed).
+    """
+    from .run_ledger import variant_reeligibility
+
     entries: List[LedgerEntry] = []
     seen: Set[str] = set()
     for target in target_uuids or []:
         if not target:
             continue
         entry = ledger_entry(ledger, enricher, str(target), aliases)
-        if entry is not None and entry.target_uuid not in seen:
-            seen.add(entry.target_uuid)
-            entries.append(entry)
+        if entry is None or entry.target_uuid in seen:
+            continue
+        if nodes is not None and variant_reeligibility(entry, nodes):
+            continue
+        seen.add(entry.target_uuid)
+        entries.append(entry)
     return entries
 
 
@@ -178,8 +191,9 @@ def refusal_payload(
     )
     first["detail"] = (
         f"Already executed: {labels}. Executed pairs never re-run "
-        "(no-rerun rule); a failed job can be retried by the "
-        "investigator from Review/Activity."
+        "on identical inputs (no-rerun rule); a failed job can be "
+        "retried by the investigator from Review/Activity, and a "
+        "new surname variant re-eligibles name-searching tools."
     )
     return first
 
@@ -254,7 +268,9 @@ def guard_launch(
         GuardUnavailableError: When the ledger cannot be built.
     """
     ledger, aliases, nodes = load_ledger(db, sketch_id)
-    entries = executed_entries_for(ledger, aliases, enricher, target_uuids)
+    entries = executed_entries_for(
+        ledger, aliases, enricher, target_uuids, nodes
+    )
     if not entries:
         return
     payload = refusal_payload(entries, nodes)
@@ -270,12 +286,18 @@ def partition_targets(
     aliases: Dict[str, str],
     enricher: str,
     target_uuids: Sequence[str],
+    nodes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[str], List[LedgerEntry]]:
-    """Split targets into (never-executed uuids, executed entries).
+    """Split targets into (launchable uuids, blocking entries).
 
     Batch paths (sketch-wide commands, flow steps) launch the
     kept subset and record the executed subset as skipped.
+    Track J3: targets whose pair is re-eligible through a new
+    surname variant are launchable and land in the kept subset.
+    Without ``nodes`` every executed pair blocks (fail-closed).
     """
+    from .run_ledger import variant_reeligibility
+
     kept: List[str] = []
     executed: List[LedgerEntry] = []
     seen: Set[str] = set()
@@ -283,7 +305,9 @@ def partition_targets(
         if not target:
             continue
         entry = ledger_entry(ledger, enricher, str(target), aliases)
-        if entry is None:
+        if entry is None or (
+            nodes is not None and variant_reeligibility(entry, nodes)
+        ):
             kept.append(str(target))
         elif entry.target_uuid not in seen:
             seen.add(entry.target_uuid)
@@ -335,10 +359,12 @@ def executed_enrichers(
 
         wanted = resolve_canonical(str(node_uuid), aliases)
     rows: List[Dict[str, Any]] = []
+    from .run_ledger import variant_reeligibility
+
     for (enricher, target), entry in sorted(ledger.items()):
         if wanted is not None and target != wanted:
             continue
-        rows.append({
+        row: Dict[str, Any] = {
             "enricher": enricher,
             "target_uuid": target,
             "target_element_id": element_by_uuid.get(target),
@@ -352,5 +378,11 @@ def executed_enrichers(
             "run_count": entry.run_count,
             "retryable": entry.retryable,
             "unchecked_sources": list(entry.unchecked_sources),
-        })
+        }
+        found = variant_reeligibility(entry, nodes)
+        if found is not None:
+            row["reeligible"] = True
+            row["reeligible_reason"] = found[1]
+            row["new_surname_variants"] = found[0]
+        rows.append(row)
     return rows

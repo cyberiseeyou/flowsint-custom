@@ -149,6 +149,9 @@ class IndividualToFindAGraveEnricher(Enricher):
             "birth_year": _year_of(individual.birth_date),
             "death_year": _year_of(getattr(individual, "death_date", None)),
             "location": location or None,
+            # Track J: surname variants ride in subject_facts so
+            # memorial search tests maiden/married surnames too.
+            "subject_facts": graph_subject_facts(self, individual),
         }
         stored_url = direct_url_for(
             individual, enricher="individual_to_findagrave", source=SOURCE

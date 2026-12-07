@@ -26,6 +26,7 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
     RelationshipTracker,
+    alternate_surnames_for,
     host_api_post,
     mark_subject,
     provenance,
@@ -150,50 +151,75 @@ class IndividualToEmailPermutationsEnricher(Enricher):
                     middle = " ".join(parts[1:-1])
             if not (first and last):
                 continue
-            payload = {
-                "first": first, "last": last, "middle": middle,
-                "domains": domains,
-                "birth_year": _year_of(individual.birth_date),
-                "use_breach_check": use_breach,
-            }
-            status, result = host_api_post(API_PATH, payload, timeout=600)
-            if status != 200:
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"[Permutations] failed for {first} {last}: {result.get('error', status)}"},
-                )
-                continue
-            if result.get("error"):
-                Logger.error(
-                    self.sketch_id,
-                    {"message": f"[Permutations] {first} {last}: {result['error']}"},
-                )
+            # Track J: permutations run per surname variant —
+            # an address built on a maiden/married surname is a
+            # different candidate set. Pool validated results,
+            # dedupe by address, keep the producing surname.
+            surnames = [last] + [
+                s for s in alternate_surnames_for(individual)
+                if s.lower() != last.lower()
+            ]
+            emails: List[Email] = []
+            seen_addrs: set = set()
+            checked_total = 0
+            last_result: Dict[str, Any] = {}
+            any_ok = False
+            for surname in surnames:
+                payload = {
+                    "first": first, "last": surname, "middle": middle,
+                    "domains": domains,
+                    "birth_year": _year_of(individual.birth_date),
+                    "use_breach_check": use_breach,
+                }
+                status, result = host_api_post(API_PATH, payload, timeout=600)
+                if status != 200:
+                    Logger.error(
+                        self.sketch_id,
+                        {"message": f"[Permutations] failed for {first} {surname}: {result.get('error', status)}"},
+                    )
+                    continue
+                if result.get("error"):
+                    Logger.error(
+                        self.sketch_id,
+                        {"message": f"[Permutations] {first} {surname}: {result['error']}"},
+                    )
+                    continue
+                any_ok = True
+                last_result = result
+                try:
+                    checked_total += int(result.get("checked") or 0)
+                except (TypeError, ValueError):
+                    pass
+                for entry in result.get("validated") or []:
+                    addr = str(entry.get("email") or "")
+                    if not addr or addr.lower() in seen_addrs:
+                        continue
+                    seen_addrs.add(addr.lower())
+                    email = Email(email=addr)
+                    for key, val in (
+                        ("candidate", True),
+                        ("needs_review", True),
+                        ("validation_signals", entry.get("signals")),
+                        ("breach_count", entry.get("breach_count")),
+                        ("surname_variant", surname),
+                    ):
+                        if val:
+                            try:
+                                setattr(email, key, val)
+                            except Exception:
+                                pass
+                    emails.append(email)
+            if not any_ok:
                 continue
             mark_subject(individual)
-            emails: List[Email] = []
-            for entry in result.get("validated") or []:
-                addr = str(entry.get("email") or "")
-                if not addr:
-                    continue
-                email = Email(email=addr)
-                for key, val in (
-                    ("candidate", True),
-                    ("needs_review", True),
-                    ("validation_signals", entry.get("signals")),
-                    ("breach_count", entry.get("breach_count")),
-                ):
-                    if val:
-                        try:
-                            setattr(email, key, val)
-                        except Exception:
-                            pass
-                emails.append(email)
             Logger.info(
                 self.sketch_id,
-                {"message": f"[Permutations] {first} {last}: {len(emails)} validated of {result.get('checked')} checked"},
+                {"message": f"[Permutations] {first} {last}: {len(emails)} validated of {checked_total} checked across surnames {surnames}"},
             )
             self._extracted_data.append({
-                "individual": individual, "emails": emails, "result": result,
+                "individual": individual, "emails": emails,
+                "result": {**last_result, "checked": checked_total,
+                           "searched_surnames": surnames},
             })
             enriched.extend(emails)
         return enriched

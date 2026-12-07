@@ -278,6 +278,11 @@ export interface ExecutedEnricher {
   /** True only when the latest job failed (investigator may retry). */
   retryable: boolean
   unchecked_sources: string[]
+  /** Track J3: a new surname variant re-eligibles this pair. */
+  reeligible?: boolean
+  /** e.g. "new surname variant: Strickland". */
+  reeligible_reason?: string
+  new_surname_variants?: string[]
 }
 
 const base = (sketchId: string) => `/api/sketches/${sketchId}`

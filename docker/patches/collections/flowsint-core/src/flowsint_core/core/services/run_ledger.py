@@ -10,6 +10,18 @@ launch paths. The single exception is an investigator-initiated
 retry of a FAILED job (see the retry endpoint); the pair stays
 settled for the AI and for next-step generation either way.
 
+Track J3 exception (Mat, 2026-12-07): a NEW surname variant on
+a subject is new input. Name-searching enrichers (people
+search, court/marriage/memorial name search, dorks, email
+permutations) become re-eligible for that subject when the
+subject's surname-variant set gains a surname no prior run of
+that pair searched, with the reason recorded ("new surname
+variant: Strickland"). Identical inputs — same variant set —
+stay blocked exactly as H1 requires. The variant set each run
+searched is stamped in the job's input summaries
+(``surname_variants`` kind), so re-eligibility is computed
+from recorded inputs, never assumed.
+
 This supersedes the Track G design (2026-12-02), under which
 changed inputs re-eligible a run and blocked pairs surfaced as
 prerequisite steps that later unlocked a re-run.
@@ -26,8 +38,8 @@ still settles the surviving node — merges never orphan settled
 state.
 
 Input-fingerprint helpers remain for provenance (jobs still stamp
-the anchor set they consumed), but fingerprints no longer affect
-eligibility.
+the anchor set they consumed); fingerprints affect eligibility
+only through the J3 surname-variant rule above.
 
 Graph shape (plain dicts, uuid-keyed), matching
 ``enrichment_phasing``:
@@ -63,6 +75,32 @@ _LINK_KIND_BY_TYPE = {
     "socialaccount": "usernames",
     "location": "addresses",
 }
+
+#: Enrichers that search by person name and therefore re-eligible
+#: under Track J3 when a subject gains a surname variant no prior
+#: run searched. Everything else stays settled forever (H1).
+NAME_SEARCHING_ENRICHERS = frozenset({
+    # People-search family (variant pooling, Track J2).
+    "individual_to_tps",
+    "individual_to_thatsthem",
+    "individual_to_anywho",
+    "individual_to_idcrawl",
+    "individual_to_ftn",
+    "individual_to_nuwber",
+    "individual_to_fastpeoplesearch",
+    # Court / marriage / memorial name search.
+    "individual_to_mycase",
+    "individual_to_imll",
+    "individual_to_judyrecords",
+    "individual_to_findagrave",
+    "individual_to_legacy",
+    # Name-derived generators.
+    "individual_to_dorks",
+    "individual_to_email_permutations",
+    # Other name searches (variant-aware since Track J).
+    "individual_to_registries",
+    "individual_to_beacon",
+})
 
 
 def _enum_value(value: Any) -> str:
@@ -105,6 +143,50 @@ def _norm_phone(value: Any) -> str:
 def _norm_email(value: Any) -> str:
     """Normalize an email value (lowercased, stripped)."""
     return str(value or "").strip().lower()
+
+
+def _surname_key(value: Any) -> str:
+    """Normalized surname comparison key (last alphabetic token)."""
+    tokens = re.findall(r"[a-z]+", str(value or "").lower())
+    return tokens[-1] if tokens else ""
+
+
+def surname_variants_of(props: Dict[str, Any]) -> Dict[str, str]:
+    """{surname_key: display surname} variants on one node's props.
+
+    Unions the ``name_variants`` prop, the flat
+    ``alternate_surnames`` prop, and seed-anchor variants. The
+    primary surname (last_name / full_name tail) is never a
+    variant. Display form prefers the stored variant surname.
+    """
+    primary_key = _surname_key(props.get("last_name"))
+    if not primary_key:
+        primary_key = _surname_key(props.get("full_name"))
+    variants: Dict[str, str] = {}
+
+    def _absorb(raw: Any) -> None:
+        for item in _as_list(raw):
+            if isinstance(item, dict):
+                surname = str(
+                    item.get("surname") or item.get("last_name") or ""
+                ).strip()
+                key = str(item.get("surname_key") or "") or _surname_key(surname)
+            else:
+                surname = str(item or "").strip()
+                key = _surname_key(surname)
+            if not key or (primary_key and key == primary_key):
+                continue
+            display = surname or key.title()
+            if key not in variants or len(display) > len(variants[key]):
+                variants[key] = display
+
+    _absorb(props.get("name_variants"))
+    _absorb(props.get("alternate_surnames"))
+    anchors = _parse_json(props.get("seed_anchors"))
+    if isinstance(anchors, dict):
+        _absorb(anchors.get("name_variants"))
+        _absorb(anchors.get("alternate_surnames"))
+    return variants
 
 
 def _birth_year(props: Dict[str, Any]) -> str:
@@ -258,6 +340,12 @@ def input_summary(
             add("names", f"{first} {last}".strip())
         for alias in _as_list(props.get("aliases")):
             add("names", _norm_text(alias))
+        # Track J: the surname-variant set is an input kind of
+        # its own — jobs stamp which variants they searched, and
+        # a later variant outside that set re-eligibles
+        # name-searching pairs (J3).
+        for key in surname_variants_of(props):
+            add("surname_variants", key)
         add("birth", _birth_year(props))
         for key in ("phones", "phone"):
             for value in _as_list(props.get(key)):
@@ -344,6 +432,11 @@ def summary_diff(
             changes.append(f"{len(added)} new linked entit"
                            f"{'y' if len(added) == 1 else 'ies'}")
             continue
+        if kind == "surname_variants":
+            shown = ", ".join(v.title() for v in added[:3])
+            noun = "surname variant" if len(added) == 1 else "surname variants"
+            changes.append(f"new {noun}: {shown}")
+            continue
         noun = singular.get(kind, kind)
         shown = ", ".join(added[:3])
         changes.append(f"new {noun} {shown}")
@@ -372,6 +465,10 @@ class LedgerEntry:
     fingerprint: Optional[str] = None
     unchecked_sources: List[str] = field(default_factory=list)
     run_count: int = 0
+    #: Surname-variant keys (lowercase) any prior run of this
+    #: pair searched, from stamped input summaries. Pre-J3 jobs
+    #: stamped none — they searched the primary surname only.
+    searched_surname_variants: Set[str] = field(default_factory=set)
 
     @property
     def finished_at(self) -> Optional[str]:
@@ -397,6 +494,9 @@ class LedgerEntry:
             "retryable": self.retryable,
             "unchecked_sources": list(self.unchecked_sources),
             "run_count": self.run_count,
+            "searched_surname_variants": sorted(
+                self.searched_surname_variants
+            ),
         }
 
     def refusal_payload(self) -> Dict[str, Any]:
@@ -471,6 +571,19 @@ def build_ledger(
             or None
         )
         last_time = _job_time(latest)
+        searched_variants: Set[str] = set()
+        for _job_index, pair_job in ordered:
+            summaries = _job_outcome(pair_job).get("input_summaries")
+            if not isinstance(summaries, dict):
+                continue
+            for uuid_key, summary in summaries.items():
+                if resolve_canonical(str(uuid_key), aliases) != target:
+                    continue
+                if isinstance(summary, dict):
+                    for value in summary.get("surname_variants") or []:
+                        key = _surname_key(value)
+                        if key:
+                            searched_variants.add(key)
         ledger[(enricher, target)] = LedgerEntry(
             enricher=enricher,
             target_uuid=target,
@@ -483,6 +596,7 @@ def build_ledger(
                 str(s) for s in (outcome.get("sources_unchecked") or [])
             ],
             run_count=len(ordered),
+            searched_surname_variants=searched_variants,
         )
     return ledger
 
@@ -508,6 +622,51 @@ def is_executed(
     return ledger_entry(ledger, enricher, target_uuid, aliases) is not None
 
 
+def variant_reeligibility(
+    entry: Optional[LedgerEntry],
+    nodes: Dict[str, Dict[str, Any]],
+) -> Optional[Tuple[List[str], str]]:
+    """Track J3 re-eligibility of one executed pair, or None.
+
+    A name-searching pair is re-eligible when the target's
+    current surname-variant set contains a surname no prior run
+    of the pair searched. Returns (new surname display names,
+    reason) with reason like "new surname variant: Strickland".
+    Non-name-searching enrichers and unchanged variant sets
+    return None — the pair stays settled (H1).
+    """
+    if entry is None:
+        return None
+    enricher = str(getattr(entry, "enricher", "") or "")
+    if enricher not in NAME_SEARCHING_ENRICHERS:
+        return None
+    node = nodes.get(str(getattr(entry, "target_uuid", "") or "")) or {}
+    if str(node.get("type") or "").lower() != "individual":
+        return None
+    current = surname_variants_of(node.get("props") or {})
+    searched = getattr(entry, "searched_surname_variants", None) or ()
+    new_keys = sorted(set(current) - set(searched))
+    if not new_keys:
+        return None
+    displays = [current[key] for key in new_keys]
+    noun = "surname variant" if len(displays) == 1 else "surname variants"
+    reason = f"new {noun}: {', '.join(displays)}"
+    return displays, reason
+
+
+def reeligible_pairs(
+    ledger: Dict[Tuple[str, str], LedgerEntry],
+    nodes: Dict[str, Dict[str, Any]],
+) -> Dict[Tuple[str, str], str]:
+    """{(enricher, target): reason} for every J3 re-eligible pair."""
+    out: Dict[Tuple[str, str], str] = {}
+    for pair, entry in ledger.items():
+        found = variant_reeligibility(entry, nodes)
+        if found is not None:
+            out[pair] = found[1]
+    return out
+
+
 def executed_pairs(
     ledger: Dict[Tuple[str, str], LedgerEntry],
 ) -> Set[Tuple[str, str]]:
@@ -525,12 +684,14 @@ def executed_summary(
     Every entry is settled forever: the model must not call any
     of these tools on these targets again. Failed pairs carry
     ``retryable: true`` — retry is investigator-only (UI), never
-    a chat action.
+    a chat action. The one exception (Track J3): pairs carrying
+    ``reeligible_reason`` ("new surname variant: X") may be run
+    again — the rerun searches the new surname.
     """
     summary: List[Dict[str, Any]] = []
     for (enricher, target), entry in sorted(ledger.items()):
         label = str((nodes.get(target) or {}).get("label") or target)
-        summary.append({
+        row: Dict[str, Any] = {
             "enricher": enricher,
             "target": label,
             "target_uuid": target,
@@ -540,7 +701,13 @@ def executed_summary(
             "job_id": entry.last_job_id,
             "run_count": entry.run_count,
             "retryable": entry.retryable,
-        })
+        }
+        found = variant_reeligibility(entry, nodes)
+        if found is not None:
+            row["reeligible"] = True
+            row["reeligible_reason"] = found[1]
+            row["new_surname_variants"] = found[0]
+        summary.append(row)
         if len(summary) >= limit:
             break
     return summary

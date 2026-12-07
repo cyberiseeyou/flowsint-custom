@@ -22,6 +22,7 @@ from flowsint_types import Document, Individual, Location
 from flowsint_enrichers.osint_common import (
     ROLE_RELATED_PERSON,
     RelationshipTracker,
+    alternate_surnames_for,
     attach_record_url,
     direct_url_for,
     formal_first_name,
@@ -35,6 +36,7 @@ from flowsint_enrichers.osint_common import (
     record_url_from_result,
     reject_suspect_url,
     stamp,
+    variant_name_forms_for,
     write_address_reconciled,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -174,6 +176,9 @@ def owner_matches_seed(seed: Individual, found: Dict[str, str]) -> bool:
 
     Matches on last name + first name, where the found first name may
     be the formal version of the seed's nickname (Jim -> James).
+    Track J: the found surname may be any of the seed's surname
+    variants (a parcel titled under a married/maiden name is
+    still the seed's parcel).
     """
     seed_first = (seed.first_name or "").strip()
     seed_last = (seed.last_name or "").strip()
@@ -185,7 +190,10 @@ def owner_matches_seed(seed: Individual, found: Dict[str, str]) -> bool:
     found_last = (found.get("last") or "").strip()
     if not seed_last or not found_last:
         return False
-    if seed_last.lower() != found_last.lower():
+    seed_surnames = {seed_last.lower()} | {
+        s.lower() for s in alternate_surnames_for(seed)
+    }
+    if found_last.lower() not in seed_surnames:
         return False
     if not seed_first or not found_first:
         return True
@@ -311,41 +319,67 @@ class IndividualToBeaconEnricher(Enricher):
             stored_url = direct_url_for(
                 ind, enricher="individual_to_beacon", source=SOURCE
             )
-            outcome = self.__run_on_host(name, direct_url=stored_url)
-            if outcome and outcome.get("direct_fetch") and outcome.get("status") != "success":
-                self._job_outcome = reject_suspect_url(
-                    self, ind,
-                    str(outcome.get("direct_url") or stored_url or ""),
-                    SOURCE, "Beacon", None,
+            # Track J: parcels may be titled under a maiden/
+            # married surname — search every name form, pool
+            # parcels deduped by parcel id.
+            search_names = [name] + [
+                form for form in variant_name_forms_for(ind)
+                if form.lower() != name.lower()
+            ]
+            if stored_url:
+                search_names = [name]
+            seen_parcels: set = set()
+            for search_name in search_names:
+                outcome = self.__run_on_host(
+                    search_name, direct_url=stored_url
                 )
-                continue
-            if not outcome or outcome.get("status") != "success":
-                Logger.info(
-                    self.sketch_id,
-                    {"message": f"[Beacon] No parcels found for {name}"},
+                if outcome and outcome.get("direct_fetch") and outcome.get("status") != "success":
+                    self._job_outcome = reject_suspect_url(
+                        self, ind,
+                        str(outcome.get("direct_url") or stored_url or ""),
+                        SOURCE, "Beacon", None,
+                    )
+                    break
+                if not outcome or outcome.get("status") != "success":
+                    Logger.info(
+                        self.sketch_id,
+                        {"message": f"[Beacon] No parcels found for {search_name}"},
+                    )
+                    continue
+                parcel = outcome.get("parcel", {})
+                if not parcel:
+                    continue
+                parcel_key = str(
+                    parcel.get("parcel_id")
+                    or parcel.get("report_url")
+                    or ""
                 )
-                continue
-            parcel = outcome.get("parcel", {})
-            if not parcel:
-                continue
-            loc = parcel_to_location(parcel)
-            if not loc:
-                continue
-            mark_subject(ind)
-            record_url = record_url_from_result(outcome) or parcel.get("report_url")
-            attach_record_url(
-                loc, record_url,
-                enricher="location_to_beacon", source=SOURCE,
-            )
-            attach_record_url(
-                ind, record_url,
-                enricher="individual_to_beacon", source=SOURCE,
-            )
-            self._extracted_data.append(
-                {"individual": ind, "location": loc, "parcel": parcel,
-                 "record_url": record_url}
-            )
-            enriched.append(stamp(loc, source=SOURCE))
+                if parcel_key and parcel_key in seen_parcels:
+                    continue
+                if parcel_key:
+                    seen_parcels.add(parcel_key)
+                searched_surname = (
+                    search_name.split()[-1] if search_name.split() else ""
+                )
+                parcel["searched_surname"] = searched_surname
+                loc = parcel_to_location(parcel)
+                if not loc:
+                    continue
+                mark_subject(ind)
+                record_url = record_url_from_result(outcome) or parcel.get("report_url")
+                attach_record_url(
+                    loc, record_url,
+                    enricher="location_to_beacon", source=SOURCE,
+                )
+                attach_record_url(
+                    ind, record_url,
+                    enricher="individual_to_beacon", source=SOURCE,
+                )
+                self._extracted_data.append(
+                    {"individual": ind, "location": loc, "parcel": parcel,
+                     "record_url": record_url}
+                )
+                enriched.append(stamp(loc, source=SOURCE))
 
         return enriched
 

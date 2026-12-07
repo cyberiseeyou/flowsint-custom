@@ -28,6 +28,7 @@ from flowsint_enrichers.osint_common import (
     mark_subject,
     provenance,
     stamp,
+    variant_name_forms_for,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.report_builder import find_anchor, normalize_graph
@@ -115,11 +116,19 @@ class IndividualToDorksEnricher(Enricher):
         return cleaned
 
     def _targets_for(self, individual: Individual) -> List[Dict[str, str]]:
-        """Build dork targets: name + graph-linked identifiers."""
+        """Build dork targets: name + graph-linked identifiers.
+
+        Track J: every surname-variant name form (maiden/married
+        names) is its own name target — pages indexed under the
+        other surname are otherwise invisible to the sweep.
+        """
         targets: List[Dict[str, str]] = []
         name = individual.full_name or ""
         if name:
             targets.append({"kind": "name", "target": name})
+        for form in variant_name_forms_for(individual):
+            if form and form.lower() != name.lower():
+                targets.append({"kind": "name", "target": form})
         if not self._graph_service:
             return targets
         try:

@@ -114,9 +114,11 @@ def _stamp_input_fingerprint(session, job, sketch_id, before, edges_before):
 
     Fingerprints hash the anchor set the run consumed, computed
     from the pre-run snapshot (``before`` props + ``edges_before``)
-    with node types/labels from the current graph. The run
-    ledger compares them against today's inputs to decide
-    whether a re-run is justified.
+    with node types/labels from the current graph. Track J3:
+    when this run is a surname-variant rerun, the outcome also
+    records ``rerun_reason`` ("new surname variant: X") and the
+    surname variants searched, computed against prior jobs'
+    stamped summaries.
     """
     from ..core.graph import create_graph_service
     from ..core.services.run_ledger import current_fingerprint
@@ -152,11 +154,66 @@ def _stamp_input_fingerprint(session, job, sketch_id, before, edges_before):
         summaries[target] = summary
     if not fingerprints:
         return
-    create_enrichment_job_service(session).merge_outcome(job.id, {
+    outcome_update = {
         "input_fingerprint": next(iter(fingerprints.values())),
         "input_fingerprints": fingerprints,
         "input_summaries": summaries,
-    })
+        "searched_surname_variants": {
+            target: list(summary.get("surname_variants") or [])
+            for target, summary in summaries.items()
+        },
+    }
+    rerun_reasons = _variant_rerun_reasons(
+        session, job, sketch_id, nodes, targets
+    )
+    if rerun_reasons:
+        outcome_update["rerun_reasons"] = rerun_reasons
+        outcome_update["rerun_reason"] = "; ".join(
+            sorted(set(rerun_reasons.values()))
+        )
+    create_enrichment_job_service(session).merge_outcome(
+        job.id, outcome_update
+    )
+
+
+def _variant_rerun_reasons(session, job, sketch_id, nodes, targets):
+    """Per-target J3 rerun reasons vs prior jobs ({} when none).
+
+    Builds the ledger from every OTHER job of the sketch and
+    asks ``variant_reeligibility`` whether this run's pre-run
+    inputs carried a surname variant no prior run of the pair
+    searched. Fail-soft: any error yields {} (the fingerprints
+    still stamp; the reason is provenance, not a gate).
+    """
+    try:
+        import uuid as _uuid
+
+        from ..core.repositories import EnrichmentJobRepository
+        from ..core.services.run_ledger import (
+            build_ledger,
+            canonical_uuid_map,
+            ledger_entry,
+            variant_reeligibility,
+        )
+
+        jobs = EnrichmentJobRepository(session).get_by_sketch(
+            _uuid.UUID(str(sketch_id)), limit=1000
+        )
+        prior = [j for j in jobs if str(getattr(j, "id", "")) != str(job.id)]
+        if not prior:
+            return {}
+        ledger = build_ledger(prior, nodes, [])
+        aliases = canonical_uuid_map(nodes)
+        enricher = str(getattr(job, "enricher_name", "") or "")
+        reasons = {}
+        for target in targets:
+            entry = ledger_entry(ledger, enricher, target, aliases)
+            found = variant_reeligibility(entry, nodes)
+            if found is not None:
+                reasons[target] = found[1]
+        return reasons
+    except Exception:
+        return {}
 
 
 def _evidence_outcome(outcome, enricher_payload, after,

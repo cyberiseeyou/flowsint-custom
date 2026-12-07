@@ -356,6 +356,16 @@ class IndividualToJudyRecordsEnricher(Enricher):
                     case_obj.jurisdiction = case.get("state") or ""
                 except Exception:
                     pass
+                # Track J: record which surname form produced
+                # this case (variant-search evidence trail).
+                if case.get("searched_surname"):
+                    case_obj.searched_surname = str(
+                        case["searched_surname"]
+                    )
+                if case.get("variant_source"):
+                    case_obj.variant_source = str(
+                        case["variant_source"]
+                    )
                 case_key = f"case:{case_number}"
                 if not tracker.node_seen(case_key):
                     tracker.mark_node(case_key)

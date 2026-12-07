@@ -626,10 +626,12 @@ class FlowOrchestrator(Enricher):
     # -- no-rerun guard (Track H1) ------------------------------
 
     def _executed_ledger(self):
-        """(ledger, aliases) for this sketch, loaded once.
+        """(ledger, aliases, nodes) for this sketch, loaded once.
 
         Fail-closed: a ledger failure raises and fails the
         execution rather than risk re-running executed pairs.
+        Nodes ride along so Track J3 surname-variant
+        re-eligibility can be computed at partition time.
         """
         cached = getattr(self, "_ledger_cache", None)
         if cached is not None:
@@ -639,11 +641,24 @@ class FlowOrchestrator(Enricher):
 
         db = SessionLocal()
         try:
-            ledger, aliases, _nodes = load_ledger(db, self.sketch_id)
+            ledger, aliases, nodes = load_ledger(db, self.sketch_id)
         finally:
             db.close()
-        self._ledger_cache = (ledger, aliases)
+        self._ledger_cache = (ledger, aliases, nodes)
         return self._ledger_cache
+
+    def _ledger_parts(self):
+        """(ledger, aliases, nodes), tolerating a 2-tuple cache.
+
+        Track J3 added nodes to the ledger tuple; a cache or
+        test double carrying only (ledger, aliases) pads nodes
+        with {} — no nodes means no variant re-eligibility, so
+        settled pairs stay settled (fail-closed).
+        """
+        parts = self._executed_ledger()
+        if len(parts) == 2:
+            return parts[0], parts[1], {}
+        return parts[0], parts[1], parts[2]
 
     def _graph_index(self):
         """[(uuid, type, identity_keys)] for sketch graph nodes.
@@ -761,9 +776,9 @@ class FlowOrchestrator(Enricher):
         uuids = self._resolve_input_uuids(inputs)
         if not uuids:
             return inputs, []
-        ledger, aliases = self._executed_ledger()
+        ledger, aliases, nodes = self._ledger_parts()
         kept_uuids, entries = partition_targets(
-            ledger, aliases, enricher_name, uuids
+            ledger, aliases, enricher_name, uuids, nodes
         )
         if not entries:
             return inputs, []
@@ -775,19 +790,29 @@ class FlowOrchestrator(Enricher):
             STATE_EXECUTED,
             LedgerEntry,
             resolve_canonical,
+            surname_variants_of,
         )
 
         # The step may have created nodes: downstream
         # resolution must see the fresh graph.
         self._graph_index_cache = None
         try:
-            ledger, aliases = self._executed_ledger()
+            ledger, aliases, nodes = self._ledger_parts()
         except Exception:
             return
         for value in self._resolve_input_uuids(inputs):
             canonical = resolve_canonical(value, aliases)
             key = (enricher_name, canonical)
             existing = ledger.get(key)
+            # The just-executed step searched the target's
+            # current surname variants; record them so a later
+            # step in this flow does not treat the pair as
+            # J3 re-eligible again.
+            searched_now = set(
+                surname_variants_of(
+                    (nodes.get(canonical) or {}).get("props") or {}
+                )
+            )
             if existing is None:
                 ledger[key] = LedgerEntry(
                     enricher=enricher_name,
@@ -797,9 +822,11 @@ class FlowOrchestrator(Enricher):
                     last_run_at=datetime.now().isoformat(),
                     last_job_id=None,
                     run_count=1,
+                    searched_surname_variants=searched_now,
                 )
             else:
                 existing.run_count += 1
+                existing.searched_surname_variants |= searched_now
 
     def _record_step_cache_hit(
         self, branch, step, enricher_name, inputs, outputs,

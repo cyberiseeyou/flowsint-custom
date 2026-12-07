@@ -225,8 +225,9 @@ function ExecutedEnrichersSection({ node }: { node: GraphNode }) {
     <CollapsibleSection label={`Executed enrichers (${rows.length})`} defaultOpen>
       <div className="px-6 pb-3 flex flex-col gap-1.5">
         <p className="text-xs text-muted-foreground">
-          Executed pairs never re-run. A failed job can be retried here by the
-          investigator only.
+          Executed pairs never re-run on identical inputs. A failed job can
+          be retried here by the investigator only; a new surname variant
+          makes name-searching tools available again.
         </p>
         {rows.map((row) => (
           <div
@@ -236,9 +237,11 @@ function ExecutedEnrichersSection({ node }: { node: GraphNode }) {
             <span className="font-medium truncate">{row.enricher}</span>
             <span
               className={
-                row.retryable
-                  ? 'text-xs text-destructive'
-                  : 'text-xs text-muted-foreground'
+                row.reeligible_reason
+                  ? 'text-xs text-primary'
+                  : row.retryable
+                    ? 'text-xs text-destructive'
+                    : 'text-xs text-muted-foreground'
               }
             >
               {row.last_status ?? 'recorded'}
@@ -246,6 +249,9 @@ function ExecutedEnrichersSection({ node }: { node: GraphNode }) {
                 ? ` · ${new Date(row.last_run_at).toLocaleDateString()}`
                 : ''}
               {row.run_count > 1 ? ` · ${row.run_count} runs` : ''}
+              {row.reeligible_reason
+                ? ` · available again — ${row.reeligible_reason}`
+                : ''}
             </span>
             {row.retryable && canEdit && row.job_id && (
               <Button
