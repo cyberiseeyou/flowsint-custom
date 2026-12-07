@@ -705,6 +705,228 @@ def name_parts_for(individual: Any) -> Dict[str, Any]:
     }
 
 
+# --- Surname variants (Track J, 2026-12-07) ---------------------------------
+#
+# Alternate surnames (maiden/married/former names) with provenance,
+# stored on the Individual as ``name_variants`` (JSON list of
+# {surname, full_name, source, source_url, collected_at, inferred,
+# citation}) plus a flat ``alternate_surnames`` list. Investigator
+# variants also ride in seed_anchors. Enrichers may ADD variants
+# (marriage license, MyCase dissolution, obituary inference) but
+# never remove investigator-seeded ones — the graph layer unions
+# variant props on seeded nodes as a safety net. Variants widen
+# searching and gate name agreement; corroboration tiers are
+# unchanged.
+
+
+def _surname_key_of(surname: Any) -> str:
+    """Normalized comparison key for one surname string."""
+    tokens = re.findall(r"[a-z]+", str(surname or "").lower())
+    return tokens[-1] if tokens else ""
+
+
+def _normalize_variant_entry(
+    entry: Any, default_source: str = "investigator_seed"
+) -> Optional[Dict[str, Any]]:
+    """Normalize one raw variant entry (mirror of the host gate)."""
+    if entry is None:
+        return None
+    if isinstance(entry, str):
+        entry = {"surname": entry}
+    if not isinstance(entry, dict):
+        return None
+    surname_raw = str(
+        entry.get("surname") or entry.get("last_name")
+        or entry.get("name") or ""
+    ).strip()
+    full_name = str(entry.get("full_name") or "").strip()
+    if not surname_raw and full_name:
+        tokens = re.findall(r"[a-z]+", full_name.lower())
+        surname_raw = tokens[-1].title() if tokens else ""
+    key = _surname_key_of(surname_raw)
+    if not key:
+        return None
+    tokens = re.findall(r"[a-z]+", surname_raw.lower())
+    surname = " ".join(
+        t.title() if len(t) > 1 else t.upper() for t in tokens
+    ) or surname_raw
+    source = str(entry.get("source") or default_source).strip()
+    return {
+        "surname": surname,
+        "surname_key": key,
+        "full_name": full_name,
+        "source": source,
+        "source_url": str(entry.get("source_url") or "").strip(),
+        "collected_at": str(entry.get("collected_at") or "").strip(),
+        "inferred": bool(entry.get("inferred"))
+        or source.endswith("_inferred"),
+        "citation": str(entry.get("citation") or "").strip(),
+    }
+
+
+def _variant_richness(variant: Dict[str, Any]) -> Tuple[int, int, int]:
+    """Provenance richness rank (higher wins on dedupe).
+
+    Evidence first: a cited variant (even an inferred one)
+    outranks a bare flat-list surname whose investigator_seed
+    source is only the default — otherwise dedupe would
+    relabel a cited inference as seed-authoritative and drop
+    its citation. Among evidenced entries, non-inferred wins.
+    """
+    return (
+        1 if variant.get("citation") or variant.get("source_url") else 0,
+        0 if variant.get("inferred") else 1,
+        1 if variant.get("full_name") else 0,
+    )
+
+
+def name_variants_for(individual: Any) -> List[Dict[str, Any]]:
+    """Structured surname variants known for an Individual.
+
+    Unions the ``name_variants`` prop, the flat
+    ``alternate_surnames`` prop, and seed-anchor variants
+    (seed_anchors JSON). Deduped by surname key with the
+    richest provenance winning; the primary surname is never
+    returned as a variant.
+    """
+    parts = name_parts_for(individual)
+    primary_key = _surname_key_of(parts.get("last"))
+    by_key: Dict[str, Dict[str, Any]] = {}
+
+    def _absorb(raw: Any, default_source: str) -> None:
+        parsed = _json_prop(raw, list) if isinstance(raw, str) else raw
+        entries = parsed if isinstance(parsed, (list, tuple)) else [parsed]
+        for item in entries:
+            variant = _normalize_variant_entry(item, default_source)
+            if variant is None:
+                continue
+            key = variant["surname_key"]
+            if primary_key and key == primary_key:
+                continue
+            existing = by_key.get(key)
+            if existing is None or _variant_richness(variant) > _variant_richness(existing):
+                by_key[key] = variant
+
+    _absorb(_get_prop(individual, "name_variants"), "investigator_seed")
+    _absorb(_get_prop(individual, "alternate_surnames"), "investigator_seed")
+    stored = _json_prop(_get_prop(individual, "seed_anchors"), dict)
+    _absorb(stored.get("name_variants"), "investigator_seed")
+    _absorb(stored.get("alternate_surnames"), "investigator_seed")
+    return [by_key[key] for key in sorted(by_key)]
+
+
+def _variants_from_props(props: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Surname variants from a raw node-props dict (graph reads)."""
+    by_key: Dict[str, Dict[str, Any]] = {}
+    primary_key = _surname_key_of(props.get("last_name"))
+
+    def _absorb(raw: Any) -> None:
+        parsed = _json_prop(raw, list) if isinstance(raw, str) else raw
+        entries = parsed if isinstance(parsed, (list, tuple)) else [parsed]
+        for item in entries:
+            variant = _normalize_variant_entry(item)
+            if variant is None:
+                continue
+            key = variant["surname_key"]
+            if primary_key and key == primary_key:
+                continue
+            existing = by_key.get(key)
+            if existing is None or _variant_richness(variant) > _variant_richness(existing):
+                by_key[key] = variant
+
+    _absorb(props.get("name_variants"))
+    _absorb(props.get("alternate_surnames"))
+    stored = _json_prop(props.get("seed_anchors"), dict)
+    _absorb(stored.get("name_variants"))
+    _absorb(stored.get("alternate_surnames"))
+    return [by_key[key] for key in sorted(by_key)]
+
+
+def alternate_surnames_for(individual: Any) -> List[str]:
+    """Flat alternate-surname display list for an Individual."""
+    return [v["surname"] for v in name_variants_for(individual)]
+
+
+def variant_name_forms_for(individual: Any) -> List[str]:
+    """Full name forms under each surname variant (search forms)."""
+    parts = name_parts_for(individual)
+    first = parts.get("first") or ""
+    middles = [str(m) for m in parts.get("middles") or []]
+    forms: List[str] = []
+    for variant in name_variants_for(individual):
+        full = str(variant.get("full_name") or "").strip()
+        if not full:
+            full = " ".join(
+                p for p in [first] + middles + [variant["surname"]] if p
+            ).strip()
+        if full and full not in forms:
+            forms.append(full)
+    return forms
+
+
+def add_name_variant(
+    individual: Any,
+    surname: str,
+    source: str,
+    *,
+    full_name: str = "",
+    source_url: str = "",
+    citation: str = "",
+    inferred: bool = False,
+) -> bool:
+    """Add one surname variant to an Individual (union semantics).
+
+    Writes the ``name_variants`` JSON prop and the flat
+    ``alternate_surnames`` list. An existing variant for the
+    same surname keeps its provenance, upgraded with any
+    citation/source_url/full_name the new evidence adds.
+    Investigator-seeded variants are never removed. Returns
+    True when the surname is newly added (a new variant makes
+    name-searching enrichers re-eligible under Track J3).
+    """
+    variant = _normalize_variant_entry(
+        {
+            "surname": surname,
+            "full_name": full_name,
+            "source": source,
+            "source_url": source_url,
+            "citation": citation,
+            "inferred": inferred,
+            "collected_at": now_iso(),
+        },
+        default_source=source,
+    )
+    if variant is None:
+        return False
+    parts = name_parts_for(individual)
+    if variant["surname_key"] == _surname_key_of(parts.get("last")):
+        return False
+    existing = name_variants_for(individual)
+    is_new = True
+    merged: List[Dict[str, Any]] = []
+    for current in existing:
+        if current["surname_key"] == variant["surname_key"]:
+            is_new = False
+            upgraded = dict(current)
+            for key in ("full_name", "source_url", "citation"):
+                if variant.get(key) and not upgraded.get(key):
+                    upgraded[key] = variant[key]
+            if _variant_richness(variant) > _variant_richness(current):
+                upgraded["source"] = variant["source"]
+                upgraded["inferred"] = variant["inferred"]
+            merged.append(upgraded)
+        else:
+            merged.append(current)
+    if is_new:
+        merged.append(variant)
+    merged.sort(key=lambda v: v["surname_key"])
+    _set_prop(individual, "name_variants", json.dumps(merged))
+    _set_prop(
+        individual, "alternate_surnames", [v["surname"] for v in merged]
+    )
+    return is_new
+
+
 def location_from_place_text(text: Any) -> Any:
     """Build a Location from place text ("Lincoln, Logan County, IL").
 
@@ -859,6 +1081,7 @@ def _seed_anchor_props(individual: Any) -> Dict[str, Any]:
         "prior_cities": [p for p in prior_cities if isinstance(p, dict)],
         "employment": [e for e in employment if isinstance(e, dict)],
         "descriptors": descriptors,
+        "name_variants": name_variants_for(individual),
     }
 
 
@@ -1040,6 +1263,10 @@ def subject_facts(
         "last": last,
         "middle_names": middle_names,
         "aliases": _dedupe(aliases),
+        "name_variants": anchor_props["name_variants"],
+        "alternate_surnames": [
+            v["surname"] for v in anchor_props["name_variants"]
+        ],
         "birth_year": birth_year,
         "birth_month": birth_month,
         "birth_year_exact": birth_year_exact,
@@ -1058,6 +1285,7 @@ def subject_facts(
             "prior_cities": anchor_props["prior_cities"],
             "employment": anchor_props["employment"],
             "descriptors": anchor_props["descriptors"],
+            "name_variants": anchor_props["name_variants"],
         },
     }
 
@@ -1104,6 +1332,10 @@ def verification_summary(verification: Optional[Dict[str, Any]]) -> Dict[str, An
         "verified": bool(verification.get("verified")),
         "ambiguous": bool(verification.get("ambiguous")),
         "name_agreement": chosen.get("name_agreement"),
+        "name_basis": chosen.get("name_basis"),
+        "matched_variant": chosen.get("matched_variant"),
+        "searched_surname": chosen.get("searched_surname") or "",
+        "searched_names": verification.get("searched_names") or [],
         "tier": chosen.get("tier"),
         "corroborators": chosen.get("corroborators") or [],
         "anchors_matched": chosen.get("anchors_matched") or [],
@@ -1168,6 +1400,8 @@ def write_leads_document(
             "age": lead.get("age"),
             "city": lead.get("city"),
             "state": lead.get("state"),
+            "searched_surname": verdict.get("searched_surname") or "",
+            "matched_variant": verdict.get("matched_variant"),
             "name_agreement": verdict.get("name_agreement"),
             "tier": verdict.get("tier"),
             "score": verdict.get("score"),
@@ -2803,6 +3037,7 @@ def graph_identifier_owners(
                 or ""
             ),
             "aliases": [str(a) for a in props.get("aliases") or []],
+            "name_variants": _variants_from_props(props),
             "birth_year": _birth_year_from_props(props),
             "age": _int_or_none(props.get("age")),
             "role": str(props.get("investigation_role") or ""),
@@ -2926,6 +3161,20 @@ def merge_owner_facts(owners: List[Dict[str, Any]]) -> Dict[str, Any]:
             if name and name not in aliases:
                 aliases.append(str(name))
     merged["aliases"] = aliases
+    variants_by_key: Dict[str, Dict[str, Any]] = {}
+    for owner in owners:
+        for variant in owner.get("name_variants") or []:
+            if not isinstance(variant, dict):
+                continue
+            key = str(variant.get("surname_key") or "")
+            if not key:
+                continue
+            existing = variants_by_key.get(key)
+            if existing is None or _variant_richness(variant) > _variant_richness(existing):
+                variants_by_key[key] = variant
+    merged["name_variants"] = [
+        variants_by_key[key] for key in sorted(variants_by_key)
+    ]
     latest: Optional[int] = None
     latest_raw: Optional[str] = None
     for owner in owners:
@@ -3062,16 +3311,40 @@ def same_person(
     """
     reasons: List[str] = []
     owner_names = [owner.get("name") or ""] + list(owner.get("aliases") or [])
+    variant_forms: List[Tuple[str, Dict[str, Any]]] = []
+    owner_first = _first_last(owner.get("name") or "")[0]
+    for variant in owner.get("name_variants") or []:
+        if not isinstance(variant, dict):
+            continue
+        form = str(variant.get("full_name") or "").strip()
+        if not form and owner_first and variant.get("surname"):
+            form = f"{owner_first.title()} {variant['surname']}"
+        if form:
+            variant_forms.append((form, variant))
     cand_names = [candidate.get("name") or ""] + list(
         candidate.get("aliases") or []
     )
     agreement = _name_agreement(owner_names, cand_names)
+    matched_variant: Optional[Dict[str, Any]] = None
+    if agreement == "none" and variant_forms:
+        for form, variant in variant_forms:
+            variant_agreement = _name_agreement([form], cand_names)
+            if variant_agreement != "none":
+                agreement = variant_agreement
+                matched_variant = variant
+                break
     if agreement == "none":
         return False, [
             f"candidate {candidate.get('name')!r} does not name-match "
             f"owner {owner.get('name')!r}"
         ]
     reasons.append(f"name agreement: {agreement}")
+    if matched_variant is not None:
+        reasons.append(
+            "matched via alternate surname: "
+            f"{matched_variant.get('surname')} "
+            f"({matched_variant.get('source') or 'seeded'})"
+        )
     o_birth, c_birth = owner.get("birth_year"), candidate.get("birth_year")
     if o_birth is not None and c_birth is not None:
         if abs(o_birth - c_birth) > 2:
@@ -3245,6 +3518,20 @@ def fan_out_family(
             ind.is_deceased = True
         if person.get("maiden_name"):
             ind.maiden_name = person["maiden_name"]
+            # Track J: the inferred maiden surname becomes a
+            # search variant (flagged inferred, citation kept)
+            # so later people searches test it too.
+            add_name_variant(
+                ind,
+                str(person["maiden_name"]),
+                "obituary_inferred",
+                source_url=str(person.get("url") or record_url or ""),
+                citation=str(
+                    person.get("cited_text")
+                    or "maiden name inferred from obituary survivor listing"
+                )[:300],
+                inferred=True,
+            )
         if person.get("photo_url"):
             _set_prop(ind, "photo_url", person["photo_url"])
         if person.get("memorial_id"):
@@ -3358,6 +3645,29 @@ def fan_out_obituary(
             )
         if deceased_info.get("age"):
             deceased_node.age = int(deceased_info["age"])
+        # Track J: a née/maiden surname for the deceased
+        # ("Jane (Jones) Smith", "née Jones") becomes an
+        # inferred search variant with its citation.
+        deceased_maiden = str(deceased_info.get("maiden_name") or "").strip()
+        if not deceased_maiden:
+            paren = re.search(
+                r"\(([A-Z][a-zA-Z'’.-]+)\)\s+[A-Z][a-zA-Z'’.-]+\s*$",
+                deceased_name,
+            )
+            if paren:
+                deceased_maiden = paren.group(1)
+        if deceased_maiden:
+            add_name_variant(
+                deceased_node,
+                deceased_maiden,
+                "obituary_inferred",
+                source_url=str(record_url or ""),
+                citation=(
+                    f"née {deceased_maiden} from obituary name "
+                    f"'{deceased_name}'"
+                )[:300],
+                inferred=True,
+            )
         dkey = person_key(deceased_name, getattr(deceased_node, "age", None))
         if not tracker.node_seen(dkey):
             tracker.mark_node(dkey)
