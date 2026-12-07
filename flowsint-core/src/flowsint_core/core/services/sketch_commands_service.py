@@ -1157,12 +1157,14 @@ class SketchCommandsService(SketchScopedService):
     ) -> Dict[str, Any]:
         """Backfill surname variants from marriage/divorce evidence.
 
-        Track J3: scans in-graph marriage-license and
+        Track J3 + K5: scans in-graph marriage-license and
         dissolution/marriage case evidence and adds the
         surname variants it supports (subject applicant under
         another surname, spouse surname as inferred variant,
         subject party entry under another surname), each with
-        its citation. New variants re-eligible name-searching
+        its citation; Individuals carrying ``maiden_name``
+        derive that surname as a variant too. New variants
+        re-eligible name-searching
         enrichers for those subjects. Idempotent: variants
         already on a node are never re-added, and seeded
         variants are never removed. Nothing is invented —
@@ -1217,28 +1219,26 @@ class SketchCommandsService(SketchScopedService):
                 stopped = True
                 break
             props = _props(node)
-            existing_raw = props.get("name_variants")
-            if isinstance(existing_raw, str):
-                try:
-                    existing = json.loads(existing_raw)
-                except ValueError:
-                    existing = []
-            else:
-                existing = existing_raw or []
-            existing = [e for e in existing if isinstance(e, dict)]
-            by_key = {
-                str(e.get("surname_key") or ""): e for e in existing
-            }
-            for variant in variants:
-                by_key.setdefault(variant["surname_key"], variant)
-            union = [by_key[key] for key in sorted(by_key) if key]
+            # Track K: apply through the shared variant writer so
+            # name_variants, alternate_surnames, and the
+            # seed_anchors mirror stay consistent (the pre-K
+            # writer skipped seed_anchors).
+            from .name_variants import apply_variants_to_props
+
+            updated_props, _added = apply_variants_to_props(props, variants)
             updates = {
-                "name_variants": json.dumps(union),
-                "alternate_surnames": [
-                    str(e.get("surname") or "")
-                    for e in union if e.get("surname")
-                ],
+                "name_variants": json.dumps(
+                    updated_props.get("name_variants") or []
+                ),
+                "alternate_surnames": (
+                    updated_props.get("alternate_surnames") or []
+                ),
+                "seed_anchors": json.dumps(
+                    updated_props.get("seed_anchors") or {}
+                ),
             }
+            if updated_props.get("aliases"):
+                updates["aliases"] = updated_props["aliases"]
             try:
                 graph_service.update_node(
                     element_id=node.id,

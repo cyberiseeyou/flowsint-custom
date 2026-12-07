@@ -22,10 +22,15 @@ a record names the subject under the other surname:
   different surname is a ``mycase_dissolution`` /
   ``mycase_marriage`` variant. The counterparty alone never
   yields a variant.
+- Maiden-name records (Track K5): an Individual carrying
+  ``maiden_name`` derives that surname as a
+  ``maiden_name_record`` variant; symmetrically, a married
+  surname recorded alongside the maiden name derives as a
+  variant relative to a maiden primary surname.
 
 Every derived variant carries its citation (license number /
-case number) and the record's source URL. Nothing is invented:
-no matching party entry, no variant.
+case number / maiden-name record) and the record's source URL.
+Nothing is invented: no matching record entry, no variant.
 
 Graph shape (plain dicts, uuid-keyed), matching ``run_ledger``:
 
@@ -401,6 +406,31 @@ def _case_variants(
     return out
 
 
+def _maiden_variant_records(props: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Maiden-name variant records for one person (Track K5).
+
+    Delegates to services/name_variants; falls back to loading
+    the sibling file when this module is imported standalone
+    (tests), mirroring the chat gate loader.
+    """
+    try:
+        from .name_variants import derive_maiden_variants
+    except Exception:
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        path = Path(__file__).with_name("name_variants.py")
+        spec = importlib.util.spec_from_file_location(
+            "flowsint_core.core.services.name_variants", path
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault(spec.name, module)
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+        derive_maiden_variants = module.derive_maiden_variants
+    return derive_maiden_variants(props)
+
+
 def derive_variants(
     nodes: Dict[str, Dict[str, Any]],
     edges: Sequence[Dict[str, Any]],
@@ -438,6 +468,23 @@ def derive_variants(
             continue
         known_keys = set(surname_variants_of(props))
         found: List[Dict[str, Any]] = []
+        # Track K5: maiden_name on the node itself derives a
+        # variant (and a recorded married surname derives
+        # symmetrically). surname_variants_of does not include
+        # the maiden surname, so a maiden variant is correctly
+        # "new" until applied.
+        for record in _maiden_variant_records(props):
+            key = str(record.get("surname_key") or "")
+            if not key or key == primary_key or key in known_keys:
+                continue
+            found.append(_variant(
+                str(record.get("surname") or ""),
+                "maiden_name_record",
+                str(record.get("citation") or "maiden_name recorded on node"),
+                str(record.get("source_url") or ""),
+                full_name=str(record.get("full_name") or ""),
+            ))
+            known_keys.add(key)
         for label, other_uuid in adjacency.get(uuid_, []):
             other = nodes.get(other_uuid) or {}
             other_props = other.get("props") or {}

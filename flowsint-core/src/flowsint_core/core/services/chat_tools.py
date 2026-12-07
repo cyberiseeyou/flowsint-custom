@@ -1551,7 +1551,15 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "task targets (primary_subject) or identifies as "
                 "family (family_member). If a node of the same type "
                 "and label already exists it is returned instead of "
-                "duplicated."
+                "duplicated. An Individual who is a surname-variant "
+                "duplicate of an existing subject (same first name, "
+                "alternate surname tied to the subject) is REFUSED "
+                "with a variant_duplicate/possible_variant result: "
+                "call add_name_variant on the subject instead of "
+                "creating a second person. Create a genuinely "
+                "different same-first-name person only with "
+                "distinct_person_evidence citing the distinction "
+                "(different birth data, distinct identity)."
             ),
             "parameters": {
                 "type": "object",
@@ -1572,6 +1580,18 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "role": {
                         "type": "string",
                         "description": "For individuals only: primary_subject, family_member, related_person, associate, witness, organization_contact, candidate_subject, secondary_subject",
+                    },
+                    "distinct_person_evidence": {
+                        "type": "string",
+                        "description": (
+                            "For individuals only: cited evidence "
+                            "that this person is genuinely different "
+                            "from a same-first-name subject with an "
+                            "alternate surname (different birth "
+                            "data, distinct identity). Required to "
+                            "create a possible surname variant as a "
+                            "separate person."
+                        ),
                     },
                 },
                 "required": ["node_type", "label"],
@@ -1857,6 +1877,66 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "and marriage/divorce evidence is in the graph."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_name_variant",
+            "description": (
+                "Add an alternate surname (maiden, married, or "
+                "former name) to an EXISTING subject node as a "
+                "name variant. Use this whenever a candidate, "
+                "lead, or user reference shares an authorized "
+                "subject's first name (and middle initial when "
+                "present) under a different surname: that is a "
+                "possible name variant of the subject, NOT a new "
+                "person. Adding the variant makes name-searching "
+                "enrichers test that surname and re-eligibles "
+                "settled name-searching tools under the "
+                "surname-variant exception; the result lists the "
+                "re-eligible enrichers to run on the subject. "
+                "Never create a new Individual for an alternate "
+                "surname of an existing subject."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Graph element id of the existing subject Individual",
+                    },
+                    "surname": {
+                        "type": "string",
+                        "description": "The alternate surname to add, e.g. 'Strickland'",
+                    },
+                    "provenance": {
+                        "type": "string",
+                        "description": (
+                            "Where the surname was observed: "
+                            "candidate_observed (a candidate/lead "
+                            "carried it), investigator_stated (the "
+                            "user said records sit under it), "
+                            "marriage_license, court_record, "
+                            "dissolution, obituary, "
+                            "maiden_name_record, or other"
+                        ),
+                    },
+                    "citation": {
+                        "type": "string",
+                        "description": "Evidence citation for the variant (record, license/case number, or the user's statement)",
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "description": "Full alternate name form when known, e.g. 'Racheal N Strickland'",
+                    },
+                    "source_url": {
+                        "type": "string",
+                        "description": "Source record URL when one exists",
+                    },
+                },
+                "required": ["node_id", "surname"],
+            },
         },
     },
     {
@@ -3503,6 +3583,26 @@ class ChatToolExecutor:
                     "guidance fit, do not run the list wholesale."
                 ),
             }
+        # Track K2: seeding a second subject under an alternate
+        # surname of an existing authorized subject is the
+        # variant-duplicate defect — redirect to add_name_variant
+        # on the existing subject instead of creating a person.
+        verdict = self._variant_duplicate_check(props)
+        if verdict is not None:
+            result = self._variant_duplicate_result(verdict, name)
+            result["note"] = (
+                "No subject was created: this name is an alternate "
+                f"surname of the existing subject "
+                f"'{verdict['subject_label']}'. Call add_name_variant "
+                f"on that node (node_id "
+                f"{verdict['subject_node_id']}) with surname "
+                f"'{verdict['matched_surname']}' and provenance "
+                "investigator_stated, then run enrichers on the "
+                "existing subject. If this is genuinely a different "
+                "person, create them with create_node and cited "
+                "distinct_person_evidence."
+            )
+            return result
         created = self._add_graph_node("individual", name, props)
         role_result = self.set_investigation_role(
             created["node_id"], "primary_subject"
@@ -3529,12 +3629,80 @@ class ChatToolExecutor:
             ),
         }
 
+    def _variant_duplicate_check(
+        self, candidate_props: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Variant-duplicate verdict for a candidate person, or None.
+
+        Track K2 pre-check: mirrors the GraphService creation
+        guard so the assistant gets a structured redirect (call
+        add_name_variant / merge) instead of a raw error.
+        """
+        try:
+            from flowsint_core.core.services.variant_duplicate import (
+                detect_variant_duplicate,
+            )
+        except Exception:  # noqa: BLE001 - guard backstop still applies
+            return None
+        try:
+            graph = self._get_graph_raw()
+        except Exception:  # noqa: BLE001 - no sketch yet: nothing to match
+            # create_primary_subject can run before any sketch
+            # exists; with no graph there are no subjects to be a
+            # variant of. The GraphService guard still applies at
+            # write time.
+            return None
+        subjects: List[Dict[str, Any]] = []
+        for node in graph.get("nds", []):
+            if _canonical_type(node.get("nodeType")) != "individual":
+                continue
+            subjects.append({
+                "node_id": str(node.get("id") or ""),
+                "uuid": str(node.get("uuid") or ""),
+                "label": _node_label(node),
+                "props": _props_of(node),
+            })
+        return detect_variant_duplicate(candidate_props, subjects)
+
+    @staticmethod
+    def _variant_duplicate_result(
+        verdict: Dict[str, Any], label_v: str
+    ) -> Dict[str, Any]:
+        """Structured refusal result for a variant-duplicate creation."""
+        hard = verdict["verdict"] == "hard"
+        return {
+            "status": "variant_duplicate" if hard else "possible_variant",
+            "created": False,
+            "label": label_v,
+            "subject_node_id": verdict["subject_node_id"],
+            "subject_uuid": verdict["subject_uuid"],
+            "subject_label": verdict["subject_label"],
+            "matched_surname": verdict["matched_surname"],
+            "evidence_kind": verdict["evidence_kind"],
+            "evidence": verdict["evidence"],
+            "redirect": verdict["redirect"],
+            "guidance": verdict["guidance"],
+            "note": (
+                "No node was created. Call add_name_variant on "
+                f"'{verdict['subject_label']}' with surname "
+                f"'{verdict['matched_surname']}', then run the "
+                "re-eligible enrichers on the subject."
+                if hard
+                else "No node was created. Treat the surname as a "
+                "possible variant first (add_name_variant on "
+                f"'{verdict['subject_label']}'); create a separate "
+                "person only with distinct_person_evidence citing "
+                "why this is a different person."
+            ),
+        }
+
     def create_node(
         self,
         node_type: str,
         label: str,
         properties: Optional[Dict[str, Any]] = None,
         role: Optional[str] = None,
+        distinct_person_evidence: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create one node of any supported type (duplicate-guarded).
 
@@ -3542,6 +3710,15 @@ class ChatToolExecutor:
         authorization keys are refused (roles designate through the
         subject service). An existing node of the same type with the
         same normalized label is returned instead of duplicated.
+
+        Track K2: an Individual who is a surname-variant
+        duplicate of an authorized subject is refused with a
+        structured ``variant_duplicate`` result (hard evidence)
+        or ``possible_variant`` result (soft: first+middle or
+        birth match, alternate surname, no variant evidence
+        yet). A soft case proceeds only with
+        ``distinct_person_evidence`` and is stamped
+        ``variant_suspect_of`` for review.
 
         Raises:
             ValueError: Unknown type, missing label, invalid role,
@@ -3668,6 +3845,46 @@ class ChatToolExecutor:
                 out["investigation_role"] = role_result["investigation_role"]
                 out["enrichment_allowed"] = role_result["enrichment_allowed"]
             return out
+        variant_warning: Optional[Dict[str, Any]] = None
+        if canonical == "individual":
+            candidate_props = dict(cleaned)
+            candidate_props.setdefault("full_name", label_v)
+            verdict = self._variant_duplicate_check(candidate_props)
+            if verdict is not None:
+                evidence = str(
+                    distinct_person_evidence
+                    or props_in.get("distinct_person_evidence")
+                    or ""
+                ).strip()
+                if verdict["verdict"] == "hard" or not evidence:
+                    return self._variant_duplicate_result(verdict, label_v)
+                # Soft case with cited distinct-person evidence:
+                # create as a candidate, stamped for review.
+                cleaned["variant_suspect_of"] = (
+                    verdict["subject_uuid"] or verdict["subject_node_id"]
+                )
+                cleaned["variant_suspect_reason"] = verdict["redirect"]
+                cleaned["distinct_person_evidence"] = _truncate(evidence, 500)
+                # A variant-suspect is a candidate pending
+                # review: carry candidate_subject (never an
+                # authorized role) so gate/review semantics
+                # treat it as the candidate it is.
+                cleaned.setdefault(
+                    "investigation_role", "candidate_subject"
+                )
+                cleaned.setdefault("enrichment_allowed", False)
+                variant_warning = {
+                    "subject_label": verdict["subject_label"],
+                    "matched_surname": verdict["matched_surname"],
+                    "evidence": verdict["evidence"],
+                    "note": (
+                        "Created as a separate candidate on the "
+                        "cited distinct-person evidence and stamped "
+                        "variant_suspect_of for review; merge "
+                        "candidates will surface it if the evidence "
+                        "does not hold."
+                    ),
+                }
         created = self._add_graph_node(canonical, label_v, cleaned)
         out = {
             "status": "created",
@@ -3677,6 +3894,8 @@ class ChatToolExecutor:
             "node_type": canonical,
             "properties_set": sorted(cleaned.keys()),
         }
+        if variant_warning:
+            out["variant_warning"] = variant_warning
         if role_v:
             role_result = self.set_investigation_role(
                 created["node_id"], role_v
@@ -4104,6 +4323,151 @@ class ChatToolExecutor:
             UUID(sketch_id), self._user_id
         )
 
+    def add_name_variant(
+        self,
+        node_id: str,
+        surname: str,
+        provenance: str = "candidate_observed",
+        citation: Optional[str] = None,
+        full_name: Optional[str] = None,
+        source_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add a surname variant to an existing subject (Track K1).
+
+        Unions the variant into ``name_variants``,
+        ``alternate_surnames``, and the ``seed_anchors`` mirror
+        (seeded variants are never removed) and reports which
+        name-searching enrichers become re-eligible under the
+        Track J3 surname-variant exception. This is the correct
+        response to a same-first-name alternate surname — never
+        a new Individual node.
+
+        Args:
+            node_id: Element id of the existing subject.
+            surname: Alternate surname to add.
+            provenance: candidate_observed, investigator_stated,
+                marriage_license, court_record, dissolution,
+                obituary, maiden_name_record, or other.
+            citation: Evidence citation for the variant.
+            full_name: Full alternate name form, when known.
+            source_url: Source record URL, when one exists.
+
+        Returns:
+            Status (added/already_present), the node's variant
+            surnames, and re-eligible enrichers with reasons.
+
+        Raises:
+            ValueError: Node missing/not an Individual, missing
+                surname, or invalid provenance.
+        """
+        node = self._find_node(node_id)
+        if not node:
+            raise ValueError(f"node {node_id} not found in the active sketch")
+        if _canonical_type(node.get("nodeType")) != "individual":
+            raise ValueError("add_name_variant applies to Individual nodes")
+        from flowsint_core.core.services.name_variants import (
+            PROVENANCE_VALUES,
+            apply_variant_to_props,
+            build_variant_record,
+            surname_key,
+        )
+
+        prov = str(provenance or "candidate_observed").strip().lower()
+        if prov == "investigator_seed":
+            raise ValueError(
+                "investigator_seed provenance is reserved for seed "
+                "capture; use investigator_stated"
+            )
+        if prov not in PROVENANCE_VALUES:
+            raise ValueError(
+                f"invalid provenance '{provenance}'; valid: "
+                + ", ".join(sorted(PROVENANCE_VALUES - {"investigator_seed"}))
+            )
+        if not surname_key(surname):
+            raise ValueError("surname is required")
+        props = _props_of(node)
+        record = build_variant_record(
+            surname,
+            prov,
+            citation=_truncate(str(citation or ""), 300),
+            source_url=_truncate(str(source_url or ""), 500),
+            full_name=_truncate(str(full_name or ""), 200),
+        )
+        updated, added = apply_variant_to_props(props, record)
+        updates: Dict[str, Any] = {
+            "name_variants": _truncate(
+                json.dumps(updated.get("name_variants") or [], default=str),
+                _MAX_STRING_VALUE,
+            ),
+            "alternate_surnames": updated.get("alternate_surnames") or [],
+            "seed_anchors": _truncate(
+                json.dumps(updated.get("seed_anchors") or {}, default=str),
+                _MAX_STRING_VALUE,
+            ),
+            "collected_at": _now_iso(),
+        }
+        if updated.get("aliases"):
+            updates["aliases"] = updated["aliases"]
+        sketch_id = self._require_sketch()
+        self._sketch_service().update_node(
+            UUID(sketch_id), self._user_id, node_id,
+            {"nodeProperties": updates},
+        )
+        reeligible = self._reeligible_enrichers_for(node)
+        return {
+            "status": "added" if added else "already_present",
+            "node_id": node_id,
+            "label": _node_label(node),
+            "surname": record["surname"],
+            "provenance": prov,
+            "name_variants": [
+                str(r.get("surname") or "")
+                for r in updated.get("name_variants") or []
+            ],
+            "reeligible_enrichers": reeligible,
+            "note": (
+                "Name-searching enrichers now test this surname "
+                "for the subject. Run the re-eligible enrichers "
+                "on the subject in your gap-driven flow; settled "
+                "pairs without a reeligible_reason stay settled."
+                if added
+                else "Variant already on the subject; no change. "
+                "Name searches already test this surname."
+            ),
+        }
+
+    def _reeligible_enrichers_for(
+        self, node: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """J3 re-eligible enrichers for one node after a variant add."""
+        try:
+            from flowsint_core.core.services.run_ledger import (
+                ledger_entry,
+                variant_reeligibility,
+            )
+
+            ledger, aliases, nodes = self._run_ledger()
+            node_uuid = str(
+                node.get("uuid") or _props_of(node).get("uuid") or ""
+            )
+            if not node_uuid:
+                return []
+            out: List[Dict[str, Any]] = []
+            for (enricher, target), _entry in sorted(ledger.items()):
+                entry = ledger_entry(ledger, enricher, node_uuid, aliases)
+                if entry is None or str(entry.target_uuid) != target:
+                    continue
+                found = variant_reeligibility(entry, nodes)
+                if found is not None:
+                    out.append({
+                        "enricher": enricher,
+                        "reeligible_reason": found[1],
+                        "new_surname_variants": found[0],
+                    })
+            return out
+        except Exception:  # noqa: BLE001 - reporting is best-effort
+            return []
+
     def capture_imagery_all(self) -> Dict[str, Any]:
         """Capture map imagery for every street address.
 
@@ -4251,6 +4615,16 @@ class ChatToolExecutor:
         verdict = gate.gate_verdict(view, views, edges)
         if verdict.allowed:
             return None
+        if verdict.code == getattr(gate, "CODE_VARIANT_DUPLICATE", ""):
+            # Track K3: merge/add-variant, never promotion.
+            return (
+                verdict.reason
+                + " Call add_name_variant on the subject (or merge "
+                "this node into the subject through the "
+                "merge-candidate flow), then run enrichers on "
+                "the subject. Do NOT call set_investigation_role "
+                "for this node."
+            )
         if verdict.code == gate.CODE_RESTRICTED_INDIVIDUAL:
             return (
                 verdict.reason
@@ -5931,6 +6305,30 @@ class ChatToolExecutor:
                         else None
                     ),
                     role=str(args["role"]) if args.get("role") else None,
+                    distinct_person_evidence=(
+                        str(args["distinct_person_evidence"])
+                        if args.get("distinct_person_evidence")
+                        else None
+                    ),
+                )
+            elif name == "add_name_variant":
+                result = self.add_name_variant(
+                    str(args["node_id"]),
+                    str(args["surname"]),
+                    provenance=(
+                        str(args["provenance"])
+                        if args.get("provenance")
+                        else "candidate_observed"
+                    ),
+                    citation=(
+                        str(args["citation"]) if args.get("citation") else None
+                    ),
+                    full_name=(
+                        str(args["full_name"]) if args.get("full_name") else None
+                    ),
+                    source_url=(
+                        str(args["source_url"]) if args.get("source_url") else None
+                    ),
                 )
             elif name == "create_relationship":
                 result = self.create_relationship(
