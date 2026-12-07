@@ -122,12 +122,44 @@ def _full_phones_in_card(card: Any) -> List[str]:
     return found
 
 
+def _record_url_from_card(card: Any) -> Optional[str]:
+    """Canonical per-record URL from a card's name link.
+
+    That's Them renders the record name as a span whose
+    ``x-href`` carries the base64-encoded record path
+    (``/name/Mathew-R-Conder``). Decode it; fall back to a
+    plain ``href`` on the heading when present.
+    """
+    import base64
+
+    h2 = card.find("h2")
+    scope = h2 if h2 is not None else card
+    for el in scope.find_all(True):
+        raw = (el.attrs or {}).get("x-href") or ""
+        if raw:
+            try:
+                decoded = base64.b64decode(
+                    raw + "=" * (-len(raw) % 4)
+                ).decode("utf-8", "ignore")
+            except Exception:  # noqa: BLE001 - malformed link, keep looking
+                decoded = ""
+            if decoded.startswith("/name/"):
+                return BASE + decoded
+        href = (el.attrs or {}).get("href") or ""
+        if href.startswith("/name/"):
+            return BASE + href
+        if href.startswith(BASE + "/name/"):
+            return href
+    return None
+
+
 def parse_record(card: Any) -> Dict[str, Any]:
     """Parse one That's Them record card into structured fields."""
     segments = _segments(card)
     text = " ".join(segments)
     h2 = card.find("h2")
     name = h2.get_text(" ", strip=True) if h2 else ""
+    record_url = _record_url_from_card(card)
 
     aliases: List[str] = []
     m = re.search(r"Known as:\s*(.+?)\s+Lives in", text)
@@ -207,6 +239,8 @@ def parse_record(card: Any) -> Dict[str, Any]:
 
     return {
         "name": name,
+        "record_url": record_url,
+        "detail_url": record_url,
         "aliases": aliases,
         "city": city,
         "state": state,
@@ -272,10 +306,18 @@ def _facts_from_args(
         for variant in parts["variants"] + fact_parts["variants"]:
             if variant not in facts.aliases:
                 facts.aliases.append(variant)
+        if not facts.middle_names:
+            facts.middle_names = [
+                m.title() if len(m) > 1 else m.upper()
+                for m in parts["middles"] + fact_parts["middles"]
+            ]
         return facts
     return pv.SubjectFacts.from_dict({
         "first": first_n,
         "last": last_n,
+        "middle_names": [
+            m.title() if len(m) > 1 else m.upper() for m in parts["middles"]
+        ],
         "aliases": parts["variants"],
         "birth_year": birth_year,
         "age": age,
@@ -293,21 +335,37 @@ def _verification_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
     cities: List[str] = []
     states: List[str] = []
     streets: List[str] = []
+    places: List[Dict[str, Any]] = []
+    address_dicts: List[Dict[str, Any]] = []
 
     def _add_address(addr: Optional[Dict[str, Any]]) -> None:
         if not addr:
             return
-        if addr.get("city"):
-            cities.append(str(addr["city"]))
-        if addr.get("state"):
-            states.append(str(addr["state"]))
-        if addr.get("street"):
-            streets.append(str(addr["street"]))
+        city = str(addr["city"]) if addr.get("city") else None
+        state = str(addr["state"]) if addr.get("state") else None
+        street = str(addr["street"]) if addr.get("street") else None
+        if city:
+            cities.append(city)
+        if state:
+            states.append(state)
+        if street:
+            streets.append(street)
+        if city or state:
+            places.append({"city": city, "state": state})
+        address_dicts.append({
+            "street": street, "city": city, "state": state,
+            "zip": addr.get("zip"),
+        })
 
     if cand.get("city"):
         cities.append(str(cand["city"]))
     if cand.get("state"):
         states.append(str(cand["state"]))
+    if cand.get("city") or cand.get("state"):
+        places.append({
+            "city": str(cand["city"]) if cand.get("city") else None,
+            "state": str(cand["state"]) if cand.get("state") else None,
+        })
     _add_address(cand.get("current_address"))
     for addr in cand.get("previous_addresses") or []:
         _add_address(addr)
@@ -318,9 +376,12 @@ def _verification_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
         "aliases": list(cand.get("aliases") or []),
         "age": cand.get("age"),
         "birth_year": cand.get("birth_year"),
+        "birth_month": cand.get("birth_month"),
         "cities": cities,
         "states": states,
         "streets": streets,
+        "places": places,
+        "addresses": address_dicts,
         "phones": list(cand.get("phones_full") or []),
         "emails": [],
         "partial_phones": list(cand.get("partial_phones") or []),
@@ -431,6 +492,141 @@ def _fetch_cdp(url: str, wait_selector: str = "div.record") -> Optional[str]:
             page.close()
 
 
+def _search_urls(
+    first: str,
+    last: str,
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+) -> List[str]:
+    """That's Them search URLs, most specific first.
+
+    City AND state ride in the request whenever known
+    (``/name/First-Last/ST/City``), degrading to the evidenced
+    state filter (``/name/First-Last/ST``) and then the
+    name-only page when a scoped page carries no records.
+    """
+    name_slug = f"{quote(first)}-{quote(last)}"
+    urls: List[str] = []
+    state_code = (state or "").strip().upper()[:2]
+    city_slug = quote((city or "").strip().replace(" ", "-"), safe="-")
+    if city_slug and state_code:
+        urls.append(f"{BASE}/name/{name_slug}/{state_code}/{city_slug}")
+    if state_code:
+        urls.append(f"{BASE}/name/{name_slug}/{state_code}")
+    urls.append(f"{BASE}/name/{name_slug}")
+    return urls
+
+
+def _normalize_record_url(url: Optional[str]) -> str:
+    """Comparable form of a record URL (host/path, no trailing /)."""
+    return (url or "").strip().rstrip("/").lower()
+
+
+def _direct_fetch_person(
+    direct_url: str,
+    facts: pv.SubjectFacts,
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Fetch a stored record URL directly; verify, never search.
+
+    The fetched page's card whose record URL matches the stored
+    URL is the record; it still faces the full
+    person-verification gate. A contradicting (or vanished)
+    record returns unverified so the caller flags the URL
+    suspect — direct fetch skips candidate matching, not
+    verification.
+    """
+    result["direct_fetch"] = True
+    result["direct_url"] = direct_url
+    result["search_url"] = direct_url
+    try:
+        html = _fetch_cdp(direct_url)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+        return result
+    if not html:
+        result["error"] = "page fetch failed"
+        return result
+    candidates = parse_search_html(html)
+    wanted = _normalize_record_url(direct_url)
+    # ThatsThem records render inline (no per-card hrefs): the
+    # stored URL is the name page itself. Candidates inherit
+    # the page URL, and the gate — not URL equality alone —
+    # decides which record on the page is the stored person.
+    for cand in candidates:
+        if not cand.get("record_url"):
+            cand["record_url"] = direct_url
+    picked = next(
+        (
+            c for c in candidates
+            if _normalize_record_url(c.get("record_url")) == wanted
+            and c.get("record_url") != direct_url
+        ),
+        None,
+    )
+    if picked is None and len(candidates) == 1:
+        picked = candidates[0]
+    if picked is None and candidates:
+        # Page-URL case: pick the single gate-verified record.
+        verified = []
+        for cand in candidates:
+            v = pv.verify_candidate(facts, _verification_candidate(cand))
+            cand["verification"] = v
+            cand["score"] = v["score"]
+            if v["verified"]:
+                verified.append(cand)
+        if len(verified) == 1:
+            picked = verified[0]
+    for cand in candidates:
+        cand["partial_corroboration"] = pv.partial_corroboration(
+            cand.get("partial_phones") or [],
+            cand.get("partial_emails") or [],
+            facts,
+        )
+    result["candidates"] = candidates
+    if picked is None:
+        verdict = {
+            "verified": False,
+            "score": 0.0,
+            "name_agreement": "none",
+            "corroborators": [],
+            "rejects": ["record_url_not_found"],
+            "reasons": [
+                "direct-fetched page carries no record matching "
+                "the stored URL"
+            ],
+            "anchors_matched": [],
+            "anchors_contradicted": [],
+            "anchors_unchecked": [],
+            "contradictions": [],
+        }
+        result["verification"] = {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None, "candidate_verdicts": [],
+            "detail_verdict": verdict,
+        }
+        return result
+    verdict = pv.verify_candidate(facts, _verification_candidate(picked))
+    picked["verification"] = verdict
+    picked["score"] = verdict["score"]
+    if verdict["verified"]:
+        result["chosen"] = picked
+        result["record_url"] = picked.get("record_url") or direct_url
+        result["verification"] = {
+            "verified": True, "ambiguous": False,
+            "chosen_verdict": verdict,
+            "candidate_verdicts": [verdict],
+        }
+    else:
+        result["verification"] = {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None,
+            "candidate_verdicts": [verdict],
+            "detail_verdict": verdict,
+        }
+    return result
+
+
 def search_person(
     first: str,
     last: str,
@@ -443,6 +639,7 @@ def search_person(
     known_partial_phones: Optional[List[Dict[str, Any]]] = None,
     known_partial_emails: Optional[List[Dict[str, Any]]] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search That's Them for a person; return only a verified match.
 
@@ -453,10 +650,13 @@ def search_person(
     candidate as ``partial_corroboration``.
 
     Returns:
-        Dict with candidates (each scored + carrying its verdict),
-        chosen (the verified candidate, else None), verification
-        ({verified, ambiguous, chosen_verdict,
-        candidate_verdicts}), search_url, and error. Never raises.
+        Dict with candidates (each scored + carrying its verdict
+        and record_url), chosen (the verified candidate, else
+        None), record_url (the chosen record's canonical URL),
+        verification ({verified, ambiguous, chosen_verdict,
+        candidate_verdicts}), search_url, direct_fetch/
+        direct_url when a stored URL was fetched, and error.
+        Never raises.
     """
     # Normalize before building the /name/First-Last URL: a
     # stored surname with a leading middle initial ("A Labaume")
@@ -464,9 +664,19 @@ def search_person(
     parts = pv.normalize_name_parts(first, last)
     first = parts["first"] or (first or "").strip()
     last = parts["last"] or (last or "").strip()
-    url = f"{BASE}/name/{quote(first)}-{quote(last)}"
+    # City/state from explicit args, else the subject facts'
+    # first known place — the search request carries both
+    # whenever either source knows them.
+    if subject_facts and not (city and state):
+        fact_cities = subject_facts.get("cities") or []
+        fact_states = subject_facts.get("states") or []
+        city = city or (str(fact_cities[0]) if fact_cities else None)
+        state = state or (str(fact_states[0]) if fact_states else None)
+    urls = _search_urls(first, last, city, state)
     result: Dict[str, Any] = {
-        "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "candidates": [], "chosen": None, "search_url": urls[0],
+        "search_urls_tried": [], "record_url": None,
+        "direct_fetch": False, "direct_url": None, "error": None,
         "name_parts": parts,
         "verification": {
             "verified": False, "ambiguous": False,
@@ -476,21 +686,34 @@ def search_person(
     if not (first and last):
         result["error"] = "first and last name required"
         return result
-    try:
-        html = _fetch_cdp(url)
-    except Exception as exc:  # noqa: BLE001
-        result["error"] = str(exc)
-        return result
-    if not html:
-        result["error"] = "page fetch failed"
-        return result
     facts = _facts_from_args(
         first, last, birth_year, age, city, state,
         known_phones, known_emails,
         known_partial_phones, known_partial_emails,
         subject_facts=subject_facts,
     )
-    candidates = parse_search_html(html)
+    if direct_url:
+        return _direct_fetch_person(direct_url, facts, result)
+    candidates: List[Dict[str, Any]] = []
+    fetched = False
+    for url in urls:
+        result["search_urls_tried"].append(url)
+        try:
+            html = _fetch_cdp(url)
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = str(exc)
+            continue
+        if not html:
+            continue
+        fetched = True
+        candidates = parse_search_html(html)
+        if candidates:
+            result["search_url"] = url
+            result["error"] = None
+            break
+    if not fetched:
+        result["error"] = result["error"] or "page fetch failed"
+        return result
     adapted = [_verification_candidate(cand) for cand in candidates]
     selection = pv.select_verified(facts, adapted)
     for cand, verdict in zip(candidates, selection["verdicts"]):
@@ -506,9 +729,19 @@ def search_person(
         if selection["chosen"] is not None
         else None
     )
+    # ThatsThem renders records inline on the name page (no
+    # per-card detail hrefs), so the canonical record URL is
+    # the page that produced the candidates. Direct-fetch
+    # re-runs the gate on that page's candidates.
+    page_url = result.get("search_url")
+    for cand in candidates:
+        if not cand.get("record_url") and page_url:
+            cand["record_url"] = page_url
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
     result["chosen"] = chosen
+    if chosen is not None:
+        result["record_url"] = chosen.get("record_url") or page_url
     result["verification"] = pv.verification_block(selection)
     return result
 
@@ -575,6 +808,7 @@ def search_phone(phone: str) -> Dict[str, Any]:
     result["verification"]["candidate_verdicts"] = verdicts
     if len(tied_indexes) == 1:
         result["chosen"] = candidates[tied_indexes[0]]
+        result["record_url"] = result["chosen"].get("record_url")
         result["verification"]["verified"] = True
         result["verification"]["chosen_verdict"] = verdicts[tied_indexes[0]]
     elif len(tied_indexes) > 1:

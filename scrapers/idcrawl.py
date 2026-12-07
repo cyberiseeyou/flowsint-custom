@@ -182,14 +182,23 @@ def _facts_from_args(
     subject_facts: Optional[Dict[str, Any]] = None,
 ) -> pv.SubjectFacts:
     """Subject facts from an explicit dict or the legacy search args."""
+    parts = pv.normalize_name_parts(first, last)
     if subject_facts:
         facts = pv.SubjectFacts.from_dict(subject_facts)
-        facts.first = facts.first or first
-        facts.last = facts.last or last
+        facts.first = facts.first or parts["first"] or first
+        facts.last = facts.last or parts["last"] or last
+        if not facts.middle_names:
+            facts.middle_names = [
+                m.title() if len(m) > 1 else m.upper()
+                for m in parts["middles"]
+            ]
         return facts
     return pv.SubjectFacts.from_dict({
-        "first": first,
-        "last": last,
+        "first": parts["first"] or first,
+        "last": parts["last"] or last,
+        "middle_names": [
+            m.title() if len(m) > 1 else m.upper() for m in parts["middles"]
+        ],
         "age": age,
         "cities": [city] if city else [],
         "states": [state] if state else [],
@@ -200,10 +209,16 @@ def _verification_candidate(record: Dict[str, Any]) -> Dict[str, Any]:
     """Adapt an IDCrawl background record to verifier fields."""
     cities: List[str] = []
     states: List[str] = []
+    places: List[Dict[str, Any]] = []
     if record.get("city"):
         cities.append(str(record["city"]))
     if record.get("state"):
         states.append(str(record["state"]))
+    if record.get("city") or record.get("state"):
+        places.append({
+            "city": str(record["city"]) if record.get("city") else None,
+            "state": str(record["state"]) if record.get("state") else None,
+        })
     for place in record.get("lived_in") or []:
         text = str(place).strip()
         if not text:
@@ -215,6 +230,7 @@ def _verification_candidate(record: Dict[str, Any]) -> Dict[str, Any]:
         if m:
             cities.append(m.group(1).strip())
             states.append(m.group(2))
+            places.append({"city": m.group(1).strip(), "state": m.group(2)})
         else:
             cities.append(re.sub(r"\s+[A-Z]{2}$", "", text))
     return {
@@ -225,6 +241,8 @@ def _verification_candidate(record: Dict[str, Any]) -> Dict[str, Any]:
         "cities": cities,
         "states": states,
         "streets": [],
+        "places": places,
+        "addresses": [],
         "phones": [],
         "emails": [],
         "partial_phones": [],
@@ -271,6 +289,34 @@ def _fetch_cdp(url: str, wait_ms: int = 7000) -> Optional[str]:
             page.close()
 
 
+def _record_key(record: Dict[str, Any]) -> str:
+    """Stable fingerprint of one IDCrawl background record.
+
+    IDCrawl serves every same-name record on one page, so the
+    page URL alone cannot identify a record on direct fetch;
+    the fingerprint (name|age|city|state) pins which record on
+    the page a stored URL refers to.
+    """
+    parts = [
+        str(record.get("name") or "").strip().lower(),
+        str(record.get("age") or ""),
+        str(record.get("city") or "").strip().lower(),
+        str(record.get("state") or "").strip().upper(),
+    ]
+    return "|".join(parts)
+
+
+def _stamp_record_urls(result: Dict[str, Any], page_url: str) -> None:
+    """Attach the page record URL + fingerprint to every record."""
+    for record in result.get("background_records") or []:
+        record["record_url"] = page_url
+        record["detail_url"] = page_url
+        record["record_key"] = _record_key(record)
+    for record in result.get("public_records") or []:
+        record["record_url"] = page_url
+        record["record_key"] = _record_key(record)
+
+
 def search_person(
     first: str,
     last: str,
@@ -278,6 +324,8 @@ def search_person(
     city: Optional[str] = None,
     state: Optional[str] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
+    direct_record_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search IDCrawl for a person; return records + verified chosen.
 
@@ -287,14 +335,23 @@ def search_person(
     block ({verified, ambiguous, chosen_verdict,
     candidate_verdicts}); social/username candidates stay labeled
     unverified downstream.
+
+    IDCrawl has no location-scoped route: city/state corroborate
+    through the gate facts. With ``direct_url`` the stored name
+    page is fetched directly (no search); the chosen record must
+    still verify and, when ``direct_record_key`` is given, must
+    be that same record — a different record verifying instead
+    means the stored URL no longer identifies the subject.
     """
     first, last = (first or "").strip(), (last or "").strip()
-    url = f"{BASE}/{quote(first.lower())}-{quote(last.lower())}"
+    url = direct_url or f"{BASE}/{quote(first.lower())}-{quote(last.lower())}"
     result: Dict[str, Any] = {
         "background_records": [], "public_records": [],
         "social_profiles": [], "linkedin_profiles": [], "usernames": [],
         "image_sources": [], "people_found": None,
-        "chosen": None, "search_url": url, "error": None,
+        "chosen": None, "search_url": url, "record_url": None,
+        "direct_fetch": bool(direct_url), "direct_url": direct_url,
+        "error": None,
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
@@ -313,6 +370,7 @@ def search_person(
         return result
     parsed = parse_people_html(html)
     result.update(parsed)
+    _stamp_record_urls(result, url)
     facts = _facts_from_args(
         first, last, age, city, state, subject_facts=subject_facts
     )
@@ -327,9 +385,47 @@ def search_person(
         if selection["chosen"] is not None
         else None
     )
+    if direct_url and chosen is not None and direct_record_key:
+        if chosen.get("record_key") != direct_record_key:
+            # A different record verifies now: the stored URL no
+            # longer identifies the subject. Reject + suspect.
+            verdict = {
+                "verified": False,
+                "score": 0.0,
+                "name_agreement": "none",
+                "corroborators": [],
+                "rejects": ["record_key_mismatch"],
+                "reasons": [
+                    "direct-fetched page verifies a different "
+                    "record than the stored record_key"
+                ],
+                "anchors_matched": [],
+                "anchors_contradicted": [],
+                "anchors_unchecked": [],
+                "contradictions": [],
+            }
+            records.sort(key=lambda r: r["score"], reverse=True)
+            result["chosen"] = None
+            result["verification"] = {
+                "verified": False, "ambiguous": False,
+                "chosen_verdict": None,
+                "candidate_verdicts": selection["verdicts"],
+                "detail_verdict": verdict,
+            }
+            return result
     records.sort(key=lambda r: r["score"], reverse=True)
     result["chosen"] = chosen
+    if chosen is not None:
+        result["record_url"] = chosen.get("record_url")
     result["verification"] = pv.verification_block(selection)
+    if direct_url and chosen is None:
+        # Surface the best record's verdict as the detail verdict
+        # so the caller can flag the stored URL suspect with the
+        # gate's reasons.
+        verdicts = selection["verdicts"]
+        if verdicts:
+            best = max(verdicts, key=lambda v: v.get("score") or 0)
+            result["verification"]["detail_verdict"] = best
     return result
 
 

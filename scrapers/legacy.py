@@ -470,6 +470,7 @@ def search_obituaries(
     birth_year: Optional[int] = None,
     full_name: Optional[str] = None,
     aliases: Optional[List[str]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search Legacy for a person's obituary; fetch the best detail.
 
@@ -481,9 +482,11 @@ def search_obituaries(
     name (middle name, birth/death year, or known city).
 
     Returns:
-        Dict with candidates (scored), chosen (candidate + detail
-        obituary text), search_url, search_urls, name_parts,
-        error. Never raises.
+        Dict with candidates (scored, each carrying record_url),
+        chosen (candidate + detail obituary text), record_url,
+        search_url, search_urls, direct_fetch/direct_url when a
+        stored obituary URL was fetched, name_parts, error.
+        Never raises.
     """
     import person_verification as pv
 
@@ -492,10 +495,25 @@ def search_obituaries(
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "search_url": "",
         "search_urls": [], "name_parts": parts, "error": None,
+        "record_url": None,
+        "direct_fetch": bool(direct_url), "direct_url": direct_url,
     }
     if not (first_n and last_n):
         result["error"] = "first and last name required"
         return result
+
+    def _choosable(cand: Dict[str, Any]) -> bool:
+        return bool(
+            cand["score"] >= 0.55
+            and cand.get("name_agrees")
+            and cand.get("corroborated")
+        )
+
+    if direct_url:
+        return _direct_fetch_obituary(
+            direct_url, first_n, last_n, city, state,
+            death_year, birth_year, parts, result, _choosable,
+        )
 
     queries: List[str] = []
     for variant in parts["variants"]:
@@ -512,13 +530,6 @@ def search_obituaries(
 
     def _ranked() -> List[Dict[str, Any]]:
         return sorted(by_key.values(), key=lambda c: c["score"], reverse=True)
-
-    def _choosable(cand: Dict[str, Any]) -> bool:
-        return bool(
-            cand["score"] >= 0.55
-            and cand.get("name_agrees")
-            and cand.get("corroborated")
-        )
 
     for query in queries:
         base_url = (
@@ -539,6 +550,7 @@ def search_obituaries(
             if not page_candidates:
                 break
             for cand in page_candidates:
+                cand["record_url"] = cand.get("url")
                 cand["score"] = score_candidate(
                     cand, first_n, last_n, city, state, death_year,
                     birth_year=birth_year, parts=parts)
@@ -576,4 +588,76 @@ def search_obituaries(
                         detail["partner_text_used"] = True
             chosen["detail"] = detail
     result["chosen"] = chosen
+    result["record_url"] = chosen.get("url")
+    return result
+
+
+def _direct_fetch_obituary(
+    direct_url: str,
+    first: str,
+    last: str,
+    city: Optional[str],
+    state: Optional[str],
+    death_year: Optional[int],
+    birth_year: Optional[int],
+    parts: Dict[str, Any],
+    result: Dict[str, Any],
+    choosable: Any,
+) -> Dict[str, Any]:
+    """Fetch a stored Legacy obituary URL directly; score, never search.
+
+    The fetched obituary faces the same choosability rule as a
+    searched candidate. One that no longer clears it returns
+    unchosen with a ``direct_verdict`` so the caller flags the
+    URL suspect.
+    """
+    result["search_url"] = direct_url
+    result["search_urls"] = [direct_url]
+    html = fetch_page(direct_url)
+    if not html:
+        result["error"] = "direct obituary fetch failed"
+        return result
+    detail = parse_detail_html(html)
+    if detail.get("truncated") and detail.get("partner_url"):
+        partner_html = fetch_page(detail["partner_url"])
+        if partner_html:
+            partner = parse_detail_html(partner_html)
+            if len(partner.get("obituary_text") or "") > len(detail.get("obituary_text") or ""):
+                detail["obituary_text"] = partner["obituary_text"]
+                detail["truncated"] = False
+                detail["partner_text_used"] = True
+    cand: Dict[str, Any] = {
+        "name": detail.get("name") or "",
+        "url": direct_url,
+        "record_url": direct_url,
+        "location": detail.get("location") or "",
+        "snippet": (detail.get("obituary_text") or "")[:400],
+        "death_date": detail.get("death_date") or "",
+        "birth_year": _birth_year_from_text(detail.get("obituary_text") or ""),
+    }
+    cand["score"] = score_candidate(
+        cand, first, last, city, state, death_year,
+        birth_year=birth_year, parts=parts,
+    )
+    result["candidates"] = [cand]
+    verified = bool(choosable(cand))
+    result["direct_verdict"] = {
+        "verified": verified,
+        "score": cand["score"],
+        "name_agrees": bool(cand.get("name_agrees")),
+        "corroborated": bool(cand.get("corroborated")),
+        "reasons": (
+            ["obituary name agrees and corroborates"]
+            if verified
+            else [
+                "direct-fetched obituary does not clear name "
+                "agreement + corroboration"
+            ]
+        ),
+    }
+    if verified:
+        chosen = dict(cand)
+        chosen["detail"] = detail
+        result["chosen"] = chosen
+        result["record_url"] = direct_url
     return result

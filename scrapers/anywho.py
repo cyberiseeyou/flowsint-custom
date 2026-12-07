@@ -107,10 +107,12 @@ def parse_search_html(html: str) -> List[Dict[str, Any]]:
         segments = _segments(card)
         text = " ".join(segments)
         cand: Dict[str, Any] = {
-            "name": "", "age": None, "aliases": [], "detail_url": href,
+            "name": "", "age": None, "aliases": [],
+            "detail_url": href if href.startswith("http") else BASE + href,
             "lives_in": None, "previous": [], "phone_prefixes": [],
             "related": [], "counts": {},
         }
+        cand["record_url"] = cand["detail_url"]
         # Segment-wise header: [Name] [,] [Age NN] [View Details] [AKA:] ...
         for idx, seg in enumerate(segments):
             age_m = re.match(r"^Age\s+(\d+)$", seg)
@@ -327,14 +329,23 @@ def _facts_from_args(
     subject_facts: Optional[Dict[str, Any]] = None,
 ) -> pv.SubjectFacts:
     """Subject facts from an explicit dict or the legacy search args."""
+    parts = pv.normalize_name_parts(first, last)
     if subject_facts:
         facts = pv.SubjectFacts.from_dict(subject_facts)
-        facts.first = facts.first or first
-        facts.last = facts.last or last
+        facts.first = facts.first or parts["first"] or first
+        facts.last = facts.last or parts["last"] or last
+        if not facts.middle_names:
+            facts.middle_names = [
+                m.title() if len(m) > 1 else m.upper()
+                for m in parts["middles"]
+            ]
         return facts
     return pv.SubjectFacts.from_dict({
-        "first": first,
-        "last": last,
+        "first": parts["first"] or first,
+        "last": parts["last"] or last,
+        "middle_names": [
+            m.title() if len(m) > 1 else m.upper() for m in parts["middles"]
+        ],
         "age": age,
         "cities": [city] if city else [],
         "states": [state] if state else [],
@@ -353,16 +364,27 @@ def _verification_candidate(
     cities: List[str] = []
     states: List[str] = []
     streets: List[str] = []
+    places: List[Dict[str, Any]] = []
+    address_dicts: List[Dict[str, Any]] = []
 
     def _add_address(addr: Optional[Dict[str, Any]]) -> None:
         if not addr:
             return
-        if addr.get("city"):
-            cities.append(str(addr["city"]))
-        if addr.get("state"):
-            states.append(str(addr["state"]))
-        if addr.get("street"):
-            streets.append(str(addr["street"]))
+        city = str(addr["city"]) if addr.get("city") else None
+        state = str(addr["state"]) if addr.get("state") else None
+        street = str(addr["street"]) if addr.get("street") else None
+        if city:
+            cities.append(city)
+        if state:
+            states.append(state)
+        if street:
+            streets.append(street)
+        if city or state:
+            places.append({"city": city, "state": state})
+        address_dicts.append({
+            "street": street, "city": city, "state": state,
+            "zip": addr.get("zip"),
+        })
 
     _add_address(cand.get("lives_in"))
     for addr in cand.get("previous") or []:
@@ -382,6 +404,8 @@ def _verification_candidate(
         "cities": cities,
         "states": states,
         "streets": streets,
+        "places": places,
+        "addresses": address_dicts,
         "phones": [],
         "emails": [],
         "partial_phones": list(cand.get("partial_phones") or [])
@@ -513,6 +537,86 @@ def _page_content(page: Any, attempts: int = 5) -> str:
     raise last_exc  # type: ignore[misc]
 
 
+def _direct_fetch_person(
+    direct_url: str,
+    facts: pv.SubjectFacts,
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Fetch a stored AnyWho profile URL directly; verify, never search.
+
+    The detail page is parsed and run through the full
+    person-verification gate. A contradicting record returns
+    unverified (``detail_verdict``) so the caller flags the URL
+    suspect — direct fetch skips candidate matching, not
+    verification.
+    """
+    result["direct_fetch"] = True
+    result["direct_url"] = direct_url
+    result["search_url"] = direct_url
+    try:
+        html = _fetch_cdp(direct_url)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+        return result
+    if not html:
+        result["error"] = "page fetch failed"
+        return result
+    if _is_interstitial(html):
+        result["error"] = (
+            "AnyWho bot-check interstitial (Turnstile) did not clear "
+            "in the real browser within the wait window"
+        )
+        return result
+    detail = parse_detail_html(html)
+    addresses = detail.get("addresses") or []
+    stub: Dict[str, Any] = {
+        "name": detail.get("name") or "",
+        "age": detail.get("age"),
+        "aliases": list(detail.get("aliases") or []),
+        "detail_url": direct_url,
+        "record_url": direct_url,
+        "lives_in": addresses[0] if addresses else None,
+        "previous": addresses[1:],
+        "phone_prefixes": [
+            p.get("prefix") for p in detail.get("phones") or []
+            if p.get("prefix")
+        ],
+        "partial_phones": list(detail.get("partial_phones") or []),
+        "related": [
+            r.get("name") for r in detail.get("relatives") or []
+            if r.get("name")
+        ],
+        "counts": {},
+    }
+    verdict = pv.verify_candidate(facts, _verification_candidate(stub, detail))
+    stub["verification"] = verdict
+    stub["score"] = verdict["score"]
+    stub["partial_corroboration"] = pv.partial_corroboration(
+        list(detail.get("partial_phones") or []),
+        list(detail.get("partial_emails") or []),
+        facts,
+    )
+    result["candidates"] = [stub]
+    if verdict["verified"]:
+        stub["detail"] = detail
+        stub["detail_verification"] = verdict
+        result["chosen"] = stub
+        result["record_url"] = direct_url
+        result["verification"] = {
+            "verified": True, "ambiguous": False,
+            "chosen_verdict": verdict,
+            "candidate_verdicts": [verdict],
+        }
+    else:
+        result["verification"] = {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None,
+            "candidate_verdicts": [verdict],
+            "detail_verdict": verdict,
+        }
+    return result
+
+
 def search_person(
     first: str,
     last: str,
@@ -524,6 +628,7 @@ def search_person(
     known_partial_phones: Optional[List[Dict[str, Any]]] = None,
     known_partial_emails: Optional[List[Dict[str, Any]]] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search AnyWho for a person; return only a verified match.
 
@@ -535,12 +640,21 @@ def search_person(
     prefixes and emails.
 
     Returns:
-        Dict with candidates (each scored + carrying its verdict),
-        chosen (verified card + detail merged, else None),
-        verification ({verified, ambiguous, chosen_verdict,
-        candidate_verdicts}), search_url, error. Never raises.
+        Dict with candidates (each scored + carrying its verdict
+        and record_url), chosen (verified card + detail merged,
+        else None), record_url, verification ({verified,
+        ambiguous, chosen_verdict, candidate_verdicts}),
+        search_url, direct_fetch/direct_url when a stored URL
+        was fetched, error. Never raises.
     """
     first, last = (first or "").strip(), (last or "").strip()
+    # City/state from explicit args, else the subject facts'
+    # first known place — the search URL carries both.
+    if subject_facts and not (city and state):
+        fact_cities = subject_facts.get("cities") or []
+        fact_states = subject_facts.get("states") or []
+        city = city or (str(fact_cities[0]) if fact_cities else None)
+        state = state or (str(fact_states[0]) if fact_states else None)
     slug = f"{quote(first.lower())}+{quote(last.lower())}"
     url = f"{BASE}/people/{slug}"
     if state and _STATE_NAMES.get(state.upper()):
@@ -548,7 +662,9 @@ def search_person(
         if city:
             url += f"/{quote(city.lower().replace(' ', '+'), safe='+')}"
     result: Dict[str, Any] = {
-        "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "candidates": [], "chosen": None, "search_url": url,
+        "record_url": None, "direct_fetch": False,
+        "direct_url": None, "error": None,
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
@@ -557,6 +673,14 @@ def search_person(
     if not (first and last):
         result["error"] = "first and last name required"
         return result
+    if direct_url:
+        facts = _facts_from_args(
+            first, last, age, city, state,
+            known_phones, known_emails,
+            known_partial_phones, known_partial_emails,
+            subject_facts=subject_facts,
+        )
+        return _direct_fetch_person(direct_url, facts, result)
     try:
         html = _fetch_cdp(url)
     except Exception as exc:  # noqa: BLE001
@@ -641,4 +765,5 @@ def search_person(
     except Exception as exc:  # noqa: BLE001
         logger.warning("anywho detail fetch failed: %s", exc)
     result["chosen"] = chosen
+    result["record_url"] = chosen.get("record_url") or detail_url or None
     return result

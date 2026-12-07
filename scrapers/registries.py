@@ -32,8 +32,8 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlparse
 
 import person_verification as pv
 
@@ -123,6 +123,438 @@ def _match_count(html: str) -> Optional[int]:
 def _clean_name(text: str) -> str:
     """Strip leading '&' and whitespace from a registrant cell."""
     return re.sub(r"^\s*&\s*", "", (text or "").strip())
+
+
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_FIRST_NAME_STOPWORDS = {
+    "the", "a", "an", "and", "registry", "registries", "wedding",
+    "baby", "shower", "gift", "gifts", "due", "date", "location",
+    "welcome", "our", "join", "celebrate", "celebration", "event",
+    "home", "search", "find", "knot", "bump", "target", "amazon",
+    "walmart", "crate", "pottery", "buybuy",
+}
+_LAST_NAME_STOPWORDS = {
+    "registry", "registries", "wedding", "baby", "shower", "gift",
+    "gifts", "date", "location", "event", "home", "search", "find",
+    "knot", "bump", "target", "amazon", "walmart",
+}
+_NAME_TOKEN = r"[A-Z][A-Za-z'-]*"
+_FULL_NAME = rf"{_NAME_TOKEN}(?:\s+[A-Z]\.?)?\s+{_NAME_TOKEN}"
+
+
+def _iso_date_any(raw: str) -> Optional[str]:
+    """Parse numeric, ISO, or 'Month D, YYYY' dates to ISO form."""
+    text = (raw or "").strip()
+    numeric = _iso_date(text)
+    if numeric:
+        return numeric
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", text)
+    if m:
+        year, month, day = (int(part) for part in m.groups())
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+        return None
+    m = re.match(
+        r"^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,\s*(\d{4})$",
+        text,
+    )
+    if m:
+        month = _MONTHS.get(m.group(1).lower()[:3])
+        day, year = int(m.group(2)), int(m.group(3))
+        if month and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+    return None
+
+
+def _clean_person_name(text: str) -> str:
+    """Normalize a candidate person name from registry page text."""
+    cleaned = _clean_name(text)
+    cleaned = re.sub(r"['’]s\b", "", cleaned)
+    tokens = re.findall(r"[A-Za-z][A-Za-z'-]*", cleaned)
+    if len(tokens) > 3:
+        tokens = [tokens[0], tokens[-1]]
+    return " ".join(tokens)
+
+
+def _valid_person_name(name: str) -> bool:
+    """True when a candidate looks like a person name, not page chrome."""
+    tokens = re.findall(r"[A-Za-z][A-Za-z'-]*", name or "")
+    if len(tokens) < 2:
+        return False
+    lowered = [token.lower() for token in tokens]
+    if lowered[0] in _FIRST_NAME_STOPWORDS:
+        return False
+    if lowered[-1] in _LAST_NAME_STOPWORDS:
+        return False
+    return not any(
+        token in {"registry", "wedding", "baby", "shower"}
+        for token in lowered
+    )
+
+
+def _name_pairs(text: str) -> List[Tuple[str, str]]:
+    """Couple-name pairs ('A B & C D', 'A & C D') found in text."""
+    pairs: List[Tuple[str, str]] = []
+    seen = set()
+
+    def _add(first: str, second: str) -> None:
+        first = _clean_person_name(first)
+        second = _clean_person_name(second)
+        if not (_valid_person_name(first) and _valid_person_name(second)):
+            return
+        key = (first.lower(), second.lower())
+        if key not in seen:
+            seen.add(key)
+            pairs.append((first, second))
+
+    for match in re.finditer(
+        rf"\b({_FULL_NAME})\s*(?:&|and)\s*({_FULL_NAME})\b", text or ""
+    ):
+        _add(match.group(1), match.group(2))
+    for match in re.finditer(
+        rf"\b({_NAME_TOKEN})\s*(?:&|and)\s*({_NAME_TOKEN})\s+({_NAME_TOKEN})\b",
+        text or "",
+    ):
+        _add(
+            f"{match.group(1)} {match.group(3)}",
+            f"{match.group(2)} {match.group(3)}",
+        )
+    return pairs
+
+
+def _single_names(text: str) -> List[str]:
+    """Single registrant names from 'X Y Registry' style text."""
+    names: List[str] = []
+    patterns = [
+        rf"\b({_FULL_NAME})(?:['’]s)?\s+(?:baby\s+)?registry\b",
+        rf"(?i:registry\s+for)\s+({_FULL_NAME})\b",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, text or ""):
+            name = _clean_person_name(match.group(1))
+            if _valid_person_name(name) and name not in names:
+                names.append(name)
+    return names
+
+
+def _name_in_text(name: str, text: str) -> bool:
+    """True when a known name appears as a phrase in page text."""
+    if not name:
+        return False
+    return bool(
+        re.search(rf"\b{re.escape(name.lower())}\b", (text or "").lower())
+    )
+
+
+def _extract_registry_names(
+    priority_text: str,
+    full_text: str,
+    subject_names: List[str],
+    known_partners: List[str],
+) -> Tuple[str, str]:
+    """Registrant/co-registrant names from a registry detail page.
+
+    Heading/title text is preferred. A pair naming the subject
+    wins over an unrelated pair elsewhere on the page; known
+    subject/partner phrases are the fallback when the page does
+    not render a clean couple heading.
+    """
+    scored_pairs: List[Tuple[int, str, str]] = []
+    for priority, text in ((1, priority_text), (0, full_text)):
+        for first, second in _name_pairs(text):
+            score = priority
+            if pv.name_agreement(subject_names, [first]) != "none":
+                score += 4
+            if pv.name_agreement(subject_names, [second]) != "none":
+                score += 4
+            if pv.name_agreement(known_partners, [first]) != "none":
+                score += 2
+            if pv.name_agreement(known_partners, [second]) != "none":
+                score += 2
+            scored_pairs.append((score, first, second))
+    agreeing = [pair for pair in scored_pairs if pair[0] >= 4]
+    if agreeing:
+        _score, first, second = max(agreeing, key=lambda pair: pair[0])
+        return first, second
+
+    subject = next(
+        (name for name in subject_names if _name_in_text(name, full_text)),
+        "",
+    )
+    if subject:
+        partner = next(
+            (
+                name for name in known_partners
+                if _name_in_text(name, full_text)
+            ),
+            "",
+        )
+        return subject, partner
+
+    if scored_pairs:
+        _score, first, second = max(scored_pairs, key=lambda pair: pair[0])
+        return first, second
+
+    singles: List[Tuple[int, str]] = []
+    for priority, text in ((1, priority_text), (0, full_text)):
+        for name in _single_names(text):
+            score = priority
+            if pv.name_agreement(subject_names, [name]) != "none":
+                score += 4
+            singles.append((score, name))
+    if singles:
+        _score, name = max(singles, key=lambda item: item[0])
+        return name, ""
+    return "", ""
+
+
+def _extract_event_date(text: str) -> Tuple[Optional[str], str]:
+    """Best event date from detail text, keyword-context ranked."""
+    candidates: List[Tuple[int, int, Optional[str], str]] = []
+    patterns = [
+        r"\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b",
+        r"\b\d{4}-\d{1,2}-\d{1,2}\b",
+        r"\b(?:January|February|March|April|May|June|July|August|"
+        r"September|October|November|December|Jan\.?|Feb\.?|Mar\.?|"
+        r"Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|"
+        r"Dec\.?)\s+\d{1,2}(?:st|nd|rd|th)?,\s*\d{4}\b",
+    ]
+    keywords = (
+        "wedding", "due", "event", "shower", "date", "celebration",
+        "married", "arrival",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, text or "", re.IGNORECASE):
+            raw = match.group(0)
+            iso = _iso_date_any(raw)
+            if not iso:
+                continue
+            context = (text or "")[
+                max(0, match.start() - 80):match.end() + 80
+            ].lower()
+            score = sum(1 for word in keywords if word in context)
+            candidates.append((score, -match.start(), iso, raw))
+    if not candidates:
+        return None, ""
+    _score, _neg_start, iso, raw = max(candidates)
+    return iso, raw
+
+
+def _extract_location(
+    text: str,
+    subject_cities: List[str],
+    subject_states: List[str],
+) -> Dict[str, str]:
+    """City/state from detail text: explicit, then subject phrases."""
+    for match in re.finditer(
+        r"\b([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3}),\s*([A-Z]{2})\b",
+        text or "",
+    ):
+        city, state = match.group(1).strip(), match.group(2)
+        if state in _ABBR_SET and city.lower() not in _FIRST_NAME_STOPWORDS:
+            return {
+                "city": city, "state": state,
+                "raw": f"{city}, {state}",
+            }
+    lowered = (text or "").lower()
+    city_found = next(
+        (city for city in subject_cities if _name_in_text(city, text)),
+        "",
+    )
+    state_found = ""
+    state_names = {abbr: name for name, abbr in _STATE_ABBR.items()}
+    for abbr in subject_states:
+        abbr = (abbr or "").upper()
+        state_name = state_names.get(abbr, "")
+        if state_name and _name_in_text(state_name, text):
+            state_found = abbr
+            break
+        if city_found and re.search(
+            rf"{re.escape(city_found)}\s*,\s*{abbr}\b",
+            text or "", re.IGNORECASE,
+        ):
+            state_found = abbr
+            break
+    if not state_found:
+        for state_name, abbr in _STATE_ABBR.items():
+            if re.search(rf"\b{re.escape(state_name)}\b", lowered):
+                state_found = abbr
+                break
+    raw = ", ".join(part for part in (city_found, state_found) if part)
+    return {"city": city_found, "state": state_found, "raw": raw}
+
+
+def parse_registry_detail_html(
+    html: str,
+    direct_url: str,
+    subject_names: Optional[List[str]] = None,
+    subject_cities: Optional[List[str]] = None,
+    subject_states: Optional[List[str]] = None,
+    known_partners: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Parse one direct-fetched registry detail page.
+
+    Detail pages are retailer/Knot/Bump pages rather than the
+    finder tables, so names, event date, and location are read
+    from headings/title/body text. The result carries the same
+    fields as a search result and still goes through
+    ``corroborate_registry`` before anything fans out.
+    """
+    soup = _soup(html)
+    priority_parts: List[str] = []
+    if soup.title:
+        priority_parts.append(soup.title.get_text(" ", strip=True))
+    meta = soup.find("meta", attrs={"property": "og:title"})
+    if meta and meta.get("content"):
+        priority_parts.append(str(meta["content"]))
+    for tag in soup.find_all(["h1", "h2", "h3"]):
+        priority_parts.append(tag.get_text(" ", strip=True))
+    priority_text = " ".join(part for part in priority_parts if part)
+    full_text = " ".join(soup.get_text(" ", strip=True).split())
+    registrant, co_registrant = _extract_registry_names(
+        priority_text, full_text,
+        subject_names or [], known_partners or [],
+    )
+    event_date, event_raw = _extract_event_date(
+        f"{priority_text} {full_text}"
+    )
+    location = _extract_location(
+        full_text, subject_cities or [], subject_states or []
+    )
+    host = urlparse(direct_url or "").netloc.lower()
+    lowered = f"{direct_url} {full_text}".lower()
+    if "thebump" in host:
+        source, registry_type = "thebump", "baby"
+    elif "theknot" in host:
+        source, registry_type = "theknot", "wedding"
+    elif any(word in lowered for word in ("baby", "due date", "shower")):
+        source, registry_type = "registry", "baby"
+    elif "wedding" in lowered or "married" in lowered:
+        source, registry_type = "registry", "wedding"
+    else:
+        source, registry_type = "registry", "gift"
+    return {
+        "source": source,
+        "registry_type": registry_type,
+        "registrant": registrant,
+        "co_registrant": co_registrant,
+        "event_date": event_date,
+        "event_date_raw": event_raw,
+        "location_raw": location["raw"],
+        "location_city": location["city"],
+        "location_state": location["state"],
+        "registry_url": direct_url,
+        "record_url": direct_url,
+        "website_url": "",
+    }
+
+
+def _verification_for_registry(
+    registry: Dict[str, Any], verdict: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Verification block in the shape enrichers/leads docs consume."""
+    verified = bool(verdict.get("verified"))
+    reasons = [str(r) for r in verdict.get("reasons") or []]
+    name_agreement = "exact" if registry.get("subject_role") else "none"
+    verdict_obj: Dict[str, Any] = {
+        "verified": verified,
+        "name_agreement": name_agreement,
+        "tier": None,
+        "score": 1.0 if verified else 0.0,
+        "corroborators": reasons if verified else [],
+        "anchors_matched": reasons if verified else [],
+        "anchors_contradicted": [] if verified else reasons,
+        "anchors_unchecked": [],
+        "rejects": [] if verified else reasons,
+        "reasons": reasons,
+    }
+    lead_name = " & ".join(
+        name for name in (
+            registry.get("registrant"), registry.get("co_registrant")
+        ) if name
+    ) or "direct registry"
+    return {
+        "verified": verified,
+        "ambiguous": False,
+        "chosen_verdict": verdict_obj if verified else None,
+        "detail_verdict": verdict_obj,
+        "candidate_verdicts": [verdict_obj],
+        "leads": [{
+            "name": lead_name,
+            "age": None,
+            "city": registry.get("location_city"),
+            "state": registry.get("location_state"),
+            "verdict": verdict_obj,
+        }],
+    }
+
+
+def _direct_fetch_registry(
+    result: Dict[str, Any],
+    direct_url: str,
+    subject_names: List[str],
+    subject_cities: List[str],
+    subject_states: List[str],
+    known_partners: List[str],
+) -> Dict[str, Any]:
+    """Fetch a stored registry URL directly; corroborate, never search."""
+    result.update({
+        "direct_fetch": True,
+        "direct_url": direct_url,
+        "record_url": direct_url,
+    })
+    try:
+        html = _fetch_cdp(direct_url, timeout_ms=45000, detail=True)
+    except Exception as exc:  # noqa: BLE001 - direct fetch must not raise
+        html = None
+        result["source_errors"]["direct"] = str(exc)
+    if not html or _is_interstitial(html):
+        reason = (
+            "direct registry fetch failed"
+            if not html else
+            "bot-check page did not clear in the real browser"
+        )
+        verdict = {
+            "verified": False, "fetch_failed": True, "reasons": [reason],
+        }
+        result["direct_verdict"] = verdict
+        result["verification"] = _verification_for_registry({}, verdict)
+        result["error"] = reason
+        return result
+
+    registry = parse_registry_detail_html(
+        html, direct_url, subject_names, subject_cities,
+        subject_states, known_partners,
+    )
+    if not (registry.get("registrant") or registry.get("co_registrant")):
+        verdict = {
+            "verified": False, "fetch_failed": False,
+            "reasons": [
+                "direct-fetched registry page did not name a registrant"
+            ],
+        }
+        result["direct_verdict"] = verdict
+        result["verification"] = _verification_for_registry(registry, verdict)
+        return result
+
+    corroborate_registry(
+        registry, subject_names, subject_cities,
+        subject_states, known_partners,
+    )
+    verified = bool(registry.get("corroborated"))
+    verdict = {
+        "verified": verified, "fetch_failed": False,
+        "reasons": list(registry.get("corroboration_reasons") or []),
+    }
+    result["registries"] = [registry]
+    result["knot_count"] = 1 if registry.get("source") == "theknot" else 0
+    result["bump_count"] = 1 if registry.get("source") == "thebump" else 0
+    result["direct_verdict"] = verdict
+    result["verification"] = _verification_for_registry(registry, verdict)
+    return result
 
 
 def parse_knot_html(html: str) -> List[Dict[str, Any]]:
@@ -347,11 +779,14 @@ def _page_content(page: Any, attempts: int = 5) -> str:
     raise last_exc  # type: ignore[misc]
 
 
-def _fetch_cdp(url: str, timeout_ms: int = 60000) -> Optional[str]:
+def _fetch_cdp(
+    url: str, timeout_ms: int = 60000, detail: bool = False
+) -> Optional[str]:
     """Fetch a registry page via Mat's real Chrome; tab closed after.
 
-    Waits for the results table (or the "matches" count) rather
-    than a fixed delay, polling through any bot-check page.
+    Search pages wait for the results table (or the "matches"
+    count); detail pages wait for rendered body text. Both poll
+    through any bot-check page rather than using a fixed delay.
     """
     try:
         from chrome_cdp import ChromeSession
@@ -371,7 +806,15 @@ def _fetch_cdp(url: str, timeout_ms: int = 60000) -> Optional[str]:
                 html = _page_content(page)
                 if _is_interstitial(html):
                     continue
-                if "matches" in html.lower() or "<table" in html.lower():
+                if detail:
+                    text_len = len(
+                        " ".join(
+                            _soup(html).get_text(" ", strip=True).split()
+                        )
+                    )
+                    if text_len > 200:
+                        break
+                elif "matches" in html.lower() or "<table" in html.lower():
                     break
             page.wait_for_timeout(1500)
             return _page_content(page)
@@ -385,12 +828,16 @@ def search_registries(
     city: Optional[str] = None,
     state: Optional[str] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search The Knot + The Bump registries for a person.
 
-    Returns every result with a deterministic corroboration
-    verdict. Only corroborated registries may fan out; the rest
-    are namesake leads for a review Document.
+    With ``direct_url`` (a stored registry record URL) the
+    finder searches are skipped: that page is fetched directly
+    and still corroborated against the subject before it may
+    fan out. Returns every result with a deterministic
+    corroboration verdict. Only corroborated registries may fan
+    out; the rest are namesake leads for a review Document.
 
     Returns:
         Dict with registries (annotated), counts per source,
@@ -416,6 +863,9 @@ def search_registries(
         "source_errors": {},
         "error": None,
         "name_parts": parts,
+        "direct_fetch": bool(direct_url),
+        "direct_url": direct_url,
+        "record_url": direct_url,
     }
     if not (first and last):
         result["error"] = "first and last name required"
@@ -430,6 +880,12 @@ def search_registries(
     if state and state not in subject_states:
         subject_states.append(state)
     known_partners = list(facts.relative_names or [])
+
+    if direct_url:
+        return _direct_fetch_registry(
+            result, direct_url, subject_names, subject_cities,
+            subject_states, known_partners,
+        )
 
     registries: List[Dict[str, Any]] = []
     try:

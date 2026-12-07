@@ -589,6 +589,106 @@ def _search_and_report(browser: Any, query: str, prefer_state: str = "Indiana") 
     return last_error
 
 
+def fetch_report_by_url(direct_url: str) -> Dict[str, Any]:
+    """Fetch a parcel report directly from its stored report URL.
+
+    The portal path is recovered from the URL (the report URL
+    Beacon redirects through); the parcel ID is recovered from
+    the path tail when present.
+    """
+    from urllib.parse import urlparse
+
+    parsed = urlparse(direct_url or "")
+    portal_url = parsed.path or ""
+    if parsed.query:
+        portal_url = f"{portal_url}?{parsed.query}"
+    tail = portal_url.rstrip("/").rsplit("/", 1)[-1]
+    parcel_id = tail if re.search(r"\d", tail or "") else ""
+    try:
+        from chrome_cdp import ChromeSession
+
+        with ChromeSession() as browser:
+            return _fetch_report_with(browser, parcel_id, portal_url)
+    except Exception:
+        return _fetch_report_with(None, parcel_id, portal_url)
+
+
+def _tokens(text: str) -> set:
+    """Lowercase alphanumeric tokens of a name/address string."""
+    return {
+        t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t
+    }
+
+
+def direct_fetch(
+    direct_url: str,
+    expect_name: str = "",
+    expect_street: str = "",
+) -> Dict[str, Any]:
+    """Direct-fetch a stored Beacon report URL; verify, never search.
+
+    The fetched parcel must still corroborate the lookup: an
+    expected owner name needs first+last token agreement with
+    the parcel owner, an expected street needs its house
+    number + a street token in the parcel address. A
+    contradicting parcel returns ``no_match`` with a
+    ``direct_verdict`` so the caller flags the URL suspect.
+    """
+    report = fetch_report_by_url(direct_url)
+    result: Dict[str, Any] = {
+        "direct_fetch": True,
+        "direct_url": direct_url,
+        "record_url": report.get("report_url") or direct_url,
+        "parcels": [],
+    }
+    if report.get("status") != "success":
+        result.update({
+            "status": report.get("status") or "error",
+            "error": report.get("error") or "direct report fetch failed",
+            "direct_verdict": {
+                "verified": False,
+                "reasons": ["direct-fetched report could not be read"],
+            },
+        })
+        return result
+    reasons: List[str] = []
+    verified = True
+    if expect_name:
+        owner = ((report.get("owner") or {}).get("name") or "")
+        want = _tokens(expect_name)
+        have = _tokens(owner)
+        if len(want) >= 2 and want <= have:
+            reasons.append("parcel owner matches expected name")
+        else:
+            verified = False
+            reasons.append(
+                f"parcel owner '{owner}' does not match '{expect_name}'"
+            )
+    if expect_street:
+        street = ((report.get("address") or {}).get("street") or "")
+        want = _tokens(extract_street_address(expect_street) or expect_street)
+        have = _tokens(street)
+        numbers = {t for t in want if t.isdigit()}
+        if want and numbers <= have and len(want & have) >= 2:
+            reasons.append("parcel street matches expected address")
+        else:
+            verified = False
+            reasons.append(
+                f"parcel street '{street}' does not match '{expect_street}'"
+            )
+    result["direct_verdict"] = {"verified": verified, "reasons": reasons}
+    if not verified:
+        result["status"] = "no_match"
+        result["error"] = (
+            "Direct-fetched parcel failed verification: "
+            + "; ".join(reasons)
+        )
+        return result
+    result["status"] = "success"
+    result["parcel"] = report
+    return result
+
+
 def search_by_name(name: str) -> Dict[str, Any]:
     """Search Beacon by owner name; returns the best parcel's full report.
 

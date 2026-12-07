@@ -86,6 +86,7 @@ class MarriageRecord:
             "page": self.page,
             "officiant": self.officiant,
             "detail_url": self.detail_url,
+            "record_url": self.detail_url,
         }
 
 
@@ -264,6 +265,69 @@ def record_spouse(
     if subject_idx is None:
         return None
     return applicants[1 - subject_idx]
+
+
+def fetch_record(
+    direct_url: str | None = None,
+    license_id: str | None = None,
+    *,
+    timeout: float = 30.0,
+) -> MarriageRecord:
+    """Fetch one license record directly by URL or LicenseID.
+
+    Direct-fetch path (Track I1): no search session is started;
+    the detail page is fetched and parsed. Applicants and the
+    marriage date are read from the detail page labels when
+    present. The caller still name-matches the record against
+    the subject before trusting it.
+
+    Raises:
+        MLPLError: No LicenseID could be determined, or the
+            detail page could not be fetched.
+    """
+    resolved_id = (license_id or "").strip()
+    if not resolved_id and direct_url:
+        match = re.search(r"[?&](?:LicenseID|ID)=(\d+)", direct_url)
+        if match:
+            resolved_id = match.group(1)
+    if not resolved_id:
+        raise MLPLError("no LicenseID in direct_url; cannot direct-fetch")
+    with httpx.Client(
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+        timeout=timeout,
+    ) as client:
+        try:
+            resp = client.get(DETAIL_URL, params={"LicenseID": resolved_id})
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise MLPLError(f"MLPL detail fetch failed: {exc}") from exc
+    detail = _parse_detail_page(resp.text, resolved_id)
+    tree = lxml_html.fromstring(resp.text)
+    flat = re.sub(r"\s+", " ", tree.text_content())
+
+    def _field(label: str) -> str | None:
+        match = re.search(
+            rf"{re.escape(label)}\s*:?\s*([^:]+?)(?=\s*(?:Marriage Date|County Issued|Book|Page|Applicant 1|Applicant 2|Official Title|Clerk of|Marriage License No|Back to|Return to|Print)\s*:?|$)",
+            flat,
+        )
+        if not match:
+            return None
+        value = match.group(1).strip()
+        return value or None
+
+    date_match = re.search(r"Marriage Date\s*:?\s*(\d{2}/\d{2}/\d{4})", flat)
+    return MarriageRecord(
+        license_id=resolved_id,
+        applicant1=_field("Applicant 1") or "",
+        applicant2=_field("Applicant 2") or "",
+        marriage_date=date_match.group(1) if date_match else None,
+        county=_field("County Issued"),
+        license_number=detail.get("license_number"),
+        book=detail.get("book"),
+        page=detail.get("page"),
+        officiant=detail.get("officiant"),
+    )
 
 
 def search_licenses(

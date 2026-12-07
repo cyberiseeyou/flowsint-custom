@@ -213,6 +213,8 @@ class LookupOutcome:
     detail_url: str | None = None
     error: str | None = None
     verification: dict | None = None
+    direct_fetch: bool = False
+    direct_url: str | None = None
 
     def to_dict(self) -> dict:
         """Convert the lookup outcome into a JSON-serializable dictionary.
@@ -2956,19 +2958,27 @@ def _tps_facts(
     query_age: int | None = None,
     subject_facts: dict | None = None,
 ) -> pv.SubjectFacts:
-    """Subject facts for TPS verification from query args or a facts dict."""
+    """Subject facts for TPS verification from query args or a facts dict.
+
+    The query name's middle tokens are anchors too: a query for
+    "Farrah L Johnson" must reject a "Farrah E Johnson" card.
+    """
+    parts = _name_parts(query_name)
+    query_middles = [p.title() if len(p) > 1 else p.upper()
+                     for p in parts[1:-1]] if len(parts) >= 3 else []
     if subject_facts:
         facts = pv.SubjectFacts.from_dict(subject_facts)
         if not (facts.first and facts.last):
-            parts = _name_parts(query_name)
             facts.first = facts.first or (parts[0] if parts else "")
             facts.last = facts.last or (parts[-1] if len(parts) >= 2 else "")
+        if not facts.middle_names and query_middles:
+            facts.middle_names = query_middles
         return facts
-    parts = _name_parts(query_name)
     city, state = _location_parts(query_location)
     return pv.SubjectFacts.from_dict({
         "first": parts[0] if parts else "",
         "last": parts[-1] if len(parts) >= 2 else "",
+        "middle_names": query_middles,
         "age": query_age,
         "cities": [city] if city else [],
         "states": [state] if state else [],
@@ -2979,12 +2989,20 @@ def _verification_candidate(candidate: Candidate) -> dict:
     """Adapt a TPS search Candidate to verifier fields."""
     cities: list[str] = []
     states: list[str] = []
+    places: list[dict] = []
+    if candidate.current_city or candidate.current_state:
+        places.append({
+            "city": candidate.current_city,
+            "state": candidate.current_state,
+        })
     if candidate.current_city:
         cities.append(candidate.current_city)
     if candidate.current_state:
         states.append(candidate.current_state)
     for prior in candidate.prior_locations or []:
         city, state = _location_parts(prior)
+        if city or state:
+            places.append({"city": city, "state": state})
         if city:
             cities.append(city)
         if state:
@@ -2994,14 +3012,18 @@ def _verification_candidate(candidate: Candidate) -> dict:
         "aliases": [],
         "age": candidate.age,
         "birth_year": None,
+        "birth_month": None,
         "cities": cities,
         "states": states,
+        "places": places,
+        "addresses": [],
         "streets": [],
         "phones": [],
         "emails": [],
         "partial_phones": [],
         "partial_emails": [],
         "relatives": list(candidate.relatives_preview or []),
+        "employment": [],
     }
 
 
@@ -3010,24 +3032,37 @@ def _verification_person(person: dict) -> dict:
     cities: list[str] = []
     states: list[str] = []
     streets: list[str] = []
+    places: list[dict] = []
+    address_dicts: list[dict] = []
     addresses = []
     if person.get("current_address"):
         addresses.append(person["current_address"])
     addresses.extend(person.get("previous_addresses") or [])
     for addr in addresses:
         if isinstance(addr, dict):
-            if addr.get("city"):
-                cities.append(str(addr["city"]))
-            if addr.get("state"):
-                states.append(str(addr["state"]))
-            if addr.get("street"):
-                streets.append(str(addr["street"]))
+            city = str(addr["city"]) if addr.get("city") else None
+            state = str(addr["state"]) if addr.get("state") else None
+            street = str(addr["street"]) if addr.get("street") else None
+            if city:
+                cities.append(city)
+            if state:
+                states.append(state)
+            if street:
+                streets.append(street)
+            if city or state:
+                places.append({"city": city, "state": state})
+            address_dicts.append({
+                "street": street, "city": city, "state": state,
+                "zip": addr.get("zip"),
+            })
         elif addr:
             city, state = _location_parts(str(addr))
             if city:
                 cities.append(city)
             if state:
                 states.append(state)
+            if city or state:
+                places.append({"city": city, "state": state})
 
     def _values(items: object, key: str) -> list[str]:
         out: list[str] = []
@@ -3041,26 +3076,49 @@ def _verification_person(person: dict) -> dict:
         return out
 
     birth_year = None
+    birth_month = None
     born = person.get("born")
     if born:
         m = re.search(r"(\d{4})", str(born))
         if m:
             birth_year = int(m.group(1))
+        month_match = re.search(
+            r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)",
+            str(born).lower(),
+        )
+        if month_match:
+            birth_month = {
+                "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5,
+                "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10,
+                "nov": 11, "dec": 12,
+            }[month_match.group(1)]
     relatives = _values(person.get("possible_relatives"), "name")
     relatives += _values(person.get("possible_associates"), "name")
+    employment: list[dict] = []
+    for item in person.get("employment") or person.get("jobs") or []:
+        if isinstance(item, dict):
+            name = item.get("employer") or item.get("name") or item.get("company")
+            if name:
+                employment.append({"employer": str(name)})
+        elif item:
+            employment.append({"employer": str(item)})
     return {
         "name": person.get("name") or person.get("canonical_name") or "",
         "aliases": list(person.get("aliases") or []),
         "age": person.get("age"),
         "birth_year": birth_year,
+        "birth_month": birth_month,
         "cities": cities,
         "states": states,
+        "places": places,
+        "addresses": address_dicts,
         "streets": streets,
         "phones": _values(person.get("phones"), "number"),
         "emails": _values(person.get("emails"), "email"),
         "partial_phones": [],
         "partial_emails": [],
         "relatives": relatives,
+        "employment": employment,
     }
 
 
@@ -3072,44 +3130,44 @@ def verify_tps_candidates(
     query_age: int | None = None,
     subject_facts: dict | None = None,
 ) -> dict:
-    """Verify TPS candidates under the TPS auto-selection rule.
+    """Verify TPS candidates against the hardened person gate.
 
-    A candidate is selectable only with name agreement (exact
-    first+last, or nickname-formal equivalence) AND at least one
-    corroborator: age/birth-year match, location match, partial
-    or full identifier corroboration, relative/street overlap —
-    or being the ONLY name-agreeing candidate without a hard
-    reject (TPS search is name+location filtered, so a sole
-    exact-name result is itself evidence; the basis is recorded
-    in the verdict). Hard rejects (name mismatch, age/birth-year
-    conflict) always block selection. When two selectable
+    A candidate is selectable only when the anchored gate verifies
+    it (see person_verification.verify_candidate): name agreement
+    without a middle-name conflict, tiered corroboration (a
+    strong anchor match when the seed carries strong anchors),
+    and zero anchor contradictions. There is no sole-candidate
+    bypass — a lone exact-name result that matches no anchor is
+    a lead for the investigator, not a match. When two verified
     candidates score within 0.15, selection is ambiguous and no
     candidate is chosen.
 
     Returns:
         Dict with chosen_index (0-based or None), ambiguous,
-        verdicts (per candidate), and the SubjectFacts used.
+        verdicts (per candidate), leads (name-agreeing but
+        unverified candidates with verdicts), and the
+        SubjectFacts used.
     """
     facts = _tps_facts(query_name, query_location, query_age, subject_facts)
     verdicts = [
         pv.verify_candidate(facts, _verification_candidate(candidate))
         for candidate in candidates
     ]
-    agreeing = [
-        i for i, v in enumerate(verdicts)
-        if v["name_agreement"] != "none" and not v["rejects"]
+    selectable = [
+        i for i, verdict in enumerate(verdicts) if verdict["verified"]
     ]
-    selectable: list[int] = []
-    for i, verdict in enumerate(verdicts):
-        if verdict["verified"]:
-            selectable.append(i)
-        elif i in agreeing and len(agreeing) == 1:
-            verdict["verified"] = True
-            verdict["corroborators"].append("only_exact_name_candidate")
-            verdict["reasons"].append(
-                "only exact-name candidate in the TPS results"
-            )
-            selectable.append(i)
+    leads = [
+        {
+            "index": i,
+            "name": candidates[i].name or "",
+            "age": candidates[i].age,
+            "city": candidates[i].current_city,
+            "state": candidates[i].current_state,
+            "verdict": verdict,
+        }
+        for i, verdict in enumerate(verdicts)
+        if not verdict["verified"] and verdict["name_agreement"] != "none"
+    ]
     chosen_index: int | None = None
     ambiguous = False
     if len(selectable) == 1:
@@ -3126,6 +3184,7 @@ def verify_tps_candidates(
         "chosen_index": chosen_index,
         "ambiguous": ambiguous,
         "verdicts": verdicts,
+        "leads": leads,
         "facts": facts,
     }
 
@@ -3140,10 +3199,10 @@ def select_best_candidate(
 ) -> tuple[Candidate | None, int | None, list[CandidateScore]]:
     """Select the verified candidate, if exactly one is selectable.
 
-    Selection is gated by verify_tps_candidates: name agreement
-    plus corroboration (or sole exact-name candidate) is required,
-    hard rejects block selection, and two selectable candidates
-    within the ambiguity margin yield no selection. The legacy
+    Selection is gated by verify_tps_candidates: only a candidate
+    the anchored gate verifies may be selected (no sole-candidate
+    bypass), hard rejects block selection, and two verified
+    candidates within the ambiguity margin yield no selection. The legacy
     relevance scores are still returned for candidate-card
     emission; when the verified candidate was excluded from them
     by the exact-age filter, its score entry is appended so
@@ -3280,22 +3339,30 @@ def _ensure_chrome(fn):
     def wrapper(self, *args, **kwargs):
         if self._cdp_browser is not None:
             return fn(self, *args, **kwargs)
-        try:
-            from chrome_cdp import ChromeSession
-
-            session = ChromeSession()
-            browser = session.__enter__()
-        except Exception:
-            self._cdp_browser = None
-            return fn(self, *args, **kwargs)
-        self._cdp_browser = browser
-        try:
-            return fn(self, *args, **kwargs)
-        finally:
-            self._cdp_browser = None
-            session.__exit__(None, None, None)
+        # Sync Playwright cannot start inside a running event
+        # loop (host API); run the whole session off-loop.
+        return _run_sync_off_loop(_ensure_chrome_inner, fn, self,
+                                  args, kwargs)
 
     return wrapper
+
+
+def _ensure_chrome_inner(fn, self, args, kwargs):
+    """Open a ChromeSession and run ``fn`` inside it (off-loop)."""
+    try:
+        from chrome_cdp import ChromeSession
+
+        session = ChromeSession()
+        browser = session.__enter__()
+    except Exception:
+        self._cdp_browser = None
+        return fn(self, *args, **kwargs)
+    self._cdp_browser = browser
+    try:
+        return fn(self, *args, **kwargs)
+    finally:
+        self._cdp_browser = None
+        session.__exit__(None, None, None)
 
 
 class TruePeopleSearch:
@@ -4734,6 +4801,7 @@ class TruePeopleSearch:
         display_candidates: bool = False,
         list_only: bool = False,
         subject_facts: dict | None = None,
+        direct_url: str | None = None,
     ) -> LookupOutcome:
         """Execute end-to-end person lookup including search, scoring, selection, and detail retrieval.
 
@@ -4759,6 +4827,13 @@ class TruePeopleSearch:
             subject_facts: Known subject facts (SubjectFacts
                 fields) used to corroborate candidates. Defaults
                 to None (query name/location/age only).
+            direct_url: Stored TPS person profile URL to fetch
+                directly, skipping search and candidate matching.
+                The fetched record still faces the full
+                person-verification gate; a contradicting record
+                ends ``no_match`` with the verdict recorded so
+                the caller can flag the URL suspect. Defaults to
+                None (normal search).
 
         Returns:
             Comprehensive LookupOutcome containing candidates, scores, and person details.
@@ -4775,6 +4850,15 @@ class TruePeopleSearch:
         subject_name = (subject_name or "").strip()
         if not subject_name:
             raise ValueError("subject_name is required unless prompt_for_missing=True")
+
+        if direct_url:
+            return self._lookup_direct(
+                subject_name,
+                direct_url=direct_url,
+                citystatezip=citystatezip,
+                query_age=query_age,
+                subject_facts=subject_facts,
+            )
 
         search = self.search(
             subject_name,
@@ -4873,6 +4957,7 @@ class TruePeopleSearch:
             "ambiguous": verification["ambiguous"],
             "chosen_verdict": chosen_verdict,
             "candidate_verdicts": verification["verdicts"],
+            "leads": verification.get("leads") or [],
         }
 
         if selected is None:
@@ -4903,7 +4988,7 @@ class TruePeopleSearch:
                     "card_verdict": chosen_verdict,
                     "detail_verdict": detail_verdict,
                 }
-            if detail_verdict["name_agreement"] == "none" or detail_verdict["rejects"]:
+            if not detail_verdict["verified"]:
                 outcome.match_status = "no_match"
                 outcome.error = (
                     "Detail page failed person re-verification: "
@@ -4934,6 +5019,118 @@ class TruePeopleSearch:
                 )
                 outcome.match_found = False
 
+        return outcome
+
+    def _lookup_direct(
+        self,
+        subject_name: str,
+        *,
+        direct_url: str,
+        citystatezip: str | None = None,
+        query_age: int | None = None,
+        subject_facts: dict | None = None,
+    ) -> LookupOutcome:
+        """Fetch a stored TPS profile URL directly; verify, never search.
+
+        Skips the search + candidate matching entirely: the
+        stored record's detail page is fetched and the parsed
+        person faces the full person-verification gate. A
+        contradicting record ends ``no_match`` with the verdict
+        in ``verification.detail_verdict`` so the caller flags
+        the URL suspect.
+        """
+        outcome = LookupOutcome(
+            tool_name=self.TOOL_NAME,
+            query_name=subject_name,
+            query_location=citystatezip,
+            search_url=direct_url,
+            direct_fetch=True,
+            direct_url=direct_url,
+        )
+        selected = Candidate(
+            name=subject_name,
+            age=query_age,
+            current_city=None,
+            current_state=None,
+            detail_url=direct_url,
+        )
+        outcome.selected_candidate = selected
+        outcome.selected_index = 1
+        outcome.selection_method = "direct_fetch"
+        outcome.candidates = [selected]
+        self._attach_detail(
+            outcome,
+            selected,
+            subject_name=subject_name,
+            searched_location=citystatezip,
+        )
+        if outcome.match_status != "selected" or not outcome.person:
+            outcome.match_found = False
+            outcome.verification = {
+                "verified": False,
+                "ambiguous": False,
+                "chosen_verdict": None,
+                "candidate_verdicts": [],
+                "detail_verdict": {
+                    "verified": False,
+                    "score": 0.0,
+                    "name_agreement": "none",
+                    "corroborators": [],
+                    "rejects": ["detail_fetch_failed"],
+                    "reasons": [
+                        outcome.error
+                        or "direct-fetched record could not be read"
+                    ],
+                    "anchors_matched": [],
+                    "anchors_contradicted": [],
+                    "anchors_unchecked": [],
+                    "contradictions": [],
+                },
+            }
+            return outcome
+        # Keep the synthetic candidate truthful for downstream
+        # candidate reporting.
+        person = outcome.person
+        selected.name = (
+            person.get("canonical_name") or person.get("name") or subject_name
+        )
+        if person.get("age"):
+            try:
+                selected.age = int(person["age"])
+            except (TypeError, ValueError):
+                pass
+        current = person.get("current_address") or {}
+        if isinstance(current, dict):
+            selected.current_city = current.get("city")
+            selected.current_state = current.get("state")
+        facts = _tps_facts(
+            subject_name,
+            query_location=citystatezip,
+            query_age=query_age,
+            subject_facts=subject_facts,
+        )
+        detail_verdict = pv.verify_candidate(facts, _verification_person(person))
+        outcome.verification = {
+            "verified": bool(detail_verdict["verified"]),
+            "ambiguous": False,
+            "chosen_verdict": detail_verdict if detail_verdict["verified"] else None,
+            "candidate_verdicts": [detail_verdict],
+            "detail_verdict": detail_verdict,
+        }
+        if outcome.structured_document is not None:
+            outcome.structured_document["verification"] = {
+                "detail_verdict": detail_verdict,
+                "direct_fetch": True,
+            }
+        if not detail_verdict["verified"]:
+            outcome.match_status = "no_match"
+            outcome.error = (
+                "Direct-fetched record failed person verification: "
+                + "; ".join(detail_verdict["reasons"])
+            )
+            outcome.match_found = False
+            outcome.person = None
+            return outcome
         return outcome
 
     def _attach_detail(
@@ -5008,6 +5205,9 @@ class TruePeopleSearch:
         )
 
         outcome.person = person
+        if isinstance(person, dict) and outcome.detail_url:
+            person.setdefault("detail_url", outcome.detail_url)
+            person.setdefault("record_url", outcome.detail_url)
         outcome.structured_document = structured_doc
         outcome.match_status = "selected"
 
@@ -5617,6 +5817,26 @@ def save_email_outcome(outcome: EmailOutcome, capture_dir: Path) -> Path:
     return path
 
 
+def _run_sync_off_loop(fn, *args, **kwargs):
+    """Run a sync-Playwright callable off any running event loop.
+
+    The host API serves requests from an asyncio event loop;
+    Playwright's sync API refuses to start inside a running
+    loop ("Sync API inside the asyncio loop"). When a loop is
+    running in this thread, execute ``fn`` on a worker thread
+    (which has no running loop) and return its result.
+    """
+    import asyncio
+    import concurrent.futures
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn(*args, **kwargs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn, *args, **kwargs).result()
+
+
 def _run_with_chrome(client: TruePeopleSearch, fn):
     """Run a client call inside a Chrome session.
 
@@ -5626,6 +5846,10 @@ def _run_with_chrome(client: TruePeopleSearch, fn):
     to the standalone StealthyFetcher profile. A failure inside fn is
     NOT retried — only session-open failures fall back.
     """
+    return _run_sync_off_loop(_run_with_chrome_inner, client, fn)
+
+
+def _run_with_chrome_inner(client: TruePeopleSearch, fn):
     try:
         from chrome_cdp import ChromeSession
 

@@ -407,10 +407,16 @@ def _facts_from_args(
     subject_facts: Optional[Dict[str, Any]] = None,
 ) -> pv.SubjectFacts:
     """Subject facts from an explicit dict or the legacy search args."""
+    parts = pv.normalize_name_parts(first, last)
     if subject_facts:
         facts = pv.SubjectFacts.from_dict(subject_facts)
-        facts.first = facts.first or first
-        facts.last = facts.last or last
+        facts.first = facts.first or parts["first"] or first
+        facts.last = facts.last or parts["last"] or last
+        if not facts.middle_names:
+            facts.middle_names = [
+                m.title() if len(m) > 1 else m.upper()
+                for m in parts["middles"]
+            ]
         return facts
     city = ""
     state = ""
@@ -421,8 +427,11 @@ def _facts_from_args(
             m = re.match(r"([A-Za-z]{2})\b", bits[1])
             state = m.group(1).upper() if m else ""
     return pv.SubjectFacts.from_dict({
-        "first": first,
-        "last": last,
+        "first": parts["first"] or first,
+        "last": parts["last"] or last,
+        "middle_names": [
+            m.title() if len(m) > 1 else m.upper() for m in parts["middles"]
+        ],
         "age": age,
         "cities": [city] if city else [],
         "states": [state] if state else [],
@@ -438,6 +447,10 @@ def _verification_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
         "birth_year": cand.get("birth_year"),
         "cities": [cand["city"]] if cand.get("city") else [],
         "states": [cand["state"]] if cand.get("state") else [],
+        "places": [{
+            "city": cand.get("city"), "state": cand.get("state"),
+        }] if (cand.get("city") or cand.get("state")) else [],
+        "addresses": [],
         "streets": [],
         "phones": [],
         "emails": [],
@@ -452,17 +465,28 @@ def _verification_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     cities: List[str] = []
     states: List[str] = []
     streets: List[str] = []
+    places: List[Dict[str, Any]] = []
+    address_dicts: List[Dict[str, Any]] = []
     addresses = []
     if profile.get("current_address"):
         addresses.append(profile["current_address"])
     addresses.extend(profile.get("past_addresses") or [])
     for addr in addresses:
-        if addr.get("city"):
-            cities.append(str(addr["city"]))
-        if addr.get("state"):
-            states.append(str(addr["state"]))
-        if addr.get("street"):
-            streets.append(str(addr["street"]))
+        city = str(addr["city"]) if addr.get("city") else None
+        state = str(addr["state"]) if addr.get("state") else None
+        street = str(addr["street"]) if addr.get("street") else None
+        if city:
+            cities.append(city)
+        if state:
+            states.append(state)
+        if street:
+            streets.append(street)
+        if city or state:
+            places.append({"city": city, "state": state})
+        address_dicts.append({
+            "street": street, "city": city, "state": state,
+            "zip": addr.get("zip"),
+        })
     relatives = [
         str(p.get("name")) for p in profile.get("relatives") or [] if p.get("name")
     ]
@@ -476,6 +500,8 @@ def _verification_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
         "birth_year": profile.get("birth_year"),
         "cities": cities,
         "states": states,
+        "places": places,
+        "addresses": address_dicts,
         "streets": streets,
         "phones": [
             str(p.get("number")) for p in profile.get("phones") or [] if p.get("number")
@@ -504,9 +530,74 @@ def _score_candidate(
     return int(round(verdict["score"] * 100))
 
 
+def _direct_fetch_with(browser: Any, direct_url: str, first: str,
+                       last: str, citystatezip: str = "",
+                       age: Optional[int] = None,
+                       subject_facts: Optional[Dict[str, Any]] = None
+                       ) -> Dict[str, Any]:
+    """Fetch a stored FTN profile URL directly; verify, never search.
+
+    The profile faces the full person-verification gate. A
+    contradicting profile returns ``no_verified_match`` with a
+    ``detail_verdict`` so the caller flags the URL suspect.
+    """
+    prof = _fetch_any(browser, direct_url)
+    if prof["status"] != 200:
+        return {
+            "status": "profile_error",
+            "error": f"profile HTTP {prof['status']}",
+            "search_url": direct_url,
+            "direct_fetch": True, "direct_url": direct_url,
+            "candidates": [],
+        }
+    profile = parse_profile_html(prof["html"] or "")
+    profile["detail_url"] = direct_url
+    profile["record_url"] = direct_url
+    facts = _facts_from_args(
+        first, last, citystatezip, age, subject_facts=subject_facts
+    )
+    detail_verdict = pv.verify_candidate(facts, _verification_profile(profile))
+    selected = {
+        "name": profile.get("name") or "",
+        "detail_url": direct_url,
+        "record_url": direct_url,
+        "score": detail_verdict["score"],
+        "verification": detail_verdict,
+    }
+    if not detail_verdict["verified"]:
+        return {
+            "status": "no_verified_match",
+            "search_url": direct_url,
+            "direct_fetch": True, "direct_url": direct_url,
+            "candidates": [selected],
+            "verification": {
+                "verified": False, "ambiguous": False,
+                "chosen_verdict": None,
+                "candidate_verdicts": [detail_verdict],
+                "detail_verdict": detail_verdict,
+            },
+        }
+    profile["verification"] = detail_verdict
+    return {
+        "status": "success",
+        "search_url": direct_url,
+        "direct_fetch": True, "direct_url": direct_url,
+        "record_url": direct_url,
+        "candidates": [selected],
+        "selected": selected,
+        "person": profile,
+        "verification": {
+            "verified": True, "ambiguous": False,
+            "chosen_verdict": detail_verdict,
+            "candidate_verdicts": [detail_verdict],
+        },
+    }
+
+
 def _search_person_with(browser: Any, first: str, middle: str = "", last: str = "",
                         citystatezip: str = "", age: Optional[int] = None,
-                        subject_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                        subject_facts: Optional[Dict[str, Any]] = None,
+                        direct_url: Optional[str] = None) -> Dict[str, Any]:
     """Search FamilyTreeNow using an existing browser session.
 
     Only a candidate that passes the person-verification gate has
@@ -516,6 +607,11 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
     the profile contradicted the card), "no_results", "error",
     "profile_error".
     """
+    if direct_url:
+        return _direct_fetch_with(
+            browser, direct_url, first, last, citystatezip, age,
+            subject_facts=subject_facts,
+        )
     search_url = (
         f"{BASE}/search/genealogy/results"
         f"?first={quote_plus(first)}&last={quote_plus(last)}"
@@ -538,6 +634,8 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
     candidates = parse_search_html(html)
     if not candidates:
         return {"status": "no_results", "search_url": search_url, "candidates": []}
+    for cand in candidates:
+        cand["record_url"] = cand.get("detail_url") or None
     facts = _facts_from_args(
         first, last, citystatezip, age, subject_facts=subject_facts
     )
@@ -588,9 +686,12 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
         }
     verification["chosen_verdict"] = detail_verdict
     profile["verification"] = detail_verdict
+    profile["record_url"] = best["detail_url"]
     return {
         "status": "success",
         "search_url": search_url,
+        "record_url": best["detail_url"],
+        "direct_fetch": False, "direct_url": None,
         "candidates": candidates,
         "selected": best,
         "person": profile,
@@ -605,6 +706,7 @@ def search_person(
     citystatezip: str = "",
     age: Optional[int] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search FamilyTreeNow and return the verified person's profile.
 
@@ -627,13 +729,17 @@ def search_person(
         with ChromeSession() as browser:
             result = _search_person_with(
                 browser, first, middle, last, citystatezip, age,
-                subject_facts=subject_facts,
+                subject_facts=subject_facts, direct_url=direct_url,
             )
     except Exception:
         result = _search_person_with(
             None, first, middle, last, citystatezip, age,
-            subject_facts=subject_facts,
+            subject_facts=subject_facts, direct_url=direct_url,
         )
+    if direct_url:
+        # Direct fetch is authoritative: no nickname re-search
+        # behind a rejected stored record.
+        return result
     no_match = (
         result.get("status") == "no_verified_match"
         or (

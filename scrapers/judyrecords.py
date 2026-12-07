@@ -192,6 +192,7 @@ def parse_results_html(html: str) -> Dict[str, Any]:
         cases.append({
             "record_id": record_id,
             "record_url": BASE + link["href"],
+            "detail_url": BASE + link["href"],
             "title": title,
             "court": title.replace(" Court Record", "").strip(),
             "state": _state_from_title(title),
@@ -466,12 +467,41 @@ def _preliminary_corroboration(
     return False
 
 
+def _fetch_case_page(page: Any, url: str) -> Dict[str, Any]:
+    """Fetch + parse one JudyRecords case page into a case dict."""
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(4000)
+    detail = parse_case_html(_page_content(page))
+    case: Dict[str, Any] = {
+        "record_url": url,
+        "detail_url": url,
+        "record_id": None,
+        "caption": detail.get("caption") or "",
+        "snippet": "",
+        "state": detail.get("state") or _state_from_title(
+            detail.get("caption") or ""
+        ),
+        "detail_fetched": True,
+        "preliminary_corroborated": True,
+    }
+    for key in (
+        "case_number", "caption", "case_type", "filing_date",
+        "court", "parties", "charges", "status", "disposition",
+        "state", "city", "county",
+    ):
+        if detail.get(key):
+            case[key] = detail[key]
+    case["events"] = detail.get("events") or []
+    return case
+
+
 def search_cases(
     first: str,
     last: str,
     city: Optional[str] = None,
     state: Optional[str] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search JudyRecords for a person's court cases (first page).
 
@@ -482,8 +512,12 @@ def search_cases(
     to MAX_CASE_FETCHES.
 
     Returns:
-        Dict with cases, total_results, pages, query_used,
-        search_url, and error. Never raises.
+        Dict with cases (each carrying record_url), total_results,
+        pages, query_used, search_url, direct_fetch/direct_url
+        when a stored case URL was fetched, and error. Never
+        raises. With ``direct_url`` only that case page is
+        fetched (no search); corroboration stays with the
+        enricher's gate, exactly as for searched cases.
     """
     parts = pv.normalize_name_parts(first, last)
     first = parts["first"] or (first or "").strip()
@@ -494,6 +528,9 @@ def search_cases(
         "pages": None,
         "query_used": "",
         "search_url": BASE + "/",
+        "record_url": None,
+        "direct_fetch": bool(direct_url),
+        "direct_url": direct_url,
         "error": None,
         "name_parts": parts,
     }
@@ -522,6 +559,13 @@ def search_cases(
             ctx = browser.contexts[0]
             page = ctx.new_page()
             try:
+                if direct_url:
+                    case = _fetch_case_page(page, direct_url)
+                    result["cases"] = [case]
+                    result["record_url"] = direct_url
+                    result["search_url"] = direct_url
+                    result["total_results"] = 1
+                    return result
                 for query in _queries(first, last, parts["middles"]):
                     html = _run_search(page, query)
                     if not html:

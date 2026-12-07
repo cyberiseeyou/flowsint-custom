@@ -52,6 +52,11 @@ try:  # Semantic projection for custom types extending Individual.
 except Exception:  # noqa: BLE001 - projection is additive, never fatal
     _sp = None  # type: ignore[assignment]
 
+try:  # Shared name parsing/repair (initial+surname defect).
+    import name_normalization as _nn
+except Exception:  # noqa: BLE001 - name repair is additive, never fatal
+    _nn = None  # type: ignore[assignment]
+
 # ---------------------------------------------------------------------------
 # Nickname map
 # ---------------------------------------------------------------------------
@@ -619,6 +624,40 @@ def _is_nickname_variant(name_a: str, name_b: str) -> bool:
 # Deterministic scoring (Part A)
 # ---------------------------------------------------------------------------
 
+def _get_address_components(
+    props: Dict[str, Any]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """(full, partial) address components from node properties.
+
+    Reads current/previous address props (dicts or strings),
+    plain address strings, and the structured
+    ``partial_addresses`` prop. Track I4: a masked address is
+    corroboration evidence exactly like a masked phone.
+    """
+    fulls: List[Dict[str, Any]] = []
+    partials: List[Dict[str, Any]] = []
+    if _pi is None:
+        return fulls, partials
+    candidates: List[Any] = []
+    for key in ("current_address", "previous_addresses", "addresses",
+                "address", "mailing_address"):
+        value = props.get(key)
+        if isinstance(value, (list, tuple)):
+            candidates.extend(value)
+        elif value:
+            candidates.append(value)
+    for candidate in candidates:
+        components = _pi.parse_address_components(candidate)
+        if components is None:
+            continue
+        if components.get("complete"):
+            fulls.append(components)
+        else:
+            partials.append(components)
+    partials.extend(_pi.address_partials_from_props(props))
+    return fulls, partials
+
+
 def _partial_corroboration(
     props_a: Dict[str, Any], props_b: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -636,7 +675,10 @@ def _partial_corroboration(
     try:
         phones_pa, emails_pa = _pi.partials_from_props(props_a)
         phones_pb, emails_pb = _pi.partials_from_props(props_b)
-        if not (phones_pa or emails_pa or phones_pb or emails_pb):
+        addrs_full_a, addrs_part_a = _get_address_components(props_a)
+        addrs_full_b, addrs_part_b = _get_address_components(props_b)
+        if not (phones_pa or emails_pa or phones_pb or emails_pb
+                or addrs_part_a or addrs_part_b):
             return empty
         fulls_a_p = _get_phones(props_a)
         fulls_b_p = _get_phones(props_b)
@@ -670,6 +712,58 @@ def _partial_corroboration(
                         f"phone partials {pa.get('raw')} and {pb.get('raw')} "
                         "conflict on overlapping digits"
                     )
+        # Address partials (Track I4): a masked address
+        # consistent with the other side's full address
+        # corroborates like a masked phone; a partial sharing
+        # a house number with a full on a different street is
+        # a soft conflict. Partial-vs-partial coverage (one
+        # mask's visible facts inside another's) corroborates
+        # weakly — same residence, lesser form.
+        for partials_side, fulls_side in (
+            (addrs_part_a, addrs_full_b),
+            (addrs_part_b, addrs_full_a),
+        ):
+            for partial in partials_side:
+                checks = [
+                    _pi.address_partial_check(partial, full)
+                    for full in fulls_side
+                ]
+                consistent = [c for c in checks if c["verdict"] == "consistent"]
+                if consistent:
+                    strength = (
+                        "strong"
+                        if any(c["strength"] == "strong" for c in consistent)
+                        else "weak"
+                    )
+                    tiers.append(strength)
+                    evidence.append(
+                        f"address partial {partial.get('raw')} consistent "
+                        f"with a known full address ({strength})"
+                    )
+                elif checks and all(
+                    c["verdict"] == "inconsistent" for c in checks
+                ):
+                    house = str(partial.get("house_number") or "")
+                    if house and any(
+                        str(f.get("house_number") or "") == house
+                        for f in fulls_side
+                    ):
+                        conflicts.append(
+                            f"address partial {partial.get('raw')} shares "
+                            f"house number {house} with a known address "
+                            "on a different street"
+                        )
+        for pa in addrs_part_a:
+            for pb in addrs_part_b:
+                if _pi.address_partial_covers(pa, pb) or \
+                        _pi.address_partial_covers(pb, pa):
+                    tiers.append("weak")
+                    evidence.append(
+                        f"address partials {pa.get('raw')} and "
+                        f"{pb.get('raw')} describe the same residence "
+                        "(one mask covers the other)"
+                    )
+                    break
         if "strong" in tiers:
             tier = "strong"
         elif tiers.count("weak") >= 2:
@@ -686,14 +780,35 @@ def _partial_corroboration(
         return empty
 
 
+def _repaired_props(props: Dict[str, Any]) -> Dict[str, Any]:
+    """Person props with defective name fields repaired (copy).
+
+    Defense in depth: scoring never sees ``last_name="L
+    Johnson"`` even when a stored node still carries the
+    defect (creation-boundary repair handles new writes; this
+    covers pre-existing nodes until backfill runs).
+    """
+    if _nn is None:
+        return props
+    try:
+        repaired, _repairs = _nn.normalize_person_name_fields(props)
+        return repaired
+    except Exception:  # noqa: BLE001 - scoring must not crash
+        return props
+
+
 def _structured_identifiers(
-    props_a: Dict[str, Any], props_b: Dict[str, Any]
+    props_a: Dict[str, Any],
+    props_b: Dict[str, Any],
+    marriage_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Matching/conflicting identifier lists for a merge proposal.
 
     Matching: fields where both sides carry the same value.
     Conflicting: fields where both sides carry different values —
-    the evidence an investigator weighs against a merge.
+    the evidence an investigator weighs against a merge. A
+    marriage-license link is recorded as a matching identifier
+    (it explains a surname difference; it is not a conflict).
     """
     name_a = normalize_name(props_a.get("full_name") or "") or normalize_name(
         f"{props_a.get('first_name') or ''} {props_a.get('last_name') or ''}"
@@ -735,26 +850,404 @@ def _structured_identifiers(
             "field": "partial_identifier",
             "conflicts": partial["conflicts"],
         })
+    if marriage_evidence:
+        matching.append({
+            "field": "marriage_license",
+            "license": marriage_evidence.get("license_label"),
+            "license_id": marriage_evidence.get("license_id"),
+            "maiden_surname": marriage_evidence.get("maiden_surname"),
+            "married_surname": marriage_evidence.get("married_surname"),
+            "corroborators": marriage_evidence.get("corroborators") or [],
+            "strength": marriage_evidence.get("strength"),
+        })
+        # The surname difference the license explains is not a
+        # conflicting identifier; drop the full_name conflict it
+        # would otherwise produce.
+        conflicting = [
+            c for c in conflicting if c.get("field") != "full_name"
+        ]
     return {"matching_identifiers": matching,
             "conflicting_identifiers": conflicting}
 
 
+# ---------------------------------------------------------------------------
+# Marriage-license identity linking
+# ---------------------------------------------------------------------------
+#
+# A marriage license naming applicant X (maiden surname Sx) and
+# applicant Y (surname Sy) is documentary evidence that the
+# person "First Sx" and the person "First Sy" are one person
+# before/after marriage. Without this link, surname-based name
+# agreement fails, the pair scores distinct, and no merge
+# candidate ever exists (Denise Dunkley / Denise Conder,
+# 2026-12-07).
+#
+# Rule (documented, test-pinned): maiden<->married surname
+# variants count as name agreement when the first names agree
+# (nickname-aware) AND at least one corroborator aligns:
+# birth/age consistency, a shared associate (common person
+# neighbor, including the license spouse), address overlap
+# (shared address or common Location), a shared phone/email
+# or strong masked-identifier corroboration, explicit
+# middle-initial agreement, or the license itself combined
+# with first-name rarity in the sketch (no third person shares
+# the formal first name, so a namesake explanation is weak).
+# License + first-name agreement with no corroborator is a
+# review candidate, never distinct and never settled-distinct.
+# A birth conflict downgrades even a corroborated link to
+# review (the license could belong to a namesake).
+
+def _formal_first_of(name: str) -> str:
+    """Formal first-name token of a normalized name ('' if none)."""
+    tokens = (name or "").split()
+    return tokens[0] if tokens else ""
+
+
+def _person_name_forms(props: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """(formal_first, surname) pairs for every name a person carries.
+
+    Covers full/legal/preferred names, aliases, and the
+    structured first+last fields (repaired). Surname is the
+    last token of the normalized form; single-token names are
+    dropped (a surname alone never identifies a person).
+    """
+    props = _repaired_props(props)
+    raw: List[str] = []
+    for key in ("full_name", "legal_name", "preferred_name"):
+        if props.get(key):
+            raw.append(str(props[key]))
+    structured = (
+        f"{props.get('first_name') or ''} "
+        f"{props.get('middle_name') or ''} "
+        f"{props.get('last_name') or ''}"
+    ).strip()
+    if structured:
+        raw.append(structured)
+    aliases = props.get("aliases") or []
+    if isinstance(aliases, str):
+        aliases = _merge_list_values(aliases, None)
+    if isinstance(aliases, (list, tuple)):
+        raw.extend(str(a) for a in aliases)
+    forms: List[Tuple[str, str]] = []
+    for value in raw:
+        normalized = normalize_name(value)
+        tokens = normalized.split()
+        if len(tokens) >= 2:
+            pair = (tokens[0], tokens[-1])
+            if pair not in forms:
+                forms.append(pair)
+    return forms
+
+
+def _applicant_form(applicant: Any) -> Optional[Tuple[str, str, str]]:
+    """(formal_first, surname, display) for a license applicant."""
+    text = str(applicant or "").strip()
+    if not text:
+        return None
+    normalized = normalize_name(text)
+    tokens = normalized.split()
+    if len(tokens) < 2:
+        return None
+    display = text
+    if _nn is not None:
+        parsed = _nn.parse_person_name(full_name=text)
+        display = parsed["full_name"] or text
+    return tokens[0], tokens[-1], display
+
+
+def extract_marriage_links(
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Marriage links from License nodes and MARRIED_TO edges.
+
+    Args:
+        nodes: Node property dicts from ``_node_props`` (each
+            with ``element_id``, ``node_uuid``, ``node_type``).
+        edges: Raw graph edge dicts (source/target/label).
+
+    Returns:
+        Links with ``license_id`` (node uuid or element id),
+        ``license_label``, ``applicant_a``/``applicant_b``
+        display names, ``form_a``/``form_b`` (formal_first,
+        surname), ``date``, and ``holder_ids`` (element ids
+        linked to the license, when edges say so).
+    """
+    by_id = {str(n.get("element_id") or ""): n for n in nodes}
+    links: List[Dict[str, Any]] = []
+    seen: set = set()
+    for node in nodes:
+        ntype = str(node.get("node_type") or "").lower()
+        is_license = (
+            "license" in ntype
+            or str(node.get("license_type") or "").lower() == "marriage"
+            or bool(node.get("applicant_1") or node.get("applicant_2"))
+        )
+        if not is_license:
+            continue
+        form_a = _applicant_form(node.get("applicant_1"))
+        form_b = _applicant_form(node.get("applicant_2"))
+        if not form_a or not form_b or form_a[1] == form_b[1]:
+            continue
+        license_id = str(node.get("node_uuid") or node.get("element_id") or "")
+        key = (license_id, form_a, form_b)
+        if key in seen:
+            continue
+        seen.add(key)
+        holders = [
+            str(e.get("source"))
+            for e in edges
+            if str(e.get("target")) == str(node.get("element_id"))
+            and str(e.get("label") or e.get("type") or "").upper()
+            in ("HOLDS_LICENSE", "MARRIED_TO")
+        ]
+        links.append({
+            "license_id": license_id,
+            "license_label": (
+                f"Marriage license {node.get('license_number') or license_id}"
+                f" ({form_a[2]} + {form_b[2]})"
+            ),
+            "applicant_a": form_a[2],
+            "applicant_b": form_b[2],
+            "form_a": form_a[:2],
+            "form_b": form_b[:2],
+            "date": str(
+                node.get("issued_date") or node.get("marriage_date") or ""
+            ),
+            "holder_ids": holders,
+        })
+    # MARRIED_TO edges without a License node still link the two
+    # spouses' surnames.
+    for edge in edges:
+        if str(edge.get("label") or edge.get("type") or "").upper() != "MARRIED_TO":
+            continue
+        src = by_id.get(str(edge.get("source")))
+        tgt = by_id.get(str(edge.get("target")))
+        if not src or not tgt:
+            continue
+        forms_src = _person_name_forms(src)
+        forms_tgt = _person_name_forms(tgt)
+        if not forms_src or not forms_tgt:
+            continue
+        form_a = (*forms_src[0], str(src.get("node_label") or forms_src[0][0]))
+        form_b = (*forms_tgt[0], str(tgt.get("node_label") or forms_tgt[0][0]))
+        if form_a[1] == form_b[1]:
+            continue
+        key = ("married_to", str(edge.get("source")), str(edge.get("target")))
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append({
+            "license_id": "",
+            "license_label": (
+                f"MARRIED_TO relationship ({form_a[2]} + {form_b[2]})"
+            ),
+            "applicant_a": form_a[2],
+            "applicant_b": form_b[2],
+            "form_a": form_a[:2],
+            "form_b": form_b[:2],
+            "date": "",
+            "holder_ids": [str(edge.get("source")), str(edge.get("target"))],
+        })
+    return links
+
+
+def build_graph_context(
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Neighbor + first-name-frequency context for pair scoring.
+
+    Returns ``neighbors`` (element id -> {neighbor ids}),
+    ``person_ids``, ``location_ids``, and
+    ``first_name_counts`` (formal first name -> person count)
+    for shared-associate, address-overlap, and rarity checks.
+    """
+    neighbors: Dict[str, set] = {}
+    person_ids: set = set()
+    location_ids: set = set()
+    first_name_counts: Dict[str, int] = {}
+    for node in nodes:
+        nid = str(node.get("element_id") or "")
+        if not nid:
+            continue
+        neighbors.setdefault(nid, set())
+        if _is_individual_type(node):
+            person_ids.add(nid)
+            forms = _person_name_forms(node)
+            if forms:
+                first = forms[0][0]
+                first_name_counts[first] = first_name_counts.get(first, 0) + 1
+        if "location" in str(node.get("node_type") or "").lower():
+            location_ids.add(nid)
+    for edge in edges:
+        src, tgt = str(edge.get("source") or ""), str(edge.get("target") or "")
+        if src in neighbors and tgt in neighbors and src != tgt:
+            neighbors[src].add(tgt)
+            neighbors[tgt].add(src)
+    return {
+        "neighbors": neighbors,
+        "person_ids": person_ids,
+        "location_ids": location_ids,
+        "first_name_counts": first_name_counts,
+    }
+
+
+def marriage_evidence_for_pair(
+    props_a: Dict[str, Any],
+    props_b: Dict[str, Any],
+    links: List[Dict[str, Any]],
+    context: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Marriage-license evidence linking this pair, or None.
+
+    A pair is linked when one side matches applicant X
+    (first-name agreement + X's surname) and the other side
+    matches X's first name with the spouse Y's surname.
+    Corroborators and strength follow the documented rule at
+    the top of this section.
+    """
+    if not links:
+        return None
+    forms_a = _person_name_forms(props_a)
+    forms_b = _person_name_forms(props_b)
+    if not forms_a or not forms_b:
+        return None
+    for link in links:
+        for maiden_form, spouse_form in (
+            (link["form_a"], link["form_b"]),
+            (link["form_b"], link["form_a"]),
+        ):
+            maiden_first, maiden_surname = maiden_form
+            spouse_surname = spouse_form[1]
+
+            def _matches(forms: List[Tuple[str, str]], surname: str) -> bool:
+                return any(
+                    first == maiden_first and last == surname
+                    for first, last in forms
+                )
+
+            linked = (
+                _matches(forms_a, maiden_surname)
+                and _matches(forms_b, spouse_surname)
+            ) or (
+                _matches(forms_b, maiden_surname)
+                and _matches(forms_a, spouse_surname)
+            )
+            if not linked:
+                continue
+            corroborators: List[str] = []
+            birth_a, birth_b = birth_key(props_a), birth_key(props_b)
+            if _birth_keys_match(birth_a, birth_b):
+                corroborators.append(
+                    f"same birth month/year ({birth_a})"
+                )
+            age_ok, age_evidence = _age_birth_consistent(props_a, props_b)
+            if age_ok:
+                corroborators.append(age_evidence)
+            age_a, age_b = _get_age(props_a), _get_age(props_b)
+            if (
+                age_a is not None and age_b is not None
+                and abs(age_a - age_b) <= 1
+                and not _birth_keys_match(birth_a, birth_b)
+            ):
+                corroborators.append(f"ages agree ({age_a} vs {age_b})")
+            if set(_get_phones(props_a)) & set(_get_phones(props_b)):
+                corroborators.append("shared phone number")
+            if set(_get_emails(props_a)) & set(_get_emails(props_b)):
+                corroborators.append("shared email address")
+            if set(_get_addresses(props_a)) & set(_get_addresses(props_b)):
+                corroborators.append("shared address")
+            partial = _partial_corroboration(props_a, props_b)
+            if partial["tier"] == "strong":
+                corroborators.append(
+                    "masked-identifier corroboration: "
+                    + "; ".join(partial["evidence"])
+                )
+            # Explicit middle-initial agreement (both sides state
+            # a compatible middle; absence proves nothing).
+            middles_a = [
+                m for _f, m, _l in (
+                    _name_parts(normalize_name(str(props_a.get(k) or "")))
+                    for k in ("full_name", "legal_name")
+                ) if m
+            ]
+            middles_b = [
+                m for _f, m, _l in (
+                    _name_parts(normalize_name(str(props_b.get(k) or "")))
+                    for k in ("full_name", "legal_name")
+                ) if m
+            ]
+            if middles_a and middles_b and _middles_compatible(
+                middles_a[0], middles_b[0]
+            ):
+                corroborators.append(
+                    f"middle initial agrees ({middles_a[0]} / {middles_b[0]})"
+                )
+            if context:
+                neighbors = context.get("neighbors") or {}
+                a_id = str(props_a.get("element_id") or "")
+                b_id = str(props_b.get("element_id") or "")
+                common = (
+                    neighbors.get(a_id, set()) & neighbors.get(b_id, set())
+                )
+                person_common = common & (context.get("person_ids") or set())
+                if person_common:
+                    corroborators.append(
+                        "shared associate (common person neighbor, "
+                        "e.g. the license spouse)"
+                    )
+                if common & (context.get("location_ids") or set()):
+                    corroborators.append(
+                        "address overlap (common Location)"
+                    )
+                counts = context.get("first_name_counts") or {}
+                if counts.get(maiden_first, 0) <= 2:
+                    corroborators.append(
+                        f"license + first-name rarity: no third person "
+                        f"named {maiden_first} in this sketch"
+                    )
+            return {
+                "license_id": link.get("license_id") or "",
+                "license_label": link.get("license_label") or "",
+                "applicant_a": link.get("applicant_a") or "",
+                "applicant_b": link.get("applicant_b") or "",
+                "date": link.get("date") or "",
+                "maiden_surname": maiden_surname,
+                "married_surname": spouse_surname,
+                "corroborators": corroborators,
+                "strength": "strong" if corroborators else "review",
+            }
+    return None
+
+
 def score_pair(
-    props_a: Dict[str, Any], props_b: Dict[str, Any]
+    props_a: Dict[str, Any],
+    props_b: Dict[str, Any],
+    marriage_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score a pair and attach structured identifier evidence.
 
     Wraps _score_pair_verdict: the result carries the verdict,
     confidence, reasons, matched_fields, plus matching_identifiers
     and conflicting_identifiers for the investigator review record.
+    ``marriage_evidence`` (from ``marriage_evidence_for_pair``)
+    makes maiden<->married surname variants count as name
+    agreement under the documented corroborator rule.
     """
-    result = _score_pair_verdict(props_a, props_b)
-    result.update(_structured_identifiers(props_a, props_b))
+    props_a = _repaired_props(props_a)
+    props_b = _repaired_props(props_b)
+    result = _score_pair_verdict(props_a, props_b, marriage_evidence)
+    result.update(
+        _structured_identifiers(props_a, props_b, marriage_evidence)
+    )
+    if marriage_evidence:
+        result["marriage_evidence"] = marriage_evidence
     return result
 
 
 def _score_pair_verdict(
-    props_a: Dict[str, Any], props_b: Dict[str, Any]
+    props_a: Dict[str, Any],
+    props_b: Dict[str, Any],
+    marriage_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score whether two Individual property dicts are the same person.
 
@@ -822,6 +1315,19 @@ def _score_pair_verdict(
     shared_phones = phones_a & phones_b
     shared_emails = emails_a & emails_b
     shared_addrs = addrs_a & addrs_b
+    if not shared_addrs and _pi is not None:
+        # Track I4: normalized address equality — "1501 5th
+        # Ave" and "1501 5TH AVENUE" are the same address even
+        # though the raw strings differ.
+        try:
+            fulls_a, _pa = _get_address_components(props_a)
+            fulls_b, _pb = _get_address_components(props_b)
+            for comp_a in fulls_a:
+                if any(_pi.addresses_equivalent(comp_a, comp_b) for comp_b in fulls_b):
+                    shared_addrs = {_pi.format_address(comp_a).lower()}
+                    break
+        except Exception as exc:  # noqa: BLE001 - additive signal
+            logger.warning("address equivalence failed: %s", exc)
     same_city = bool(city_a and city_a == city_b)
     same_age = age_a is not None and age_a == age_b
 
@@ -899,6 +1405,19 @@ def _score_pair_verdict(
     # and the investigator decides. Without strong agreement it is
     # distinct outright. ---
     if _birth_keys_conflict(birth_a, birth_b):
+        if marriage_evidence:
+            # A license link plus a birth conflict is genuinely
+            # ambiguous (source typo vs namesake's license):
+            # review with the license cited, never distinct.
+            reasons.append(
+                f"marriage license links {name_a} / {name_b} "
+                f"({marriage_evidence.get('license_label')}) but birth "
+                f"month/year conflicts ({birth_a} vs {birth_b}) — "
+                "investigator must weigh license against birth data"
+            )
+            matched += ["full_name", "marriage_license"]
+            return {"verdict": "review", "confidence": 0.6, "reasons": reasons,
+                    "matched_fields": sorted(set(matched))}
         if (same_name or name_agree) and (
             shared_phones or shared_emails
             or partial_tier in ("strong", "weak")
@@ -1039,6 +1558,34 @@ def _score_pair_verdict(
         matched += ["full_name"]
         return {"verdict": "review", "confidence": 0.55, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
+    # --- Marriage-license name agreement: maiden<->married
+    # surname variants are the same identity name when the
+    # license links them. Corroborated links are STRONG
+    # candidates (execution still review-first); an
+    # uncorroborated link is a review candidate. Confidence
+    # sits below exact-identifier rules (0.93-0.95) because
+    # the married surname is inferred from the spouse. ---
+    if marriage_evidence:
+        license_label = marriage_evidence.get("license_label") or "marriage license"
+        corroborators = marriage_evidence.get("corroborators") or []
+        if marriage_evidence.get("strength") == "strong":
+            reasons.append(
+                f"marriage license ({license_label}) links maiden name "
+                f"{name_a} to married name {name_b}; corroborated by: "
+                + "; ".join(corroborators)
+            )
+            matched += ["full_name", "marriage_license"]
+            return {"verdict": "merge", "confidence": 0.92, "reasons": reasons,
+                    "matched_fields": sorted(set(matched))}
+        reasons.append(
+            f"marriage license ({license_label}) links maiden name "
+            f"{name_a} to married name {name_b}, but no independent "
+            "corroborator (birth/age, shared associate, address, "
+            "identifier) aligns yet"
+        )
+        matched += ["full_name", "marriage_license"]
+        return {"verdict": "review", "confidence": 0.7, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
     if shared_phones and same_birth:
         # No name agreement: household members share phones, and a shared
         # phone + birth month/year is not identity proof. Review only.
@@ -1131,9 +1678,21 @@ def _parse_collected_at(value: Any) -> float:
 
 
 def _merge_list_values(a: Any, b: Any) -> List[Any]:
-    """Union two values into a deduped list (preserving order)."""
+    """Union two values into a deduped list (preserving order).
+
+    Graph list props sometimes arrive as JSON-encoded strings
+    (``'["x"]'``); those parse to lists before unioning so an
+    alias list never unions as one opaque string item.
+    """
     out: List[Any] = []
     for val in (a, b):
+        if isinstance(val, str) and val.strip().startswith("["):
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, list):
+                    val = parsed
+            except (ValueError, TypeError):
+                pass
         if isinstance(val, (list, tuple)):
             for item in val:
                 if item not in out:
@@ -1142,6 +1701,116 @@ def _merge_list_values(a: Any, b: Any) -> List[Any]:
             if val not in out:
                 out.append(val)
     return out
+
+
+_SOURCE_URL_KEYS = (
+    "source_url", "source_urls", "source_url_by_enricher",
+    "source_url_suspect", "source_url_suspect_url",
+    "source_url_suspect_reason", "source_url_suspect_at",
+)
+
+
+def _coerce_url_list(value: Any) -> List[str]:
+    """URL list from a stored source_urls value (list/JSON/dict/str)."""
+    out: List[str] = []
+
+    def _add(raw: Any) -> None:
+        text = str(raw or "").strip()
+        if text.startswith(("http://", "https://")) and text not in out:
+            out.append(text.split("#", 1)[0])
+
+    if isinstance(value, dict):
+        for raw in value.values():
+            _add(raw)
+    elif isinstance(value, (list, tuple)):
+        for raw in value:
+            _add(raw)
+    elif isinstance(value, str) and value.strip().startswith(("[", "{")):
+        try:
+            _coerce = json.loads(value)
+        except ValueError:
+            _coerce = None
+        if _coerce is not None:
+            return _coerce_url_list(_coerce)
+        _add(value)
+    elif value:
+        _add(value)
+    return out
+
+
+def _coerce_url_map(value: Any) -> Dict[str, str]:
+    """Enricher->URL map from a stored by-enricher value."""
+    data = value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            data = json.loads(value)
+        except ValueError:
+            return {}
+    out: Dict[str, str] = {}
+    if isinstance(data, dict):
+        for key, raw in data.items():
+            text = str(raw or "").strip()
+            if key and text.startswith(("http://", "https://")):
+                out[str(key)] = text.split("#", 1)[0]
+    return out
+
+
+def _union_source_urls(
+    canonical: Dict[str, Any], duplicate: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Union source-record URL props across a merge (Track I1).
+
+    Mirrors flowsint_core.core.source_url.union_source_url_props:
+    URL lists union, by-enricher maps merge (duplicate wins per
+    key), the primary URL prefers the duplicate's, and a suspect
+    flag survives when its URL is still present.
+    """
+    urls = _coerce_url_list(canonical.get("source_urls"))
+    for url in _coerce_url_list(duplicate.get("source_urls")):
+        if url not in urls:
+            urls.append(url)
+    for side in (canonical, duplicate):
+        primary = str(side.get("source_url") or "").strip()
+        if primary.startswith(("http://", "https://")):
+            primary = primary.split("#", 1)[0]
+            if primary not in urls:
+                urls.append(primary)
+    mapping = _coerce_url_map(canonical.get("source_url_by_enricher"))
+    mapping.update(_coerce_url_map(duplicate.get("source_url_by_enricher")))
+    merged: Dict[str, Any] = {}
+    primary = str(duplicate.get("source_url") or "").strip() or str(
+        canonical.get("source_url") or ""
+    ).strip()
+    if primary.startswith(("http://", "https://")):
+        merged["source_url"] = primary.split("#", 1)[0]
+    if urls:
+        merged["source_urls"] = urls
+    if mapping:
+        merged["source_url_by_enricher"] = json.dumps(
+            dict(sorted(mapping.items()))
+        )
+    for side in (duplicate, canonical):
+        suspect = side.get("source_url_suspect")
+        suspect_on = suspect is True or (
+            isinstance(suspect, str)
+            and suspect.strip().lower() in {"true", "1", "yes"}
+        )
+        if not suspect_on:
+            continue
+        suspect_url = str(side.get("source_url_suspect_url") or "").strip()
+        if suspect_url and suspect_url not in urls:
+            continue
+        merged["source_url_suspect"] = True
+        if suspect_url:
+            merged["source_url_suspect_url"] = suspect_url
+        if side.get("source_url_suspect_reason"):
+            merged["source_url_suspect_reason"] = side[
+                "source_url_suspect_reason"
+            ]
+        if side.get("source_url_suspect_at"):
+            merged["source_url_suspect_at"] = side["source_url_suspect_at"]
+        break
+    return merged
 
 
 def merge_properties(
@@ -1195,11 +1864,20 @@ def merge_properties(
     identity_fields = {"element_id", "id", "node_type", "nodeType",
                        "nodeLabel", "node_label", "sketch_id"}
 
+    # Source-record URLs union losslessly (Track I1).
+    for key, value in _union_source_urls(canonical, duplicate).items():
+        if str(merged.get(key)) != str(value):
+            merged[key] = value
+            if key not in changed:
+                changed.append(key)
+
     for key, dup_val in duplicate.items():
         if key in ("merged_into", "status", "merged_from", "merge_sources",
                    "needs_review", "review_reason", "distinct_from"):
             # Provenance / merge bookkeeping handled below, not copied.
             continue
+        if key in _SOURCE_URL_KEYS:
+            continue  # unioned above
         if key in identity_fields:
             continue
         if key == "full_name":
@@ -1280,6 +1958,64 @@ def merge_properties(
                 _pi._coerce_partial_list(canonical.get("completed_partials")),
                 _pi._coerce_partial_list(duplicate.get("completed_partials")),
             )
+            # Track I4: address partials accumulate the same
+            # way, then any partial satisfied by a full address
+            # in the merged set completes into evidence — the
+            # merged node never carries a partial+full pair for
+            # the same residence.
+            canon_addr_fulls, canon_addr_parts = _get_address_components(canonical)
+            dup_addr_fulls, dup_addr_parts = _get_address_components(duplicate)
+            merged_fulls = list(canon_addr_fulls)
+            for full in dup_addr_fulls:
+                if not any(
+                    _pi.addresses_equivalent(full, kept) for kept in merged_fulls
+                ):
+                    merged_fulls.append(full)
+            combined_addr = _pi.merge_address_partials(
+                canon_addr_parts, dup_addr_parts, "merge", _now_iso()
+            )
+            addr_completions, remaining_addr = _pi.reconcile_address_partials(
+                combined_addr, merged_fulls, "merge"
+            )
+            for record in addr_completions:
+                record["completed_at"] = _now_iso()
+            completions = _merge_list_values(completions, addr_completions)
+            if remaining_addr or canon_addr_parts or dup_addr_parts:
+                merged["partial_addresses"] = json.dumps(remaining_addr)
+                if "partial_addresses" not in changed:
+                    changed.append("partial_addresses")
+            # Address list: fuller forms win — drop entries
+            # equivalent to a kept fuller address and partial
+            # entries a kept full satisfies.
+            raw_addresses = merged.get("addresses") or []
+            if isinstance(raw_addresses, (list, tuple)) and raw_addresses:
+                kept_addresses: List[Any] = []
+                kept_full_components: List[Dict[str, Any]] = []
+                for entry in raw_addresses:
+                    components = _pi.parse_address_components(entry)
+                    if components is None:
+                        kept_addresses.append(entry)
+                        continue
+                    if components.get("complete"):
+                        if any(
+                            _pi.addresses_equivalent(components, kept)
+                            for kept in kept_full_components
+                        ):
+                            continue  # fuller/equal form already kept
+                        kept_full_components.append(components)
+                        kept_addresses.append(entry)
+                    else:
+                        check = _pi.find_address_match(
+                            components,
+                            [(i, f) for i, f in enumerate(merged_fulls)],
+                        )
+                        if check["match"] is not None:
+                            continue  # completed above as evidence
+                        kept_addresses.append(entry)
+                if kept_addresses != list(raw_addresses):
+                    merged["addresses"] = kept_addresses
+                    if "addresses" not in changed:
+                        changed.append("addresses")
             if completions:
                 merged["completed_partials"] = json.dumps(completions)
         except Exception as exc:  # noqa: BLE001 - additive, never fatal
@@ -1298,6 +2034,21 @@ def merge_properties(
     if sources:
         merged["merge_sources"] = sources
 
+    # A merge must never carry the initial+surname defect
+    # forward: repair the merged name fields (original forms
+    # preserved as aliases by the repair).
+    if _nn is not None:
+        try:
+            merged, _repairs = _nn.normalize_person_name_fields(merged)
+            for field in ("last_name", "middle_name", "middle_initial",
+                          "full_name"):
+                if field in merged and str(merged[field]) != str(
+                    canonical.get(field)
+                ) and field not in changed:
+                    changed.append(field)
+        except Exception:  # noqa: BLE001 - additive, never fatal
+            pass
+
     merged["collected_at"] = datetime.now(timezone.utc).isoformat()
     return merged, changed
 
@@ -1312,11 +2063,44 @@ LLM_SYSTEM = (
     "they are the same person. Use ONLY the fields provided — never invent, "
     "assume, or infer a value that is not shown (no guessing a birth date, "
     "phone, email, or address). If a field is missing from a record, treat "
-    "it as unknown, not as a mismatch. Keep reasons SHORT (max 3 reasons, "
+    "it as unknown, not as a mismatch. "
+    "MARRIAGE-LICENSE RULE: when marriage-license evidence is provided, "
+    "a license naming applicant X (maiden surname) and spouse Y is STRONG "
+    "identity evidence that 'First X-surname' and 'First Y-surname' are "
+    "the SAME person before and after marriage. A surname difference "
+    "explained by the license is expected after marriage and is NOT "
+    "evidence of two people. Weigh the license against any birth-date "
+    "conflict (a license can belong to a namesake), but do not call the "
+    "pair different people for the surname change alone. "
+    "Keep reasons SHORT (max 3 reasons, "
     "each under 12 words). Reply with strict JSON only, no other text: "
     "{\"same_person\": true|false|\"unsure\", "
     "\"confidence\": 0.0-1.0, \"reasons\": [\"...\", ...]}."
 )
+
+
+def _marriage_prompt_block(evidence: Dict[str, Any]) -> str:
+    """Render marriage-license evidence for the LLM prompt."""
+    lines = [
+        "MARRIAGE-LICENSE EVIDENCE (strong identity evidence of a "
+        "name change — same person pre/post marriage, not two people):",
+        f"- License: {evidence.get('license_label') or 'marriage license'}",
+        f"- Applicants: {evidence.get('applicant_a')} + "
+        f"{evidence.get('applicant_b')}",
+        f"- Maiden surname: {evidence.get('maiden_surname')}; "
+        f"married surname (spouse's): {evidence.get('married_surname')}",
+    ]
+    if evidence.get("date"):
+        lines.append(f"- License date: {evidence['date']}")
+    corroborators = evidence.get("corroborators") or []
+    if corroborators:
+        lines.append(
+            "- Corroborators aligning the two records: "
+            + "; ".join(corroborators)
+        )
+    else:
+        lines.append("- No independent corroborator aligns yet.")
+    return "\n".join(lines)
 
 
 def _pair_summary(props: Dict[str, Any]) -> str:
@@ -1371,6 +2155,7 @@ def llm_review_pair(
     props_a: Dict[str, Any],
     props_b: Dict[str, Any],
     reasons: List[str],
+    marriage_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Ask FLM whether two Individual records are the same person.
 
@@ -1397,7 +2182,12 @@ def llm_review_pair(
     user = (
         "Record A:\n" + _pair_summary(props_a) + "\n\n"
         "Record B:\n" + _pair_summary(props_b) + "\n\n"
-        "Why this pair was flagged for review:\n"
+        + (
+            _marriage_prompt_block(marriage_evidence) + "\n\n"
+            if marriage_evidence
+            else ""
+        )
+        + "Why this pair was flagged for review:\n"
         + "\n".join(f"- {r}" for r in reasons)
         + "\n\nAre A and B the same person? Reply with strict JSON only."
     )
@@ -1521,15 +2311,22 @@ def _is_merge_authorized(props: Dict[str, Any]) -> bool:
         "related_person", "candidate_subject", "associate", "witness", "organization_contact",
         "secondary_subject",
     }
+    # Mirror the enrichment gate's explicit-false semantics
+    # (enrichment_gate.enrichment_explicitly_disallowed): only
+    # an explicit false blocks. Requiring an explicit true here
+    # starved candidate generation — most enricher-created
+    # nodes carry a role but no enrichment_allowed prop, so
+    # their pairs were silently skipped (2026-12-07).
     allowed = props.get("enrichment_allowed")
-    allowed_ok = (
-        allowed is True
-        or (isinstance(allowed, str) and allowed.strip().lower() in {"true", "1", "yes"})
-        or (allowed == 1 and not isinstance(allowed, bool))
+    explicitly_disallowed = (
+        allowed is False
+        or (isinstance(allowed, str)
+            and allowed.strip().lower() in {"false", "0", "no"})
+        or (allowed == 0 and not isinstance(allowed, bool))
     )
     return (
         role in {"primary_subject", "family_member"}
-        and allowed_ok
+        and not explicitly_disallowed
         and role not in restricted_roles
     )
 
@@ -1544,17 +2341,89 @@ def _already_merged(props: Dict[str, Any]) -> bool:
     return bool(props.get("merged_into")) or props.get("status") == "merged"
 
 
-def _was_reviewed_distinct(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    """Check whether this pair was already reviewed and found distinct."""
-    a_id = a.get("element_id", "")
-    b_id = b.get("element_id", "")
-    a_distinct = a.get("distinct_from") or []
-    b_distinct = b.get("distinct_from") or []
-    if isinstance(a_distinct, str):
-        a_distinct = [a_distinct]
-    if isinstance(b_distinct, str):
-        b_distinct = [b_distinct]
-    return b_id in a_distinct or a_id in b_distinct
+def _pair_fingerprint(
+    a: Dict[str, Any],
+    b: Dict[str, Any],
+    marriage_evidence: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Evidence fingerprint settling a distinct verdict for a pair.
+
+    Hashes the identity-relevant facts the verdict rested on
+    (name forms, birth, age, phones, emails, addresses, city,
+    marriage-license ids). When any of those facts change —
+    a license arrives, a phone surfaces — the fingerprint
+    changes and the pair is re-scored instead of staying
+    settled-distinct forever on stale evidence.
+    """
+    import hashlib
+
+    def _side(props: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "names": sorted(
+                f"{f} {l}" for f, l in _person_name_forms(props)
+            ),
+            "birth": birth_key(props),
+            "age": _get_age(props),
+            "phones": _get_phones(props),
+            "emails": _get_emails(props),
+            "addresses": _get_addresses(props),
+            "city": _get_city(props),
+        }
+
+    material = json.dumps(
+        {
+            "a": _side(a),
+            "b": _side(b),
+            "marriage": (
+                marriage_evidence.get("license_id")
+                or marriage_evidence.get("license_label")
+                if marriage_evidence
+                else None
+            ),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _distinct_fingerprints(props: Dict[str, Any]) -> Dict[str, str]:
+    """Stored distinct-evidence fingerprints {other_id: fingerprint}."""
+    raw = props.get("distinct_evidence") or {}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            raw = parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            raw = {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def _was_reviewed_distinct(
+    a: Dict[str, Any],
+    b: Dict[str, Any],
+    marriage_evidence: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Whether this pair is settled-distinct on current evidence.
+
+    A pair settles only when a stored fingerprint matches the
+    fingerprint of the facts as they stand now. Legacy
+    ``distinct_from`` entries without a fingerprint are stale
+    by definition (recorded before evidence tracking) and
+    re-score once, then re-settle with a fingerprint.
+    """
+    a_id = str(a.get("element_id", ""))
+    b_id = str(b.get("element_id", ""))
+    stored = {
+        **_distinct_fingerprints(a),
+        **_distinct_fingerprints(b),
+    }
+    fingerprint = stored.get(b_id) or stored.get(a_id)
+    if not fingerprint:
+        return False
+    return fingerprint == _pair_fingerprint(a, b, marriage_evidence)
 
 
 def _pick_canonical(
@@ -1588,14 +2457,8 @@ def _pick_canonical(
     b_derived = _is_derived_person(b)
     if a_derived != b_derived:
         return (b_id, a_id, b, a) if a_derived else (a_id, b_id, a, b)
-    score_a = sum(
-        1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
-        if a.get(k)
-    )
-    score_b = sum(
-        1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
-        if b.get(k)
-    )
+    score_a = _identifying_score(a)
+    score_b = _identifying_score(b)
     if score_b > score_a:
         return b_id, a_id, b, a
     return a_id, b_id, a, b
@@ -1607,6 +2470,8 @@ def resolve_individuals(
     use_llm: bool = True,
     authorized_ids: Optional[set] = None,
     propose_only: bool = False,
+    marriage_links: Optional[List[Dict[str, Any]]] = None,
+    graph_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Resolve duplicates among a list of Individual property dicts.
 
@@ -1627,6 +2492,12 @@ def resolve_individuals(
             merging, regardless of the OSINT_ENTITY_AUTO_MERGE
             setting. Used by the sketch-wide resolve-all command,
             which must never merge without investigator approval.
+        marriage_links: License/MARRIED_TO links from
+            ``extract_marriage_links``; linked pairs score with
+            marriage name agreement and are never settled
+            distinct by the LLM alone.
+        graph_context: Neighbor/frequency context from
+            ``build_graph_context`` for corroborator checks.
 
     Returns:
         {"merges": [{"canonical_id", "duplicate_id", "merged_props",
@@ -1662,10 +2533,13 @@ def resolve_individuals(
                 a_id in authorized_ids or b_id in authorized_ids
             ):
                 continue
-            if _was_reviewed_distinct(a, b):
+            marriage_evidence = marriage_evidence_for_pair(
+                a, b, marriage_links or [], graph_context
+            )
+            if _was_reviewed_distinct(a, b, marriage_evidence):
                 continue
             reviewed += 1
-            result = score_pair(a, b)
+            result = score_pair(a, b, marriage_evidence)
             verdict = result["verdict"]
             if verdict == "merge" and not auto_merge:
                 flagged.append({
@@ -1680,7 +2554,11 @@ def resolve_individuals(
                     "matching_identifiers": result.get("matching_identifiers") or [],
                     "conflicting_identifiers": result.get("conflicting_identifiers") or [],
                     "recommended_action": "review_merge_candidate",
-                    "decision_source": "deterministic",
+                    "decision_source": (
+                        "marriage_license" if marriage_evidence
+                        else "deterministic"
+                    ),
+                    "marriage_evidence": marriage_evidence,
                 })
                 continue
             if verdict == "merge":
@@ -1704,7 +2582,9 @@ def resolve_individuals(
                 })
             elif verdict == "review":
                 if use_llm:
-                    llm = llm_review_pair(a, b, result["reasons"])
+                    llm = llm_review_pair(
+                        a, b, result["reasons"], marriage_evidence
+                    )
                     same = llm["same_person"]
                     conf = llm["confidence"]
                     if same is True and conf >= 0.7 and not auto_merge:
@@ -1721,6 +2601,7 @@ def resolve_individuals(
                             "conflicting_identifiers": result.get("conflicting_identifiers") or [],
                             "recommended_action": "review_merge_candidate",
                             "decision_source": "local_llm",
+                            "marriage_evidence": marriage_evidence,
                         })
                     elif same is True and conf >= 0.7:
                         a_id, b_id, a, b = _pick_canonical(
@@ -1738,10 +2619,37 @@ def resolve_individuals(
                             "confidence": conf,
                             "reasons": llm["reasons"],
                         })
+                    elif same is False and conf >= 0.7 and marriage_evidence:
+                        # Documentary license evidence outweighs a
+                        # small-model distinct call: the pair goes
+                        # to the investigator, never settled
+                        # distinct on the LLM's word alone.
+                        flagged.append({
+                            "a_id": a_id, "b_id": b_id,
+                            "a_uuid": a.get("node_uuid") or "",
+                            "b_uuid": b.get("node_uuid") or "",
+                            "a_label": a.get("node_label") or a.get("full_name") or "",
+                            "b_label": b.get("node_label") or b.get("full_name") or "",
+                            "reasons": (
+                                result["reasons"]
+                                + ["LLM leaned different people, but the "
+                                   "marriage license requires investigator "
+                                   "review: " + "; ".join(llm["reasons"])]
+                            ),
+                            "confidence": result["confidence"],
+                            "matching_identifiers": result.get("matching_identifiers") or [],
+                            "conflicting_identifiers": result.get("conflicting_identifiers") or [],
+                            "recommended_action": "review_merge_candidate",
+                            "decision_source": "marriage_license",
+                            "marriage_evidence": marriage_evidence,
+                        })
                     elif same is False and conf >= 0.7:
                         distinct.append({
                             "a_id": a_id, "b_id": b_id,
                             "reasons": llm["reasons"],
+                            "fingerprint": _pair_fingerprint(
+                                a, b, marriage_evidence
+                            ),
                         })
                     else:
                         flagged.append({
@@ -1756,6 +2664,7 @@ def resolve_individuals(
                             "conflicting_identifiers": result.get("conflicting_identifiers") or [],
                             "recommended_action": "review_merge_candidate",
                             "decision_source": "local_llm",
+                            "marriage_evidence": marriage_evidence,
                         })
                 else:
                     flagged.append({
@@ -1769,12 +2678,19 @@ def resolve_individuals(
                         "matching_identifiers": result.get("matching_identifiers") or [],
                         "conflicting_identifiers": result.get("conflicting_identifiers") or [],
                         "recommended_action": "review_merge_candidate",
-                        "decision_source": "deterministic",
+                        "decision_source": (
+                            "marriage_license" if marriage_evidence
+                            else "deterministic"
+                        ),
+                        "marriage_evidence": marriage_evidence,
                     })
             else:
                 distinct.append({
                     "a_id": a_id, "b_id": b_id,
                     "reasons": result["reasons"],
+                    "fingerprint": _pair_fingerprint(
+                        a, b, marriage_evidence
+                    ),
                 })
 
     return {"merges": merges, "flagged": flagged,
@@ -1856,14 +2772,18 @@ def resolve_sketch(
 
     nodes = graph.get("nds", []) or []
     edges = graph.get("rls", []) or []
-    individuals: List[Dict[str, Any]] = []
-    for node in nodes:
-        props = _node_props(node)
-        if _is_individual_type(props) and not _already_merged(props):
-            individuals.append(props)
+    all_props = [_node_props(node) for node in nodes]
+    individuals: List[Dict[str, Any]] = [
+        props for props in all_props
+        if _is_individual_type(props) and not _already_merged(props)
+    ]
     authorized_ids = {
         p["element_id"] for p in individuals if _is_merge_authorized(p)
     }
+    # Marriage links + neighbor context drive maiden<->married
+    # name agreement and corroborator checks during scoring.
+    marriage_links = extract_marriage_links(all_props, edges)
+    graph_context = build_graph_context(all_props, edges)
 
     if anchor_id:
         anchor = next(
@@ -1873,16 +2793,22 @@ def resolve_sketch(
             return {"status": "error",
                     "error": f"anchor node {anchor_id} not found or already merged",
                     "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
+        # An explicitly anchored check is investigator intent:
+        # the anchor counts as authorized for pairing even when
+        # its role alone would not anchor a sketch-wide sweep.
+        authorized_ids = set(authorized_ids) | {anchor_id}
         # Resolve the anchor against every other Individual.
         pairs = [anchor] + [p for p in individuals if p["element_id"] != anchor_id]
         outcome = resolve_individuals(
             pairs, use_llm=use_llm, authorized_ids=authorized_ids,
             propose_only=propose_only,
+            marriage_links=marriage_links, graph_context=graph_context,
         )
     else:
         outcome = resolve_individuals(
             individuals, use_llm=use_llm, authorized_ids=authorized_ids,
             propose_only=propose_only,
+            marriage_links=marriage_links, graph_context=graph_context,
         )
 
     # --- Apply the merges ---
@@ -1935,6 +2861,28 @@ def resolve_sketch(
 
     # --- Apply flags (needs human review) ---
     for f in outcome["flagged"]:
+        # Resolve durable uuids from the fetched graph when the
+        # flagged entry lacks them; a candidate that cannot be
+        # persisted must surface as a warning, never vanish.
+        if not f.get("a_uuid"):
+            f["a_uuid"] = str(
+                (individuals_by_id.get(f.get("a_id")) or {}).get("node_uuid")
+                or ""
+            )
+        if not f.get("b_uuid"):
+            f["b_uuid"] = str(
+                (individuals_by_id.get(f.get("b_id")) or {}).get("node_uuid")
+                or ""
+            )
+        if not (f.get("a_uuid") and f.get("b_uuid")):
+            operation_warnings.append({
+                "operation": "persist_merge_candidate",
+                "node_id": str(f.get("a_id") or ""),
+                "error": (
+                    "flagged pair has no durable node uuid; merge "
+                    "candidate could not be persisted"
+                ),
+            })
         # Persist the reviewable candidate (structured identifiers,
         # approve/reject lifecycle) before annotating the graph.
         if f.get("a_uuid") and f.get("b_uuid"):
@@ -1994,9 +2942,14 @@ def resolve_sketch(
     # Accumulate per-node so a node distinct from several people keeps
     # all of them (a plain PUT would overwrite the list).
     distinct_map: Dict[str, List[str]] = {}
+    evidence_map: Dict[str, Dict[str, str]] = {}
     for d in outcome["distinct"]:
         distinct_map.setdefault(d["a_id"], []).append(d["b_id"])
         distinct_map.setdefault(d["b_id"], []).append(d["a_id"])
+        fingerprint = str(d.get("fingerprint") or "")
+        if fingerprint:
+            evidence_map.setdefault(d["a_id"], {})[d["b_id"]] = fingerprint
+            evidence_map.setdefault(d["b_id"], {})[d["a_id"]] = fingerprint
     # Seed with any distinct_from already on the nodes.
     for props in individuals:
         existing = props.get("distinct_from") or []
@@ -2007,11 +2960,21 @@ def resolve_sketch(
             for item in existing:
                 if item not in cur:
                     cur.append(item)
+        stored_evidence = _distinct_fingerprints(props)
+        if stored_evidence:
+            merged_evidence = evidence_map.setdefault(
+                props["element_id"], {}
+            )
+            for other_id, fingerprint in stored_evidence.items():
+                merged_evidence.setdefault(other_id, fingerprint)
     for node_id, others in distinct_map.items():
         try:
             _req("PUT", f"/sketches/{sketch_id}/nodes/edit", {
                 "nodeId": node_id, "updates": {"nodeProperties": {
                     "distinct_from": sorted(set(others)),
+                    "distinct_evidence": json.dumps(
+                        evidence_map.get(node_id) or {}
+                    ),
                     "collected_at": _now_iso(),
                 }},
             })
@@ -2100,10 +3063,25 @@ def _apply_merge_pair(
 
 
 def _identifying_score(props: Dict[str, Any]) -> int:
-    return sum(
-        1 for k in ("birth_date", "phone", "email", "place_of_residence", "age")
+    """Identifying-data richness for canonical selection.
+
+    Counts list-valued identifiers too (phones/emails live in
+    lists on real nodes; counting only singular props made
+    rich nodes score as empty and lose canonical selection).
+    """
+    score = sum(
+        1
+        for k in (
+            "birth_date", "birth_year", "phone", "email",
+            "place_of_residence", "current_address", "age",
+            "legal_name", "photo_url",
+        )
         if props.get(k)
     )
+    score += min(len(_get_phones(props)), 3)
+    score += min(len(_get_emails(props)), 3)
+    score += min(len(_get_addresses(props)), 3)
+    return score
 
 
 def execute_merge_candidate(
@@ -2236,6 +3214,8 @@ def execute_merge_candidate(
         "merge_operation_id": merge_operation_id,
         "canonical_id": canon["element_id"],
         "duplicate_id": dup["element_id"],
+        "canonical_uuid": canon.get("node_uuid") or "",
+        "duplicate_uuid": dup.get("node_uuid") or "",
         "warnings": warnings,
         "reconciliation": reconciliation,
     }

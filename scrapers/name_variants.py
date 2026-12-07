@@ -453,17 +453,33 @@ def name_variants(first: str, last: str) -> List[str]:
 
 
 def split_name(full_name: str) -> Dict[str, str]:
-    """Split a full name into first / middle / last parts."""
-    parts = (full_name or "").strip().split()
-    if not parts:
-        return {"first": "", "middle": "", "last": ""}
-    if len(parts) == 1:
-        return {"first": parts[0], "middle": "", "last": ""}
-    return {
-        "first": parts[0],
-        "middle": " ".join(parts[1:-1]),
-        "last": parts[-1],
-    }
+    """Split a full name into first / middle / last parts.
+
+    Delegates to the shared parser (name_normalization):
+    comma form, generational suffixes, and the
+    initial+surname defect are handled there, identically
+    across host, enrichers, and core.
+    """
+    try:
+        import name_normalization as _nn
+
+        parsed = _nn.parse_person_name(full_name=full_name)
+        return {
+            "first": parsed["first_name"],
+            "middle": parsed["middle_name"],
+            "last": parsed["last_name"],
+        }
+    except Exception:  # noqa: BLE001 - fallback keeps old behavior
+        parts = (full_name or "").strip().split()
+        if not parts:
+            return {"first": "", "middle": "", "last": ""}
+        if len(parts) == 1:
+            return {"first": parts[0], "middle": "", "last": ""}
+        return {
+            "first": parts[0],
+            "middle": " ".join(parts[1:-1]),
+            "last": parts[-1],
+        }
 
 
 def extract_street_address(address: str) -> str:

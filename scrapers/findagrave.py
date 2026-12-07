@@ -154,6 +154,12 @@ def _parse_vital(soup: Any, label: str) -> tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+def _year_of(date_text: Optional[str]) -> Optional[int]:
+    """4-digit year from an ISO-ish date string, if present."""
+    m = re.search(r"\b(1[6-9]\d\d|20\d\d)\b", date_text or "")
+    return int(m.group(1)) if m else None
+
+
 def _to_iso_date(date_text: Optional[str]) -> Optional[str]:
     """Convert "12 Feb 1809" / "1809" to ISO date or year string."""
     if not date_text:
@@ -365,6 +371,7 @@ class FindAGrave:
         limit: int = 10,
         full_name: Optional[str] = None,
         aliases: Optional[List[str]] = None,
+        direct_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search memorials and return the best-scoring parsed memorial.
 
@@ -413,6 +420,11 @@ class FindAGrave:
         search_urls: List[str] = []
         try:
             with ChromeSession() as browser:
+                if direct_url:
+                    return self._direct_fetch(
+                        browser, direct_url, first_n, last_n,
+                        birth_year, death_year, location, parts,
+                    )
                 by_id: Dict[str, Dict[str, Any]] = {}
                 for url in attempts:
                     search_urls.append(url)
@@ -457,10 +469,86 @@ class FindAGrave:
                     "candidates": candidates, "chosen": chosen,
                     "ambiguous": ambiguous, "search_urls": search_urls,
                     "name_parts": parts, "error": None,
+                    "record_url": (chosen or {}).get("url"),
+                    "direct_fetch": False, "direct_url": None,
                 }
         except Exception as exc:  # noqa: BLE001 - surface as structured error
             return {
                 "candidates": [], "chosen": None, "ambiguous": False,
                 "search_urls": search_urls, "name_parts": parts,
                 "error": f"findagrave: {exc}",
+                "record_url": None,
+                "direct_fetch": bool(direct_url),
+                "direct_url": direct_url,
             }
+
+    def _direct_fetch(
+        self,
+        browser: Any,
+        direct_url: str,
+        first: str,
+        last: str,
+        birth_year: Optional[int],
+        death_year: Optional[int],
+        location: Optional[str],
+        parts: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Fetch a stored memorial URL directly; score, never search.
+
+        The memorial faces the same choosability rule as a
+        searched candidate (token name agreement + a
+        corroborator, birth-year conflict caps the score). A
+        memorial that no longer clears it returns unchosen so
+        the caller flags the URL suspect.
+        """
+        html = self._fetch(browser, direct_url)
+        memorial = parse_memorial(html, direct_url)
+        candidate = {
+            "name": memorial.get("name") or "",
+            "memorial_id": memorial.get("memorial_id"),
+            "url": direct_url,
+            "birth_year": _year_of(memorial.get("birth_date")),
+            "death_year": _year_of(memorial.get("death_date")),
+            "cemetery": (memorial.get("cemetery") or {}).get("name")
+            if isinstance(memorial.get("cemetery"), dict)
+            else memorial.get("cemetery"),
+            "card_text": memorial.get("bio_text") or "",
+        }
+        candidate["score"] = score_candidate(
+            candidate, first, last, birth_year, death_year,
+            location, parts=parts,
+        )
+        choosable = (
+            candidate["score"] >= 0.6
+            and candidate.get("name_agrees")
+            and candidate.get("corroborated")
+        )
+        chosen = None
+        if choosable:
+            chosen = memorial
+            chosen["score"] = candidate["score"]
+        return {
+            "candidates": [candidate],
+            "chosen": chosen,
+            "ambiguous": False,
+            "search_urls": [direct_url],
+            "name_parts": parts,
+            "error": None,
+            "record_url": direct_url if chosen else None,
+            "direct_fetch": True,
+            "direct_url": direct_url,
+            "direct_verdict": {
+                "verified": bool(choosable),
+                "score": candidate["score"],
+                "name_agrees": bool(candidate.get("name_agrees")),
+                "corroborated": bool(candidate.get("corroborated")),
+                "reasons": (
+                    ["memorial name agrees and corroborates"]
+                    if choosable
+                    else [
+                        "direct-fetched memorial does not clear "
+                        "name agreement + corroboration"
+                    ]
+                ),
+            },
+        }

@@ -123,7 +123,7 @@ class ChromeSession:
         if _cdp_available():
             try:
                 self._browser = self._playwright.chromium.connect_over_cdp(
-                    f"http://127.0.0.1:{self.port}", timeout=15000
+                    f"http://127.0.0.1:{self.port}", timeout=60000
                 )
                 self._owned = False
                 return self._browser
@@ -151,7 +151,7 @@ class ChromeSession:
                 f"within {self.launch_timeout}s"
             )
         self._browser = self._playwright.chromium.connect_over_cdp(
-            f"http://127.0.0.1:{self.port}", timeout=15000
+            f"http://127.0.0.1:{self.port}", timeout=60000
         )
         self._owned = True
         return self._browser

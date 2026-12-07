@@ -136,6 +136,7 @@ def parse_list_html(html: str) -> List[Dict[str, Any]]:
             "name": name.strip(),
             "person_id": m.group(1),
             "detail_url": href if href.startswith("http") else BASE + href,
+            "record_url": href if href.startswith("http") else BASE + href,
             "age": int(age_m.group(1)) if age_m else None,
             "city": city_m.group(1).strip() if city_m else None,
             "state": city_m.group(2) if city_m else None,
@@ -282,14 +283,23 @@ def _facts_from_args(
     subject_facts: Optional[Dict[str, Any]] = None,
 ) -> pv.SubjectFacts:
     """Subject facts from an explicit dict or the legacy search args."""
+    parts = pv.normalize_name_parts(first, last)
     if subject_facts:
         facts = pv.SubjectFacts.from_dict(subject_facts)
-        facts.first = facts.first or first
-        facts.last = facts.last or last
+        facts.first = facts.first or parts["first"] or first
+        facts.last = facts.last or parts["last"] or last
+        if not facts.middle_names:
+            facts.middle_names = [
+                m.title() if len(m) > 1 else m.upper()
+                for m in parts["middles"]
+            ]
         return facts
     return pv.SubjectFacts.from_dict({
-        "first": first,
-        "last": last,
+        "first": parts["first"] or first,
+        "last": parts["last"] or last,
+        "middle_names": [
+            m.title() if len(m) > 1 else m.upper() for m in parts["middles"]
+        ],
         "age": age,
         "cities": [city] if city else [],
         "states": [state] if state else [],
@@ -304,38 +314,61 @@ def _verification_candidate(
     cities: List[str] = []
     states: List[str] = []
     streets: List[str] = []
+    places: List[Dict[str, Any]] = []
+    address_dicts: List[Dict[str, Any]] = []
 
     def _add_address(addr: Optional[Dict[str, Any]]) -> None:
         if not addr:
             return
-        if addr.get("city"):
-            cities.append(str(addr["city"]))
-        if addr.get("state"):
-            states.append(str(addr["state"]))
-        if addr.get("street"):
-            streets.append(str(addr["street"]))
+        city = str(addr["city"]) if addr.get("city") else None
+        state = str(addr["state"]) if addr.get("state") else None
+        street = str(addr["street"]) if addr.get("street") else None
+        if city:
+            cities.append(city)
+        if state:
+            states.append(state)
+        if street:
+            streets.append(street)
+        if city or state:
+            places.append({"city": city, "state": state})
+        address_dicts.append({
+            "street": street, "city": city, "state": state,
+            "zip": addr.get("zip"),
+        })
 
     if cand.get("city"):
         cities.append(str(cand["city"]))
     if cand.get("state"):
         states.append(str(cand["state"]))
+    if cand.get("city") or cand.get("state"):
+        places.append({
+            "city": str(cand["city"]) if cand.get("city") else None,
+            "state": str(cand["state"]) if cand.get("state") else None,
+        })
     _add_address(detail.get("current_address"))
     for addr in detail.get("address_history") or []:
         _add_address(addr)
     birth_year = None
+    birth_month = None
     dob = detail.get("dob")
     if dob:
         m = re.match(r"(\d{4})", str(dob))
         if m:
             birth_year = int(m.group(1))
+        mm = re.match(r"\d{4}[-/](0?[1-9]|1[0-2])\b", str(dob))
+        if mm:
+            birth_month = int(mm.group(1))
     return {
         "name": detail.get("name") or cand.get("name") or "",
         "aliases": [],
         "age": detail.get("age") if detail.get("age") is not None else cand.get("age"),
         "birth_year": birth_year,
+        "birth_month": birth_month,
         "cities": cities,
         "states": states,
         "streets": streets,
+        "places": places,
+        "addresses": address_dicts,
         "phones": list(detail.get("phones") or []),
         "emails": [],
         "partial_phones": [],
@@ -384,6 +417,65 @@ def _fetch_cdp(url: str, wait_ms: int = 6000) -> Optional[str]:
             page.close()
 
 
+def _direct_fetch_person(
+    direct_url: str,
+    facts: pv.SubjectFacts,
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Fetch a stored Nuwber /person URL directly; verify, never search."""
+    result["direct_fetch"] = True
+    result["direct_url"] = direct_url
+    result["search_url"] = direct_url
+    try:
+        html = _fetch_cdp(direct_url)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+        return result
+    if not html:
+        result["error"] = "page fetch failed"
+        return result
+    if is_blocked(html):
+        result["error"] = (
+            "blocked by Nuwber Cloudflare edge for this IP "
+            "(direct /person route also returns the block page)"
+        )
+        return result
+    detail = parse_detail_html(html)
+    current = detail.get("current_address") or {}
+    stub: Dict[str, Any] = {
+        "name": detail.get("name") or "",
+        "person_id": None,
+        "detail_url": direct_url,
+        "record_url": direct_url,
+        "age": detail.get("age"),
+        "city": current.get("city"),
+        "state": current.get("state"),
+        "card_text": "",
+    }
+    verdict = pv.verify_candidate(facts, _verification_candidate(stub, detail))
+    stub["verification"] = verdict
+    stub["score"] = verdict["score"]
+    result["candidates"] = [stub]
+    if verdict["verified"]:
+        stub["detail"] = detail
+        stub["detail_verification"] = verdict
+        result["chosen"] = stub
+        result["record_url"] = direct_url
+        result["verification"] = {
+            "verified": True, "ambiguous": False,
+            "chosen_verdict": verdict,
+            "candidate_verdicts": [verdict],
+        }
+    else:
+        result["verification"] = {
+            "verified": False, "ambiguous": False,
+            "chosen_verdict": None,
+            "candidate_verdicts": [verdict],
+            "detail_verdict": verdict,
+        }
+    return result
+
+
 def search_person(
     first: str,
     last: str,
@@ -391,6 +483,7 @@ def search_person(
     city: Optional[str] = None,
     state: Optional[str] = None,
     subject_facts: Optional[Dict[str, Any]] = None,
+    direct_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search Nuwber via the direct /name/... route; verify, then detail.
 
@@ -401,12 +494,22 @@ def search_person(
     chosen_verdict, candidate_verdicts}).
     """
     first, last = (first or "").strip(), (last or "").strip()
+    # City/state from explicit args, else the subject facts'
+    # first known place. Nuwber's route carries the state; the
+    # city corroborates through the gate facts.
+    if subject_facts and not (city and state):
+        fact_cities = subject_facts.get("cities") or []
+        fact_states = subject_facts.get("states") or []
+        city = city or (str(fact_cities[0]) if fact_cities else None)
+        state = state or (str(fact_states[0]) if fact_states else None)
     slug = f"{quote(first.lower())}-{quote(last.lower())}"
     url = f"{BASE}/name/{slug}"
     if state:
         url += f"/{state.lower()}"
     result: Dict[str, Any] = {
-        "candidates": [], "chosen": None, "search_url": url, "error": None,
+        "candidates": [], "chosen": None, "search_url": url,
+        "record_url": None, "direct_fetch": False,
+        "direct_url": None, "error": None,
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
@@ -415,6 +518,11 @@ def search_person(
     if not (first and last):
         result["error"] = "first and last name required"
         return result
+    if direct_url:
+        facts = _facts_from_args(
+            first, last, age, city, state, subject_facts=subject_facts
+        )
+        return _direct_fetch_person(direct_url, facts, result)
     try:
         html = _fetch_cdp(url)
     except Exception as exc:  # noqa: BLE001
@@ -479,6 +587,7 @@ def search_person(
     except Exception as exc:  # noqa: BLE001
         logger.warning("nuwber detail fetch failed: %s", exc)
     result["chosen"] = chosen
+    result["record_url"] = chosen.get("record_url") or chosen.get("detail_url")
     return result
 
 
