@@ -501,7 +501,7 @@ def _search_urls(
     """That's Them search URLs, most specific first.
 
     City AND state ride in the request whenever known
-    (``/name/First-Last/ST/City``), degrading to the evidenced
+    (``/name/First-Last/City-Hyphenated-ST``, Mat's scheme), degrading to the evidenced
     state filter (``/name/First-Last/ST``) and then the
     name-only page when a scoped page carries no records.
     """
@@ -510,7 +510,7 @@ def _search_urls(
     state_code = (state or "").strip().upper()[:2]
     city_slug = quote((city or "").strip().replace(" ", "-"), safe="-")
     if city_slug and state_code:
-        urls.append(f"{BASE}/name/{name_slug}/{state_code}/{city_slug}")
+        urls.append(f"{BASE}/name/{name_slug}/{city_slug}-{state_code}")
     if state_code:
         urls.append(f"{BASE}/name/{name_slug}/{state_code}")
     urls.append(f"{BASE}/name/{name_slug}")
