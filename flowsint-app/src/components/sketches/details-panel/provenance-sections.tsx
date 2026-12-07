@@ -458,6 +458,12 @@ export const EdgeProvenanceList = memo(function EdgeProvenanceList({
   )
 })
 
+const LINK_TYPE_LABEL: Record<string, string> = {
+  created_by_run: 'created by this run',
+  updated_by_run: 'updated by this run',
+  retrieval_target: 'run target'
+}
+
 /** Evidence records linked to the node/edge (source URLs, captures). */
 export const EvidenceLinksList = memo(function EvidenceLinksList({
   evidence
@@ -471,28 +477,52 @@ export const EvidenceLinksList = memo(function EvidenceLinksList({
         Linked evidence
       </SectionTitle>
       <div className="px-6 pb-2 space-y-1.5">
-        {evidence.map((item) => (
-          <div key={item.id} className="rounded-lg border bg-card px-3 py-2">
-            <p className="text-[11px] font-medium truncate">{item.title}</p>
-            <p className="text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
-              {item.source_type && <span>{item.source_type}</span>}
-              <span>{formatDateTime(item.collected_at)}</span>
-            </p>
-            {item.source_url && (
-              <a
-                href={item.source_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[11px] text-primary hover:underline break-all"
-              >
-                {item.source_url}
-              </a>
-            )}
-            {item.description && (
-              <p className="text-[11px] text-muted-foreground">{item.description}</p>
-            )}
-          </div>
-        ))}
+        {evidence.map((item) => {
+          const urls =
+            item.source_urls && item.source_urls.length > 0
+              ? item.source_urls
+              : item.source_url
+                ? [item.source_url]
+                : []
+          return (
+            <div key={item.id} className="rounded-lg border bg-card px-3 py-2">
+              <p className="text-[11px] font-medium truncate">{item.title}</p>
+              <p className="text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
+                {item.enrichment_job_id ? (
+                  <span>
+                    auto · {item.outcome?.enricher ?? 'enricher'} ·{' '}
+                    {item.outcome?.status ?? 'recorded'}
+                  </span>
+                ) : (
+                  item.source_type && <span>{item.source_type}</span>
+                )}
+                {item.link_type && (
+                  <span>{LINK_TYPE_LABEL[item.link_type] ?? item.link_type}</span>
+                )}
+                <span>{formatDateTime(item.collected_at)}</span>
+              </p>
+              {urls.map((url) => (
+                <a
+                  key={url}
+                  href={url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] text-primary hover:underline break-all block"
+                >
+                  {url}
+                </a>
+              ))}
+              {item.description && (
+                <p className="text-[11px] text-muted-foreground">{item.description}</p>
+              )}
+              {item.outcome?.error && (
+                <p className="text-[11px] text-destructive">
+                  Error: {item.outcome.error}
+                </p>
+              )}
+            </div>
+          )
+        })}
       </div>
     </div>
   )

@@ -783,12 +783,31 @@ export function KeyboardShortcutsContent() {
 
   const shortcuts = [
     {
-      category: 'Navigation & panels',
+      category: 'Navigation & search',
       items: [
-        { key: `${modKey}+L`, description: 'Toggle analysis panel' },
-        { key: `${modKey}+B`, description: 'Toggle panel' },
-        { key: `${modKey}+D`, description: 'Toggle console' },
-        { key: `${modKey}+J`, description: 'Open command palette' }
+        { key: `${modKey}+J`, description: 'Open command palette (navigation, panels, windows)' },
+        { key: `${modKey}+P`, description: 'Search entities across investigations' },
+        { key: `${modKey}+B`, description: 'Toggle context panel (Entities panel in a sketch)' },
+        { key: `${modKey}+L`, description: 'Toggle Notes panel' },
+        { key: `${modKey}+D`, description: 'Toggle Console panel' }
+      ]
+    },
+    {
+      category: 'Workspace windows',
+      items: [
+        { key: 'Alt+1…5', description: 'Apply workspace preset (Investigate, Review, Timeline, Dossier, Automate)' },
+        { key: 'Alt+Shift+E', description: 'Show/hide Entities panel' },
+        { key: 'Alt+Shift+R', description: 'Show/hide Review panel' },
+        { key: 'Alt+Shift+A', description: 'Show/hide Activity panel' },
+        { key: 'Alt+Shift+D', description: 'Show/hide Details panel' },
+        { key: 'Alt+Shift+T', description: 'Show/hide Timeline panel' },
+        { key: 'Alt+Shift+N', description: 'Show/hide Notes panel' },
+        { key: 'Alt+Shift+C', description: 'Show/hide Assistant panel' },
+        {
+          key: 'Panels menu',
+          description:
+            'Top bar: show/hide every panel, float it, pop it out, or dock it back into place. Panel headers carry the same window controls.'
+        }
       ]
     },
     {

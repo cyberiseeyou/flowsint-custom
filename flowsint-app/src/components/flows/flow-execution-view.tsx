@@ -230,6 +230,11 @@ function StepRow({
             reused
           </Badge>
         )}
+        {conditionSummary?.skip_reason?.startsWith('already_executed') && (
+          <Badge variant="outline" className="text-[10px] px-1.5 py-0">
+            already executed
+          </Badge>
+        )}
         {capped && (
           <Badge
             variant="outline"
@@ -300,6 +305,50 @@ function StepRow({
           )}
           <SummaryLabels title="Input" summary={step.input_summary} />
           <ConditionSection step={step} />
+          {conditionSummary?.skip_reason?.startsWith('already_executed') && (
+            <div>
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Already executed (settled — no re-run)
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                This step's pairs already ran; the no-rerun rule settled
+                them. The original run's evidence is linked below.
+              </p>
+              <div className="mt-1 space-y-1">
+                {(conditionSummary.executed ?? []).map((entry, i) => (
+                  <p key={i} className="text-xs text-muted-foreground">
+                    {entry.target_label ?? entry.target_uuid ?? 'target'}
+                    {entry.last_status ? ` · ${entry.last_status}` : ''}
+                    {entry.job_id && (
+                      <>
+                        {' · job '}
+                        <span className="font-mono">
+                          {entry.job_id.slice(0, 8)}
+                        </span>
+                      </>
+                    )}
+                    {entry.evidence_id && (
+                      <>
+                        {' · evidence '}
+                        <span className="font-mono">
+                          {entry.evidence_id.slice(0, 8)}
+                        </span>
+                      </>
+                    )}
+                  </p>
+                ))}
+                {step.evidence_id && (
+                  <p className="text-xs text-muted-foreground">
+                    Settled run evidence{' '}
+                    <span className="font-mono">
+                      {step.evidence_id.slice(0, 8)}
+                    </span>{' '}
+                    — open the target's Details → Evidence tab to read it.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
           {step.skipped_input_summary && (
             <div>
               <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">

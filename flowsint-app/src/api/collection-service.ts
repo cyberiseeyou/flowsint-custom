@@ -57,14 +57,42 @@ export interface RelationshipClassification {
   updated_at: string
 }
 
+export interface RunEvidenceOutcome {
+  status: string
+  enricher: string
+  records_returned: number | null
+  target_count: number
+  created_count: number
+  changed_count: number
+  sources_checked: string[]
+  sources_unchecked: { source: string; reason: string | null }[]
+  suggested_prerequisites: string[]
+  record_document_uuids: string[]
+  payload_ref: string | null
+  reason?: string
+  error?: string
+  gate?: Record<string, unknown>
+  scan_id?: string
+  input_gate?: { dropped_empty: number; gate_blocked: number; inputs_provided: number }
+  payload?: Record<string, unknown>
+}
+
 export interface EvidenceRecord {
   id: string
   title: string
   source_type: string | null
   source_url: string | null
+  /** All source URLs the run consulted (source_url is primary). */
+  source_urls: string[] | null
+  /** Raw-payload reference: scan id, job id, or record Document uuid. */
+  payload_ref: string | null
+  /** Structured run outcome for auto-created evidence; null for manual records. */
+  outcome: RunEvidenceOutcome | null
   description: string | null
   collected_at: string
   created_by: string | null
+  /** Set on automatic run evidence; null for investigator-created records. */
+  enrichment_job_id: string | null
 }
 
 export interface EvidenceLink {

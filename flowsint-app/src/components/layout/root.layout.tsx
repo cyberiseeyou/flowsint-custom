@@ -1,5 +1,4 @@
 import { type ReactNode, useMemo } from 'react'
-import { Sidebar } from './sidebar'
 import { TopNavbar } from './top-navbar'
 import SecondaryNavigation from './secondary-navigation'
 import { ConfirmContextProvider } from '@/components/use-confirm-dialog'
@@ -135,20 +134,24 @@ export default function RootLayout({ children }: LayoutProps) {
   const layoutContent = useMemo(
     () => (
       <div className="flex flex-col h-screen w-screen overflow-clip">
-        {/* Top navbar */}
+        {/* Top bar: the only global navigation (Track I5 removed
+            the left menu bar; see top-navbar.tsx). */}
         <TopNavbar />
-        {/* Main layout */}
-        <div className="flex grow">
-          <Sidebar />
+        {/* Main layout: full width, no menu-bar column. The
+            hideable context panel below (Ctrl+B / top-bar toggle)
+            is a content list, not navigation chrome. Panel-group
+            autoSaveIds are versioned so sizes saved with the old
+            sidebar column cannot mis-size the new layout. */}
+        <div className="flex grow min-h-0">
           <ResizablePanelGroup
-            autoSaveId="conditional"
+            autoSaveId="layout-v2-main"
             direction="vertical"
-            className="flex-1 min-h-0"
+            className="flex-1 min-h-0 min-w-0"
           >
             {/* Main content area with optional console */}
             <ResizablePanel order={1} id="main" defaultSize={isOpenConsole ? 70 : 100} minSize={30}>
               <ResizablePanelGroup
-                autoSaveId="conditional2"
+                autoSaveId="layout-v2-content"
                 direction="vertical"
                 className="h-full"
               >
@@ -156,13 +159,13 @@ export default function RootLayout({ children }: LayoutProps) {
                 <ResizablePanel id="content" order={1} defaultSize={100} minSize={30}>
                   <ResizablePanelGroup
                     direction="horizontal"
-                    autoSaveId="conditional3"
+                    autoSaveId="layout-v2-columns"
                     className="h-full"
                   >
                     {isOpenPanel && !isGraphWorkspace && (
                       <>
                         <ResizablePanel
-                          id="sidebar"
+                          id="context-panel"
                           className="min-w-64"
                           order={2}
                           defaultSize={20}

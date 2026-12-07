@@ -95,9 +95,14 @@ export interface EvidenceRef {
   title: string
   source_type: string | null
   source_url: string | null
+  source_urls: string[]
+  payload_ref: string | null
+  outcome: import('./collection-service').RunEvidenceOutcome | null
   description: string | null
   collected_at: string | null
   enrichment_job_id: string | null
+  /** How the evidence ties to this node (created_by_run, …). */
+  link_type: string | null
 }
 
 export interface NodeProvenance {
