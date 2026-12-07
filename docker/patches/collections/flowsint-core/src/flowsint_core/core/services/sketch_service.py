@@ -147,6 +147,11 @@ class SketchService(BaseService):
                 sketch_id=str(sketch_id), enable_batching=False
             )
             node_id = graph_service.create_node(node)
+        except ValidationError:
+            # Structured refusals (e.g. the Track K variant-
+            # duplicate guard redirect) reach the caller intact;
+            # they are not database failures.
+            raise
         except Exception as e:
             print(e)
             raise DatabaseError(f"Database error: {str(e)}")

@@ -54,6 +54,10 @@ _IDENTITY_FIELDS = {
 _BOOKKEEPING_FIELDS = {
     "merged_into", "status", "needs_review", "review_reason",
     "distinct_from", "merge_operation_id", "deleted_at",
+    # Track K: variant-suspect stamps are resolved by the merge
+    # itself; distinct-person evidence is moot once merged.
+    "variant_suspect_of", "variant_suspect_reason",
+    "distinct_person_evidence",
 }
 _LIST_FIELDS = {
     "aliases", "alias", "phone_numbers", "phones", "emails",
@@ -138,6 +142,370 @@ def _union_values(a: Any, b: Any) -> List[Any]:
     return out
 
 
+# Nickname -> formal first name, for the formal-name preference
+# inside canonical-identity enforcement (Track K4).
+_NICKNAME_TO_FORMAL = {
+    "jim": "james", "jimmy": "james", "bob": "robert",
+    "rob": "robert", "bill": "william", "will": "william",
+    "tom": "thomas", "rick": "richard", "dick": "richard",
+    "mike": "michael", "dave": "david", "joe": "joseph",
+    "dan": "daniel", "chris": "christopher", "matt": "matthew",
+    "mat": "mathew", "nick": "nicholas", "sam": "samuel",
+    "ben": "benjamin", "alex": "alexander", "andy": "andrew",
+    "ken": "kenneth", "kenny": "kenneth", "ed": "edward",
+    "ted": "edward", "fred": "frederick", "greg": "gregory",
+    "jeff": "jeffrey", "tim": "timothy", "jon": "jonathan",
+    "jack": "john", "charlie": "charles", "chuck": "charles",
+    "liz": "elizabeth", "beth": "elizabeth", "kate": "katherine",
+    "katie": "katherine", "sue": "susan", "peggy": "margaret",
+    "jen": "jennifer", "jenny": "jennifer", "jess": "jessica",
+    "becky": "rebecca", "deb": "deborah", "kim": "kimberly",
+    "cindy": "cynthia", "sandy": "sandra", "pam": "pamela",
+    "barb": "barbara", "mandy": "amanda", "missy": "melissa",
+    "angie": "angela", "racheal": "rachel", "shelly": "michelle",
+    "tiff": "tiffany",
+}
+
+# Identity fields the canonical side wins outright when it is
+# authorized or investigator-seeded (Track K4): a restricted or
+# newer duplicate never overwrites the subject's identity.
+_CANONICAL_IDENTITY_FIELDS = {
+    "birth_date", "birth_year", "legal_name", "preferred_name",
+    "maiden_name", "married_name", "current_address",
+    "place_of_residence",
+}
+
+# Fields owned by canonical-identity enforcement, never resolved
+# by the generic collected_at conflict rule.
+_ENFORCED_FIELDS = {
+    "investigation_role", "enrichment_allowed",
+    "name_variants", "alternate_surnames", "seed_anchors",
+}
+
+
+def _sibling_module(name: str) -> Any:
+    """Load a sibling services module (package or standalone).
+
+    Production imports resolve through the package; standalone
+    test loaders register stub packages without file paths, so
+    fall back to loading the sibling file directly (mirrors the
+    chat gate loader).
+    """
+    import importlib
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    full = f"flowsint_core.core.services.{name}"
+    module = sys.modules.get(full)
+    if module is not None:
+        return module
+    try:
+        return importlib.import_module(full)
+    except Exception:
+        path = Path(__file__).with_name(f"{name}.py")
+        spec = importlib.util.spec_from_file_location(full, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[full] = module
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+        return module
+
+
+def _role_of(props: Dict[str, Any]) -> str:
+    """Lowercased investigation_role of a props dict."""
+    return str(props.get("investigation_role") or "").strip().lower()
+
+
+def _allowed_value(props: Dict[str, Any]) -> Optional[bool]:
+    """Tri-state enrichment_allowed: True / False / None (unset)."""
+    value = props.get("enrichment_allowed")
+    if value is True:
+        return True
+    if value is False:
+        return False
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "true":
+            return True
+        if text in {"false", "0", "no"}:
+            return False
+        return None
+    if value == 1 and not isinstance(value, bool):
+        return True
+    if value == 0 and not isinstance(value, bool):
+        return False
+    return None
+
+
+def _merge_seed_anchors(
+    canonical: Dict[str, Any],
+    duplicate: Dict[str, Any],
+    variant_surfaces: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Seed anchors for a merge survivor.
+
+    The seeded side's anchors win per key (canonical unless only
+    the duplicate is seeded); name-variant surfaces always come
+    from the unioned variant records.
+
+    Args:
+        canonical: Canonical node's properties.
+        duplicate: Duplicate node's properties.
+        variant_surfaces: Output of ``merged_variant_props``.
+
+    Returns:
+        Merged seed-anchor dict.
+    """
+    def _anchors(props: Dict[str, Any]) -> Dict[str, Any]:
+        raw = props.get("seed_anchors")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return {}
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    canon_anchors = _anchors(canonical)
+    dup_anchors = _anchors(duplicate)
+    if _is_investigator_seeded(duplicate) and not _is_investigator_seeded(canonical):
+        merged = {**canon_anchors, **dup_anchors}
+    else:
+        merged = {**dup_anchors, **canon_anchors}
+    merged["name_variants"] = variant_surfaces.get("name_variants") or []
+    merged["alternate_surnames"] = variant_surfaces.get("alternate_surnames") or []
+    return merged
+
+
+def _enforce_canonical_identity(
+    merged: Dict[str, Any],
+    canonical: Dict[str, Any],
+    duplicate: Dict[str, Any],
+) -> List[str]:
+    """Force canonical identity onto merged props (Track K4).
+
+    The 2026-12-07 defect: merging candidate "Racheal N
+    Strickland" into primary "Racheal Kimberling" produced a
+    survivor labeled Strickland with role candidate_subject —
+    the generic later-collected_at conflict rule let the newer
+    duplicate overwrite the canonical role and seeded name.
+
+    Rules enforced here, after the generic union merge:
+
+    - Role: an authorized canonical keeps its role (never
+      demoted); an authorized duplicate's role survives when
+      the canonical is restricted; otherwise the stronger role
+      wins (canonical on ties).
+    - ``enrichment_allowed``: true whenever either side is an
+      authorized subject; otherwise the OR of explicit values.
+    - Name: the canonical seeded/full name wins (a seeded
+      duplicate's name wins only when the canonical is neither
+      seeded nor authorized). Formal-name expansion applies
+      only to non-seeded names with the same surname and never
+      changes the surname. A compatible middle name/initial
+      from the other side is adopted (initial expands to the
+      fuller form; conflicts keep the base side's).
+    - Identity fields (birth, legal/preferred/maiden names,
+      residence): canonical wins when authorized or seeded.
+    - Variants: both sides' records union; the duplicate's
+      surname becomes a variant (provenance merge_duplicate)
+      and its full name an alias. Seed anchors merge with the
+      seeded side winning per key.
+    - Variant-suspect stamps are cleared (the merge resolves
+      them).
+
+    Args:
+        merged: Props from the generic union merge (mutated).
+        canonical: Canonical node's properties.
+        duplicate: Duplicate node's properties.
+
+    Returns:
+        Field names whose enforced value differs from canonical.
+    """
+    parse_person_name = _sibling_module("name_normalization").parse_person_name
+    _nv = _sibling_module("name_variants")
+    merged_variant_props = _nv.merged_variant_props
+    surname_key = _nv.surname_key
+
+    changed: List[str] = []
+
+    def _set(key: str, value: Any) -> None:
+        if str(merged.get(key)) != str(value):
+            merged[key] = value
+            if key not in changed:
+                changed.append(key)
+
+    canon_auth = _is_merge_authorized(canonical)
+    dup_auth = _is_merge_authorized(duplicate)
+    canon_seeded = _is_investigator_seeded(canonical)
+    dup_seeded = _is_investigator_seeded(duplicate)
+
+    # --- Role + enrichment flag -----------------------------------
+    canon_role = _role_of(canonical)
+    dup_role = _role_of(duplicate)
+    if canon_auth:
+        role = canon_role
+    elif dup_auth:
+        role = dup_role
+    else:
+        role = (
+            canon_role
+            if _ROLE_RANK.get(canon_role, 0) >= _ROLE_RANK.get(dup_role, 0)
+            else dup_role
+        )
+    if role:
+        _set("investigation_role", role)
+    if canon_auth or dup_auth:
+        _set("enrichment_allowed", True)
+    else:
+        canon_allowed = _allowed_value(canonical)
+        dup_allowed = _allowed_value(duplicate)
+        if canon_allowed is True or dup_allowed is True:
+            _set("enrichment_allowed", True)
+        elif canon_allowed is False or dup_allowed is False:
+            _set("enrichment_allowed", False)
+
+    # --- Identity fields ------------------------------------------
+    if canon_auth or canon_seeded:
+        winner = canonical
+    elif dup_seeded:
+        winner = duplicate
+    else:
+        winner = None
+    if winner is not None:
+        for field in _CANONICAL_IDENTITY_FIELDS:
+            value = winner.get(field)
+            if value not in (None, "", []):
+                _set(field, value)
+
+    # --- Name ------------------------------------------------------
+    def _parts(props: Dict[str, Any]) -> Dict[str, str]:
+        return parse_person_name(
+            full_name=props.get("full_name"),
+            first_name=props.get("first_name"),
+            last_name=props.get("last_name"),
+            middle_name=props.get("middle_name") or props.get("middle_initial"),
+        )
+
+    canon_parts = _parts(canonical)
+    dup_parts = _parts(duplicate)
+    if canon_seeded or canon_auth or not dup_seeded:
+        base, other = canon_parts, dup_parts
+        base_seeded = canon_seeded
+    else:
+        base, other = dup_parts, canon_parts
+        base_seeded = dup_seeded
+    if not base.get("first_name") and other.get("first_name"):
+        base, other = other, base
+        base_seeded = dup_seeded if base is dup_parts else canon_seeded
+    first = base.get("first_name") or ""
+    surname = base.get("last_name") or ""
+    middle_name = base.get("middle_name") or ""
+    middle_initial = base.get("middle_initial") or ""
+    # Formal-name expansion: non-seeded base names only, same
+    # surname only — the surname (and therefore the label's
+    # identity) never changes.
+    if (
+        not base_seeded
+        and first
+        and surname_key(surname) == surname_key(other.get("last_name"))
+        and _NICKNAME_TO_FORMAL.get(first.lower()) == (other.get("first_name") or "").lower()
+    ):
+        first = other.get("first_name") or first
+    # Middle adoption: fill an empty base middle from the other
+    # side, or expand a base initial to the fuller middle name
+    # when initials agree. Conflicting initials keep the base.
+    other_mid_initial = other.get("middle_initial") or ""
+    if other_mid_initial and (not middle_initial or middle_initial == other_mid_initial):
+        if not middle_initial or len(other.get("middle_name") or "") > len(middle_name):
+            middle_name = other.get("middle_name") or middle_name
+            middle_initial = other_mid_initial
+    suffix = base.get("suffix") or other.get("suffix") or ""
+    full_name = " ".join(
+        part for part in (first, middle_name, surname, suffix) if part
+    )
+    if first:
+        _set("first_name", first)
+        _set("last_name", surname)
+        _set("middle_name", middle_name)
+        _set("middle_initial", middle_initial)
+        _set("full_name", full_name)
+
+    # --- Variant surfaces + seed anchors ---------------------------
+    surfaces = merged_variant_props(canonical, duplicate)
+    _set("name_variants", surfaces.get("name_variants") or [])
+    _set("alternate_surnames", surfaces.get("alternate_surnames") or [])
+    _set("seed_anchors", _merge_seed_anchors(canonical, duplicate, surfaces))
+    if surfaces.get("aliases"):
+        # Union with the generic merge's aliases (both full
+        # names + both alias lists) — enforcement never drops
+        # a reported name form.
+        _set(
+            "aliases",
+            _union_values(merged.get("aliases"), surfaces["aliases"]),
+        )
+
+    # --- Suspect stamps resolved by this merge ---------------------
+    for field in ("variant_suspect_of", "variant_suspect_reason",
+                  "distinct_person_evidence"):
+        if field in merged:
+            del merged[field]
+            if field not in changed:
+                changed.append(field)
+    return changed
+
+
+def _sanitize_host_merged_props(
+    host_props: Dict[str, Any],
+    canonical: Dict[str, Any],
+    duplicate: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Apply host-computed merged props under canonical identity.
+
+    The host engine's merged properties are honored for ordinary
+    data fields (list fields union losslessly), but identity,
+    role, name, variant, and seed surfaces always come from the
+    core merge with canonical-identity enforcement — host output
+    can never demote the canonical subject (Track K4).
+
+    Args:
+        host_props: Host-computed merged properties.
+        canonical: Canonical node's properties.
+        duplicate: Duplicate node's properties.
+
+    Returns:
+        (sanitized merged properties, changed field names).
+    """
+    merged, _core_changed = merge_node_properties(canonical, duplicate)
+    protected = (
+        _IDENTITY_FIELDS
+        | _BOOKKEEPING_FIELDS
+        | _ENFORCED_FIELDS
+        | _SEED_IDENTITY_FIELDS
+        | _CANONICAL_IDENTITY_FIELDS
+        | {"middle_initial", "birth_year", "aliases",
+           "merged_from", "merge_sources"}
+    )
+    for key, value in (host_props or {}).items():
+        if key in protected or value is None:
+            continue
+        if key in _LIST_FIELDS:
+            merged[key] = _union_values(merged.get(key), value)
+        elif key in _JSON_LIST_FIELDS:
+            union = _union_values(merged.get(key), value)
+            if union:
+                merged[key] = json.dumps(union)
+        else:
+            merged[key] = value
+    merged["aliases"] = _union_values(
+        merged.get("aliases"), (host_props or {}).get("aliases")
+    )
+    changed = [
+        key for key, value in merged.items()
+        if str(canonical.get(key)) != str(value)
+    ]
+    return merged, changed
+
+
 def merge_node_properties(
     canonical: Dict[str, Any], duplicate: Dict[str, Any]
 ) -> Tuple[Dict[str, Any], List[str]]:
@@ -150,6 +518,11 @@ def merge_node_properties(
     union; aliases union with both full names. The losing value
     of a scalar conflict remains available in the duplicate's
     observations, which re-point to the canonical node.
+
+    Track K4: after the generic union, canonical identity is
+    enforced — the canonical role, seeded name, and identity
+    fields survive; the duplicate contributes data, aliases,
+    and a surname variant, never a demotion.
 
     Args:
         canonical: Canonical node's properties.
@@ -181,6 +554,8 @@ def merge_node_properties(
     for key, dup_val in duplicate.items():
         if key in _IDENTITY_FIELDS or key in _BOOKKEEPING_FIELDS:
             continue
+        if key in _ENFORCED_FIELDS:
+            continue  # canonical identity enforcement owns these
         if key in ("merged_from", "merge_sources"):
             continue
         if key in (
@@ -217,49 +592,19 @@ def merge_node_properties(
             if dup_ts > canon_ts:
                 merged[key] = dup_val
                 changed.append(key)
-    # Formal-name preference (host parity): a nickname display
-    # name yields to the formal form of the same name when
-    # neither side is investigator-seeded.
-    _nicknames = {
-        "jim": "james", "jimmy": "james", "bob": "robert",
-        "rob": "robert", "bill": "william", "will": "william",
-        "tom": "thomas", "rick": "richard", "dick": "richard",
-        "mike": "michael", "dave": "david", "joe": "joseph",
-        "dan": "daniel", "chris": "christopher", "matt": "matthew",
-        "mat": "mathew", "nick": "nicholas", "sam": "samuel",
-        "ben": "benjamin", "alex": "alexander", "andy": "andrew",
-        "ken": "kenneth", "kenny": "kenneth", "ed": "edward",
-        "ted": "edward", "fred": "frederick", "greg": "gregory",
-        "jeff": "jeffrey", "tim": "timothy", "jon": "jonathan",
-        "jack": "john", "charlie": "charles", "chuck": "charles",
-        "liz": "elizabeth", "beth": "elizabeth", "kate": "katherine",
-        "katie": "katherine", "sue": "susan", "peggy": "margaret",
-        "jen": "jennifer", "jenny": "jennifer", "jess": "jessica",
-        "becky": "rebecca", "deb": "deborah", "kim": "kimberly",
-        "cindy": "cynthia", "sandy": "sandra", "pam": "pamela",
-        "barb": "barbara", "mandy": "amanda", "missy": "melissa",
-        "angie": "angela", "racheal": "rachel", "shelly": "michelle",
-        "tiff": "tiffany",
-    }
-    if canon_seeded == dup_seeded:
-        canon_first = str(merged.get("full_name") or "").split()
-        dup_first = str(duplicate.get("full_name") or "").split()
-        canon_nick = canon_first[0].lower() if canon_first else ""
-        dup_nick = dup_first[0].lower() if dup_first else ""
-        if (
-            canon_nick in _nicknames
-            and dup_nick == _nicknames[canon_nick]
-            and str(merged.get("full_name")) != str(duplicate.get("full_name"))
-        ):
-            merged["full_name"] = duplicate.get("full_name")
-            if "full_name" not in changed:
-                changed.append("full_name")
     aliases = _union_values(merged.get("aliases"), duplicate.get("aliases"))
     for name_val in (canonical.get("full_name"), duplicate.get("full_name")):
         if name_val and str(name_val) not in [str(a) for a in aliases]:
             aliases.append(str(name_val))
     if aliases:
         merged["aliases"] = aliases
+    # Track K4: canonical identity (role, seeded name, variants,
+    # seed anchors) is enforced over the generic union result —
+    # including the formal-name preference, which now lives
+    # inside enforcement and can never change the surname.
+    for field in _enforce_canonical_identity(merged, canonical, duplicate):
+        if field not in changed:
+            changed.append(field)
     # Never carry the initial+surname defect through a merge.
     try:
         from . import name_normalization as _nn
@@ -433,6 +778,19 @@ class MergeExecutionService(BaseService):
         canon_props = node_props_dict(canonical)
         dup_props = node_props_dict(duplicate)
 
+        # Track K4: an authorized subject is always the survivor.
+        # When the caller named a restricted node canonical and
+        # the duplicate is the authorized subject, swap — the
+        # restricted duplicate merges INTO the authorized person,
+        # never the reverse.
+        if _is_merge_authorized(dup_props) and not _is_merge_authorized(canon_props):
+            canonical, duplicate = duplicate, canonical
+            canonical_uuid, duplicate_uuid = duplicate_uuid, canonical_uuid
+            canon_props, dup_props = dup_props, canon_props
+            report["canonical_uuid"] = canonical_uuid
+            report["duplicate_uuid"] = duplicate_uuid
+            report["canonical_swapped"] = True
+
         # Snapshot first: the duplicate's full record survives in
         # the report/audit even though the node leaves the graph.
         dup_edges = [
@@ -496,16 +854,13 @@ class MergeExecutionService(BaseService):
 
         warnings: List[Dict[str, str]] = report["warnings"]
 
-        # 1. Canonical properties.
+        # 1. Canonical properties. Host-computed merged props are
+        # sanitized under canonical identity (Track K4): they can
+        # contribute data, never demote the canonical subject.
         if merged_properties:
-            merged_props = {
-                k: v for k, v in merged_properties.items()
-                if k not in _IDENTITY_FIELDS and v is not None
-            }
-            changed = [
-                k for k, v in merged_props.items()
-                if str(canon_props.get(k)) != str(v)
-            ]
+            merged_props, changed = _sanitize_host_merged_props(
+                merged_properties, canon_props, dup_props
+            )
         else:
             merged_props, changed = merge_node_properties(canon_props, dup_props)
         merged_from = _as_list(canon_props.get("merged_from"))
@@ -629,7 +984,8 @@ class MergeExecutionService(BaseService):
                              "error": str(exc)})
         try:
             subject_result = self._transfer_subject(
-                sketch_id, duplicate_uuid, canonical_uuid, canonical
+                sketch_id, duplicate_uuid, canonical_uuid, canonical,
+                merged_props,
             )
             report["subject_transferred"] = subject_result["transferred"]
             undo_payload["subject"] = subject_result["undo"]
@@ -867,16 +1223,44 @@ class MergeExecutionService(BaseService):
         duplicate_uuid: str,
         canonical_uuid: str,
         canonical_node: Any,
+        merged_props: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Transfer/merge the duplicate's subject designation.
+
+        Track K4: the surviving designation always reflects the
+        merged canonical identity — role and enrichment flag from
+        the enforced merged props, label from the merged
+        canonical full name — in every case (duplicate-only row,
+        both rows, or canonical-only row needing a label sync).
 
         Returns:
             ``{transferred, undo}`` where ``undo`` describes how to
             reverse the transfer (mode ``moved``: the duplicate's
             row now points at the canonical node; mode ``merged``:
             both were designated, the duplicate row was deleted and
-            the canonical row absorbed its role/flags).
+            the canonical row absorbed its role/flags; mode
+            ``synced``: only the canonical row existed and was
+            synced to the merged identity).
         """
+        from ..enums import InvestigationRole
+
+        merged_props = merged_props or {}
+        merged_role = _role_of(merged_props)
+        merged_allowed = _allowed_value(merged_props)
+        merged_label = str(
+            merged_props.get("full_name") or canonical_node.nodeLabel or ""
+        )
+
+        def _apply_identity(row: Any) -> None:
+            try:
+                row.role = InvestigationRole(merged_role)
+            except (ValueError, KeyError):
+                pass  # keep the row's role when merged role is absent
+            if merged_allowed is not None:
+                row.enrichment_allowed = bool(merged_allowed)
+            if merged_label:
+                row.node_label = merged_label
+
         dup_subject = (
             self._db.query(PrimarySubject)
             .filter(
@@ -885,8 +1269,31 @@ class MergeExecutionService(BaseService):
             )
             .first()
         )
-        if dup_subject is None:
+        canon_subject = (
+            self._db.query(PrimarySubject)
+            .filter(
+                PrimarySubject.sketch_id == sketch_id,
+                PrimarySubject.node_uuid == canonical_uuid,
+            )
+            .first()
+        )
+        if dup_subject is None and canon_subject is None:
             return {"transferred": False, "undo": None}
+        if dup_subject is None:
+            # Canonical-only designation: sync it to the merged
+            # identity (label/role/flag may have been repaired by
+            # canonical-identity enforcement).
+            canon_prior = {
+                "role": str(getattr(canon_subject.role, "value", canon_subject.role)),
+                "enrichment_allowed": bool(canon_subject.enrichment_allowed),
+                "node_label": canon_subject.node_label,
+            }
+            _apply_identity(canon_subject)
+            self._db.commit()
+            return {
+                "transferred": False,
+                "undo": {"mode": "synced", "canon_prior": canon_prior},
+            }
         dup_snapshot = {
             "id": str(dup_subject.id),
             "role": str(getattr(dup_subject.role, "value", dup_subject.role)),
@@ -900,34 +1307,35 @@ class MergeExecutionService(BaseService):
                 if dup_subject.investigation_id else None
             ),
         }
-        canon_subject = (
-            self._db.query(PrimarySubject)
-            .filter(
-                PrimarySubject.sketch_id == sketch_id,
-                PrimarySubject.node_uuid == canonical_uuid,
-            )
-            .first()
-        )
         if canon_subject is None:
             dup_subject.node_uuid = canonical_uuid
-            dup_subject.node_label = canonical_node.nodeLabel
+            _apply_identity(dup_subject)
             self._db.commit()
             return {
                 "transferred": True,
                 "undo": {"mode": "moved", "dup": dup_snapshot},
             }
-        # Both designated: keep the stronger role, OR the flags.
+        # Both designated: the merged canonical identity wins;
+        # fall back to stronger-role/OR-flags when the merged
+        # props carry no usable role.
         canon_prior = {
             "role": str(getattr(canon_subject.role, "value", canon_subject.role)),
             "enrichment_allowed": bool(canon_subject.enrichment_allowed),
+            "node_label": canon_subject.node_label,
         }
-        dup_rank = _ROLE_RANK.get(str(dup_subject.role.value), 0)
-        canon_rank = _ROLE_RANK.get(str(canon_subject.role.value), 0)
-        if dup_rank > canon_rank:
-            canon_subject.role = dup_subject.role
-        canon_subject.enrichment_allowed = bool(
-            canon_subject.enrichment_allowed or dup_subject.enrichment_allowed
-        )
+        try:
+            InvestigationRole(merged_role)
+            _apply_identity(canon_subject)
+        except (ValueError, KeyError):
+            dup_rank = _ROLE_RANK.get(str(dup_subject.role.value), 0)
+            canon_rank = _ROLE_RANK.get(str(canon_subject.role.value), 0)
+            if dup_rank > canon_rank:
+                canon_subject.role = dup_subject.role
+            canon_subject.enrichment_allowed = bool(
+                canon_subject.enrichment_allowed or dup_subject.enrichment_allowed
+            )
+            if merged_label:
+                canon_subject.node_label = merged_label
         self._db.delete(dup_subject)
         self._db.commit()
         return {
@@ -1151,7 +1559,24 @@ def undo_merge_execution(
     # 7. Subject designation back.
     subject_undo = payload.get("subject") or {}
     dup_snapshot = subject_undo.get("dup") or {}
-    if subject_undo.get("mode") == "moved" and dup_snapshot.get("id"):
+    if subject_undo.get("mode") == "synced":
+        canon_row = (
+            db.query(PrimarySubject)
+            .filter(
+                PrimarySubject.sketch_id == sketch_id,
+                PrimarySubject.node_uuid == canonical_uuid,
+            )
+            .first()
+        )
+        canon_prior = subject_undo.get("canon_prior") or {}
+        if canon_row is not None and canon_prior:
+            canon_row.role = InvestigationRole(canon_prior["role"])
+            canon_row.enrichment_allowed = bool(
+                canon_prior.get("enrichment_allowed")
+            )
+            canon_row.node_label = canon_prior.get("node_label")
+            result["subject_restored"] = True
+    elif subject_undo.get("mode") == "moved" and dup_snapshot.get("id"):
         row = db.query(PrimarySubject).filter(
             PrimarySubject.id == UUID(str(dup_snapshot["id"]))
         ).first()
@@ -1174,6 +1599,8 @@ def undo_merge_execution(
             canon_row.enrichment_allowed = bool(
                 canon_prior.get("enrichment_allowed")
             )
+            if "node_label" in canon_prior:
+                canon_row.node_label = canon_prior.get("node_label")
         db.add(PrimarySubject(
             sketch_id=sketch_id,
             investigation_id=(

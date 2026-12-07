@@ -219,8 +219,13 @@ def add_node(
         raise HTTPException(status_code=404, detail="Sketch not found")
     except PermissionDeniedError:
         raise HTTPException(status_code=403, detail="Forbidden")
-    except ValidationError:
-        raise HTTPException(status_code=400, detail="Node creation failed")
+    except ValidationError as e:
+        # Track K2: surface the validation detail — the
+        # variant-duplicate guard's structured redirect
+        # ("matches existing subject ... use add_name_variant
+        # or merge") must reach the caller, not a generic
+        # failure string.
+        raise HTTPException(status_code=400, detail=str(e))
     except DatabaseError as e:
         raise HTTPException(status_code=500, detail=str(e))
 

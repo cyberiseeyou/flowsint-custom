@@ -866,8 +866,172 @@ def _structured_identifiers(
         conflicting = [
             c for c in conflicting if c.get("field") != "full_name"
         ]
+    else:
+        # Track K5: a maiden/married pair or stored surname-variant
+        # linkage explains the surname difference the same way.
+        linkage = _surname_linkage(props_a, props_b)
+        if linkage:
+            matching.append({
+                "field": linkage["kind"],
+                "detail": linkage["detail"],
+            })
+            conflicting = [
+                c for c in conflicting if c.get("field") != "full_name"
+            ]
     return {"matching_identifiers": matching,
             "conflicting_identifiers": conflicting}
+
+
+# ---------------------------------------------------------------------------
+# Surname-variant / maiden-name linkage (Track K5)
+# ---------------------------------------------------------------------------
+#
+# Two records with the same first name and a maiden/married
+# surname pair (one side's maiden_name is the other side's
+# surname), or a stored name-variant linkage (one side records
+# the other's surname as a variant), are one person under two
+# surnames. With any corroborator (shared location, phone,
+# email, address, birth/age agreement, relative overlap,
+# license) the pair is a merge candidate with cited evidence;
+# without one it is a review candidate. Execution stays
+# review-first either way.
+
+
+def _host_surname_key(value: Any) -> str:
+    """Last alphabetic token of a name, lowercased."""
+    tokens = re.findall(r"[a-z]+", str(value or "").lower())
+    return tokens[-1] if tokens else ""
+
+
+def _host_as_list(value: Any) -> List[Any]:
+    """Coerce a prop value (list, JSON string, scalar) to a list."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return [value] if value else []
+    if value is None or value == "":
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _host_primary_surname(props: Dict[str, Any]) -> str:
+    """Primary surname key of a person props dict."""
+    return _host_surname_key(props.get("last_name")) or _host_surname_key(
+        props.get("full_name")
+    )
+
+
+def _host_maiden_surname(props: Dict[str, Any]) -> str:
+    """Maiden surname key from maiden-name props, or ""."""
+    for key in ("maiden_name", "maiden_surname", "birth_surname", "nee"):
+        if props.get(key):
+            return _host_surname_key(props.get(key))
+    return ""
+
+
+def _host_variant_surnames(props: Dict[str, Any]) -> Dict[str, str]:
+    """{surname_key: display} stored alternate-surname evidence."""
+    primary = _host_primary_surname(props)
+    out: Dict[str, str] = {}
+
+    def _add(value: Any) -> None:
+        key = _host_surname_key(value)
+        if key and key != primary and key not in out:
+            tokens = re.findall(r"[A-Za-z][A-Za-z'\-]*", str(value or ""))
+            out[key] = tokens[-1].title() if tokens else key.title()
+
+    def _absorb(raw: Any) -> None:
+        for item in _host_as_list(raw):
+            if isinstance(item, dict):
+                _add(item.get("surname") or item.get("last_name")
+                     or item.get("full_name"))
+            else:
+                _add(item)
+
+    _absorb(props.get("name_variants"))
+    _absorb(props.get("alternate_surnames"))
+    anchors = props.get("seed_anchors")
+    if isinstance(anchors, str):
+        try:
+            anchors = json.loads(anchors)
+        except ValueError:
+            anchors = None
+    if isinstance(anchors, dict):
+        _absorb(anchors.get("name_variants"))
+        _absorb(anchors.get("alternate_surnames"))
+    for key in ("married_name", "married_surname", "current_surname"):
+        if props.get(key):
+            _add(props.get(key))
+    return out
+
+
+def _surname_linkage(
+    props_a: Dict[str, Any], props_b: Dict[str, Any]
+) -> Optional[Dict[str, str]]:
+    """Maiden/married or variant surname linkage between two people.
+
+    Returns ``{kind, detail}`` when first names agree
+    (nickname-aware), middles are compatible, surnames differ,
+    and stored evidence ties the surnames together — one side's
+    maiden surname is the other's surname, or one side records
+    the other's surname as a name variant. None otherwise.
+    """
+    name_a = normalize_name(props_a.get("full_name") or "") or normalize_name(
+        f"{props_a.get('first_name') or ''} {props_a.get('last_name') or ''}"
+    )
+    name_b = normalize_name(props_b.get("full_name") or "") or normalize_name(
+        f"{props_b.get('first_name') or ''} {props_b.get('last_name') or ''}"
+    )
+    fa, ma, la = _name_parts(name_a)
+    fb, mb, lb = _name_parts(name_b)
+    if not fa or not fb or not la or not lb or la == lb:
+        return None
+    if NICKNAMES.get(fa, fa) != NICKNAMES.get(fb, fb):
+        return None
+    if not _middles_compatible(ma, mb):
+        return None
+    maiden_a = _host_maiden_surname(props_a)
+    maiden_b = _host_maiden_surname(props_b)
+    if maiden_a == lb or maiden_b == la:
+        maiden = maiden_a or maiden_b
+        return {
+            "kind": "maiden_name",
+            "detail": (
+                f"maiden/married surname pair links '{name_a}' and "
+                f"'{name_b}' (maiden surname {maiden})"
+            ),
+        }
+    variants_a = _host_variant_surnames(props_a)
+    variants_b = _host_variant_surnames(props_b)
+    if lb in variants_a or la in variants_b:
+        return {
+            "kind": "name_variant",
+            "detail": (
+                f"stored surname variant links '{name_a}' and "
+                f"'{name_b}'"
+            ),
+        }
+    return None
+
+
+def _relative_names(props: Dict[str, Any]) -> set:
+    """Normalized relative names recorded on a person props dict."""
+    names = set()
+    for key in ("relatives", "relative_names", "family", "family_members",
+                "known_relatives", "spouse", "parents", "children",
+                "siblings"):
+        for item in _host_as_list(props.get(key)):
+            if isinstance(item, dict):
+                text = str(item.get("name") or item.get("full_name") or "")
+            else:
+                text = str(item or "")
+            normalized = normalize_name(text)
+            if normalized:
+                names.add(normalized)
+    return names
 
 
 # ---------------------------------------------------------------------------
@@ -1223,6 +1387,7 @@ def score_pair(
     props_a: Dict[str, Any],
     props_b: Dict[str, Any],
     marriage_evidence: Optional[Dict[str, Any]] = None,
+    graph_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score a pair and attach structured identifier evidence.
 
@@ -1235,7 +1400,9 @@ def score_pair(
     """
     props_a = _repaired_props(props_a)
     props_b = _repaired_props(props_b)
-    result = _score_pair_verdict(props_a, props_b, marriage_evidence)
+    result = _score_pair_verdict(
+        props_a, props_b, marriage_evidence, graph_context
+    )
     result.update(
         _structured_identifiers(props_a, props_b, marriage_evidence)
     )
@@ -1248,6 +1415,7 @@ def _score_pair_verdict(
     props_a: Dict[str, Any],
     props_b: Dict[str, Any],
     marriage_evidence: Optional[Dict[str, Any]] = None,
+    graph_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score whether two Individual property dicts are the same person.
 
@@ -1405,6 +1573,19 @@ def _score_pair_verdict(
     # and the investigator decides. Without strong agreement it is
     # distinct outright. ---
     if _birth_keys_conflict(birth_a, birth_b):
+        surname_linkage = _surname_linkage(props_a, props_b)
+        if surname_linkage:
+            # A maiden/married or variant linkage plus a birth
+            # conflict is ambiguous (source typo vs namesake):
+            # review with the linkage cited, never distinct.
+            reasons.append(
+                f"{surname_linkage['detail']} but birth month/year "
+                f"conflicts ({birth_a} vs {birth_b}) — investigator "
+                "must weigh the surname linkage against birth data"
+            )
+            matched += ["full_name", surname_linkage["kind"]]
+            return {"verdict": "review", "confidence": 0.6, "reasons": reasons,
+                    "matched_fields": sorted(set(matched))}
         if marriage_evidence:
             # A license link plus a birth conflict is genuinely
             # ambiguous (source typo vs namesake's license):
@@ -1584,6 +1765,83 @@ def _score_pair_verdict(
             "identifier) aligns yet"
         )
         matched += ["full_name", "marriage_license"]
+        return {"verdict": "review", "confidence": 0.7, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    # --- Track K5: maiden/married surname pair or stored variant
+    # linkage. Same first name + surname linkage + any
+    # corroborator (shared location/phone/email/address,
+    # birth/age agreement, relative overlap) is a merge
+    # candidate with cited evidence; linkage alone is a review
+    # candidate. Execution stays review-first. ---
+    surname_linkage = _surname_linkage(props_a, props_b)
+    if surname_linkage:
+        corroborators: List[str] = []
+        corr_fields: List[str] = []
+        if shared_phones:
+            corroborators.append(f"shared phone {sorted(shared_phones)[0]}")
+            corr_fields.append("phone")
+        if shared_emails:
+            corroborators.append(f"shared email {sorted(shared_emails)[0]}")
+            corr_fields.append("email")
+        if shared_addrs:
+            corroborators.append("shared address")
+            corr_fields.append("address")
+        if same_city:
+            corroborators.append(f"same city ({city_a})")
+            corr_fields.append("city")
+        if same_birth:
+            corroborators.append(f"same birth month/year ({birth_a})")
+            corr_fields.append("birth_date")
+        if age_birth_ok:
+            corroborators.append(age_birth_evidence)
+            corr_fields.append("age")
+        if partial_tier in ("strong", "weak"):
+            corroborators.append(
+                "masked-identifier corroboration: "
+                + "; ".join(partial["evidence"])
+            )
+            corr_fields.append("partial_identifier")
+        shared_relatives = _relative_names(props_a) & _relative_names(props_b)
+        if shared_relatives:
+            corroborators.append(
+                "shared relatives: " + ", ".join(sorted(shared_relatives))
+            )
+            corr_fields.append("relatives")
+        if graph_context:
+            neighbors = graph_context.get("neighbors") or {}
+            id_a = str(props_a.get("element_id") or "")
+            id_b = str(props_b.get("element_id") or "")
+            common = (
+                (neighbors.get(id_a) or set())
+                & (neighbors.get(id_b) or set())
+            ) - {id_a, id_b}
+            person_common = common & (graph_context.get("person_ids") or set())
+            location_common = common & (graph_context.get("location_ids") or set())
+            if person_common:
+                corroborators.append(
+                    f"relative overlap ({len(person_common)} shared "
+                    "person neighbor(s) in graph)"
+                )
+                corr_fields.append("relatives")
+            if location_common:
+                corroborators.append(
+                    f"shared location ({len(location_common)} common "
+                    "Location node(s) in graph)"
+                )
+                corr_fields.append("address")
+        matched += ["full_name", surname_linkage["kind"]] + corr_fields
+        if corroborators:
+            reasons.append(
+                f"{surname_linkage['detail']}; corroborated by: "
+                + "; ".join(corroborators)
+            )
+            return {"verdict": "merge", "confidence": 0.88, "reasons": reasons,
+                    "matched_fields": sorted(set(matched))}
+        reasons.append(
+            f"{surname_linkage['detail']}, but no independent "
+            "corroborator (shared location, phone, email, address, "
+            "birth/age, relative overlap) aligns yet"
+        )
         return {"verdict": "review", "confidence": 0.7, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
     if shared_phones and same_birth:
@@ -1813,6 +2071,311 @@ def _union_source_urls(
     return merged
 
 
+_HOST_ROLE_RANK = {
+    "primary_subject": 5,
+    "family_member": 4,
+    "secondary_subject": 3,
+    "related_person": 2,
+    "candidate_subject": 1,
+    "associate": 1,
+    "witness": 1,
+    "organization_contact": 1,
+}
+
+# Fields canonical-identity enforcement owns in merge_properties.
+_HOST_ENFORCED_FIELDS = {
+    "investigation_role", "enrichment_allowed",
+    "name_variants", "alternate_surnames", "seed_anchors",
+    "full_name", "first_name", "middle_name", "middle_initial",
+    "last_name",
+}
+
+_HOST_IDENTITY_FIELDS = {
+    "birth_date", "birth_year", "legal_name", "preferred_name",
+    "maiden_name", "married_name", "current_address",
+    "place_of_residence",
+}
+
+
+def _host_role(props: Dict[str, Any]) -> str:
+    """Lowercased investigation_role of a props dict."""
+    return str(props.get("investigation_role") or "").strip().lower()
+
+
+def _host_allowed(props: Dict[str, Any]) -> Optional[bool]:
+    """Tri-state enrichment_allowed: True / False / None (unset)."""
+    value = props.get("enrichment_allowed")
+    if value is True:
+        return True
+    if value is False:
+        return False
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "true":
+            return True
+        if text in {"false", "0", "no"}:
+            return False
+        return None
+    if value == 1 and not isinstance(value, bool):
+        return True
+    if value == 0 and not isinstance(value, bool):
+        return False
+    return None
+
+
+def _host_is_authorized(props: Dict[str, Any]) -> bool:
+    """Authorized merge anchor: authorized role, not disallowed."""
+    return _host_role(props) in {"primary_subject", "family_member"} \
+        and _host_allowed(props) is not False
+
+
+def _host_variant_records(props: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Normalized surname-variant records from a props dict."""
+    primary = _host_primary_surname(props)
+    by_key: Dict[str, Dict[str, Any]] = {}
+
+    def _absorb(raw: Any) -> None:
+        for item in _host_as_list(raw):
+            if isinstance(item, dict):
+                surname = str(
+                    item.get("surname") or item.get("last_name")
+                    or item.get("full_name") or ""
+                )
+                record = {
+                    "surname": surname,
+                    "surname_key": _host_surname_key(surname),
+                    "full_name": str(item.get("full_name") or ""),
+                    "provenance": str(item.get("provenance") or "other"),
+                    "citation": str(item.get("citation") or ""),
+                    "source_url": str(item.get("source_url") or ""),
+                    "collected_at": str(item.get("collected_at") or ""),
+                }
+            else:
+                surname = str(item or "")
+                record = {
+                    "surname": surname,
+                    "surname_key": _host_surname_key(surname),
+                    "full_name": "",
+                    "provenance": "other",
+                    "citation": "",
+                    "source_url": "",
+                    "collected_at": "",
+                }
+            key = record["surname_key"]
+            if not key or (primary and key == primary):
+                continue
+            tokens = re.findall(r"[A-Za-z][A-Za-z'\-]*", record["surname"])
+            record["surname"] = tokens[-1].title() if tokens else key.title()
+            existing = by_key.get(key)
+            richness = sum(
+                1 for f in ("full_name", "citation", "source_url")
+                if record.get(f)
+            )
+            existing_richness = sum(
+                1 for f in ("full_name", "citation", "source_url")
+                if existing and existing.get(f)
+            )
+            if existing is None or richness > existing_richness:
+                by_key[key] = record
+
+    _absorb(props.get("name_variants"))
+    anchors = props.get("seed_anchors")
+    if isinstance(anchors, str):
+        try:
+            anchors = json.loads(anchors)
+        except ValueError:
+            anchors = None
+    if isinstance(anchors, dict):
+        _absorb(anchors.get("name_variants"))
+    return [by_key[key] for key in sorted(by_key)]
+
+
+def _host_name_parts(props: Dict[str, Any]) -> Dict[str, str]:
+    """Canonical name parts (shared parser when available)."""
+    if _nn is not None:
+        try:
+            return _nn.parse_person_name(
+                full_name=props.get("full_name"),
+                first_name=props.get("first_name"),
+                last_name=props.get("last_name"),
+                middle_name=props.get("middle_name")
+                or props.get("middle_initial"),
+            )
+        except Exception:  # noqa: BLE001 - fall back to token split
+            pass
+    name = normalize_name(props.get("full_name") or "") or normalize_name(
+        f"{props.get('first_name') or ''} {props.get('last_name') or ''}"
+    )
+    first, middle, last = _name_parts(name)
+    return {
+        "first_name": first.title(),
+        "middle_name": middle.title(),
+        "middle_initial": middle[:1].upper(),
+        "last_name": last.title(),
+        "suffix": "",
+        "full_name": name.title(),
+    }
+
+
+def _host_enforce_canonical_identity(
+    merged: Dict[str, Any],
+    canonical: Dict[str, Any],
+    duplicate: Dict[str, Any],
+    canon_seeded: bool,
+    dup_seeded: bool,
+) -> List[str]:
+    """Force canonical identity onto merged props (Track K4).
+
+    Mirrors core merge execution: an authorized canonical keeps
+    its role and seeded/full name; the duplicate contributes
+    data, aliases, and a surname variant — never a demotion.
+    Formal-name expansion applies only to non-seeded names with
+    the same surname. Returns changed field names.
+    """
+    changed: List[str] = []
+
+    def _set(key: str, value: Any) -> None:
+        if str(merged.get(key)) != str(value):
+            merged[key] = value
+            if key not in changed:
+                changed.append(key)
+
+    canon_auth = _host_is_authorized(canonical)
+    dup_auth = _host_is_authorized(duplicate)
+    canon_role = _host_role(canonical)
+    dup_role = _host_role(duplicate)
+    if canon_auth:
+        role = canon_role
+    elif dup_auth:
+        role = dup_role
+    else:
+        role = (
+            canon_role
+            if _HOST_ROLE_RANK.get(canon_role, 0)
+            >= _HOST_ROLE_RANK.get(dup_role, 0)
+            else dup_role
+        )
+    if role:
+        _set("investigation_role", role)
+    if canon_auth or dup_auth:
+        _set("enrichment_allowed", True)
+    else:
+        canon_allowed = _host_allowed(canonical)
+        dup_allowed = _host_allowed(duplicate)
+        if canon_allowed is True or dup_allowed is True:
+            _set("enrichment_allowed", True)
+        elif canon_allowed is False or dup_allowed is False:
+            _set("enrichment_allowed", False)
+
+    if canon_auth or canon_seeded:
+        winner: Optional[Dict[str, Any]] = canonical
+    elif dup_seeded:
+        winner = duplicate
+    else:
+        winner = None
+    if winner is not None:
+        for field in _HOST_IDENTITY_FIELDS:
+            value = winner.get(field)
+            if value not in (None, "", []):
+                _set(field, value)
+
+    canon_parts = _host_name_parts(canonical)
+    dup_parts = _host_name_parts(duplicate)
+    if canon_seeded or canon_auth or not dup_seeded:
+        base, other, base_seeded = canon_parts, dup_parts, canon_seeded
+    else:
+        base, other, base_seeded = dup_parts, canon_parts, dup_seeded
+    if not base.get("first_name") and other.get("first_name"):
+        base, other = other, base
+        base_seeded = dup_seeded if base is dup_parts else canon_seeded
+    first = base.get("first_name") or ""
+    surname = base.get("last_name") or ""
+    middle_name = base.get("middle_name") or ""
+    middle_initial = base.get("middle_initial") or ""
+    if (
+        not base_seeded
+        and first
+        and _host_surname_key(surname)
+        == _host_surname_key(other.get("last_name"))
+        and NICKNAMES.get(first.lower()) == (other.get("first_name") or "").lower()
+    ):
+        first = other.get("first_name") or first
+    other_mid_initial = other.get("middle_initial") or ""
+    if other_mid_initial and (
+        not middle_initial or middle_initial == other_mid_initial
+    ):
+        if not middle_initial or len(other.get("middle_name") or "") > len(middle_name):
+            middle_name = other.get("middle_name") or middle_name
+            middle_initial = other_mid_initial
+    suffix = base.get("suffix") or other.get("suffix") or ""
+    if first:
+        _set("first_name", first)
+        _set("last_name", surname)
+        _set("middle_name", middle_name)
+        _set("middle_initial", middle_initial)
+        _set(
+            "full_name",
+            " ".join(p for p in (first, middle_name, surname, suffix) if p),
+        )
+
+    # Variant surfaces: union both sides; the duplicate's
+    # surname becomes a variant with merge provenance.
+    records = {r["surname_key"]: r for r in _host_variant_records(canonical)}
+    for record in _host_variant_records(duplicate):
+        key = record["surname_key"]
+        if key not in records:
+            records[key] = record
+    dup_surname = _host_primary_surname(duplicate)
+    canon_surname = _host_primary_surname(canonical)
+    if dup_surname and dup_surname != canon_surname \
+            and dup_surname not in records:
+        tokens = re.findall(
+            r"[A-Za-z][A-Za-z'\-]*",
+            str(duplicate.get("last_name") or duplicate.get("full_name") or ""),
+        )
+        records[dup_surname] = {
+            "surname": tokens[-1].title() if tokens else dup_surname.title(),
+            "surname_key": dup_surname,
+            "full_name": str(duplicate.get("full_name") or ""),
+            "provenance": "merge_duplicate",
+            "citation": (
+                "surname of merged duplicate "
+                f"'{duplicate.get('full_name') or dup_surname}'"
+            ),
+            "source_url": "",
+            "collected_at": _now_iso(),
+        }
+    record_list = [records[key] for key in sorted(records)]
+    displays = [r["surname"] for r in record_list]
+    _set("name_variants", record_list)
+    _set("alternate_surnames", displays)
+
+    def _anchors(props: Dict[str, Any]) -> Dict[str, Any]:
+        raw = props.get("seed_anchors")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return {}
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    if dup_seeded and not canon_seeded:
+        anchors = {**_anchors(canonical), **_anchors(duplicate)}
+    else:
+        anchors = {**_anchors(duplicate), **_anchors(canonical)}
+    anchors["name_variants"] = record_list
+    anchors["alternate_surnames"] = displays
+    _set("seed_anchors", anchors)
+
+    for field in ("variant_suspect_of", "variant_suspect_reason",
+                  "distinct_person_evidence"):
+        if field in merged:
+            del merged[field]
+            if field not in changed:
+                changed.append(field)
+    return changed
+
+
 def merge_properties(
     canonical: Dict[str, Any], duplicate: Dict[str, Any]
 ) -> Tuple[Dict[str, Any], List[str]]:
@@ -1825,6 +2388,11 @@ def merge_properties(
         the later ``collected_at`` timestamp — except identity
         fields, where an investigator-seeded side always wins
         (seed facts are authoritative).
+      - Track K4: canonical identity (role, seeded/full name,
+        variant surfaces, seed anchors) is enforced over the
+        generic merge — a restricted or newer duplicate never
+        demotes or renames the canonical subject; its surname
+        becomes a variant instead.
       - Aliases are unioned (both nodes' aliases + each other's names).
       - Provenance is kept: ``merged_from`` (duplicate node ids) and
         ``merge_sources`` (which source each field came from) are
@@ -1873,34 +2441,19 @@ def merge_properties(
 
     for key, dup_val in duplicate.items():
         if key in ("merged_into", "status", "merged_from", "merge_sources",
-                   "needs_review", "review_reason", "distinct_from"):
+                   "needs_review", "review_reason", "distinct_from",
+                   "variant_suspect_of", "variant_suspect_reason",
+                   "distinct_person_evidence"):
             # Provenance / merge bookkeeping handled below, not copied.
             continue
         if key in _SOURCE_URL_KEYS:
             continue  # unioned above
         if key in identity_fields:
             continue
-        if key == "full_name":
-            # A seeded side's name is authoritative; the formal-
-            # name preference applies only between unseeded names.
-            if canon_seeded and not dup_seeded:
-                continue
-            if dup_seeded and not canon_seeded:
-                if str(merged.get("full_name")) != str(dup_val):
-                    merged["full_name"] = dup_val
-                    changed.append("full_name")
-                continue
-            # Prefer the formal name: if the canonical's first name is
-            # a nickname and the duplicate's is the formal version,
-            # take the duplicate's; otherwise keep the canonical's.
-            canon_first = _clean_str(merged.get("full_name")).split()
-            dup_first = _clean_str(dup_val).split()
-            canon_nick = canon_first[0].lower() if canon_first else ""
-            dup_nick = dup_first[0].lower() if dup_first else ""
-            if (canon_nick in NICKNAMES and dup_nick == NICKNAMES[canon_nick]
-                    and str(merged.get("full_name")) != str(dup_val)):
-                merged["full_name"] = dup_val
-                changed.append("full_name")
+        if key in _HOST_ENFORCED_FIELDS:
+            # Canonical identity enforcement owns role, name, and
+            # variant surfaces (Track K4) — the generic
+            # collected_at rule must never resolve them.
             continue
         if key in list_fields:
             merged_list = _merge_list_values(merged.get(key), dup_val)
@@ -1932,6 +2485,13 @@ def merge_properties(
             aliases.append(str(name_val))
     if aliases:
         merged["aliases"] = aliases
+
+    # Track K4: canonical identity over the generic merge.
+    for field in _host_enforce_canonical_identity(
+        merged, canonical, duplicate, canon_seeded, dup_seeded
+    ):
+        if field not in changed:
+            changed.append(field)
 
     # Masked identifiers accumulate across a merge: compatible masks
     # from both nodes combine into stronger partials, and completion
@@ -2539,7 +3099,7 @@ def resolve_individuals(
             if _was_reviewed_distinct(a, b, marriage_evidence):
                 continue
             reviewed += 1
-            result = score_pair(a, b, marriage_evidence)
+            result = score_pair(a, b, marriage_evidence, graph_context)
             verdict = result["verdict"]
             if verdict == "merge" and not auto_merge:
                 flagged.append({

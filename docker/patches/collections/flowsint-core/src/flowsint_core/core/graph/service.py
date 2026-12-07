@@ -79,6 +79,10 @@ class GraphService:
         # for chat). Enricher runs record via the Celery task diff.
         self.observation_source = "investigator"
         self.record_observations = True
+        # Track K: person writes made through this instance, so the
+        # variant-duplicate guard sees subjects created earlier in
+        # the same (possibly batched) unit of work.
+        self._pending_person_writes: List[Dict[str, Any]] = []
 
     def _effective_observation_source(self) -> str:
         if self.observation_source != "investigator":
@@ -499,6 +503,293 @@ class GraphService:
             # the graph write itself.
             return
 
+    # --- Track K: variant-duplicate guard + maiden derivation ---
+
+    _MAIDEN_PROP_KEYS = (
+        "maiden_name", "maiden_surname", "birth_surname", "nee",
+        "married_name", "married_surname", "current_surname",
+    )
+
+    def _bare_props(self, neo4j_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Bare node properties from a flattened neo4j dict.
+
+        Dot-flattened nested props (``nodeProperties.seed_anchors
+        .name_variants``) are reconstructed into nested dicts so
+        variant detection sees the same shape as a graph read.
+        """
+        props: Dict[str, Any] = {}
+        for key, value in neo4j_dict.items():
+            if not key.startswith("nodeProperties."):
+                continue
+            rest = key[len("nodeProperties."):]
+            if "." not in rest:
+                props[rest] = value
+                continue
+            head, tail = rest.split(".", 1)
+            nested = props.get(head)
+            if not isinstance(nested, dict):
+                nested = {}
+                props[head] = nested
+            nested[tail] = value
+        return props
+
+    def _is_person_dict(self, neo4j_dict: Dict[str, Any]) -> bool:
+        """True when a flattened dict is an Individual(-derived) node."""
+        node_type = str(neo4j_dict.get("nodeType") or "").lower()
+        base_type = str(
+            neo4j_dict.get("nodeProperties.custom_base_type") or ""
+        ).lower()
+        return node_type == "individual" or base_type == "individual"
+
+    def _authorized_subject_entries(self) -> List[Dict[str, Any]]:
+        """Person entries for variant-duplicate detection.
+
+        Loads the sketch graph and returns every person node as
+        ``{node_id, uuid, label, props}`` (detection filters to
+        authorized subjects), plus person writes pending through
+        this instance (batched creates not yet flushed).
+        """
+        entries: List[Dict[str, Any]] = []
+        try:
+            from .types import node_props_dict
+
+            graph = self.get_sketch_graph()
+            for node in graph.nodes:
+                props = node_props_dict(node)
+                node_type = str(getattr(node, "nodeType", "") or "").lower()
+                base_type = str(props.get("custom_base_type") or "").lower()
+                if node_type != "individual" and base_type != "individual":
+                    continue
+                entries.append({
+                    "node_id": str(node.id or ""),
+                    "uuid": str(node.uuid or ""),
+                    "label": str(
+                        props.get("full_name") or node.nodeLabel or ""
+                    ),
+                    "props": props,
+                })
+        except Exception:
+            pass
+        entries.extend(self._pending_person_writes)
+        return entries
+
+    def _stamp_variant_suspect(
+        self, neo4j_dict: Dict[str, Any], verdict: Dict[str, Any]
+    ) -> None:
+        """Stamp variant-suspect review markers onto a node write."""
+        neo4j_dict["nodeProperties.variant_suspect_of"] = (
+            verdict.get("subject_uuid") or verdict.get("subject_node_id") or ""
+        )
+        neo4j_dict["nodeProperties.variant_suspect_reason"] = (
+            verdict.get("redirect") or ""
+        )
+        neo4j_dict["nodeProperties.needs_review"] = True
+        neo4j_dict["nodeProperties.review_reason"] = (
+            verdict.get("redirect") or ""
+        )
+        # A variant-suspect is a candidate pending review: if
+        # the write carries no role, default it to
+        # candidate_subject (never an authorized role).
+        if not neo4j_dict.get("nodeProperties.investigation_role"):
+            neo4j_dict["nodeProperties.investigation_role"] = (
+                "candidate_subject"
+            )
+            neo4j_dict.setdefault(
+                "nodeProperties.enrichment_allowed", False
+            )
+
+    def _guard_variant_duplicate(
+        self, neo4j_dict: Dict[str, Any], *, enricher_path: bool
+    ) -> None:
+        """Refuse/stamp variant duplicates at person creation (K2).
+
+        A new Individual that is a surname-variant duplicate of
+        an authorized subject (see services/variant_duplicate)
+        is refused on investigator paths (API/UI/chat funnel
+        through ``create_node``) with a structured redirect to
+        add_name_variant/merge. The softer possible-variant
+        case is refused with a propose-variant response unless
+        the write carries ``distinct_person_evidence``, in
+        which case the node is created as a candidate stamped
+        ``variant_suspect_of`` for review. Enricher writes
+        (``create_node_from_flowsint_type``) never fail the job:
+        suspected duplicates are stamped and proceed as
+        candidates; post-enrichment review surfaces the merge
+        candidate. Writes to an existing node (same type+label)
+        are updates, not creations, and are never guarded —
+        investigator repairs through nodes/edit stay possible.
+
+        Raises:
+            ValidationError: On investigator paths when the
+                creation is a variant duplicate without
+                distinct-person evidence.
+        """
+        if not self._is_person_dict(neo4j_dict):
+            return
+        node_type = neo4j_dict.get("nodeType")
+        node_label = neo4j_dict.get("nodeLabel")
+        lookup = getattr(self._repository, "get_node_by_type_label", None)
+        if lookup is not None and node_type and node_label:
+            try:
+                if lookup(node_type, node_label, self._sketch_id):
+                    return  # existing node: update, not creation
+            except Exception:
+                pass
+        if node_label and any(
+            pending.get("label") == node_label
+            for pending in self._pending_person_writes
+        ):
+            return
+        props = self._bare_props(neo4j_dict)
+        try:
+            from flowsint_core.core.services.variant_duplicate import (
+                VERDICT_HARD,
+                detect_variant_duplicate,
+                distinct_person_evidence_of,
+            )
+
+            verdict = detect_variant_duplicate(
+                props, self._authorized_subject_entries()
+            )
+        except Exception:
+            # Detection is layered defense (chat pre-check, gate
+            # K3, merge candidates); an internal detection error
+            # must not break unrelated person creation.
+            return
+        if verdict is None:
+            return
+        if enricher_path:
+            self._stamp_variant_suspect(neo4j_dict, verdict)
+            return
+        evidence = distinct_person_evidence_of(props)
+        if verdict["verdict"] != VERDICT_HARD and evidence:
+            self._stamp_variant_suspect(neo4j_dict, verdict)
+            return
+        from flowsint_core.core.services.exceptions import ValidationError
+
+        raise ValidationError(
+            f"{verdict['redirect']}. {verdict['guidance']}"
+        )
+
+    def _track_pending_person_write(self, neo4j_dict: Dict[str, Any]) -> None:
+        """Remember a person write for later guard checks."""
+        if not self._is_person_dict(neo4j_dict):
+            return
+        props = self._bare_props(neo4j_dict)
+        self._pending_person_writes.append({
+            "node_id": "",
+            "uuid": str(props.get("uuid") or ""),
+            "label": str(
+                props.get("full_name") or neo4j_dict.get("nodeLabel") or ""
+            ),
+            "props": props,
+        })
+
+    def _derive_maiden_variants_flat(
+        self,
+        neo4j_dict: Dict[str, Any],
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Derive maiden-name variants on a person write (K5).
+
+        Enricher write-back and investigator creates carrying
+        ``maiden_name`` (or a recorded married surname) derive
+        that surname as a variant with provenance
+        ``maiden_name_record``, written consistently to
+        name_variants / alternate_surnames / seed_anchors.
+        Best-effort: failures leave the write unchanged.
+        """
+        if not self._is_person_dict(neo4j_dict):
+            return
+        props = self._bare_props(neo4j_dict)
+        if not any(props.get(key) for key in self._MAIDEN_PROP_KEYS):
+            return
+        try:
+            import json as _json
+
+            from flowsint_core.core.services.name_variants import (
+                apply_variants_to_props,
+                derive_maiden_variants,
+            )
+
+            records = derive_maiden_variants(props)
+            if not records:
+                return
+            updated, _added = apply_variants_to_props(props, records)
+            neo4j_dict["nodeProperties.name_variants"] = _json.dumps(
+                updated.get("name_variants") or []
+            )
+            neo4j_dict["nodeProperties.alternate_surnames"] = (
+                updated.get("alternate_surnames") or []
+            )
+            neo4j_dict["nodeProperties.seed_anchors"] = _json.dumps(
+                updated.get("seed_anchors") or {}
+            )
+            if updated.get("aliases"):
+                neo4j_dict["nodeProperties.aliases"] = updated["aliases"]
+            if entity is not None:
+                for attr, value in (
+                    ("name_variants", neo4j_dict["nodeProperties.name_variants"]),
+                    ("alternate_surnames", updated.get("alternate_surnames") or []),
+                    ("seed_anchors", neo4j_dict["nodeProperties.seed_anchors"]),
+                ):
+                    if hasattr(entity, attr):
+                        try:
+                            setattr(entity, attr, value)
+                        except Exception:
+                            pass
+        except Exception:
+            return
+
+    def _derive_maiden_variants_update(
+        self, element_id: str, flatten_updates: Dict[str, Any]
+    ) -> None:
+        """Derive maiden variants when an update sets maiden props.
+
+        Reads the stored node, overlays the update, and folds
+        derived variant surfaces into the same update (no
+        recursive write). Best-effort.
+        """
+        if not any(
+            f"nodeProperties.{key}" in flatten_updates
+            for key in self._MAIDEN_PROP_KEYS
+        ):
+            return
+        try:
+            import json as _json
+
+            from flowsint_core.core.services.name_variants import (
+                apply_variants_to_props,
+                derive_maiden_variants,
+            )
+
+            from .types import node_props_dict
+
+            nodes = self.get_nodes_by_ids([element_id])
+            if not nodes:
+                return
+            props = node_props_dict(nodes[0])
+            for key, value in flatten_updates.items():
+                if key.startswith("nodeProperties."):
+                    props[key[len("nodeProperties."):]] = value
+            records = derive_maiden_variants(props)
+            if not records:
+                return
+            updated, _added = apply_variants_to_props(props, records)
+            flatten_updates["nodeProperties.name_variants"] = _json.dumps(
+                updated.get("name_variants") or []
+            )
+            flatten_updates["nodeProperties.alternate_surnames"] = (
+                updated.get("alternate_surnames") or []
+            )
+            flatten_updates["nodeProperties.seed_anchors"] = _json.dumps(
+                updated.get("seed_anchors") or {}
+            )
+            if updated.get("aliases"):
+                flatten_updates["nodeProperties.aliases"] = updated["aliases"]
+        except Exception:
+            return
+
     def _after_node_write(self, element_id: Optional[str]) -> None:
         """Best-effort provenance recording after a non-batched write.
 
@@ -620,8 +911,13 @@ class GraphService:
 
         neo4j_node_dict: GraphDict = GraphSerializer.graph_node_to_neo4j_dict(node_obj)
         self._normalize_person_names(neo4j_node_dict)
+        # Track K2: investigator-path creation of a variant
+        # duplicate is refused with a redirect.
+        self._guard_variant_duplicate(neo4j_node_dict, enricher_path=False)
         self._protect_seed_identity(neo4j_node_dict)
+        self._derive_maiden_variants_flat(neo4j_node_dict)
         self._union_source_urls(neo4j_node_dict)
+        self._track_pending_person_write(neo4j_node_dict)
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -657,8 +953,13 @@ class GraphService:
             node_obj
         )
         self._normalize_person_names(neo4j_node_dict, entity=node_obj)
+        # Track K2: enricher writes stamp suspected variant
+        # duplicates for review instead of failing the job.
+        self._guard_variant_duplicate(neo4j_node_dict, enricher_path=True)
         self._protect_seed_identity(neo4j_node_dict, entity=node_obj)
+        self._derive_maiden_variants_flat(neo4j_node_dict, entity=node_obj)
         self._union_source_urls(neo4j_node_dict, entity=node_obj)
+        self._track_pending_person_write(neo4j_node_dict)
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -757,6 +1058,10 @@ class GraphService:
     def update_node(self, element_id: str, updates: Dict[str, Any]) -> str | None:
         flatten_updates = GraphSerializer.flatten(updates)
         self._normalize_person_name_updates(flatten_updates)
+        # Track K5: maiden-name updates derive variants in the
+        # same write. (Creation is guarded; updates are the
+        # investigator's repair path and stay unguarded.)
+        self._derive_maiden_variants_update(element_id, flatten_updates)
         """Update a node by its element ID."""
         result = self._repository.update_node(
             element_id=element_id,
@@ -834,7 +1139,18 @@ class GraphService:
         )
 
     def batch_create_nodes(self, nodes: List[GraphDict]) -> Dict[str, Any]:
-        """Create multiple nodes in a single batch transaction."""
+        """Create multiple nodes in a single batch transaction.
+
+        Track K2/K5 apply per node (name repair, variant-
+        duplicate guard, maiden derivation) before the batch
+        write; a refused node raises ValidationError and the
+        batch does not proceed.
+        """
+        for node_dict in nodes:
+            self._normalize_person_names(node_dict)
+            self._guard_variant_duplicate(node_dict, enricher_path=False)
+            self._derive_maiden_variants_flat(node_dict)
+            self._track_pending_person_write(node_dict)
         return self._repository.batch_create_nodes(
             nodes=nodes,
             sketch_id=self._sketch_id,
