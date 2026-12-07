@@ -1,6 +1,7 @@
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from flowsint_core.core.celery import celery
 from flowsint_core.core.graph import create_graph_service
 from flowsint_core.core.models import Profile
@@ -53,6 +54,8 @@ def get_enricher_registry(
     """Browsable enricher catalog for the registry browser.
 
     Each entry carries registry metadata plus OPSEC posture,
+    structured enricher guidance (purpose, required inputs,
+    expected outputs, when to use / not use, prerequisites),
     source (host/core/template), required-key status for the
     current user, and run statistics from enrichment jobs.
     """
@@ -127,17 +130,48 @@ async def launch_enricher(
 
         task_name = "run_template_enricher" if is_template else "run_enricher"
 
-        # Record the enrichment job; an identical active launch returns
-        # the existing job instead of starting a duplicate run.
-        graph_nodes = graph_service.get_nodes_by_ids(payload.node_ids)
-        job_service = create_enrichment_job_service(db)
-        job = job_service.create_job(
-            _UUID(payload.sketch_id),
-            enricher_name,
-            [n.uuid for n in graph_nodes if n.uuid],
-            target_labels=[n.nodeLabel for n in graph_nodes],
-            created_by=current_user.id,
+        # No-rerun guard (Track H1), additive after the
+        # authorization gate: any pair with an execution
+        # record is refused whole-launch with the
+        # already_executed payload (409). The job service
+        # re-checks as a backstop.
+        from flowsint_core.core.enums import AuditActorType
+        from flowsint_core.core.services.execution_guard import (
+            AlreadyExecutedError,
+            GuardUnavailableError,
+            guard_launch,
         )
+
+        graph_nodes = graph_service.get_nodes_by_ids(payload.node_ids)
+        target_uuids = [n.uuid for n in graph_nodes if n.uuid]
+        try:
+            guard_launch(
+                db,
+                _UUID(payload.sketch_id),
+                enricher_name,
+                target_uuids,
+                source="rest_launch",
+                actor_type=AuditActorType.INVESTIGATOR,
+                actor_id=current_user.id,
+            )
+            job_service = create_enrichment_job_service(db)
+            job = job_service.create_job(
+                _UUID(payload.sketch_id),
+                enricher_name,
+                target_uuids,
+                target_labels=[n.nodeLabel for n in graph_nodes],
+                created_by=current_user.id,
+            )
+        except AlreadyExecutedError as exc:
+            return JSONResponse(status_code=409, content=exc.payload)
+        except GuardUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Run ledger unavailable; launch blocked "
+                    f"rather than risk a re-run: {exc}"
+                ),
+            )
         if job.celery_task_id:
             return {"id": job.celery_task_id, "job_id": str(job.id),
                     "duplicate": True}

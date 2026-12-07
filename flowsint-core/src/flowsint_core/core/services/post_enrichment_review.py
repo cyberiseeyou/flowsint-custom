@@ -1,14 +1,14 @@
-"""Post-enrichment workflow: prerequisite chaining + AI delta review.
+"""Post-enrichment workflow: no-rerun bookkeeping + AI delta review.
 
 Two things happen automatically after an enricher job finishes:
 
-1. **Prerequisite workflow.** When a job ends incomplete because
-   sources could not be checked yet (e.g. photos needs emails
-   before Gravatar can run), the system launches the prerequisite
-   enrichers itself and re-runs the original enricher after them,
-   instead of leaving a "run X first" note for the investigator.
-   Chains are depth-guarded (``MAX_WORKFLOW_DEPTH`` rounds) and
-   recorded on each job's outcome.
+1. **No-rerun bookkeeping (Track H1).** When a job ends
+   incomplete because sources could not be checked yet (e.g.
+   photos needs emails before Gravatar can run), NO chain
+   launches: the pair is settled forever, prerequisite tools
+   surface as ordinary next steps when they have never
+   executed, and the original never re-runs after them. Legacy
+   pre-H1 follow-up jobs are cancelled, never dispatched.
 
 2. **AI delta review.** The graph changes a job made (new nodes,
    changed properties, new relationships) are reviewed:
@@ -100,7 +100,7 @@ Your duties, in order:
 1. VALIDATE: the facts include deterministic validation verdicts. Data flagged contradicted/unverified may reference the wrong person — never build inferences on it without saying so, and recommend the tool that would resolve the attribution.
 2. NOTE what is significant: write short investigator notes for new identifiers, addresses, employers, court events, relatives, and photos. Every note cites its evidence.
 3. UPDATE properties only where evidence directly supports the value (employer, occupation, education). Never propose identity fields (name, birth date).
-4. NEXT TOOLS from gaps only: the facts list already_run tools per target. Never recommend an already-run tool unless your reason cites a new input that appeared since (the server drops unjustified repeats)."""
+4. NEXT TOOLS from gaps only: the facts list executed_pairs (tools already run per target — "already ran, do not call"). Executed pairs are settled forever under the no-rerun rule: never recommend one, even if new inputs appeared or a prerequisite completed (the server drops executed pairs). The only exception in the system is an investigator retry of a failed job, which you cannot invoke — do not recommend retries either."""
 
 
 def _now_iso() -> str:
@@ -121,10 +121,12 @@ def _ledger_for_sketch(
 ) -> Tuple[Dict[Tuple[str, str], Any], Dict[str, str]]:
     """(run ledger, merge-alias map) for one sketch.
 
-    The ledger is the duplicate-run guard (Mat, 2026-12-02): a
-    tool that already ran on a target with the same inputs must
-    not run again. Ledger failures must never break enrichment,
-    so every error degrades to "no ledger" (legacy behavior).
+    The ledger is the no-rerun guard (Mat, 2026-12-07): any
+    executed pair is settled forever. This review-side copy is
+    fail-soft (recommendation filtering only); the launch-side
+    guard in ``execution_guard`` is fail-closed, so a ledger
+    failure here can never cause a re-run — at worst a stale
+    recommendation is dropped at launch time.
     """
     try:
         from ..repositories import EnrichmentJobRepository
@@ -189,8 +191,17 @@ def _entities_for_targets(
 
 def launch_prerequisite_workflow(
     session: Session, job: Any, outcome: Dict[str, Any]
-) -> Optional[Dict[str, Any]]:
-    """Launch prerequisite enrichers, then re-run the original.
+) -> Dict[str, Any]:
+    """Record that no prerequisite chain launches (Track H1).
+
+    Before H1 this launched the prerequisite enrichers itself
+    and re-ran the original enricher after them. Under Mat's
+    no-rerun rule (2026-12-07) that chain is abolished: the
+    incomplete pair is settled forever, prerequisite tools are
+    ordinary never-executed pairs that surface as next steps on
+    their own merits, and the original never reappears after a
+    prerequisite runs. This function only records that outcome
+    on the job and in Activity — it creates no jobs.
 
     Args:
         session: Database session.
@@ -198,188 +209,51 @@ def launch_prerequisite_workflow(
         outcome: Its structured outcome (suggested_prerequisites).
 
     Returns:
-        Workflow record dict, or None when no chain was launched
-        (depth exhausted, no valid prerequisites, targets gone).
+        Workflow record dict with ``launched: False``.
     """
-    from flowsint_enrichers import ENRICHER_REGISTRY
-
-    from ..celery import celery
-
-    if is_stop_requested(job.sketch_id, db=session):
-        record_activity(
-            job.sketch_id,
-            ActivityKind.INFO,
-            job.enricher_name,
-            "Prerequisite workflow not launched — AI stopped",
-            detail=(
-                "AI work was stopped on this sketch, so the "
-                "prerequisite chain for this incomplete job was "
-                "not launched."
-            ),
-            job_id=job.id,
-            status=ActivityStatus.DONE,
-        )
-        return None
     prerequisites = [
         str(name)
         for name in (outcome.get("suggested_prerequisites") or [])
-        if str(name) != job.enricher_name
-        and ENRICHER_REGISTRY.enricher_exists(str(name))
+        if str(name) and str(name) != job.enricher_name
     ]
-    if not prerequisites:
-        return None
-    # Run-ledger guard (Mat, 2026-12-02): never re-run a
-    # prerequisite that already ran on these targets with the
-    # same inputs. When every prerequisite is already done, the
-    # incomplete job is exhausted — its unchecked sources cannot
-    # be unlocked by re-running anything — so no chain launches
-    # and the ledger stops re-suggesting the original tool.
-    from .run_ledger import STATE_ACTIVE, STATE_DONE
-
-    ledger, aliases = _ledger_for_sketch(session, job.sketch_id)
-    target_uuids = [str(t) for t in (job.target_node_uuids or [])]
-    pending_prerequisites: List[str] = []
-    skipped_done: List[str] = []
-    for name in prerequisites:
-        entries = _ledger_state_for(ledger, aliases, name, target_uuids)
-        if entries and all(
-            e.state in (STATE_DONE, STATE_ACTIVE) for e in entries
-        ):
-            skipped_done.append(name)
-        else:
-            pending_prerequisites.append(name)
-    if skipped_done and not pending_prerequisites:
-        job_service_exhausted = create_enrichment_job_service(session)
-        job_service_exhausted.merge_outcome(job.id, {
-            "ledger_exhausted": True,
-            "workflow": {
-                "launched": False,
-                "reason": (
-                    "prerequisites already run with the same inputs "
-                    f"({', '.join(skipped_done)}); unchecked sources "
-                    "are exhausted"
-                ),
-            },
-        })
-        record_activity(
-            job.sketch_id,
-            ActivityKind.INFO,
-            job.enricher_name,
-            f"{job.enricher_name} sources exhausted — no re-run",
-            detail=(
-                "Prerequisite(s) "
-                + ", ".join(skipped_done)
-                + " already ran on this target with the same "
-                "inputs, so the unchecked sources cannot be "
-                "unlocked by re-running. The tool will be "
-                "suggested again only if new inputs appear."
-            ),
-            job_id=job.id,
-            status=ActivityStatus.DONE,
-        )
-        return None
-    prerequisites = pending_prerequisites
-    workflow = (job.outcome or {}).get("workflow") or {}
-    depth = int(workflow.get("depth") or 0)
-    if depth >= MAX_WORKFLOW_DEPTH:
-        return None
-    sketch_id = str(job.sketch_id)
-    entities, uuids, labels = _entities_for_targets(
-        sketch_id, job.target_node_uuids or []
-    )
-    if not entities:
-        return None
-    owner_id = str(job.created_by) if job.created_by else None
-    job_service = create_enrichment_job_service(session)
-
-    def _prepare(enricher_name: str, role: str) -> Tuple[Any, Any]:
-        """Create (or reuse) a job and its celery signature."""
-        child = job_service.create_job(
-            job.sketch_id,
-            enricher_name,
-            uuids,
-            target_labels=labels,
-            created_by=job.created_by,
-            clear_stop=False,
-        )
-        workflow_info = {
-            "depth": depth + 1,
-            "parent_job_id": str(job.id),
-            "parent_enricher": job.enricher_name,
-            "role": role,
-        }
-        if child.celery_task_id:
-            # Already active; still tag it so its finalize can
-            # trigger the follow-up watcher.
-            job_service.merge_outcome(child.id, {"workflow": workflow_info})
-            return child, None
-        task_id = str(uuid.uuid4())
-        job_service.attach_task(child.id, task_id)
-        job_service.merge_outcome(child.id, {"workflow": workflow_info})
-        signature = celery.signature(
-            "run_enricher",
-            args=[enricher_name, entities, sketch_id, owner_id],
-            task_id=task_id,
-        )
-        return child, signature
-
-    prerequisite_jobs: List[Dict[str, str]] = []
-    for name in prerequisites:
-        child, signature = _prepare(name, "prerequisite")
-        prerequisite_jobs.append(
-            {"enricher": name, "job_id": str(child.id)}
-        )
-        if signature is not None:
-            signature.apply_async()
-    followup, _followup_signature = _prepare(job.enricher_name, "followup")
-    # The follow-up is dispatched by maybe_dispatch_followup once
-    # every prerequisite job reaches a terminal state (celery
-    # chords proved unreliable here: the unlock never fired).
-    job_service.merge_outcome(followup.id, {
-        "workflow": {"dispatched": False},
-    })
-
     record = {
-        "depth": depth + 1,
-        "prerequisites_launched": prerequisite_jobs,
-        "followup_job_id": str(followup.id),
-        "followup_dispatched": False,
-        "launched_at": _now_iso(),
+        "launched": False,
+        "reason": (
+            "no-rerun rule: prerequisite chains no longer "
+            "auto-launch and the original pair stays settled; "
+            "prerequisites surface as next steps when they have "
+            "never executed"
+        ),
+        "prerequisites": prerequisites,
+        "recorded_at": _now_iso(),
     }
-    job_service.merge_outcome(job.id, {"workflow": record})
+    try:
+        job_service = create_enrichment_job_service(session)
+        job_service.merge_outcome(job.id, {"workflow": record})
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail jobs
+        Logger.error(
+            str(job.sketch_id),
+            {"message": f"Workflow no-launch record failed: {exc}"},
+        )
     record_activity(
         job.sketch_id,
-        ActivityKind.WORKFLOW_LAUNCHED,
+        ActivityKind.INFO,
         job.enricher_name,
-        f"Launched prerequisite workflow for {job.enricher_name}",
+        f"{job.enricher_name} incomplete — no automatic re-run",
         detail=(
-            "Prerequisites: " + ", ".join(prerequisites)
-            + f"; then {job.enricher_name} re-runs."
+            "Sources could not all be checked"
+            + (
+                f"; suggested prerequisite(s): {', '.join(prerequisites)}"
+                if prerequisites else ""
+            )
+            + ". Under the no-rerun rule this pair is settled: "
+            "prerequisites appear as next steps on their own "
+            "merits, and this tool will not re-run after them."
         ),
-        meta={
-            "prerequisites": prerequisites,
-            "prerequisite_jobs": prerequisite_jobs,
-            "followup_job_id": str(followup.id),
-            "depth": depth + 1,
-        },
+        meta={"prerequisites": prerequisites, "workflow": record},
         job_id=job.id,
-        status=ActivityStatus.RUNNING,
+        status=ActivityStatus.DONE,
     )
-    audit = create_audit_service(session)
-    audit.record(
-        action="enrichment.workflow_launched",
-        actor_type=AuditActorType.SYSTEM,
-        sketch_id=job.sketch_id,
-        target_type="enrichment_job",
-        target_id=str(job.id),
-        details={
-            "enricher": job.enricher_name,
-            "prerequisites": prerequisites,
-            "followup_job_id": str(followup.id),
-            "depth": depth + 1,
-        },
-    )
-    maybe_dispatch_followup(session, job)
     return record
 
 
@@ -387,38 +261,23 @@ _TERMINAL_STATUSES = {"succeeded", "incomplete", "failed", "cancelled"}
 
 
 def maybe_dispatch_followup(session: Session, finished_job: Any) -> bool:
-    """Dispatch a workflow follow-up when its prerequisites are done.
+    """Cancel legacy workflow follow-ups; never dispatch (H1).
 
-    Called after every job finalize. Finds workflow records whose
-    prerequisite list contains the finished job (via its recorded
-    parent, plus a scan of recent sketch jobs as a fallback for
-    reused prerequisite jobs), and dispatches the follow-up run
-    exactly once when all prerequisites are terminal.
+    Pre-H1 prerequisite chains queued a follow-up job that
+    re-ran the original enricher once prerequisites finished.
+    Those re-runs are now prohibited: any still-queued legacy
+    follow-up is cancelled with the reason recorded, and no
+    follow-up is ever dispatched.
 
     Args:
         session: Database session.
         finished_job: The job that just reached a terminal state.
 
     Returns:
-        True when a follow-up was dispatched.
+        Always False (nothing is dispatched under H1).
     """
-    from ..celery import celery
     from ..models import EnrichmentJob
 
-    if is_stop_requested(finished_job.sketch_id, db=session):
-        record_activity(
-            finished_job.sketch_id,
-            ActivityKind.INFO,
-            "system",
-            "Workflow follow-up not dispatched — AI stopped",
-            detail=(
-                "AI work was stopped on this sketch, so the queued "
-                "follow-up run stays undispatched."
-            ),
-            job_id=finished_job.id,
-            status=ActivityStatus.DONE,
-        )
-        return False
     job_service = create_enrichment_job_service(session)
     parents: List[Any] = []
     parent_id = ((finished_job.outcome or {}).get("workflow") or {}).get(
@@ -444,113 +303,44 @@ def maybe_dispatch_followup(session: Session, finished_job: Any) -> bool:
         if str(finished_job.id) in prereq_ids and candidate not in parents:
             parents.append(candidate)
 
-    dispatched_any = False
     for parent in parents:
         workflow = (parent.outcome or {}).get("workflow") or {}
         if workflow.get("followup_dispatched"):
             continue
         followup_id = workflow.get("followup_job_id")
-        prereq_ids = [
-            entry.get("job_id")
-            for entry in workflow.get("prerequisites_launched") or []
-        ]
-        if not followup_id or not prereq_ids:
-            continue
-        statuses = {}
-        for prereq_id in prereq_ids:
-            prereq = job_service.get_job(uuid.UUID(prereq_id))
-            statuses[prereq_id] = _enum_value(prereq.status) if prereq else ""
-        if not all(s in _TERMINAL_STATUSES for s in statuses.values()):
+        if not followup_id:
             continue
         followup = job_service.get_job(uuid.UUID(followup_id))
         if followup is None or _enum_value(followup.status) not in (
             "queued", "pending",
         ):
             continue
-        # Run-ledger guard: if the prerequisites added no new
-        # inputs, re-running the original would duplicate the
-        # parent run. Cancel the follow-up and mark the parent
-        # exhausted instead of dispatching.
-        from .run_ledger import STATE_DONE
-
-        ledger, aliases = _ledger_for_sketch(
-            session, followup.sketch_id
-        )
-        entries = _ledger_state_for(
-            ledger, aliases, followup.enricher_name,
-            [str(t) for t in (followup.target_node_uuids or [])],
-        )
-        if entries and all(e.state == STATE_DONE for e in entries):
-            job_service.merge_outcome(parent.id, {
-                "ledger_exhausted": True,
-                "workflow": {
-                    "followup_dispatched": False,
-                    "followup_cancelled_reason": (
-                        "prerequisites added no new inputs; "
-                        "re-running would duplicate the parent run"
-                    ),
-                },
-            })
-            job_service.mark_cancelled(followup.id)
-            record_activity(
-                followup.sketch_id,
-                ActivityKind.INFO,
-                followup.enricher_name,
-                f"{followup.enricher_name} re-run skipped — no new inputs",
-                detail=(
-                    "Prerequisites finished but added no new "
-                    "identifiers or anchors, so the follow-up run "
-                    "would duplicate the parent run. It will be "
-                    "suggested again if new inputs appear."
-                ),
-                meta={"parent_job_id": str(parent.id)},
-                job_id=followup.id,
-                status=ActivityStatus.DONE,
-            )
-            continue
-        # Claim the dispatch before sending so concurrent
-        # finalizes cannot double-dispatch.
         job_service.merge_outcome(parent.id, {
             "workflow": {
-                "followup_dispatched": True,
-                "followup_dispatched_at": _now_iso(),
+                "followup_dispatched": False,
+                "followup_cancelled_reason": (
+                    "no-rerun rule: follow-up re-runs are "
+                    "prohibited; the original pair stays settled"
+                ),
             },
         })
-        job_service.merge_outcome(followup.id, {
-            "workflow": {"dispatched": True},
-        })
-        entities, _uuids, _labels = _entities_for_targets(
-            str(followup.sketch_id), followup.target_node_uuids or []
-        )
-        if not entities:
-            job_service.mark_failed(
-                followup.celery_task_id,
-                "workflow follow-up: target nodes no longer in graph",
-            )
-            continue
-        celery.signature(
-            "run_enricher",
-            args=[
-                followup.enricher_name,
-                entities,
-                str(followup.sketch_id),
-                str(followup.created_by) if followup.created_by else None,
-            ],
-            task_id=followup.celery_task_id,
-        ).apply_async()
+        job_service.mark_cancelled(followup.id)
         record_activity(
             followup.sketch_id,
-            ActivityKind.WORKFLOW_LAUNCHED,
+            ActivityKind.INFO,
             followup.enricher_name,
-            f"Prerequisites done — re-running {followup.enricher_name}",
-            detail="All prerequisite enrichers finished; the "
-                   "follow-up run was dispatched.",
+            f"{followup.enricher_name} follow-up cancelled — no re-run",
+            detail=(
+                "A pre-H1 prerequisite chain had queued this "
+                "follow-up re-run. Under the no-rerun rule the "
+                "original pair is settled, so the follow-up was "
+                "cancelled instead of dispatched."
+            ),
             meta={"parent_job_id": str(parent.id)},
             job_id=followup.id,
-            status=ActivityStatus.RUNNING,
+            status=ActivityStatus.DONE,
         )
-        dispatched_any = True
-    return dispatched_any
+    return False
 
 
 # --- Delta computation ------------------------------------------------
@@ -1468,54 +1258,35 @@ def _rerank_next_tools(
             })
             continue
 
-        # Run-ledger guard: the model cannot re-suggest a tool
-        # that already ran on this target with the same inputs.
+        # No-rerun guard (Track H1): any executed pair is
+        # settled forever, whatever its last status. The model
+        # cannot re-suggest it — including after new inputs
+        # appear or a prerequisite completes.
         if ledger:
-            from .run_ledger import (
-                STATE_ACTIVE,
-                STATE_BLOCKED,
-                STATE_DONE,
-                STATE_RERUN,
-                resolve_canonical,
-            )
+            from .run_ledger import resolve_canonical
 
             entry = ledger.get((
                 str(rec.get("enricher") or ""),
                 resolve_canonical(target_uuid, aliases or {}),
             ))
-            if entry is not None and entry.state in (
-                STATE_DONE, STATE_ACTIVE,
-            ):
+            if entry is not None:
                 dropped.append({
                     "enricher": rec.get("enricher"),
                     "target": label,
                     "target_uuid": target_uuid or None,
                     "reason": (
-                        f"Already run on {label} "
-                        f"({str(entry.finished_at or '')[:10]}) with "
-                        "the same inputs; re-running would duplicate "
-                        "the earlier run."
+                        f"Already executed on {label} "
+                        f"({str(entry.last_run_at or '')[:10]}, "
+                        f"{entry.last_status or 'recorded'}); "
+                        "executed pairs never re-run."
+                        + (
+                            " The failed job can be retried only "
+                            "by the investigator."
+                            if entry.retryable else ""
+                        )
                     ),
                 })
                 continue
-            if entry is not None and entry.state == STATE_BLOCKED:
-                dropped.append({
-                    "enricher": rec.get("enricher"),
-                    "target": label,
-                    "target_uuid": target_uuid or None,
-                    "reason": (
-                        entry.blocking
-                        or "Blocked behind an unrun prerequisite."
-                    ),
-                })
-                continue
-            if entry is not None and entry.state == STATE_RERUN:
-                rec = dict(rec)
-                rec["reason"] = (
-                    f"Re-run justified: {entry.rerun_justification}. "
-                    + str(rec.get("reason") or "")
-                )[:400]
-                rec["rerun_justification"] = entry.rerun_justification
         ranked_rec = dict(rec)
         ranked_rec["phase"] = phase
         ranked_rec["phase_label"] = phase_label(
@@ -1784,7 +1555,7 @@ def review_enrichment_delta(
     # 3) derive next steps from gaps, filtered by the run ledger
     #    so a tool that already ran is never re-suggested.
     ledger, ledger_aliases = _ledger_for_sketch(session, sketch_id)
-    from .run_ledger import already_run_summary
+    from .run_ledger import executed_summary
 
     validation = validate_delta(
         job, delta, before, after, node_types, node_labels,
@@ -1822,7 +1593,10 @@ def review_enrichment_delta(
             }
             for item in significance
         ],
-        "already_run": already_run_summary(ledger, phasing_nodes),
+        # Executed pairs per node ("already ran — do not call");
+        # already_run kept as a same-value alias for consumers.
+        "executed_pairs": executed_summary(ledger, phasing_nodes),
+        "already_run": executed_summary(ledger, phasing_nodes),
         "new_nodes": [
             {"label": node_labels.get(u, ""), "type": node_types.get(u, ""),
              **_node_summary(after.get(u) or {})}

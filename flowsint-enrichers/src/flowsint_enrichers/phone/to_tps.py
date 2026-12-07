@@ -271,6 +271,8 @@ class PhoneToTpsEnricher(Enricher):
             person_data = outcome.get("person", {})
             if not person_data:
                 continue
+            if outcome.get("detail_url") and not person_data.get("detail_url"):
+                person_data["detail_url"] = outcome["detail_url"]
             individual = tps_person_to_individual(person_data)
             # Reverse-lookup discovery: related person, not a subject.
             mark_related(individual, ROLE_RELATED_PERSON)

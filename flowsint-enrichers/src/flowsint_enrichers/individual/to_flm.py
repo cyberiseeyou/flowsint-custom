@@ -1,25 +1,38 @@
-import json
-import requests
+"""Retired FLM summary enricher (Track H3).
+
+This enricher formerly generated a free-form LLM narrative report
+from raw graph data. That separate narrative role is retired: the
+single LLM dossier tool (``dossier_generation.generate_llm_dossier``,
+UI "Build dossier" / chat ``build_dossier``) supersedes it with
+deterministic cited facts and citation-validated analysis.
+
+The class stays registered under its historical name so run-ledger
+history and phasing references remain resolvable, but it performs
+no collection and no LLM call: ``scan`` closes the job INCOMPLETE
+with the retirement reason and points the investigator at the
+dossier tool. It never creates a Document or a HAS_REPORT edge.
+"""
 from typing import Any, Dict, List, Optional, Union
-from datetime import datetime
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Individual
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.osint_common import (
-    CLASS_INFERRED,
-    provenance,
-    stamp,
-)
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 
-FASTFLOW_API_BASE = "http://host.docker.internal:52625/v1"
+RETIRED_REASON = (
+    "individual_to_flm_summary is retired: its free-form LLM narrative "
+    "role was superseded by the user-initiated LLM dossier tool "
+    "(Build dossier / build_dossier), which writes citation-validated "
+    "analysis over deterministic sketch facts. Run Build dossier for "
+    "the subject instead."
+)
+
 
 @flowsint_enricher
 class IndividualToFLMSummaryEnricher(Enricher):
-    """[FLM Summary] Analyzes all graph data connected to an individual using FastFlowLM to generate an intelligence report."""
+    """[FLM Summary — retired] Superseded by the LLM dossier tool."""
 
     InputType = Individual
     OutputType = Document
@@ -49,9 +62,12 @@ class IndividualToFLMSummaryEnricher(Enricher):
             {
                 "name": "model",
                 "type": "string",
-                "description": "The FastFlowLM model to use (default: qwen3.5:4b)",
+                "description": (
+                    "Deprecated and ignored: this enricher is retired "
+                    "and no longer calls an LLM"
+                ),
                 "required": False,
-                "default": "qwen3.5:9b"
+                "default": "qwen3.5:9b",
             }
         ]
 
@@ -70,6 +86,7 @@ class IndividualToFLMSummaryEnricher(Enricher):
     def preprocess(
         self, data: Union[List[str], List[dict], List[InputType]]
     ) -> List[InputType]:
+        """Keep only authorized subjects (gate unchanged by retirement)."""
         if not isinstance(data, list):
             raise ValueError(f"Expected list input, got {type(data).__name__}")
         cleaned: List[InputType] = []
@@ -79,125 +96,43 @@ class IndividualToFLMSummaryEnricher(Enricher):
             except ValueError as exc:
                 Logger.error(self.sketch_id, {"message": str(exc)})
                 continue
-
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
-                    cleaned.append(Individual(first_name=parts[0], last_name=" ".join(parts[1:]), full_name=item))
+                    cleaned.append(
+                        Individual(
+                            first_name=parts[0],
+                            last_name=" ".join(parts[1:]),
+                            full_name=item,
+                        )
+                    )
             elif isinstance(item, dict) and item.get("first_name") and item.get("last_name"):
                 cleaned.append(Individual(**item))
             elif isinstance(item, Individual):
                 cleaned.append(item)
         return cleaned
 
-    def __run_flm(self, individual: Individual, model: str) -> Optional[str]:
-        # Gather graph data
-        cypher = """
-        MATCH (i:Individual {full_name: $full_name, sketch_id: $sketch_id})-[r]-(connected)
-        WHERE connected.deleted_at IS NULL
-        RETURN labels(connected) as type, properties(connected) as props, type(r) as rel
-        """
-        results = self._graph_service.query(cypher, {"full_name": individual.full_name, "sketch_id": self.sketch_id})
-        
-        if not results:
-            Logger.info(self.sketch_id, {"message": f"[FLM] No connected data found in graph for {individual.full_name}."})
-            return "No connected nodes found in the graph to analyze."
-            
-        data_text = f"Known entities connected to {individual.full_name}:\n\n"
-        for row in results:
-            # Safely unpack Neoj4 results which behave like dictionaries
-            props = dict(row.get('props', {}))
-            # Remove internal fields to save context
-            for key in ['sketch_id', 'created_at', 'nodeLabel', 'id', 'deleted_at']:
-                props.pop(key, None)
-                
-            labels = row.get('type', ['Unknown'])
-            label = labels[0] if labels else "Unknown"
-            
-            data_text += f"- Type: {label} | Relationship: {row.get('rel')} | Properties: {json.dumps(props)}\n"
-            
-        Logger.info(self.sketch_id, {"message": f"[FLM] Found {len(results)} connected entities. Sending to LLM..."})
-        
-        prompt = (
-            "You are an expert OSINT (Open Source Intelligence) analyst. "
-            "Please analyze the following raw graph data connected to the subject. "
-            "Write a comprehensive professional summary report synthesizing their timeline, connections, addresses, "
-            "and key findings. Highlight any anomalies (e.g. court cases in counties where the subject has no known address). "
-            "Format your response in clean, readable Markdown.\n\n"
-            f"{data_text}"
-        )
-        
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": "You are an expert OSINT analyst."},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.3
-        }
-        
-        try:
-            response = requests.post(
-                f"{FASTFLOW_API_BASE}/chat/completions", 
-                json=payload, 
-                headers={"Authorization": "Bearer flm"}, 
-                timeout=300
-            )
-            
-            if response.status_code == 200:
-                return response.json()["choices"][0]["message"]["content"]
-            else:
-                Logger.error(self.sketch_id, {"message": f"[FLM] API failed with {response.status_code}: {response.text}"})
-                return None
-        except Exception as e:
-            Logger.error(self.sketch_id, {"message": f"[FLM] Connection error: {e}"})
-            return None
-
     async def scan(self, data: List[InputType]) -> List[OutputType]:
-        documents: List[OutputType] = []
+        """Close INCOMPLETE with the retirement reason; collect nothing."""
         self._extracted_data = []
+        names = ", ".join(
+            str(item.full_name) for item in data if getattr(item, "full_name", None)
+        )
+        Logger.info(
+            self.sketch_id,
+            {"message": f"[FLM Summary retired] {RETIRED_REASON} Subjects: {names}"},
+        )
+        self._job_outcome = {
+            "status": "incomplete",
+            "reason": RETIRED_REASON,
+            "sources_checked": [],
+            "sources_unchecked": [],
+            "suggested_prerequisites": [],
+        }
+        return []
 
-        model_param = self.params.get("model", "qwen3.5:9b") if self.params else "qwen3.5:9b"
-
-        for individual in data:
-            if not individual.full_name:
-                continue
-                
-            report_content = self.__run_flm(individual, model_param)
-            
-            if report_content:
-                title = f"LLM Intelligence Report: {individual.full_name}"
-                doc = Document(
-                    title=title,
-                    description=report_content,
-                    doc_type="Markdown",
-                    created_date=datetime.now().isoformat(),
-                    author=model_param
-                )
-                documents.append(doc)
-                self._extracted_data.append({
-                    "individual": individual,
-                    "doc": doc
-                })
-                
-        return documents
-
-    def postprocess(self, results: List[OutputType], original_input: List[InputType]) -> List[OutputType]:
-        if not self._graph_service:
-            return results
-
-        for extraction in self._extracted_data:
-            individual = extraction["individual"]
-            doc = extraction["doc"]
-            
-            # The report is LLM analysis: inferred, never observed fact.
-            self.create_node(stamp(individual))
-            self.create_node(
-                stamp(doc, source=f"flm:{doc.author}", classification=CLASS_INFERRED)
-            )
-            self.create_relationship(
-                individual, doc, "HAS_REPORT",
-                properties=provenance(f"flm:{doc.author}"),
-            )
-            
+    def postprocess(
+        self, results: List[OutputType], original_input: List[InputType]
+    ) -> List[OutputType]:
+        """No-op: the retired enricher writes nothing to the graph."""
         return results

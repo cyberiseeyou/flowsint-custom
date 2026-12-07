@@ -21,6 +21,15 @@ is stopped on the sketch, remaining steps are recorded as
 SKIPPED and the execution closes as CANCELLED. Data from
 steps that already ran is kept.
 
+No-rerun rule (Track H1): step jobs record their target node
+UUIDs, so the run ledger settles flow executions exactly like
+manual launches. A step whose (enricher, target) pairs all
+already executed is recorded SKIPPED with reason
+``already_executed`` — a designed outcome excluded from the
+partial-failure gap count, like condition skips. Cache hits
+within one execution link the original step's job and create
+no new execution record.
+
 Fan-out is bounded by the per-step input cap (see
 ``core.flow_limits``): the effective cap is snapshotted on
 the execution at launch, inputs beyond it are recorded on
@@ -168,6 +177,22 @@ def is_condition_skip(step: FlowStepExecution) -> bool:
     return isinstance(reason, str) and reason.startswith("condition_")
 
 
+def is_already_executed_skip(step: FlowStepExecution) -> bool:
+    """True when a step was skipped by the no-rerun rule.
+
+    Every (enricher, target) pair of the step already had an
+    execution record, so the step correctly did nothing — a
+    designed outcome, not a coverage gap (Track H1).
+    """
+    if step.status != FlowStepStatus.SKIPPED.value:
+        return False
+    summary = step.condition_summary or {}
+    reason = summary.get("skip_reason") or ""
+    return isinstance(reason, str) and reason.startswith(
+        "already_executed"
+    )
+
+
 def _iso(value: Optional[datetime]) -> Optional[str]:
     """ISO-8601 string for a datetime, or None."""
     return value.isoformat() if value else None
@@ -244,6 +269,73 @@ def serialize_execution(
         steps = sorted(execution.steps or [], key=lambda s: s.step_index)
         data["steps"] = [serialize_step(s) for s in steps]
     return data
+
+
+_UUID_RE = None
+
+
+def _uuid_pattern():
+    """Compiled UUID matcher (lazy to keep module import light)."""
+    global _UUID_RE
+    if _UUID_RE is None:
+        import re
+
+        _UUID_RE = re.compile(
+            r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        )
+    return _UUID_RE
+
+
+def item_uuid(item: Any) -> Optional[str]:
+    """Durable graph uuid of one flow item, when it carries one.
+
+    Flow inputs are entity dicts (launch targets carry ``uuid``;
+    downstream outputs may carry ``uuid``/``node_uuid``). Only
+    UUID-shaped values count — element ids and labels never
+    settle a pair.
+    """
+    if isinstance(item, dict):
+        for key in ("uuid", "node_uuid", "id"):
+            value = item.get(key)
+            if isinstance(value, str) and _uuid_pattern().match(
+                value.strip()
+            ):
+                return value.strip()
+        return None
+    if isinstance(item, str) and _uuid_pattern().match(item.strip()):
+        return item.strip()
+    return None
+
+
+def uuids_from_items(items: Any) -> List[str]:
+    """Ordered unique target uuids carried by flow items."""
+    seen: List[str] = []
+    if isinstance(items, (list, tuple)):
+        candidates = list(items)
+    elif items is None:
+        candidates = []
+    else:
+        candidates = [items]
+    for item in candidates:
+        value = item_uuid(item)
+        if value and value not in seen:
+            seen.append(value)
+    return seen
+
+
+def filter_items_by_uuids(
+    items: Any, keep_uuids: List[str]
+) -> Any:
+    """Keep items whose uuid is in keep_uuids (uuid-less kept)."""
+    keep = set(keep_uuids)
+    if isinstance(items, (list, tuple)):
+        return [
+            item
+            for item in items
+            if item_uuid(item) is None or item_uuid(item) in keep
+        ]
+    return items
 
 
 class FlowExecutionService(BaseService):
@@ -370,6 +462,11 @@ class FlowExecutionService(BaseService):
         # they are excluded from the gap count below.
         conditioned_steps = sum(1 for s in steps if s.condition_summary)
         condition_skipped_steps = sum(1 for s in steps if is_condition_skip(s))
+        # No-rerun skips are designed outcomes too: the pair
+        # already executed, so the step correctly did nothing.
+        already_executed_skipped_steps = sum(
+            1 for s in steps if is_already_executed_skip(s)
+        )
         condition_filtered_inputs = sum(
             (s.condition_summary or {}).get("filtered_count") or 0
             for s in steps
@@ -385,6 +482,9 @@ class FlowExecutionService(BaseService):
             "timed_out_steps": timed_out_steps,
             "conditioned_steps": conditioned_steps,
             "condition_skipped_steps": condition_skipped_steps,
+            "already_executed_skipped_steps": (
+                already_executed_skipped_steps
+            ),
             "condition_filtered_inputs": condition_filtered_inputs,
             "created_nodes": created_nodes,
             "created_edges": created_edges,
@@ -403,6 +503,7 @@ class FlowExecutionService(BaseService):
                 counts[FlowStepStatus.FAILED.value]
                 + counts[FlowStepStatus.SKIPPED.value]
                 - condition_skipped_steps
+                - already_executed_skipped_steps
                 + counts[FlowStepStatus.INCOMPLETE.value]
                 + capped_steps
                 + timed_out_steps
@@ -673,6 +774,7 @@ class FlowStepRecorder:
             sketch_id=uuid.UUID(self._sketch_id),
             enricher_name=enricher_name,
             target_labels=list(summary.get("labels") or []),
+            target_node_uuids=uuids_from_items(inputs) or None,
             created_by=uuid.UUID(self._owner_id) if self._owner_id else None,
             flow_execution_id=self._execution_id,
             flow_id=self._flow_id,
@@ -717,6 +819,89 @@ class FlowStepRecorder:
             "condition_summary": condition_summary,
         }
         return step.id
+
+    def step_cache_hit(
+        self,
+        branch_id: str,
+        branch_name: str,
+        node_id: str,
+        enricher_name: str,
+        depth: int,
+        inputs: Any,
+        outputs: Any,
+        flow_step_id: Optional[str] = None,
+        step_label: Optional[str] = None,
+        condition_summary: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Record a step served from this execution's cache.
+
+        The shared branch prefix already executed in this
+        execution; the step links the original step's job and
+        creates NO new job — a cache reuse is not a new
+        execution record (no-rerun rule).
+
+        Returns:
+            The original step's created-node count (for
+            ``if_new_nodes`` branch tracking).
+        """
+        identity_filter = (
+            FlowStepExecution.flow_step_id == flow_step_id
+            if flow_step_id
+            else FlowStepExecution.node_id == node_id
+        )
+        original = (
+            self._db.query(FlowStepExecution)
+            .filter(
+                FlowStepExecution.execution_id == self._execution_id,
+                identity_filter,
+                FlowStepExecution.status.in_(
+                    [
+                        FlowStepStatus.SUCCEEDED.value,
+                        FlowStepStatus.INCOMPLETE.value,
+                    ]
+                ),
+            )
+            .order_by(FlowStepExecution.step_index.asc())
+            .first()
+        )
+        output_summary = summarize_items(outputs)
+        if original is not None:
+            output_summary["reused_from_step"] = original.step_index
+        merged_condition = dict(condition_summary or {})
+        merged_condition.setdefault("cache_hit", True)
+        step = FlowStepExecution(
+            execution_id=self._execution_id,
+            branch_id=branch_id,
+            branch_name=branch_name,
+            node_id=node_id,
+            flow_step_id=flow_step_id,
+            step_label=step_label,
+            enricher_name=enricher_name,
+            job_id=original.job_id if original else None,
+            step_index=self._step_counter,
+            depth=depth,
+            status=(
+                original.status
+                if original
+                else FlowStepStatus.SUCCEEDED.value
+            ),
+            items_in=_count_items(inputs),
+            items_out=_count_items(outputs),
+            input_summary=summarize_items(inputs),
+            output_summary=output_summary,
+            condition_summary=merged_condition,
+            cache_hit=True,
+            created_node_count=0,
+            created_edge_count=0,
+            created_node_ids=[],
+            started_at=datetime.now(timezone.utc),
+            completed_at=datetime.now(timezone.utc),
+            duration_ms=0,
+        )
+        self._step_counter += 1
+        self._db.add(step)
+        self._db.commit()
+        return (original.created_node_count or 0) if original else 0
 
     def step_finished(
         self,

@@ -1236,6 +1236,42 @@ def person_key(name: str, age: Any = None) -> str:
     return f"person:{norm}:{age if age is not None else ''}"
 
 
+_TPS_PERSON_URL_RE = re.compile(
+    r"^(?:https?://(?:www\.)?truepeoplesearch\.com)?(/find/person/[A-Za-z0-9_-]+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+
+
+def normalize_tps_url(value: Any) -> Optional[str]:
+    """Normalize a TruePeopleSearch ``/find/person/...`` URL, or return None."""
+    if not value or not isinstance(value, str):
+        return None
+    m = _TPS_PERSON_URL_RE.match(value.strip())
+    if not m:
+        return None
+    return f"https://www.truepeoplesearch.com{m.group(1)}"
+
+
+def extract_tps_url(individual: Any) -> Optional[str]:
+    """Extract a preserved TruePeopleSearch person profile URL from an Individual."""
+    candidates: List[Any] = [
+        _get_prop(individual, "tps_url"),
+    ]
+    source_urls = _get_prop(individual, "source_urls")
+    if isinstance(source_urls, dict):
+        candidates.append(source_urls.get("truepeoplesearch"))
+        candidates.append(source_urls.get("tps"))
+    candidates.append(_get_prop(individual, "source_url"))
+    social_profiles = _get_prop(individual, "social_media_profiles")
+    if isinstance(social_profiles, list):
+        candidates.extend(social_profiles)
+    for cand in candidates:
+        normalized = normalize_tps_url(cand)
+        if normalized:
+            return normalized
+    return None
+
+
 def tps_person_to_individual(person: Dict[str, Any]) -> Any:
     """Build an Individual from a TPS person dict (name, birth, age, aliases).
 
@@ -1267,6 +1303,10 @@ def tps_person_to_individual(person: Dict[str, Any]) -> Any:
     aliases = person.get("aliases") or []
     if aliases:
         ind.aliases = list(aliases)
+    tps_url = normalize_tps_url(person.get("detail_url") or person.get("url"))
+    if tps_url:
+        _set_prop(ind, "tps_url", tps_url)
+        _set_prop(ind, "source_url", tps_url)
     return ind
 
 
@@ -1456,6 +1496,12 @@ def fan_out_tps_person(
             rel_individual = Individual.from_string(rel_name)
             if rel_age:
                 rel_individual.age = rel_age
+            rel_tps_url = normalize_tps_url(
+                person_dict.get("detail_url") or person_dict.get("url")
+            )
+            if rel_tps_url:
+                _set_prop(rel_individual, "tps_url", rel_tps_url)
+                _set_prop(rel_individual, "source_url", rel_tps_url)
             if is_family and subject_authorized:
                 mark_family(rel_individual)
             elif is_family:
@@ -1499,6 +1545,14 @@ def fan_out_tps_person(
             _set_prop(individual, "emails", merged_emails)
     except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
         logger.warning("identifier string props failed: %s", exc)
+
+    primary_tps_url = normalize_tps_url(
+        tps_data.get("detail_url") or tps_data.get("url")
+    )
+    if primary_tps_url:
+        _set_prop(individual, "tps_url", primary_tps_url)
+        if not _get_prop(individual, "source_url"):
+            _set_prop(individual, "source_url", primary_tps_url)
 
     # The subject node was created before this fan-out ran; persist
     # the props mutated above (phones/emails strings, reconciled

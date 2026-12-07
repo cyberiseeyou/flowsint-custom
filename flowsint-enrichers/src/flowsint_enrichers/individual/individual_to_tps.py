@@ -25,13 +25,16 @@ from flowsint_types import Individual
 
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    _set_prop,
     age_from_yyyy_mm,
     born_to_yyyy_mm,
+    extract_tps_url,
     fan_out_tps_person,
     graph_subject_facts,
     host_api_post,
     mark_subject,
     names_match,
+    normalize_tps_url,
     stamp,
     unverified_message,
     unverified_outcome,
@@ -149,7 +152,7 @@ class IndividualToTpsEnricher(Enricher):
                 city = parts[0]
                 state = parts[1]
 
-        payload = {
+        payload: Dict[str, Any] = {
             "first": individual.first_name or "",
             "last": individual.last_name or "",
             "city": city,
@@ -157,6 +160,9 @@ class IndividualToTpsEnricher(Enricher):
             "age": age,
             "subject_facts": graph_subject_facts(self, individual),
         }
+        direct_url = extract_tps_url(individual)
+        if direct_url:
+            payload["detail_url"] = direct_url
         if not payload["first"] or not payload["last"]:
             if individual.full_name:
                 parts = individual.full_name.split(maxsplit=1)
@@ -164,10 +170,16 @@ class IndividualToTpsEnricher(Enricher):
                 if len(parts) > 1:
                     payload["last"] = parts[1]
 
-        Logger.info(
-            self.sketch_id,
-            {"message": f"[TPS] Triggering TPS API for {payload['first']} {payload['last']}..."},
-        )
+        if direct_url:
+            Logger.info(
+                self.sketch_id,
+                {"message": f"[TPS] Using preserved profile URL for {payload['first']} {payload['last']}: {direct_url}"},
+            )
+        else:
+            Logger.info(
+                self.sketch_id,
+                {"message": f"[TPS] Triggering TPS API for {payload['first']} {payload['last']}..."},
+            )
         # TPS lookups run headful Chrome and can take over 2 minutes.
         status, data = host_api_post("/trigger-tps", payload, timeout=300)
         if status == 200:
@@ -240,6 +252,14 @@ class IndividualToTpsEnricher(Enricher):
             if not person_data:
                 enriched_individuals.append(individual)
                 continue
+
+            resolved_url = normalize_tps_url(
+                outcome.get("detail_url") or person_data.get("detail_url")
+            )
+            if resolved_url:
+                person_data.setdefault("detail_url", resolved_url)
+                _set_prop(individual, "tps_url", resolved_url)
+                _set_prop(individual, "source_url", resolved_url)
 
             # The investigator ran enrichment on this person: they are a
             # primary subject of the investigation.

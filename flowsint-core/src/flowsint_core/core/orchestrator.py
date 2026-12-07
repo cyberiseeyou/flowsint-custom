@@ -74,6 +74,79 @@ def enricher_name_from_node_id(node_id: str) -> str:
     return (node_id or "").split("-")[0]
 
 
+def _norm_text(value) -> str:
+    """Lowercase alphanumeric-collapsed text for identity keys."""
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+
+def _norm_phone(value) -> str:
+    """Last-10-digit phone key."""
+    digits = re.sub(r"\D", "", str(value or ""))
+    return digits[-10:] if len(digits) >= 7 else ""
+
+
+def _identity_keys(fields: dict) -> dict:
+    """Strong identity keys from a flat field dict.
+
+    Used to resolve flow items (entity dicts without uuids)
+    to graph nodes for the no-rerun guard. Only strong,
+    type-appropriate identifiers become keys.
+    """
+    keys = {}
+    name = _norm_text(
+        fields.get("full_name") or fields.get("nodeLabel")
+        or fields.get("label") or fields.get("name")
+    )
+    if name:
+        keys["name"] = name
+    birth = str(fields.get("birth_date") or "")[:7]
+    if birth:
+        keys["birth"] = birth
+    phones = fields.get("phone_numbers") or fields.get("phones") or []
+    phone = _norm_phone(
+        fields.get("number") or fields.get("phone")
+        or (phones[0] if isinstance(phones, list) and phones else "")
+    )
+    if phone:
+        keys["phone"] = phone
+    emails = fields.get("email_addresses") or fields.get("emails") or []
+    email = str(
+        fields.get("email") or fields.get("email_address")
+        or (emails[0] if isinstance(emails, list) and emails else "")
+    ).strip().lower()
+    if "@" in email:
+        keys["email"] = email
+    domain = str(
+        fields.get("domain") or fields.get("root_domain") or ""
+    ).strip().lower()
+    if domain:
+        keys["domain"] = domain.removeprefix("www.")
+    username = _norm_text(fields.get("username") or fields.get("value"))
+    if username and " " not in username:
+        keys["username"] = username
+    address = _norm_text(fields.get("address"))
+    if address:
+        keys["address"] = address
+    return keys
+
+
+def _inferred_type(fields: dict, keys: dict) -> str:
+    """Best-guess graph type for a flow item ('' when unknown)."""
+    if fields.get("full_name") or fields.get("first_name"):
+        return "individual"
+    if keys.get("phone") and not keys.get("name"):
+        return "phone"
+    if keys.get("email") and not keys.get("name"):
+        return "email"
+    if keys.get("domain"):
+        return "domain"
+    if keys.get("username") and not keys.get("name"):
+        return "username"
+    if keys.get("address"):
+        return "location"
+    return ""
+
+
 class FlowOrchestrator(Enricher):
     """
     Orchestrator for running a list of enrichers.
@@ -550,6 +623,215 @@ class FlowOrchestrator(Enricher):
                 {"message": f"Step recording failed (condition): {exc}"},
             )
 
+    # -- no-rerun guard (Track H1) ------------------------------
+
+    def _executed_ledger(self):
+        """(ledger, aliases) for this sketch, loaded once.
+
+        Fail-closed: a ledger failure raises and fails the
+        execution rather than risk re-running executed pairs.
+        """
+        cached = getattr(self, "_ledger_cache", None)
+        if cached is not None:
+            return cached
+        from .postgre_db import SessionLocal
+        from .services.execution_guard import load_ledger
+
+        db = SessionLocal()
+        try:
+            ledger, aliases, _nodes = load_ledger(db, self.sketch_id)
+        finally:
+            db.close()
+        self._ledger_cache = (ledger, aliases)
+        return self._ledger_cache
+
+    def _graph_index(self):
+        """[(uuid, type, identity_keys)] for sketch graph nodes.
+
+        Cached per execution; invalidated after each executed
+        step so downstream outputs resolve against fresh nodes.
+        Fail-soft: an unavailable graph yields an empty index
+        (direct uuids still work; the ledger guard itself
+        stays fail-closed).
+        """
+        cached = getattr(self, "_graph_index_cache", None)
+        if cached is not None:
+            return cached
+        index = []
+        try:
+            from .graph import create_graph_service
+            from .graph.types import node_props_dict
+
+            graph = create_graph_service(
+                sketch_id=str(self.sketch_id), enable_batching=False
+            ).get_sketch_graph()
+            for node in getattr(graph, "nodes", []) or []:
+                node_uuid = getattr(node, "uuid", None)
+                if not node_uuid:
+                    continue
+                props = node_props_dict(node)
+                fields = dict(props)
+                fields.setdefault("nodeLabel", getattr(node, "nodeLabel", ""))
+                index.append((
+                    str(node_uuid),
+                    str(getattr(node, "nodeType", "") or "").lower(),
+                    _identity_keys(fields),
+                ))
+        except Exception:
+            index = []
+        self._graph_index_cache = index
+        return index
+
+    def _match_graph_node(self, item: dict):
+        """Unique graph uuid for one uuid-less flow item, or None.
+
+        Conservative: a candidate must share strong identity
+        keys, must not conflict on birth month, and must be
+        either the only candidate or match on two independent
+        keys. Ambiguity resolves to None (item stays
+        uuid-less) rather than risking a wrong-person skip.
+        """
+        keys = _identity_keys(item)
+        if not keys:
+            return None
+        inferred = _inferred_type(item, keys)
+        scored = []
+        for node_uuid, node_type, node_keys in self._graph_index():
+            if inferred and node_type and inferred != node_type:
+                # Domain/website and phone/email spellings vary.
+                if not (
+                    {inferred, node_type} <= {"domain", "website"}
+                ):
+                    continue
+            if (
+                keys.get("birth") and node_keys.get("birth")
+                and keys["birth"] != node_keys["birth"]
+            ):
+                continue
+            matches = sum(
+                1 for kind, value in keys.items()
+                if kind != "birth" and node_keys.get(kind) == value
+            )
+            if matches:
+                scored.append((matches, node_uuid))
+        if not scored:
+            return None
+        scored.sort(reverse=True)
+        if len(scored) == 1:
+            return scored[0][1]
+        if scored[0][0] >= 2 and scored[0][0] > scored[1][0]:
+            return scored[0][1]
+        return None
+
+    def _resolve_input_uuids(self, inputs):
+        """Target uuids for step inputs, stamping dicts in place.
+
+        Flow entity dicts carry no uuid; without resolution
+        the no-rerun guard cannot see the targets. Direct
+        uuids win; uuid-less dicts resolve by unique strong-
+        identifier match against the sketch graph.
+        """
+        from .services.flow_execution_service import item_uuid
+
+        items = inputs if isinstance(inputs, (list, tuple)) else [inputs]
+        resolved = []
+        for item in items:
+            value = item_uuid(item)
+            if value is None and isinstance(item, dict):
+                value = self._match_graph_node(item)
+                if value:
+                    item["uuid"] = value
+            if value and value not in resolved:
+                resolved.append(value)
+        return resolved
+
+    def _partition_executed(self, enricher_name, inputs):
+        """Split step inputs into (kept, executed entries).
+
+        Inputs carrying a target uuid whose pair already
+        executed are removed; uuid-less inputs are kept (they
+        are derived data, not node targets). Raises when the
+        ledger cannot be loaded (fail-closed).
+        """
+        from .services.execution_guard import partition_targets
+        from .services.flow_execution_service import (
+            filter_items_by_uuids,
+        )
+
+        uuids = self._resolve_input_uuids(inputs)
+        if not uuids:
+            return inputs, []
+        ledger, aliases = self._executed_ledger()
+        kept_uuids, entries = partition_targets(
+            ledger, aliases, enricher_name, uuids
+        )
+        if not entries:
+            return inputs, []
+        return filter_items_by_uuids(inputs, kept_uuids), entries
+
+    def _note_executed(self, enricher_name, inputs):
+        """Mark this step's pairs executed for later steps."""
+        from .services.run_ledger import (
+            STATE_EXECUTED,
+            LedgerEntry,
+            resolve_canonical,
+        )
+
+        # The step may have created nodes: downstream
+        # resolution must see the fresh graph.
+        self._graph_index_cache = None
+        try:
+            ledger, aliases = self._executed_ledger()
+        except Exception:
+            return
+        for value in self._resolve_input_uuids(inputs):
+            canonical = resolve_canonical(value, aliases)
+            key = (enricher_name, canonical)
+            existing = ledger.get(key)
+            if existing is None:
+                ledger[key] = LedgerEntry(
+                    enricher=enricher_name,
+                    target_uuid=canonical,
+                    state=STATE_EXECUTED,
+                    last_status="succeeded",
+                    last_run_at=datetime.now().isoformat(),
+                    last_job_id=None,
+                    run_count=1,
+                )
+            else:
+                existing.run_count += 1
+
+    def _record_step_cache_hit(
+        self, branch, step, enricher_name, inputs, outputs,
+        condition_summary=None,
+    ):
+        """Record a cache-served step (no new job); returns count."""
+        if self.step_recorder is None:
+            return None
+        hook = getattr(self.step_recorder, "step_cache_hit", None)
+        if hook is None:
+            return None
+        try:
+            created = hook(
+                branch_id=branch.id,
+                branch_name=branch.name,
+                node_id=step.nodeId,
+                enricher_name=enricher_name,
+                depth=max(int(getattr(step, "depth", 1) or 1) - 1, 0),
+                inputs=inputs,
+                outputs=outputs,
+                flow_step_id=getattr(step, "step_id", None),
+                step_label=getattr(step, "label", None) or enricher_name,
+                condition_summary=condition_summary,
+            )
+            return created if isinstance(created, int) else None
+        except Exception as exc:
+            Logger.error(
+                self.sketch_id,
+                {"message": f"Step recording failed (cache hit): {exc}"},
+            )
+            return None
+
     def _graph_node_ids(self):
         """Current graph node uuids, or None when unavailable.
 
@@ -898,6 +1180,128 @@ class FlowOrchestrator(Enricher):
                         },
                     )
 
+                # Cache first: a shared branch prefix already
+                # executed in THIS run reuses its outputs and
+                # creates no new execution record (no-rerun).
+                cache_key = f"{node_id}:{str(enricher_inputs)}"
+                if cache_key in enricher_results_cache:
+                    outputs = enricher_results_cache[cache_key]
+                    log_entry["cache_hit"] = True
+                    created_nodes = self._record_step_cache_hit(
+                        branch,
+                        step,
+                        enricher_name,
+                        enricher_inputs,
+                        outputs,
+                        condition_summary=condition_summary,
+                    )
+                    branch_created_nodes += created_nodes or 0
+                    step_result["created_nodes"] = created_nodes
+                    step_result["outputs"] = to_json_serializable(outputs)
+                    step_result["status"] = "completed"
+                    log_entry["outputs"] = to_json_serializable(outputs)
+                    log_entry["status"] = "completed"
+                    log_entry["execution_time_ms"] = int(
+                        (time.time() - step_start_time) * 1000
+                    )
+                    self.update_results_mapping(
+                        outputs, step.outputs, results_mapping
+                    )
+                    results["results"][node_id] = outputs
+                    enricher_inputs = outputs
+                    self._update_execution_log(log_entry)
+                    branch_results["steps"].append(step_result)
+                    continue
+
+                # No-rerun guard (Track H1): inputs whose pair
+                # already executed (any status, ever) are
+                # removed; a step left with nothing is skipped
+                # with reason already_executed, not failed.
+                kept_inputs, executed_entries = self._partition_executed(
+                    enricher_name, enricher_inputs
+                )
+                if executed_entries:
+                    executed_payloads = [
+                        entry.refusal_payload()
+                        for entry in executed_entries
+                    ]
+                    if not kept_inputs:
+                        first = executed_entries[0]
+                        reason = (
+                            "Already executed — no-rerun rule "
+                            f"(last run "
+                            f"{str(first.last_run_at or '')[:10]}, "
+                            f"{first.last_status or 'recorded'}); "
+                            "executed pairs never re-run"
+                        )
+                        skip_summary = dict(condition_summary or {})
+                        skip_summary.update({
+                            "skip_reason": "already_executed",
+                            "skip_detail": reason,
+                            "executed": executed_payloads,
+                            "input_count": len(
+                                as_items(enricher_inputs)
+                            ),
+                            "kept_count": 0,
+                            "filtered_count": len(
+                                as_items(enricher_inputs)
+                            ),
+                        })
+                        step_result["status"] = "skipped"
+                        step_result["error"] = reason
+                        step_result["already_executed"] = (
+                            executed_payloads
+                        )
+                        log_entry["status"] = "skipped"
+                        log_entry["error"] = reason
+                        log_entry["already_executed"] = (
+                            executed_payloads
+                        )
+                        log_entry["execution_time_ms"] = int(
+                            (time.time() - step_start_time) * 1000
+                        )
+                        self._record_step_skipped(
+                            branch,
+                            step,
+                            enricher_name,
+                            reason,
+                            condition_summary=skip_summary,
+                            items_in=len(as_items(enricher_inputs)),
+                        )
+                        branch_condition_block = (
+                            "already_executed",
+                            reason,
+                        )
+                        enricher_inputs = []
+                        self._update_execution_log(log_entry)
+                        branch_results["steps"].append(step_result)
+                        continue
+                    enricher_inputs = kept_inputs
+                    condition_summary = dict(condition_summary or {})
+                    condition_summary["already_executed_filtered"] = {
+                        "count": len(executed_entries),
+                        "executed": executed_payloads,
+                    }
+                    step_result["already_executed_filtered"] = (
+                        executed_payloads
+                    )
+                    log_entry["already_executed_filtered"] = (
+                        executed_payloads
+                    )
+                    log_entry["inputs"] = to_json_serializable(
+                        enricher_inputs
+                    )
+                    Logger.info(
+                        self.sketch_id,
+                        {
+                            "message": (
+                                f"Step {enricher_name} skipped "
+                                f"{len(executed_entries)} already-"
+                                "executed target(s) (no-rerun rule)"
+                            )
+                        },
+                    )
+
                 # New-node tracking fallback: snapshot before the
                 # step when the branch gates on created nodes
                 # and no recorder will report the delta.
@@ -905,6 +1309,7 @@ class FlowOrchestrator(Enricher):
                     self._graph_node_ids() if branch_needs_tracking else None
                 )
 
+                step_inputs = enricher_inputs
                 step_id = self._record_step_started(
                     branch,
                     step,
@@ -914,22 +1319,15 @@ class FlowOrchestrator(Enricher):
                     condition_summary=condition_summary,
                 )
                 try:
-                    # Check if we already have results for this enricher with these inputs
-                    cache_key = f"{node_id}:{str(enricher_inputs)}"
-                    cache_hit = cache_key in enricher_results_cache
-                    if cache_hit:
-                        outputs = enricher_results_cache[cache_key]
-                        log_entry["cache_hit"] = True
-                    else:
-                        # Execute the enricher
-                        outputs = await enricher.execute(enricher_inputs)
-                        if not isinstance(outputs, (dict, list)):
-                            raise ValueError(
-                                f"Enricher '{enricher_name}' returned unsupported output format"
-                            )
-                        # Cache the results
-                        enricher_results_cache[cache_key] = outputs
-                        log_entry["cache_hit"] = False
+                    # Execute the enricher
+                    outputs = await enricher.execute(enricher_inputs)
+                    if not isinstance(outputs, (dict, list)):
+                        raise ValueError(
+                            f"Enricher '{enricher_name}' returned unsupported output format"
+                        )
+                    # Cache the results for shared branch prefixes
+                    enricher_results_cache[cache_key] = outputs
+                    log_entry["cache_hit"] = False
 
                     # Store the outputs in the step result (serialize to avoid JSON issues)
                     step_result["outputs"] = to_json_serializable(outputs)
@@ -950,7 +1348,7 @@ class FlowOrchestrator(Enricher):
                     )
 
                     created_nodes = self._record_step_finished(
-                        step_id, outputs, enricher, cache_hit=cache_hit
+                        step_id, outputs, enricher
                     )
                     if created_nodes is None and snapshot_before is not None:
                         snapshot_after = self._graph_node_ids()
@@ -992,6 +1390,10 @@ class FlowOrchestrator(Enricher):
                     results["results"][node_id] = {"error": error_msg}
                     self._record_step_failed(step_id, error_msg)
                     branch_aborted_reason = f"Upstream step failed: {enricher_name}"
+
+                # The step's job record settles its pairs for
+                # the rest of this execution (any outcome).
+                self._note_executed(enricher_name, step_inputs)
 
                 # Update execution log with this step
                 self._update_execution_log(log_entry)

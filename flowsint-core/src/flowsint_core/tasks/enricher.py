@@ -172,9 +172,10 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
     evidence are recorded identically either way, because partial
     writes still count.
 
-    After recording, two automatic follow-ups run (both
-    best-effort): an incomplete job launches its prerequisite
-    enrichers and a follow-up run of itself, and the job's graph
+    After recording, automatic follow-ups run (best-effort):
+    under the no-rerun rule (Track H1) an incomplete job
+    launches nothing — its suggested prerequisites surface as
+    next steps and the pair stays settled — and the job's graph
     delta gets an AI review (duplicate checks on new people,
     assumptions, recommended next tools).
     """
@@ -219,8 +220,8 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
             sketch_id, {"message": f"Graph delta recording failed: {exc}"}
         )
     # Stamp the input fingerprint the run consumed (pre-run graph
-    # state) so the run ledger can tell "already ran with these
-    # inputs" from "new inputs justify a re-run" (Mat, 2026-12-02).
+    # state) as provenance. Since Track H1 fingerprints never
+    # re-eligible a pair — executed is executed.
     try:
         _stamp_input_fingerprint(
             session, job, sketch_id, before or {}, edges_before or {}
@@ -284,9 +285,11 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
         )
         return
 
-    # Automatic follow-ups: prerequisite workflow for incomplete
-    # jobs, then AI review of the graph delta. Neither may fail
-    # the job; failures are logged and recorded on the outcome.
+    # Automatic follow-ups (Track H1): no prerequisite chains
+    # launch and no follow-up re-runs dispatch — the pair is
+    # settled. Incomplete jobs record the no-launch outcome;
+    # legacy queued follow-ups are cancelled; then the AI
+    # reviews the graph delta. None of this may fail the job.
     try:
         from ..core.services.post_enrichment_review import (
             launch_prerequisite_workflow,
@@ -294,19 +297,10 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
             review_enrichment_delta,
         )
 
-        # A finished prerequisite may complete a workflow chain.
+        # Cancel any legacy pre-H1 follow-up awaiting this job.
         maybe_dispatch_followup(session, job)
         if isinstance(outcome, dict) and outcome.get("status") == "incomplete":
-            workflow = launch_prerequisite_workflow(session, job, outcome)
-            if workflow is None:
-                job_service.merge_outcome(job.id, {
-                    "workflow": {
-                        "launched": False,
-                        "reason": "no prerequisite chain launched "
-                                  "(depth exhausted or prerequisites "
-                                  "unavailable)",
-                    },
-                })
+            launch_prerequisite_workflow(session, job, outcome)
         review_enrichment_delta(
             session, job, before, after,
             edges_before or {}, edge_map_after,

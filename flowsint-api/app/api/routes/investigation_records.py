@@ -12,6 +12,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -137,10 +138,24 @@ def retry_job(
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
 ):
-    """Re-launch a failed/completed job's enricher on its targets."""
+    """Investigator retry of a FAILED job (Track H1).
+
+    The only re-execution path in the system: failed jobs
+    only, investigator-initiated only. Succeeded, incomplete,
+    cancelled, queued, and running jobs are settled and
+    return 409 retry_not_allowed. The pair stays settled for
+    AI/next-steps regardless of the retry's outcome.
+    """
     try:
         from flowsint_core.core.celery import celery
         from flowsint_core.core.graph import create_graph_service
+        from flowsint_core.core.services import (
+            create_enrichment_authorization_service,
+        )
+        from flowsint_core.core.services.execution_guard import (
+            RetryNotAllowedError,
+            assert_retryable,
+        )
         from flowsint_core.core.services.type_registry_service import (
             create_type_registry_service,
         )
@@ -149,6 +164,10 @@ def retry_job(
         job = job_service.get_job(job_id)
         if job.sketch_id != sketch_id:
             raise NotFoundError("Enrichment job not found in sketch")
+        try:
+            assert_retryable(job)
+        except RetryNotAllowedError as exc:
+            return JSONResponse(status_code=409, content=exc.payload)
         graph_service = create_graph_service(
             sketch_id=str(sketch_id),
             type_resolver=create_type_registry_service(db).build_type_resolver(
@@ -161,17 +180,26 @@ def retry_job(
         ]
         if not element_ids:
             raise NotFoundError("Job target nodes no longer exist in sketch")
+        # Same authorization gate as a fresh launch: sketch
+        # update access + per-target enrichment authorization.
+        create_enrichment_authorization_service(db).authorize_launch(
+            sketch_id, current_user.id, element_ids
+        )
         entities = graph_service.get_nodes_by_ids_for_task(element_ids)
         entities = [
             e.model_dump(mode="json", serialize_as_any=True) for e in entities
         ]
-        new_job = job_service.create_job(
-            sketch_id,
-            job.enricher_name,
-            list(job.target_node_uuids or []),
-            target_labels=list(job.target_labels or []),
-            created_by=current_user.id,
-        )
+        try:
+            new_job = job_service.create_job(
+                sketch_id,
+                job.enricher_name,
+                list(job.target_node_uuids or []),
+                target_labels=list(job.target_labels or []),
+                created_by=current_user.id,
+                retry_of=job_id,
+            )
+        except RetryNotAllowedError as exc:
+            return JSONResponse(status_code=409, content=exc.payload)
         if new_job.celery_task_id:
             return {"id": new_job.celery_task_id, "job_id": str(new_job.id),
                     "duplicate": True}
@@ -180,7 +208,45 @@ def retry_job(
             args=[job.enricher_name, entities, str(sketch_id), str(current_user.id)],
         )
         job_service.attach_task(new_job.id, task.id)
-        return {"id": task.id, "job_id": str(new_job.id)}
+        return {"id": task.id, "job_id": str(new_job.id),
+                "retry_of": str(job_id)}
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.get("/executed-enrichers")
+def list_executed_enrichers(
+    sketch_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Executed (enricher, target) pairs for the sketch.
+
+    Powers per-node executed marking: status + date per pair,
+    with retryable=true only when the latest job failed.
+    """
+    try:
+        rows = create_review_service(db).executed_enrichers(
+            sketch_id, current_user.id
+        )
+        return {"executed": rows, "count": len(rows)}
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.get("/nodes/{node_uuid}/executed-enrichers")
+def list_node_executed_enrichers(
+    sketch_id: UUID,
+    node_uuid: str,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Executed enrichers for one node (merge aliases resolved)."""
+    try:
+        rows = create_review_service(db).executed_enrichers(
+            sketch_id, current_user.id, node_uuid=node_uuid
+        )
+        return {"executed": rows, "count": len(rows)}
     except Exception as e:
         _handle_errors(e)
 

@@ -121,14 +121,43 @@ class EnrichmentJobService(BaseService):
         target_labels: Optional[List[str]] = None,
         created_by: Optional[UUID] = None,
         clear_stop: bool = True,
+        retry_of: Optional[UUID] = None,
     ) -> EnrichmentJob:
         """Create a queued job, or return the identical active job.
+
+        No-rerun guard (Track H1): a pair with any execution
+        record is refused with ``AlreadyExecutedError`` before
+        anything is created — this is the backstop under every
+        launch endpoint. The single exception is an investigator
+        retry of a FAILED job, passed as ``retry_of``; the
+        original job is re-validated as failed here, and the new
+        job is stamped with its retry provenance. The pair stays
+        settled for AI/next-step purposes either way.
 
         Manual launches clear the sketch stop flag (the investigator
         explicitly started new work); automatic workflow launches
         pass ``clear_stop=False`` so a stop-all is not undone by the
         chain it was meant to halt.
         """
+        if retry_of is not None:
+            from .execution_guard import assert_retryable
+
+            assert_retryable(self._get(retry_of))
+        elif target_node_uuids:
+            from .execution_guard import guard_launch
+
+            guard_launch(
+                self._db,
+                sketch_id,
+                enricher_name,
+                list(target_node_uuids),
+                source="job_service",
+                actor_type=(
+                    AuditActorType.INVESTIGATOR
+                    if created_by else AuditActorType.SYSTEM
+                ),
+                actor_id=created_by,
+            )
         existing = self._job_repo.find_active_duplicate(
             sketch_id, enricher_name, target_node_uuids
         )
@@ -145,6 +174,15 @@ class EnrichmentJobService(BaseService):
             target_labels=list(target_labels or []),
             status=EnrichmentJobStatus.QUEUED,
             created_by=created_by,
+            outcome=(
+                {
+                    "retry_of": str(retry_of),
+                    "retry_initiated_by": (
+                        str(created_by) if created_by else None
+                    ),
+                }
+                if retry_of is not None else None
+            ),
         )
         self._job_repo.add(job)
         self._commit()
@@ -153,10 +191,17 @@ class EnrichmentJobService(BaseService):
             job,
             ActivityKind.JOB_QUEUED,
             ActivityStatus.RUNNING,
-            f"Queued {enricher_name}",
+            (
+                f"Queued {enricher_name} (investigator retry)"
+                if retry_of is not None
+                else f"Queued {enricher_name}"
+            ),
             detail=(
                 "Targets: " + ", ".join(target_labels)
                 if target_labels else None
+            ),
+            extra_meta=(
+                {"retry_of": str(retry_of)} if retry_of is not None else None
             ),
         )
         if self._audit:
@@ -220,6 +265,7 @@ class EnrichmentJobService(BaseService):
         flow_execution_id: Optional[UUID] = None,
         flow_id: Optional[UUID] = None,
         flow_node_id: Optional[str] = None,
+        target_node_uuids: Optional[List[str]] = None,
     ) -> EnrichmentJob:
         """Create a job for one step of a flow execution.
 
@@ -232,6 +278,11 @@ class EnrichmentJobService(BaseService):
         from manual launches. No queued activity event is
         recorded; the flow task records flow-level events instead.
 
+        The step's target UUIDs are recorded (Track H1) so the
+        run ledger settles flow-step pairs exactly like manual
+        launches; the orchestrator's executed-pair filter runs
+        before this is called, so no guard re-check happens here.
+
         Args:
             sketch_id: Sketch the step runs on.
             enricher_name: Registry name of the step's enricher.
@@ -240,6 +291,7 @@ class EnrichmentJobService(BaseService):
             flow_execution_id: Owning flow execution, if known.
             flow_id: Saved flow the execution belongs to.
             flow_node_id: Flow-editor node id of the step.
+            target_node_uuids: Graph uuids of the step's inputs.
 
         Returns:
             The created job in QUEUED status.
@@ -249,7 +301,7 @@ class EnrichmentJobService(BaseService):
             investigation_id=sketch.investigation_id if sketch else None,
             sketch_id=sketch_id,
             enricher_name=enricher_name,
-            target_node_uuids=[],
+            target_node_uuids=list(target_node_uuids or []),
             target_labels=list(target_labels or []),
             status=EnrichmentJobStatus.QUEUED,
             created_by=created_by,

@@ -18,8 +18,10 @@ from flowsint_types import Individual, Location
 from flowsint_enrichers.osint_common import (
     ROLE_RELATED_PERSON,
     RelationshipTracker,
+    _set_prop,
     host_api_post,
     mark_related,
+    normalize_tps_url,
     person_key,
     provenance,
     stamp,
@@ -158,11 +160,17 @@ class LocationToTpsEnricher(Enricher):
                         pass
                 # Address residents are related people, not subjects.
                 mark_related(individual, ROLE_RELATED_PERSON)
+                resident_url = normalize_tps_url(
+                    resident.get("detail_url") or resident.get("url")
+                )
+                if resident_url:
+                    _set_prop(individual, "tps_url", resident_url)
+                    _set_prop(individual, "source_url", resident_url)
                 self._extracted_data.append(
                     {
                         "location": location,
                         "individual": individual,
-                        "detail_url": resident.get("detail_url"),
+                        "detail_url": resident_url or resident.get("detail_url"),
                     }
                 )
                 enriched.append(stamp(individual, source=SOURCE))
