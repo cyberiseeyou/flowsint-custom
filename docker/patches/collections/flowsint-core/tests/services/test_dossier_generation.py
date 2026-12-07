@@ -372,7 +372,7 @@ def test_tiptap_roundtrip_to_markdown(factset):
     assert document["type"] == "doc"
     markdown = dg.tiptap_to_markdown(document)
     assert markdown.startswith("---\n")
-    assert "# LLM Dossier — Jon Doe" in markdown
+    assert "# PERSON - Jon Doe" in markdown
     assert "## Summary" in markdown
     assert "## Graph Intelligence" in markdown
     assert "[F001]" in markdown
