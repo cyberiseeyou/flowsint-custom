@@ -72,6 +72,22 @@ def _install_stubs() -> types.ModuleType:
     audit.AuditService = type("AuditService", (), {})  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.audit_service"] = audit
 
+    activity = types.ModuleType("flowsint_core.core.services.activity_service")
+    activity.RECORDS = []  # type: ignore[attr-defined]
+
+    def _record_activity(sketch_id: Any, kind: Any, actor: Any, title: Any,
+                         detail: Any = None, meta: Any = None,
+                         job_id: Any = None, status: Any = None) -> Any:
+        activity.RECORDS.append({  # type: ignore[attr-defined]
+            "sketch_id": sketch_id, "kind": kind, "actor": actor,
+            "title": title, "detail": detail, "meta": meta or {},
+            "job_id": job_id, "status": status,
+        })
+        return None
+
+    activity.record_activity = _record_activity  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.activity_service"] = activity
+
     exceptions = types.ModuleType("flowsint_core.core.services.exceptions")
     exceptions.NotFoundError = type("NotFoundError", (Exception,), {})  # type: ignore[attr-defined]
     exceptions.ValidationError = type("ValidationError", (Exception,), {})  # type: ignore[attr-defined]
@@ -106,6 +122,14 @@ def _install_stubs() -> types.ModuleType:
         "flowsint_core.core.services.enrichment_phasing",
         CORE / "services" / "enrichment_phasing.py",
     )
+    _load_module(
+        "flowsint_core.core.services.run_ledger",
+        CORE / "services" / "run_ledger.py",
+    )
+    _load_module(
+        "flowsint_core.core.custom_type_projection",
+        CORE / "custom_type_projection.py",
+    )
     return _load_module(
         "flowsint_core.core.services.review_service",
         CORE / "services" / "review_service.py",
@@ -118,6 +142,8 @@ CONTRACT_KEYS = {
     "id", "kind", "title", "detail", "priority", "enricher",
     "node_id", "node_uuid", "label", "job_id", "count", "action",
     "phase", "phase_label", "link_strength", "link_evidence",
+    # Track H1 (2026-12-07): no rerun_justification / last_run_at
+    # / blocked_by fields — executed pairs never reappear.
 }
 
 
@@ -789,17 +815,21 @@ class PhotoPrerequisiteTests(unittest.TestCase):
         )
         steps = steps_for(service)
 
-        # The photos step itself stays open (incomplete != succeeded).
+        # No-rerun semantics (Mat, 2026-12-07): the incomplete
+        # photos pair is settled and never re-suggests itself;
+        # its suggested prerequisites appear as ordinary
+        # never-executed steps, and photos does NOT return after
+        # they run.
         photos = by_enricher(steps, "individual_to_photos")
-        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos, [])
 
-        # Prerequisites appear once each, ahead of the photos step,
-        # with the prerequisite reason in the detail.
+        # Prerequisites appear once each, noting the original is
+        # settled.
         for enricher in ("individual_to_tps", "individual_to_email_permutations"):
             found = by_enricher(steps, enricher)
             self.assertEqual(len(found), 1, f"{enricher} must dedupe to one step")
-            self.assertIn("Prerequisite for photo collection", found[0]["detail"])
-            self.assertLess(found[0]["priority"], photos[0]["priority"])
+            self.assertIn("ended incomplete", found[0]["detail"])
+            self.assertIn("settled and will not re-run", found[0]["detail"])
 
         # An incomplete job is not a failed job: no retry step.
         retries = [s for s in steps if s["kind"] == "retry_failed_job"]
@@ -1194,6 +1224,128 @@ class PhasingTests(unittest.TestCase):
         )
         steps = steps_for(service)
         self.assertEqual(by_enricher(steps, "location_to_imagery"), [])
+
+
+class LedgerRegressionTests(unittest.TestCase):
+    """Track G: next steps must change after a run (Mat, 2026-12-02)."""
+
+    def test_run_enricher_removes_its_step(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        before = steps_for(build_service(
+            [person], [], [make_subject(person)]
+        ))
+        self.assertEqual(len(by_enricher(before, "individual_to_tps")), 1)
+
+        jobs = [make_job("individual_to_tps", [person.uuid])]
+        after = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        self.assertEqual(by_enricher(after, "individual_to_tps"), [])
+        self.assertLess(len(after), len(before))
+
+    def test_exhausted_incomplete_removes_step(self) -> None:
+        # The Farrah photos loop: incomplete with sources checked
+        # (leads-only) must settle instead of persisting forever.
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        jobs = [make_job(
+            "individual_to_photos", [person.uuid], status="incomplete",
+            outcome={"sources_checked": ["gravatar"],
+                     "sources_unchecked": []},
+        )]
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        self.assertEqual(by_enricher(steps, "individual_to_photos"), [])
+
+    def test_new_identifier_never_reoffers_executed_pair(self) -> None:
+        # Track H1: a phone collected after the run does not
+        # re-eligible the executed pair — it stays settled.
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        phone = make_node(
+            "Phone", "+18125550123",
+            {"number": "+18125550123",
+             "collected_at": "2026-12-02T09:00:00+00:00"},
+        )
+        edges = [make_edge(person, phone, "HAS_PHONE")]
+        job = make_job("individual_to_tps", [person.uuid])
+        job.created_at = "2026-12-01T10:00:00+00:00"
+        job.updated_at = "2026-12-01T10:05:00+00:00"
+        job.completed_at = "2026-12-01T10:05:00+00:00"
+        steps = steps_for(build_service(
+            [person, phone], edges, [make_subject(person)], jobs=[job]
+        ))
+        self.assertEqual(by_enricher(steps, "individual_to_tps"), [])
+        for step in steps:
+            self.assertNotIn("Re-run justified", step["detail"])
+
+    def test_prerequisite_run_does_not_revive_original(self) -> None:
+        # Photos incomplete -> prerequisite TPS runs -> photos
+        # still never reappears (no-rerun rule).
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        outcome = {
+            "status": "incomplete",
+            "reason": "photo sources not yet checkable",
+            "suggested_prerequisites": ["individual_to_tps"],
+        }
+        jobs = [
+            make_job(
+                "individual_to_photos", [person.uuid],
+                status="incomplete", outcome=outcome,
+            ),
+            make_job("individual_to_tps", [person.uuid],
+                     status="succeeded"),
+        ]
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        self.assertEqual(by_enricher(steps, "individual_to_photos"), [])
+        self.assertEqual(by_enricher(steps, "individual_to_tps"), [])
+
+    def test_cancelled_and_queued_jobs_settle_pairs(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        for status in ("cancelled", "queued", "running"):
+            jobs = [make_job(
+                "individual_to_tps", [person.uuid], status=status,
+            )]
+            steps = steps_for(build_service(
+                [person], [], [make_subject(person)], jobs=jobs
+            ))
+            self.assertEqual(
+                by_enricher(steps, "individual_to_tps"), [], status
+            )
+
+    def test_failed_job_surfaces_investigator_retry_step(self) -> None:
+        person = make_node("Individual", "Jane Doe", {"full_name": "Jane Doe"})
+        jobs = [make_job(
+            "individual_to_tps", [person.uuid], status="failed",
+        )]
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        # The pair itself is not reoffered as a launch...
+        launches = [
+            s for s in by_enricher(steps, "individual_to_tps")
+            if (s.get("action") or {}).get("type") == "launch_enricher"
+        ]
+        self.assertEqual(launches, [])
+        # ...but an investigator-only retry step appears.
+        retries = [s for s in steps if s["kind"] == "retry_failed_job"]
+        self.assertEqual(len(retries), 1)
+        self.assertIn("investigator", retries[0]["detail"].lower())
+
+    def test_attribution_flag_surfaces_review_step(self) -> None:
+        person = make_node(
+            "Individual", "Jane Doe",
+            {"full_name": "Jane Doe",
+             "attribution_status": "contradicted",
+             "ai_flags": '[{"kind": "birth_conflict", "detail": "x"}]'},
+        )
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)]
+        ))
+        review = [s for s in steps if s["kind"] == "review_attribution"]
+        self.assertEqual(len(review), 1)
+        self.assertEqual(review[0]["phase"], 0)
 
 
 if __name__ == "__main__":

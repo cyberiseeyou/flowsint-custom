@@ -394,6 +394,7 @@ class SketchCommandsService(SketchScopedService):
         stop_clearer: Optional[Callable[[UUID], None]] = None,
         activity_recorder: Optional[Callable[..., Any]] = None,
         enricher_checker: Optional[Callable[[str], bool]] = None,
+        job_repo: Optional[Any] = None,
         **kwargs: Any,
     ):
         super().__init__(
@@ -410,6 +411,7 @@ class SketchCommandsService(SketchScopedService):
         self._stop_clearer = stop_clearer
         self._activity_recorder = activity_recorder
         self._enricher_checker = enricher_checker
+        self._job_repo = job_repo
 
     # -- seams -------------------------------------------------------------
 
@@ -772,14 +774,80 @@ class SketchCommandsService(SketchScopedService):
                 else:
                     authorized_targets.append(node)
             targets = authorized_targets
+
+        # No-rerun guard (Track H1): targets whose pair already
+        # executed are skipped (never relaunched), whatever the
+        # earlier status. Fail-closed: a ledger failure aborts
+        # the batch rather than risk re-runs.
+        already_executed: List[Dict[str, Any]] = []
+        if targets:
+            if graph is None:
+                graph = self._get_graph(sketch_id)
+            try:
+                from ..repositories import EnrichmentJobRepository
+                from .execution_guard import partition_targets
+                from .run_ledger import build_ledger, canonical_uuid_map
+
+                phasing_nodes = {
+                    str(n.uuid): {
+                        "label": n.nodeLabel or "",
+                        "type": _canonical_type(n.nodeType),
+                        "props": _props(n),
+                    }
+                    for n in graph.nodes if n.uuid
+                }
+                job_repo = self._job_repo or EnrichmentJobRepository(
+                    self._db
+                )
+                jobs = job_repo.get_by_sketch(sketch_id, limit=1000)
+                ledger = build_ledger(jobs, phasing_nodes, [])
+                aliases = canonical_uuid_map(phasing_nodes)
+                _kept, executed_entries = partition_targets(
+                    ledger, aliases, enricher_name,
+                    [str(n.uuid) for n in targets if n.uuid],
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed (H1)
+                raise ValidationError(
+                    f"run ledger unavailable; batch aborted: {exc}"
+                ) from exc
+            executed_uuids = {
+                entry.target_uuid for entry in executed_entries
+            }
+            if executed_uuids:
+                from .run_ledger import resolve_canonical
+
+                kept_targets: List[GraphNode] = []
+                for node in targets:
+                    canonical = resolve_canonical(
+                        str(node.uuid or ""), aliases
+                    )
+                    if canonical in executed_uuids:
+                        entry = ledger[(enricher_name, canonical)]
+                        already_executed.append({
+                            "node_id": node.id,
+                            "node_uuid": node.uuid,
+                            "label": _label(node),
+                            "last_status": entry.last_status,
+                            "last_run_at": entry.last_run_at,
+                            "job_id": entry.last_job_id,
+                            "retryable": entry.retryable,
+                        })
+                    else:
+                        kept_targets.append(node)
+                targets = kept_targets
         self._record(
             sketch_id,
             f"{title} — started",
             detail=(
                 f"{len(targets)} address(es) queued for {enricher_name}"
                 + (
-                    f"; {len(blocked)} skipped (not authorized)."
-                    if blocked
+                    f"; {len(blocked)} skipped (not authorized)"
+                    if blocked else ""
+                )
+                + (
+                    f"; {len(already_executed)} skipped "
+                    "(already executed — no-rerun rule)."
+                    if already_executed
                     else "."
                 )
             ),
@@ -787,6 +855,7 @@ class SketchCommandsService(SketchScopedService):
                 "command": command,
                 "targets": len(targets),
                 "skipped_unauthorized": len(blocked),
+                "skipped_already_executed": len(already_executed),
             },
             status="running",
         )
@@ -802,6 +871,21 @@ class SketchCommandsService(SketchScopedService):
             try:
                 result = self._launch_job(sketch_id, enricher_name, node, user_id)
             except Exception as exc:  # noqa: BLE001 - per-item failure
+                payload = getattr(exc, "payload", None)
+                if isinstance(payload, dict) and payload.get(
+                    "status"
+                ) == "already_executed":
+                    # Job-service backstop raced the partition.
+                    already_executed.append({
+                        "node_id": node.id,
+                        "node_uuid": node.uuid,
+                        "label": _label(node),
+                        "last_status": payload.get("last_status"),
+                        "last_run_at": payload.get("last_run_at"),
+                        "job_id": payload.get("job_id"),
+                        "retryable": payload.get("retryable"),
+                    })
+                    continue
                 errors.append(
                     {"node_id": node.id, "label": _label(node), "error": str(exc)}
                 )
@@ -814,11 +898,16 @@ class SketchCommandsService(SketchScopedService):
                 job_ids.append(str(result["job_id"]))
         summary = {
             "launched": launched,
-            "skipped": skipped_done + skipped_duplicate + len(blocked),
+            "skipped": (
+                skipped_done + skipped_duplicate + len(blocked)
+                + len(already_executed)
+            ),
             "skipped_already_done": skipped_done,
             "skipped_duplicate": skipped_duplicate,
             "skipped_unauthorized": len(blocked),
+            "skipped_already_executed": len(already_executed),
             "unauthorized": blocked,
+            "already_executed": already_executed,
             "job_ids": job_ids,
             "errors": errors,
             "stopped": stopped,
@@ -830,7 +919,8 @@ class SketchCommandsService(SketchScopedService):
                 f"Launched {launched} job(s); skipped "
                 f"{summary['skipped']} ({skipped_done} already done, "
                 f"{skipped_duplicate} already running, "
-                f"{len(blocked)} not authorized); "
+                f"{len(blocked)} not authorized, "
+                f"{len(already_executed)} already executed); "
                 f"{len(errors)} error(s)."
             ),
             meta={"command": command, **summary},

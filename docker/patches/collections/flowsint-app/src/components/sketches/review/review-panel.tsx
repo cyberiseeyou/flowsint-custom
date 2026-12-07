@@ -190,6 +190,7 @@ const JobRow = memo(
     busy,
     busyPrerequisite,
     canEdit,
+    executedPairs,
     onRetry,
     onRunPrerequisite
   }: {
@@ -197,6 +198,8 @@ const JobRow = memo(
     busy: boolean
     busyPrerequisite: string | null
     canEdit: boolean
+    /** `${enricher}|${targetUuid}` pairs with any execution record. */
+    executedPairs: Set<string>
     onRetry: (id: string) => void
     onRunPrerequisite: (job: EnrichmentJob, enricher: string) => void
   }) => {
@@ -246,27 +249,43 @@ const JobRow = memo(
             {prerequisites.length > 0 && (
               <>
                 <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  Run first: {prerequisites.join(', ')}
+                  Suggested next tools: {prerequisites.join(', ')}. This
+                  pair is settled and will not re-run — suggested tools
+                  run once, on their own merits.
                 </p>
                 {canEdit && (
                   <div className="flex flex-wrap gap-2">
-                    {prerequisites.map((enricher) => (
-                      <Button
-                        key={enricher}
-                        size="sm"
-                        variant="outline"
-                        className="h-7 text-xs"
-                        disabled={busy || busyPrerequisite !== null}
-                        onClick={() => onRunPrerequisite(job, enricher)}
-                      >
-                        {busyPrerequisite === enricher ? (
-                          <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-                        ) : (
-                          <Play className="h-3 w-3 mr-1" />
-                        )}
-                        Run {enricher}
-                      </Button>
-                    ))}
+                    {prerequisites.map((enricher) => {
+                      const alreadyExecuted = (job.target_node_uuids ?? []).some(
+                        (uuid) => executedPairs.has(`${enricher}|${uuid}`)
+                      )
+                      return (
+                        <Button
+                          key={enricher}
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          disabled={
+                            busy || busyPrerequisite !== null || alreadyExecuted
+                          }
+                          title={
+                            alreadyExecuted
+                              ? 'Already executed on this target — executed pairs never re-run.'
+                              : undefined
+                          }
+                          onClick={() => onRunPrerequisite(job, enricher)}
+                        >
+                          {busyPrerequisite === enricher ? (
+                            <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                          ) : (
+                            <Play className="h-3 w-3 mr-1" />
+                          )}
+                          {alreadyExecuted
+                            ? `${enricher} — Executed`
+                            : `Run ${enricher}`}
+                        </Button>
+                      )
+                    })}
                   </div>
                 )}
               </>
@@ -278,7 +297,8 @@ const JobRow = memo(
             {job.error.slice(0, 240)}
           </p>
         )}
-        {canEdit && (job.status === 'failed' || incomplete) && (
+        {/* Retry is investigator-only and failed-only (no-rerun rule). */}
+        {canEdit && job.status === 'failed' && (
           <Button
             size="sm"
             variant="outline"
@@ -286,7 +306,7 @@ const JobRow = memo(
             disabled={busy}
             onClick={() => onRetry(job.id)}
           >
-            <Play className="h-3 w-3 mr-1" /> {incomplete ? 'Re-run' : 'Retry'}
+            <Play className="h-3 w-3 mr-1" /> Retry
           </Button>
         )}
       </div>
@@ -1015,6 +1035,14 @@ export const ReviewPanel = memo(function ReviewPanel() {
     }
   }
 
+  // Settled pairs from the job ledger (any status settles).
+  const executedPairs = new Set<string>()
+  for (const j of jobs) {
+    for (const uuid of j.target_node_uuids ?? []) {
+      executedPairs.add(`${j.enricher_name}|${uuid}`)
+    }
+  }
+
   const retryJob = async (id: string) => {
     if (!sketchId) return
     setBusy(true)
@@ -1492,6 +1520,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
               busy={busy}
               busyPrerequisite={busyPrerequisites[j.id] ?? null}
               canEdit={canEdit}
+              executedPairs={executedPairs}
               onRetry={retryJob}
               onRunPrerequisite={runPrerequisite}
             />

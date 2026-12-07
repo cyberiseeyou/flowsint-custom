@@ -2,7 +2,7 @@ import { useChat } from '@/hooks/use-chat'
 import { memo, useEffect, useRef, useState } from 'react'
 import { ChatPanel } from './chat-prompt'
 import { Button } from '../ui/button'
-import { X, Plus, History } from 'lucide-react'
+import { X, Plus, History, Loader2, CheckCircle2, AlertCircle, Square, Brain } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { MemoizedMarkdown } from './memoized-markdown'
 import { ChatSkeleton } from './chat-skeleton'
@@ -25,6 +25,7 @@ export function ChatPanelContent({ onClose }: { onClose?: () => void }) {
     messages,
     status,
     sendMessage,
+    stop,
     currentChat,
     isLoadingChat,
     createNewChat,
@@ -34,6 +35,7 @@ export function ChatPanelContent({ onClose }: { onClose?: () => void }) {
 
   const { exists: isChatActive } = useIsChatActive()
   const isStreaming = status === 'streaming' || status === 'submitted'
+  const liveStatusLabel = getLiveExecutionSummary(messages, isStreaming)
 
   const handleCreateNewChat = () => {
     createNewChat()
@@ -173,7 +175,25 @@ export function ChatPanelContent({ onClose }: { onClose?: () => void }) {
         )}
       </div>
       <div className="border-t shrink-0">
-        <ChatPanel onSend={sendMessage} isLoading={isStreaming} />
+        {isStreaming && (
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-muted/50 border-b text-xs">
+            <div className="flex items-center gap-2 min-w-0 text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+              <span className="truncate">{liveStatusLabel}</span>
+            </div>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className="h-6 px-2 text-[11px] shrink-0"
+              onClick={stop}
+            >
+              <Square className="h-2.5 w-2.5 fill-current mr-1" />
+              Stop
+            </Button>
+          </div>
+        )}
+        <ChatPanel onSend={sendMessage} onStop={stop} isLoading={isStreaming} />
       </div>
     </div>
   )
@@ -186,15 +206,157 @@ function getMessageText(message: UIMessage): string {
     .join('')
 }
 
+function getToolNameFromPart(part: Record<string, unknown>): string {
+  if (typeof part.toolName === 'string' && part.toolName) return part.toolName
+  if (typeof part.type === 'string' && part.type.startsWith('tool-')) {
+    return part.type.slice('tool-'.length)
+  }
+  return 'tool'
+}
+
+function formatToolInputPreview(input: unknown): string {
+  if (!input || typeof input !== 'object') {
+    return input ? String(input) : ''
+  }
+  const obj = input as Record<string, unknown>
+  const prioritized = ['enricher_name', 'full_name', 'query', 'node_id', 'layout', 'mode', 'title']
+  const parts: string[] = []
+  for (const key of prioritized) {
+    if (obj[key] !== undefined && obj[key] !== null && obj[key] !== '') {
+      parts.push(`${key}=${String(obj[key])}`)
+    }
+  }
+  if (parts.length > 0) return parts.join(', ')
+  try {
+    return JSON.stringify(input)
+  } catch {
+    return ''
+  }
+}
+
+function getLiveExecutionSummary(messages: UIMessage[], isStreaming: boolean): string {
+  if (!isStreaming) return ''
+  const last = messages[messages.length - 1]
+  if (!last || last.role !== 'assistant') return 'Starting AI assistant...'
+  const parts = last.parts as Array<Record<string, unknown>>
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i]
+    if (typeof p.type === 'string' && (p.type.startsWith('tool-') || p.type === 'dynamic-tool')) {
+      const toolName = getToolNameFromPart(p)
+      if (p.state === 'input-available' || p.state === 'input-streaming') {
+        const preview = formatToolInputPreview(p.input)
+        return preview ? `Running ${toolName} (${preview})` : `Running ${toolName}...`
+      }
+      return `Finished ${toolName}, continuing...`
+    }
+    if (p.type === 'reasoning' && typeof p.text === 'string' && p.text.trim()) {
+      const lines = p.text.trim().split('\n')
+      return lines[lines.length - 1].slice(0, 100)
+    }
+  }
+  return 'AI is thinking...'
+}
+
 const ChatMessageComponent = ({ message }: { message: UIMessage }) => {
   const content = getMessageText(message)
+  const rawParts = message.parts as Array<Record<string, unknown>>
+  const reasoningParts = rawParts.filter((p) => p.type === 'reasoning')
+  const toolParts = rawParts.filter(
+    (p) =>
+      typeof p.type === 'string' &&
+      (p.type.startsWith('tool-') || p.type === 'dynamic-tool')
+  )
 
   if (message.role === 'assistant')
     return (
       <MessageContainer copyContent={content}>
         <div className={cn('justify-start', 'flex w-full border rounded-lg')}>
-          <div className={cn('w-full', 'p-3 rounded-xl max-w-full', 'flex flex-col')}>
-            <MemoizedMarkdown id={message.id} content={content} />
+          <div className={cn('w-full', 'p-3 rounded-xl max-w-full', 'flex flex-col gap-2')}>
+            {(reasoningParts.length > 0 || toolParts.length > 0) && (
+              <div className="flex flex-col gap-1.5 border-b pb-2 text-xs">
+                {reasoningParts.map((part, idx) => {
+                  const text = typeof part.text === 'string' ? part.text : ''
+                  if (!text.trim()) return null
+                  const isThinking = part.state === 'streaming'
+                  return (
+                    <div
+                      key={String(part.id ?? idx)}
+                      className="flex items-start gap-1.5 text-muted-foreground bg-muted/40 px-2.5 py-1.5 rounded"
+                    >
+                      <Brain
+                        className={cn(
+                          'h-3.5 w-3.5 mt-0.5 shrink-0',
+                          isThinking && 'animate-pulse text-primary'
+                        )}
+                      />
+                      <span className="whitespace-pre-wrap break-words">{text}</span>
+                    </div>
+                  )
+                })}
+                {toolParts.map((part, idx) => {
+                  const toolName = getToolNameFromPart(part)
+                  const state = String(part.state ?? '')
+                  const isRunning =
+                    state === 'input-available' || state === 'input-streaming'
+                  const outputObj =
+                    part.output && typeof part.output === 'object'
+                      ? (part.output as Record<string, unknown>)
+                      : null
+                  const isStopped = outputObj?.status === 'stopped'
+                  const isError =
+                    state === 'output-error' ||
+                    (Boolean(outputObj?.error) && !isStopped)
+                  const inputPreview = formatToolInputPreview(part.input)
+                  const errorText =
+                    typeof part.errorText === 'string'
+                      ? part.errorText
+                      : typeof outputObj?.error === 'string'
+                        ? outputObj.error
+                        : ''
+                  return (
+                    <div
+                      key={String(part.toolCallId ?? idx)}
+                      className="flex flex-col gap-1 bg-muted/60 border rounded px-2.5 py-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isRunning ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                          ) : isError ? (
+                            <AlertCircle className="h-3.5 w-3.5 text-destructive shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                          )}
+                          <span className="font-semibold text-foreground shrink-0">
+                            {toolName}
+                          </span>
+                          {inputPreview && (
+                            <span className="text-muted-foreground truncate">
+                              {inputPreview}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10px] uppercase tracking-wider opacity-70 shrink-0">
+                          {isRunning
+                            ? 'Running'
+                            : isStopped
+                              ? 'Stopped'
+                              : isError
+                                ? 'Failed'
+                                : 'Done'}
+                        </span>
+                      </div>
+                      {isError && errorText && (
+                        <p className="text-[11px] text-destructive pl-5 break-words">
+                          {errorText}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {content && <MemoizedMarkdown id={message.id} content={content} />}
           </div>
         </div>
       </MessageContainer>

@@ -4,13 +4,13 @@ Drop-in new file: flowsint_core/core/services/chat_tools.py.
 Provides the tools the assistant can call against the investigation
 graph (get_graph, list_sketches, create_sketch,
 create_primary_subject, create_node, create_relationship,
-list_enrichers, get_node,
+list_enrichers, get_enricher_guidance, get_node,
 update_node_properties, add_note, merge_nodes, run_enricher,
 run_enrichers, find_contradictions, review_contradictions,
 resolve_contradiction, get_next_steps,
 suggest_relationships, accept_relationship_suggestion,
 set_investigation_role, organize_graph, style_nodes,
-create_collection, create_analysis, delete_nodes,
+create_collection, create_analysis, build_dossier, delete_nodes,
 delete_relationships), with native tool calling on the local FLM
 model. Requires the patched chat_service.py (tool loop),
 llm_types.py (TOOL role + tool_calls), and openai_provider.py
@@ -90,6 +90,11 @@ HOST_API_BASE = os.environ.get(
     "CHAT_HOST_API_BASE", "http://host.docker.internal:8000"
 )
 MAX_TOOL_RESULT_CHARS = 6000
+# Guidance tools (list_enrichers index, get_enricher_guidance)
+# return catalog-scale payloads by design: the compact index
+# covers every enricher and must never truncate, so those two
+# tools serialize under a larger, still-bounded budget.
+GUIDANCE_TOOL_RESULT_CHARS = 40000
 MAX_GRAPH_NODES = 60
 MAX_GRAPH_EDGES = 80
 ENRICHER_POLL_SECONDS = 180
@@ -99,7 +104,9 @@ GRAPH_SUMMARY_MAX_CHARS = 5000
 GRAPH_SUMMARY_MAX_INDIVIDUALS = 25
 
 
-def _serialize_tool_result(result: Dict[str, Any]) -> str:
+def _serialize_tool_result(
+    result: Dict[str, Any], max_chars: int = MAX_TOOL_RESULT_CHARS
+) -> str:
     """Serialize a tool result as JSON within the size cap.
 
     Cutting serialized JSON mid-string produces invalid JSON the
@@ -108,7 +115,7 @@ def _serialize_tool_result(result: Dict[str, Any]) -> str:
     as truncated instead.
     """
     text = json.dumps(result, default=str)
-    if len(text) <= MAX_TOOL_RESULT_CHARS:
+    if len(text) <= max_chars:
         return text
     trimmed = dict(result)
     trimmed["truncated"] = True
@@ -116,7 +123,7 @@ def _serialize_tool_result(result: Dict[str, Any]) -> str:
         if isinstance(value, list) and len(value) > 3:
             trimmed[key] = value[:3]
     text = json.dumps(trimmed, default=str)
-    if len(text) <= MAX_TOOL_RESULT_CHARS:
+    if len(text) <= max_chars:
         return text
     return json.dumps({
         "truncated": True,
@@ -1036,19 +1043,61 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "list_enrichers",
             "description": (
-                "List enrichers that can gather more data, optionally "
-                "filtered by the node type they accept (Individual, "
-                "Location, Phone, Email, CourtCase, Username, Website)."
+                "List ALL enrichers as a compact selection index "
+                "(name, input/output node types, one-line purpose, "
+                "OPSEC posture, key requirement) — never truncated. "
+                "Select tools by fit to the investigator's goal: "
+                "filter by input_type for a node type, by category, "
+                "or by query keywords (e.g. 'court records', "
+                "'breach', 'photo'). Then call "
+                "get_enricher_guidance for the full guidance of "
+                "each candidate before running it."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "input_type": {
                         "type": "string",
-                        "description": "Node type the enricher must accept",
-                    }
+                        "description": "Node type the enricher must accept (Individual, Location, Phone, Email, Username, Website, Domain, Ip, Document, Image, CourtCase, Organization, ASN, CIDR, CryptoWallet)",
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Optional registry category filter",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional keywords matched against name, purpose, and use cases",
+                    },
                 },
                 "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_enricher_guidance",
+            "description": (
+                "Get the FULL guidance for one enricher by exact "
+                "name: what it does, required inputs (node type "
+                "and identifier requirements), expected outputs "
+                "(node type, key data, relationship labels), when "
+                "to use it, when not to use it / limitations, "
+                "prerequisites (keys, host services, graph state), "
+                "and OPSEC posture. Call this for each candidate "
+                "from list_enrichers before deciding to run it, "
+                "and whenever the investigator asks what a tool "
+                "does or what it needs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enricher_name": {
+                        "type": "string",
+                        "description": "Exact enricher name from list_enrichers",
+                    }
+                },
+                "required": ["enricher_name"],
             },
         },
     },
@@ -1236,7 +1285,8 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "Create a node of any type in the active sketch "
                 "(individual, location, phone, email, username, "
                 "document, courtcase, socialaccount, website, "
-                "organization, domain, ip, file, image). Use it to "
+                "organization, domain, ip, asn, cidr, cryptowallet, "
+                "file, image). Use it to "
                 "record entities the user states or tool results "
                 "establish — never invent property values. For the "
                 "investigation's subject use create_primary_subject "
@@ -1536,7 +1586,11 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "list_enrichers first for the exact name and accepted "
                 "node type. Runs may take minutes; a 'running' result "
                 "means the task is still going — continue with other "
-                "steps and report it as running."
+                "steps and report it as running. No-rerun rule: a "
+                "tool that already executed on a node (any status) "
+                "returns already_executed and can never run again "
+                "from chat; check get_next_steps' executed list "
+                "before calling."
             ),
             "parameters": {
                 "type": "object",
@@ -1559,11 +1613,12 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "force": {
                         "type": "boolean",
                         "description": (
-                            "Bypass the duplicate-run guard. A tool "
-                            "that already ran on this node with the "
-                            "same inputs returns already_run; only "
-                            "set force=true when the investigator "
-                            "explicitly asked to re-run it."
+                            "Ignored. Executed pairs never re-run "
+                            "from chat (no-rerun rule): a tool that "
+                            "already executed on this node returns "
+                            "already_executed. A failed job can be "
+                            "retried only by the investigator in "
+                            "the UI."
                         ),
                     },
                 },
@@ -1598,10 +1653,9 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                                 "force": {
                                     "type": "boolean",
                                     "description": (
-                                        "Bypass the duplicate-run "
-                                        "guard for this run; only "
-                                        "when the investigator "
-                                        "explicitly asked to re-run."
+                                        "Ignored: executed pairs "
+                                        "never re-run from chat "
+                                        "(no-rerun rule)."
                                     ),
                                 },
                             },
@@ -1965,6 +2019,51 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     }
                 },
                 "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_dossier",
+            "description": (
+                "Build a new LLM dossier version for one person in "
+                "this sketch and save it in Analyses. The dossier "
+                "combines deterministic cited facts from the sketch "
+                "with a citation-validated LLM analytic layer "
+                "(summary, theories, connection hypotheses). "
+                "USER-INITIATED ONLY: call this ONLY when the "
+                "investigator explicitly asks to build/generate a "
+                "dossier, profile, or report document for a person. "
+                "Never call it proactively, never as a post-"
+                "enrichment step, and never to answer a general "
+                "question (use get_graph/search_nodes for those). "
+                "Pass the investigator's exact request wording in "
+                "investigator_request; the tool refuses without "
+                "dossier-related wording. Each call creates a new "
+                "version; no graph edges are created."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "investigator_request": {
+                        "type": "string",
+                        "description": "The investigator's exact request wording asking for the dossier/profile/report",
+                    },
+                    "subject_name": {
+                        "type": "string",
+                        "description": "Person to profile, as named by the investigator; omit for the primary subject",
+                    },
+                    "subject_id": {
+                        "type": "string",
+                        "description": "Graph element id of the subject, if already known",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional dossier title",
+                    },
+                },
+                "required": ["investigator_request"],
             },
         },
     },
@@ -2367,23 +2466,136 @@ class ChatToolExecutor:
             ],
         }
 
-    def list_enrichers(self, input_type: Optional[str] = None) -> Dict[str, Any]:
-        items = []
+    def list_enrichers(
+        self,
+        input_type: Optional[str] = None,
+        category: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compact selection index over the full enricher catalog.
+
+        Every matching enricher is returned (no truncation): name,
+        input/output node types, purpose, OPSEC posture, and key
+        requirement — enough to select by fit to the goal. Full
+        per-tool guidance comes from ``get_enricher_guidance``.
+
+        Args:
+            input_type: Node type the enricher must accept.
+            category: Registry category filter.
+            query: Keywords matched (all terms) against name,
+                purpose, category, and guidance use cases.
+
+        Returns:
+            Count, total catalog size, and the index entries.
+        """
+        from .enricher_guidance import compact_index_entry, guidance_for
+
+        terms = [
+            t for t in re.split(r"\s+", str(query or "").strip().lower()) if t
+        ]
+        items: List[Dict[str, Any]] = []
         for entry in self._enricher_catalog:
-            inputs = entry.get("inputs") or {}
-            # Registry metadata "inputs" is usually a dict of input-type info.
-            inputs_text = json.dumps(inputs, default=str)
-            if input_type and input_type.lower() not in inputs_text.lower():
+            if input_type:
+                entry_input = str(
+                    (entry.get("inputs") or {}).get("type") or ""
+                )
+                if entry_input.lower() != input_type.strip().lower():
+                    continue
+            if category and str(entry.get("category") or "").lower() != (
+                category.strip().lower()
+            ):
                 continue
-            items.append(
-                {
-                    "name": entry.get("name"),
-                    "category": entry.get("category"),
-                    "description": _truncate(entry.get("description") or "", 200),
-                    "inputs": inputs_text[:300],
-                }
+            if terms:
+                guidance = guidance_for(str(entry.get("name") or ""), entry)
+                haystack = " ".join(
+                    [
+                        str(entry.get("name") or ""),
+                        str(entry.get("category") or ""),
+                        guidance["purpose"],
+                        " ".join(guidance["when_to_use"]),
+                        " ".join(
+                            guidance["expected_outputs"]["key_data"]
+                        ),
+                    ]
+                ).lower()
+                if not all(term in haystack for term in terms):
+                    continue
+            items.append(compact_index_entry(entry))
+        items.sort(key=lambda e: str(e.get("name") or ""))
+        return {
+            "count": len(items),
+            "total_available": len(self._enricher_catalog),
+            "enrichers": items,
+            "note": (
+                "Compact index for selection. Call "
+                "get_enricher_guidance(enricher_name) for full "
+                "guidance (required inputs, expected outputs, "
+                "when to use / not use, prerequisites) before "
+                "running a tool."
+            ),
+        }
+
+    def get_enricher_guidance(self, enricher_name: str) -> Dict[str, Any]:
+        """Full guidance for one enricher, untruncated.
+
+        Args:
+            enricher_name: Exact registry enricher name.
+
+        Returns:
+            The guidance dict plus registry description and the
+            parameter summary (names/types/required/defaults —
+            never key values).
+
+        Raises:
+            ValueError: Unknown enricher name (with close-match
+                suggestions when the catalog has any).
+        """
+        from .enricher_guidance import guidance_for
+
+        wanted = str(enricher_name or "").strip()
+        meta = next(
+            (
+                e
+                for e in self._enricher_catalog
+                if str(e.get("name") or "").lower() == wanted.lower()
+            ),
+            None,
+        )
+        if meta is None:
+            suggestions = [
+                str(e.get("name"))
+                for e in self._enricher_catalog
+                if wanted.lower() in str(e.get("name") or "").lower()
+            ][:5]
+            hint = (
+                f" Close matches: {', '.join(suggestions)}."
+                if suggestions
+                else " Use list_enrichers to see exact names."
             )
-        return {"count": len(items), "enrichers": items[:70]}
+            raise ValueError(f"unknown enricher '{enricher_name}'.{hint}")
+        name = str(meta.get("name"))
+        params = [
+            {
+                "name": p.get("name"),
+                "type": p.get("type"),
+                "required": bool(p.get("required", False)),
+                "default": p.get("default"),
+                "description": p.get("description"),
+            }
+            for p in meta.get("params_schema") or []
+            if isinstance(p, dict)
+        ]
+        return {
+            "enricher": name,
+            "guidance": guidance_for(name, meta),
+            "description": meta.get("description"),
+            "params": params,
+            "run_with": (
+                "run_enricher(enricher_name, node_id) or "
+                "run_enrichers for a batch; the run ledger refuses "
+                "settled enricher/target pairs server-side"
+            ),
+        }
 
     def get_node(self, node_id: str) -> Dict[str, Any]:
         node = self._find_node(node_id)
@@ -2516,6 +2728,18 @@ class ChatToolExecutor:
         "individual", "location", "phone", "email", "username",
         "document", "courtcase", "socialaccount", "website",
         "organization", "domain", "ip", "file", "image",
+        # Network/crypto seed types: without these the assistant
+        # could run asn/cidr/wallet enrichers only on nodes some
+        # other enricher happened to create first.
+        "asn", "cidr", "cryptowallet",
+    }
+    # Primary identifier property seeded from the label for the
+    # network/crypto types, whose enrichers read the typed field
+    # (asn_str/network/address), not the display label.
+    _CREATION_PRIMARY_FIELDS = {
+        "asn": "asn_str",
+        "cidr": "network",
+        "cryptowallet": "address",
     }
     _PEOPLE_SEARCH_ENRICHERS = (
         "individual_to_tps",
@@ -2905,6 +3129,9 @@ class ChatToolExecutor:
                     + ", ".join(sorted(self._VALID_ROLES))
                 )
         cleaned = self._clean_creation_properties(props_in)
+        primary_field = self._CREATION_PRIMARY_FIELDS.get(canonical)
+        if primary_field and not cleaned.get(primary_field):
+            cleaned[primary_field] = label_v
         cleaned["collected_at"] = _now_iso()
         cleaned.setdefault("source", "ai_assistant")
         if canonical == "individual":
@@ -3413,9 +3640,10 @@ class ChatToolExecutor:
     def _run_ledger(self) -> Tuple[Dict[Tuple[str, str], Any], Dict[str, str], Dict[str, Dict[str, Any]]]:
         """(ledger, aliases, phasing nodes) for the active sketch.
 
-        Fail-soft: any error returns empty structures so the
-        ledger guard degrades to legacy behavior instead of
-        blocking enrichment.
+        Fail-closed (Track H1): errors propagate so the guard
+        blocks the launch instead of silently allowing a
+        re-run. Context-only callers (get_next_steps) catch and
+        degrade their display data, never the guard.
         """
         try:
             from flowsint_core.core.repositories import (
@@ -3461,83 +3689,109 @@ class ChatToolExecutor:
                 canonical_uuid_map(nodes),
                 nodes,
             )
-        except Exception:  # noqa: BLE001 - guard must not block runs
-            return {}, {}, {}
+        except Exception as exc:  # noqa: BLE001 - fail closed (H1)
+            raise RuntimeError(
+                f"run ledger unavailable; launch blocked: {exc}"
+            ) from exc
 
     def _ledger_refusal(
         self, enricher_name: str, node: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
-        """Duplicate-run refusal for one launch, or None to proceed.
+        """No-rerun refusal for one launch, or None to proceed.
 
-        Mat's rule (2026-12-02): a tool that already ran on a
-        person with the same inputs must not be called again.
-        The refusal tells the model when it ran and what new
-        input would justify a re-run.
+        Mat's rule (2026-12-07, Track H1): any execution record
+        settles the pair forever — succeeded, failed,
+        incomplete, cancelled, running, or queued. There is no
+        force override and no chat retry: a failed job can be
+        retried only by the investigator in the UI. Refusals
+        are recorded in Activity.
         """
         try:
             from flowsint_core.core.services.run_ledger import (
-                STATE_ACTIVE,
-                STATE_BLOCKED,
-                STATE_DONE,
-                STATE_RERUN,
                 resolve_canonical,
             )
-        except Exception:  # noqa: BLE001 - guard must not block runs
-            return None
+        except Exception as exc:  # noqa: BLE001 - fail closed (H1)
+            return {
+                "status": "ledger_unavailable",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "note": (
+                    f"Run ledger unavailable ({exc}); launch "
+                    "blocked rather than risk a re-run."
+                ),
+            }
 
-        ledger, aliases, _nodes = self._run_ledger()
-        if not ledger:
-            return None
+        try:
+            ledger, aliases, _nodes = self._run_ledger()
+        except Exception as exc:  # noqa: BLE001 - fail closed (H1)
+            return {
+                "status": "ledger_unavailable",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "note": (
+                    f"Run ledger unavailable ({exc}); launch "
+                    "blocked rather than risk a re-run."
+                ),
+            }
         props = _props_of(node)
         node_uuid = str(node.get("uuid") or props.get("uuid") or "")
         if not node_uuid:
-            return None
+            return {
+                "status": "ledger_unavailable",
+                "enricher": enricher_name,
+                "node_id": node.get("id"),
+                "note": (
+                    "Target node has no durable uuid, so its "
+                    "execution history cannot be checked; launch "
+                    "blocked rather than risk a re-run."
+                ),
+            }
         entry = ledger.get((
             enricher_name, resolve_canonical(node_uuid, aliases)
         ))
         if entry is None:
             return None
         label = props.get("full_name") or node.get("nodeLabel") or node_uuid
-        if entry.state == STATE_DONE:
-            return {
-                "status": "already_run",
-                "enricher": enricher_name,
-                "node_id": node.get("id"),
-                "last_run_at": entry.finished_at,
-                "last_job_id": entry.last_job_id,
-                "note": (
-                    f"{enricher_name} already ran on {label} "
-                    f"({str(entry.finished_at or '')[:10]}) and its "
-                    "sources were checked; no new identifiers or "
-                    "anchors have appeared since, so re-running "
-                    "would duplicate that work. Call get_next_steps "
-                    "for what is actually outstanding, or pass "
-                    "force=true only if the investigator explicitly "
-                    "asked to re-run it."
-                ),
-            }
-        if entry.state == STATE_ACTIVE:
-            return {
-                "status": "running",
-                "enricher": enricher_name,
-                "node_id": node.get("id"),
-                "duplicate": True,
-                "note": "an identical enrichment is already running",
-            }
-        if entry.state == STATE_BLOCKED:
-            return {
-                "status": "blocked",
-                "enricher": enricher_name,
-                "node_id": node.get("id"),
-                "note": (
-                    f"{enricher_name} on {label} is blocked: "
-                    f"{entry.blocking or 'prerequisite not run'} "
-                    "Run the prerequisite first (see get_next_steps)."
-                ),
-            }
-        if entry.state == STATE_RERUN:
-            return None  # justified; run_enricher notes it
-        return None
+        payload = entry.refusal_payload()
+        payload["node_id"] = node.get("id")
+        payload["target_label"] = label
+        if entry.retryable:
+            payload["note"] = (
+                f"{enricher_name} already executed on {label} "
+                f"({str(entry.last_run_at or '')[:10]}) and its "
+                "latest job failed. Executed pairs never re-run "
+                "from chat; only the investigator can retry a "
+                "failed job (Retry button in Review/Activity). "
+                "Call get_next_steps for never-executed work."
+            )
+        else:
+            payload["note"] = (
+                f"{enricher_name} already executed on {label} "
+                f"({str(entry.last_run_at or '')[:10]}, "
+                f"{entry.last_status or 'recorded'}). Executed "
+                "pairs are settled forever under the no-rerun "
+                "rule — new inputs or completed prerequisites "
+                "do not re-eligible them. Call get_next_steps "
+                "for never-executed work."
+            )
+        try:
+            from flowsint_core.core.enums import AuditActorType
+            from flowsint_core.core.services.execution_guard import (
+                record_refusal,
+            )
+
+            record_refusal(
+                self._db,
+                self._require_sketch(),
+                {**payload, "executed": [payload],
+                 "detail": payload["note"]},
+                source="chat",
+                actor_type=AuditActorType.AI_ASSISTANT,
+                actor_id=self._user_id,
+            )
+        except Exception:  # noqa: BLE001 - refusal stands regardless
+            pass
+        return payload
 
     def run_enricher(
         self, enricher_name: str, node_id: str, approved: bool = False,
@@ -3549,14 +3803,15 @@ class ChatToolExecutor:
             enricher_name: Exact enricher name from the catalog.
             node_id: Graph element id of the node to enrich.
             approved: Accepted for backward compatibility; ignored.
-            force: Bypass the run-ledger duplicate guard. Only
-                for explicit investigator re-run requests; the
-                forced run is logged.
+            force: Accepted for backward compatibility; ignored.
+                Executed pairs can never re-run from chat — a
+                failed job is retried only by the investigator
+                in the UI.
 
         Returns:
             The run outcome: completed (with graph deltas),
-            failed, running, already_run (ledger refusal), or
-            blocked (prerequisite outstanding).
+            failed, running, already_executed (no-rerun
+            refusal), or ledger_unavailable.
 
         Raises:
             ValueError: Unknown enricher, missing node, or the
@@ -3580,36 +3835,14 @@ class ChatToolExecutor:
         gate_error = self._enrichment_gate_error(node)
         if gate_error:
             raise ValueError(gate_error)
-        # Run-ledger duplicate guard (Mat, 2026-12-02): a tool
-        # that already ran on this target with the same inputs
-        # is not called again. force=true is the investigator's
-        # explicit override and is logged on the job outcome.
-        rerun_note: Optional[str] = None
-        if not force:
-            refusal = self._ledger_refusal(enricher_name, node)
-            if refusal is not None:
-                return refusal
-            try:
-                from flowsint_core.core.services.run_ledger import (
-                    STATE_RERUN,
-                    resolve_canonical,
-                )
-
-                ledger, aliases, _n = self._run_ledger()
-                node_uuid_early = str(
-                    node.get("uuid") or properties.get("uuid") or ""
-                )
-                entry = ledger.get((
-                    enricher_name,
-                    resolve_canonical(node_uuid_early, aliases),
-                )) if ledger and node_uuid_early else None
-                if entry is not None and entry.state == STATE_RERUN:
-                    rerun_note = (
-                        f"Re-run justified: {entry.rerun_justification} "
-                        f"(last run {str(entry.finished_at or '')[:10]})."
-                    )
-            except Exception:  # noqa: BLE001 - note is best-effort
-                rerun_note = None
+        # No-rerun guard (Mat, 2026-12-07, Track H1): any
+        # execution record settles the pair forever. ``force``
+        # is ignored — chat can never re-run a pair or retry a
+        # failed job (investigator-only, in the UI).
+        del force
+        refusal = self._ledger_refusal(enricher_name, node)
+        if refusal is not None:
+            return refusal
         before = self._get_graph_raw()
         before_counts = (len(before.get("nds", [])), len(before.get("rls", [])))
 
@@ -3636,13 +3869,29 @@ class ChatToolExecutor:
 
         job_service = create_enrichment_job_service(self._db)
         node_uuid = node.get("uuid") or properties.get("uuid") or ""
-        job = job_service.create_job(
-            UUID(sketch_id),
-            enricher_name,
-            [node_uuid] if node_uuid else [],
-            target_labels=[label],
-            created_by=self._user_id,
-        )
+        try:
+            job = job_service.create_job(
+                UUID(sketch_id),
+                enricher_name,
+                [node_uuid] if node_uuid else [],
+                target_labels=[label],
+                created_by=self._user_id,
+            )
+        except Exception as exc:
+            # Job-service backstop (race with the ledger check
+            # above): surface the refusal payload, never a run.
+            payload = getattr(exc, "payload", None)
+            if isinstance(payload, dict) and payload.get(
+                "status"
+            ) == "already_executed":
+                payload = dict(payload)
+                payload["node_id"] = node_id
+                payload.setdefault(
+                    "note",
+                    "Executed pairs never re-run (no-rerun rule).",
+                )
+                return payload
+            raise
         if job.celery_task_id:
             return {
                 "status": "running",
@@ -3652,24 +3901,37 @@ class ChatToolExecutor:
                 "duplicate": True,
                 "note": "an identical enrichment is already running",
             }
-        if force or rerun_note:
-            job_service.merge_outcome(job.id, {
-                "ledger": {
-                    "forced": bool(force),
-                    "rerun_justification": rerun_note,
-                },
-            })
         task = celery.send_task(
             "run_enricher",
             args=[enricher_name, entities, sketch_id, str(self._user_id)],
         )
         job_service.attach_task(job.id, task.id)
 
+        from flowsint_core.core.services.activity_service import is_stop_requested
+
         # Poll the actual Celery task state. Graph counts are not a task
         # lifecycle signal: an enricher may update existing nodes, or add a
         # node long before it has finished processing the rest of its results.
         deadline = time.time() + ENRICHER_POLL_SECONDS
         while time.time() < deadline:
+            if is_stop_requested(sketch_id):
+                try:
+                    celery.control.revoke(task.id, terminate=True)
+                except Exception:
+                    pass
+                try:
+                    job_service.mark_cancelled(job.id)
+                except Exception:
+                    pass
+                return {
+                    "status": "stopped",
+                    "enricher": enricher_name,
+                    "task_id": task.id,
+                    "job_id": str(job.id),
+                    "nodes_before": before_counts[0],
+                    "edges_before": before_counts[1],
+                    "note": "Stopped by user request.",
+                }
             if task.ready():
                 current = self._get_graph_raw()
                 after_counts = (len(current.get("nds", [])), len(current.get("rls", [])))
@@ -3734,9 +3996,18 @@ class ChatToolExecutor:
         results: List[Dict[str, Any]] = []
         counts = {
             "completed": 0, "running": 0, "failed": 0, "error": 0,
-            "already_run": 0, "blocked": 0,
+            "already_executed": 0,
         }
         for run in runs:
+            if self._is_stopped():
+                return {
+                    "status": "stopped",
+                    "stopped": True,
+                    "requested": len(runs),
+                    "counts": counts,
+                    "results": results,
+                    "note": "Stopped by user request.",
+                }
             if not isinstance(run, dict):
                 counts["error"] += 1
                 results.append({
@@ -3914,29 +4185,32 @@ class ChatToolExecutor:
                 "node_uuid": step.get("node_uuid"),
                 "label": step.get("label"),
                 "action": step.get("action"),
-                "rerun_justification": step.get("rerun_justification"),
             })
-        # The ledger tells the model what NOT to repeat: tools
-        # already run on each target with unchanged inputs.
+        # The ledger tells the model what NOT to repeat: every
+        # executed pair is settled forever ("already ran — do
+        # not call").
         try:
             from flowsint_core.core.services.run_ledger import (
-                already_run_summary,
+                executed_summary,
             )
 
             ledger, _aliases, ledger_nodes = self._run_ledger()
-            already_run = already_run_summary(ledger, ledger_nodes)
+            executed = executed_summary(ledger, ledger_nodes)
         except Exception:  # noqa: BLE001 - context is best-effort
-            already_run = []
+            executed = []
         return {
             "next_steps": compact,
             "count": len(steps),
             "shown": len(compact),
-            "already_run": already_run,
+            "executed": executed,
+            "already_run": executed,
             "note": (
                 "Top steps by priority. Execute launch_enricher actions "
-                "with run_enricher or run_enrichers. Tools listed in "
-                "already_run with state=done must not be re-run "
-                "unless the investigator explicitly asks (force=true)."
+                "with run_enricher or run_enrichers. Every pair in "
+                "executed already ran and must never be called "
+                "again (no-rerun rule) — there is no force "
+                "override. retry_job steps are investigator-only "
+                "actions; never attempt them from chat."
             ),
         }
 
@@ -4000,7 +4274,7 @@ class ChatToolExecutor:
             "update_node_properties", "add_note", "merge_nodes",
             "run_enricher", "run_enrichers", "set_investigation_role",
             "accept_relationship_suggestion", "organize_graph",
-            "style_nodes", "create_collection", "create_analysis",
+            "style_nodes", "create_collection", "create_analysis", "build_dossier",
             "delete_nodes", "delete_relationships",
             "review_contradictions", "resolve_contradiction",
         }
@@ -4394,6 +4668,108 @@ class ChatToolExecutor:
             "title": analysis.title,
         }
 
+    # -- LLM dossier (Track H3, user-initiated only) ---------------------
+
+    _DOSSIER_REQUEST_KEYWORDS = (
+        "dossier", "profile", "report", "write-up", "write up", "writeup",
+    )
+
+    def build_dossier(
+        self,
+        investigator_request: str,
+        subject_name: Optional[str] = None,
+        subject_id: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build a new LLM dossier version on explicit investigator request.
+
+        User-initiated only: the tool refuses unless
+        ``investigator_request`` carries the investigator's explicit
+        dossier/profile/report wording. It never runs as a
+        post-enrichment step and creates no graph edges; connection
+        hypotheses stay in the dossier for investigator review.
+
+        Args:
+            investigator_request: The investigator's exact request
+                wording (must mention dossier/profile/report).
+            subject_name: Person to profile, as named; resolved
+                through search_nodes when no subject_id is given.
+            subject_id: Graph element id of the subject, if known.
+            title: Optional dossier title.
+
+        Returns:
+            {status, analysis_id, title, subject, fact_count,
+            hypothesis_count, dropped_count, llm_status,
+            markdown_download}.
+
+        Raises:
+            ValueError: No explicit dossier request, no sketch or
+                investigation in context, subject not found, or the
+                dossier service is unavailable.
+        """
+        request_text = str(investigator_request or "").strip()
+        if not request_text or not any(
+            keyword in request_text.lower()
+            for keyword in self._DOSSIER_REQUEST_KEYWORDS
+        ):
+            raise ValueError(
+                "build_dossier requires the investigator's explicit "
+                "dossier request; pass their exact wording (mentioning "
+                "dossier, profile, or report) in investigator_request. "
+                "Do not call this tool proactively."
+            )
+        sketch_id = self._require_sketch()
+        if not self._investigation_id:
+            raise ValueError(
+                "no investigation is associated with this chat; "
+                "dossiers are created per investigation"
+            )
+        resolved_subject_id = str(subject_id).strip() if subject_id else None
+        if subject_name and not resolved_subject_id:
+            search = self.search_nodes(str(subject_name), node_type="Individual")
+            matches = search.get("matches") or []
+            if not matches:
+                raise ValueError(
+                    f"no Individual matching '{subject_name}' in this "
+                    "sketch; use search_nodes to check who is present"
+                )
+            resolved_subject_id = str(matches[0].get("id") or "") or None
+        try:
+            from flowsint_core.core.services.dossier_generation import (
+                generate_llm_dossier,
+            )
+        except ImportError as exc:
+            raise ValueError(
+                "LLM dossier generation is not available in this "
+                f"deployment ({exc})"
+            )
+        analysis = generate_llm_dossier(
+            self._db,
+            self._investigation_id,
+            UUID(sketch_id),
+            self._user_id,
+            subject_id=resolved_subject_id,
+            title=title,
+        )
+        meta = getattr(analysis, "_dossier_meta", {}) or {}
+        return {
+            "status": "created",
+            "analysis_id": str(analysis.id),
+            "title": analysis.title,
+            "subject": meta.get("subject"),
+            "fact_count": meta.get("fact_count"),
+            "hypothesis_count": meta.get("hypothesis_count"),
+            "dropped_count": meta.get("dropped_count"),
+            "llm_status": meta.get("llm_status"),
+            "markdown_download": meta.get("markdown_download"),
+            "note": (
+                "New dossier version saved in Analyses. Hypotheses are "
+                "labeled and citation-validated; no graph edges were "
+                "created. Report the subject, hypothesis count, and "
+                "any dropped claims to the investigator."
+            ),
+        }
+
     def export_to_obsidian(
         self, mode: str = "zip", subdir: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -4432,8 +4808,22 @@ class ChatToolExecutor:
         task_id = launched["task_id"]
         import time
 
+        from flowsint_core.core.celery import celery
+        from flowsint_core.core.services.activity_service import is_stop_requested
+
         deadline = time.time() + 120
         while time.time() < deadline:
+            if is_stop_requested(sketch_id):
+                try:
+                    celery.control.revoke(task_id, terminate=True)
+                except Exception:
+                    pass
+                return {
+                    "status": "stopped",
+                    "task_id": task_id,
+                    "mode": mode,
+                    "note": "Stopped by user request.",
+                }
             status = service.export_status(UUID(sketch_id), self._user_id, task_id)
             if status["status"] == "success":
                 summary = dict(status.get("summary") or {})
@@ -4587,6 +4977,18 @@ class ChatToolExecutor:
             "relationships": listing,
         }
 
+    def _is_stopped(self) -> bool:
+        """Return True when the investigator requested AI stop on the active sketch."""
+        try:
+            sketch_id = self.resolve_sketch()
+            if not sketch_id:
+                return False
+            from .activity_service import is_stop_requested
+
+            return is_stop_requested(sketch_id)
+        except Exception:
+            return False
+
     def _record_tool_activity(
         self,
         kind: str,
@@ -4629,6 +5031,10 @@ class ChatToolExecutor:
         before execution, tool_result after) so the investigator
         can watch the assistant work live.
         """
+        if self._is_stopped():
+            return _serialize_tool_result(
+                {"status": "stopped", "error": "Stopped by user request."}
+            )
         try:
             args = json.loads(arguments) if arguments else {}
         except json.JSONDecodeError:
@@ -4660,7 +5066,15 @@ class ChatToolExecutor:
             elif name == "list_sketches":
                 result = self.list_sketches()
             elif name == "list_enrichers":
-                result = self.list_enrichers(args.get("input_type"))
+                result = self.list_enrichers(
+                    args.get("input_type"),
+                    category=args.get("category"),
+                    query=args.get("query"),
+                )
+            elif name == "get_enricher_guidance":
+                result = self.get_enricher_guidance(
+                    str(args["enricher_name"])
+                )
             elif name == "get_node":
                 result = self.get_node(str(args["node_id"]))
             elif name == "search_nodes":
@@ -4817,6 +5231,17 @@ class ChatToolExecutor:
                 result = self.create_analysis(
                     str(args["title"]) if args.get("title") else None
                 )
+            elif name == "build_dossier":
+                result = self.build_dossier(
+                    str(args.get("investigator_request") or ""),
+                    subject_name=(
+                        str(args["subject_name"]) if args.get("subject_name") else None
+                    ),
+                    subject_id=(
+                        str(args["subject_id"]) if args.get("subject_id") else None
+                    ),
+                    title=str(args["title"]) if args.get("title") else None,
+                )
             elif name == "export_to_obsidian":
                 result = self.export_to_obsidian(
                     str(args.get("mode") or "zip"),
@@ -4859,7 +5284,12 @@ class ChatToolExecutor:
             },
             "done" if ok else "failed",
         )
-        return _serialize_tool_result(result)
+        max_chars = (
+            GUIDANCE_TOOL_RESULT_CHARS
+            if name in ("list_enrichers", "get_enricher_guidance")
+            else MAX_TOOL_RESULT_CHARS
+        )
+        return _serialize_tool_result(result, max_chars=max_chars)
 
     def _log_call(
         self, name: str, arguments: str, result: Dict[str, Any], ok: bool

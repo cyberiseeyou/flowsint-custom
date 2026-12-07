@@ -369,6 +369,22 @@ async def launch_flow(
         entities = [
             entity.model_dump(mode="json", serialize_as_any=True) for entity in entities
         ]
+        # Entity dumps carry no uuid; stamp the durable node
+        # uuid so flow-step jobs record real targets and the
+        # no-rerun guard can settle/skip pairs (Track H1).
+        # get_nodes_by_ids preserves request order; its
+        # GraphNode.id is unreliable, so map positionally.
+        uuid_by_element = {
+            node_id: n.uuid
+            for node_id, n in zip(
+                payload.node_ids,
+                graph_service.get_nodes_by_ids(payload.node_ids),
+            )
+            if n.uuid
+        }
+        for entity, node_id in zip(entities, payload.node_ids):
+            if uuid_by_element.get(node_id):
+                entity["uuid"] = uuid_by_element[node_id]
 
         sample_value = (
             entities[0].get("nodeLabel", "sample_value")
@@ -392,6 +408,10 @@ async def launch_flow(
             str(entity.get("uuid") or node_id)
             for entity, node_id in zip(entities, payload.node_ids)
         ] or list(payload.node_ids)
+        # Prefer durable uuids over element ids in the record.
+        target_uuids = [
+            uuid_by_element.get(u, u) for u in target_uuids
+        ]
         execution_service = create_flow_execution_service(db)
         execution = execution_service.create_execution(
             flow=flow,
@@ -401,6 +421,47 @@ async def launch_flow(
             created_by=current_user.id,
             max_step_inputs=effective_cap,
         )
+
+        # No-rerun advisory (Track H1): steps whose pairs
+        # already executed on the launch targets will be
+        # skipped at execution with reason already_executed.
+        # The launch itself proceeds — other steps may still
+        # have never-executed work.
+        executed_steps = []
+        try:
+            from flowsint_core.core.services.execution_guard import (
+                executed_entries_for,
+                load_ledger,
+            )
+
+            ledger, aliases, _nodes = load_ledger(
+                db, UUID(payload.sketch_id)
+            )
+            from flowsint_core.core.orchestrator import (
+                enricher_name_from_node_id,
+            )
+
+            step_enrichers = []
+            for branch in flow_branches:
+                for step in branch.steps:
+                    if getattr(step, "type", None) == "condition":
+                        continue
+                    name = (
+                        enricher_name_from_node_id(step.nodeId)
+                        if step.nodeId
+                        else None
+                    )
+                    if name and name not in step_enrichers:
+                        step_enrichers.append(name)
+            for name in step_enrichers:
+                for entry in executed_entries_for(
+                    ledger, aliases, name, target_uuids
+                ):
+                    executed_steps.append(entry.refusal_payload())
+        except Exception:
+            # Advisory only: the orchestrator enforces the
+            # guard fail-closed at execution time.
+            executed_steps = []
 
         task = celery.send_task(
             "run_flow",
@@ -416,7 +477,11 @@ async def launch_flow(
             ],
         )
         execution_service.attach_task(execution.id, task.id)
-        return {"id": task.id, "execution_id": str(execution.id)}
+        return {
+            "id": task.id,
+            "execution_id": str(execution.id),
+            "executed_steps": executed_steps,
+        }
 
     except HTTPException:
         raise

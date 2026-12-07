@@ -1,37 +1,33 @@
-"""Run ledger: which (enricher, target) pairs are done, blocked, or re-eligible.
+"""Run ledger: which (enricher, target) pairs have executed.
 
-Mat's rule (2026-12-02): a tool that has run on a person must not
-be called again by the LLM, and next steps must change after runs.
-Re-running is justified only when the inputs changed since the
-last run (a new identifier, address, name variant, or link), or
-when the investigator forces it.
+Mat's rule (2026-12-07, Track H1): NOTHING ever re-runs against
+the same node. An (enricher, canonical target) pair with ANY
+execution record — succeeded, failed, incomplete, cancelled,
+running, or queued — is settled forever. There is no
+input-fingerprint re-eligibility, no prerequisite
+re-qualification, and no investigator force override through
+launch paths. The single exception is an investigator-initiated
+retry of a FAILED job (see the retry endpoint); the pair stays
+settled for the AI and for next-step generation either way.
+
+This supersedes the Track G design (2026-12-02), under which
+changed inputs re-eligible a run and blocked pairs surfaced as
+prerequisite steps that later unlocked a re-run.
 
 The ledger is derived from enrichment jobs — no new table. Each
-(enricher, canonical target) pair resolves to one state:
-
-- ``done``: a terminal run checked its sources (succeeded, or
-  incomplete with every source checked/exhausted) and the inputs
-  have not changed since. Never re-suggested.
-- ``rerun``: done before, but inputs changed since the last run.
-  Re-eligible with a stated justification ("new email found
-  since last run").
-- ``blocked``: the last run ended incomplete with unchecked
-  sources and a named prerequisite has not run yet. The step
-  surfaces as its prerequisite, with the blocking reason stated.
-- ``failed``: the last run failed; eligible only as a retry.
-- ``active``: a run is queued or running.
-- ``eligible``: never run (or cancelled); free to run.
+(enricher, canonical target) pair with at least one job resolves
+to ``executed`` and carries the latest job's status, run time,
+and id. A pair with no ledger entry has never executed and is
+free to run.
 
 Targets are canonicalized through merge history (``merged_from``
 on the canonical node), so a run against a since-merged duplicate
-still counts for the surviving node.
+still settles the surviving node — merges never orphan settled
+state.
 
-Input fingerprints hash the anchor set an enricher consumes:
-names, birth data, phones, emails, usernames, addresses, seed
-anchors, and linked-entity labels. Jobs stamped with a
-fingerprint (``outcome.input_fingerprint``) compare directly;
-older jobs fall back to "a linked identifier/address node was
-collected after the job finished" as the change signal.
+Input-fingerprint helpers remain for provenance (jobs still stamp
+the anchor set they consumed), but fingerprints no longer affect
+eligibility.
 
 Graph shape (plain dicts, uuid-keyed), matching
 ``enrichment_phasing``:
@@ -49,15 +45,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-STATE_DONE = "done"
-STATE_RERUN = "rerun"
-STATE_BLOCKED = "blocked"
-STATE_FAILED = "failed"
-STATE_ACTIVE = "active"
-STATE_ELIGIBLE = "eligible"
+STATE_EXECUTED = "executed"
+STATE_NEVER_EXECUTED = "never_executed"
 
-_ACTIVE_STATUSES = frozenset({"queued", "running"})
-_SUCCESS_STATUSES = frozenset({"succeeded", "completed"})
+#: Job statuses that settle a pair. Every recorded status settles;
+#: the set is documentary — ``build_ledger`` counts any job row.
+EXECUTED_STATUSES = frozenset({
+    "queued", "running", "succeeded", "completed",
+    "failed", "incomplete", "cancelled", "pending",
+})
 
 _IDENTIFIER_TYPES = frozenset({"phone", "email", "username", "socialaccount"})
 _LINK_KIND_BY_TYPE = {
@@ -134,9 +130,12 @@ def _parse_time(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def _job_finished_at(job: Any) -> Optional[datetime]:
-    """Best available finish timestamp for one job."""
-    for attr in ("finished_at", "completed_at", "updated_at", "created_at"):
+def _job_time(job: Any) -> Optional[datetime]:
+    """Best available timestamp for ordering one job's recency."""
+    for attr in (
+        "completed_at", "finished_at", "started_at",
+        "updated_at", "created_at",
+    ):
         parsed = _parse_time(getattr(job, attr, None))
         if parsed is not None:
             return parsed
@@ -184,7 +183,11 @@ def resolve_canonical(uuid_: str, aliases: Dict[str, str]) -> str:
     return current
 
 
-# --- Input fingerprints ------------------------------------------------------
+# --- Input fingerprints (provenance only) ------------------------------------
+#
+# Jobs stamp the anchor set they consumed (outcome.input_fingerprints)
+# so a run's inputs stay auditable. Since Track H1 the fingerprint
+# never re-eligibles a pair: executed is executed.
 
 
 def _adjacent_labels(
@@ -352,19 +355,33 @@ def summary_diff(
 
 @dataclass
 class LedgerEntry:
-    """Ledger verdict for one (enricher, canonical target) pair."""
+    """Settled verdict for one (enricher, canonical target) pair.
+
+    An entry exists only for executed pairs; absence from the
+    ledger means never executed. ``last_*`` fields describe the
+    most recent job for the pair (a user retry of a failed job
+    becomes the latest job; the pair stays executed throughout).
+    """
 
     enricher: str
     target_uuid: str
-    state: str = STATE_ELIGIBLE
+    state: str = STATE_EXECUTED
     last_job_id: Optional[str] = None
     last_status: str = ""
-    finished_at: Optional[str] = None
+    last_run_at: Optional[str] = None
     fingerprint: Optional[str] = None
-    rerun_justification: Optional[str] = None
-    blocking: Optional[str] = None
     unchecked_sources: List[str] = field(default_factory=list)
     run_count: int = 0
+
+    @property
+    def finished_at(self) -> Optional[str]:
+        """Alias of ``last_run_at`` (pre-H1 field name)."""
+        return self.last_run_at
+
+    @property
+    def retryable(self) -> bool:
+        """True when the latest job failed (investigator retry only)."""
+        return self.last_status == "failed"
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-safe view for API/chat payloads."""
@@ -373,47 +390,27 @@ class LedgerEntry:
             "target_uuid": self.target_uuid,
             "state": self.state,
             "last_job_id": self.last_job_id,
+            "job_id": self.last_job_id,
             "last_status": self.last_status,
-            "finished_at": self.finished_at,
-            "rerun_justification": self.rerun_justification,
-            "blocking": self.blocking,
+            "last_run_at": self.last_run_at,
+            "finished_at": self.last_run_at,
+            "retryable": self.retryable,
             "unchecked_sources": list(self.unchecked_sources),
             "run_count": self.run_count,
         }
 
-
-def _new_identifier_since(
-    target_uuid: str,
-    nodes: Dict[str, Dict[str, Any]],
-    edges: Sequence[Dict[str, Any]],
-    since: Optional[datetime],
-) -> Optional[str]:
-    """First linked identifier/address collected after ``since``.
-
-    Historical fallback for jobs without a stamped fingerprint:
-    a linked Phone/Email/Username/Location node whose
-    ``collected_at`` postdates the job means the enricher would
-    see new inputs today.
-    """
-    if since is None:
-        return None
-    linked: Set[str] = set()
-    for edge in edges:
-        source = str(edge.get("source") or "")
-        target = str(edge.get("target") or "")
-        if target_uuid in (source, target):
-            linked.add(target if source == target_uuid else source)
-    for uuid_ in sorted(linked):
-        node = nodes.get(uuid_) or {}
-        if str(node.get("type") or "").lower() not in (
-            _IDENTIFIER_TYPES | {"location"}
-        ):
-            continue
-        collected = _parse_time((node.get("props") or {}).get("collected_at"))
-        if collected is not None and collected > since:
-            label = str(node.get("label") or uuid_)
-            return f"new {node.get('type')} {label} found since last run"
-    return None
+    def refusal_payload(self) -> Dict[str, Any]:
+        """The ``already_executed`` refusal for one launch attempt."""
+        return {
+            "status": "already_executed",
+            "enricher": self.enricher,
+            "target_uuid": self.target_uuid,
+            "last_status": self.last_status,
+            "last_run_at": self.last_run_at,
+            "job_id": self.last_job_id,
+            "run_count": self.run_count,
+            "retryable": self.retryable,
+        }
 
 
 def build_ledger(
@@ -421,123 +418,51 @@ def build_ledger(
     nodes: Dict[str, Dict[str, Any]],
     edges: Sequence[Dict[str, Any]],
 ) -> Dict[Tuple[str, str], LedgerEntry]:
-    """Build the run ledger from job history + current graph state.
+    """Build the run ledger from job history.
+
+    Every job settles each of its (enricher, canonical target)
+    pairs, whatever its status — succeeded, failed, incomplete,
+    cancelled, running, or queued. The latest job per pair (by
+    completion/start/creation time, then input order) supplies
+    ``last_status`` / ``last_run_at`` / ``last_job_id``.
 
     Args:
         jobs: Enrichment job objects (any order) exposing
             enricher_name, status, target_node_uuids, outcome,
             and timestamp fields.
-        nodes: uuid -> {label, type, props} for the sketch.
-        edges: Uuid-keyed edge dicts.
+        nodes: uuid -> {label, type, props} for the sketch
+            (merge aliases are read from ``merged_from``).
+        edges: Uuid-keyed edge dicts (unused since H1; kept for
+            call-site compatibility).
 
     Returns:
         {(enricher, canonical_target_uuid): LedgerEntry} for
         every pair with at least one job.
     """
+    del edges  # eligibility no longer reads the graph (H1)
     aliases = canonical_uuid_map(nodes)
-    by_pair: Dict[Tuple[str, str], List[Any]] = {}
-    for job in jobs:
+    by_pair: Dict[Tuple[str, str], List[Tuple[int, Any]]] = {}
+    for index, job in enumerate(jobs):
         enricher = str(getattr(job, "enricher_name", "") or "")
         if not enricher:
             continue
         for target in getattr(job, "target_node_uuids", None) or []:
+            if not target:
+                continue
             canonical = resolve_canonical(str(target), aliases)
-            by_pair.setdefault((enricher, canonical), []).append(job)
+            by_pair.setdefault((enricher, canonical), []).append((index, job))
 
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
     ledger: Dict[Tuple[str, str], LedgerEntry] = {}
-    # First pass: raw terminal state per pair (prerequisite
-    # exhaustion needs other pairs' states, resolved second).
-    raw: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for (enricher, target), pair_jobs in by_pair.items():
-        pair_jobs_sorted = sorted(
+        ordered = sorted(
             pair_jobs,
-            key=lambda j: _job_finished_at(j) or datetime.min.replace(
-                tzinfo=timezone.utc
-            ),
+            key=lambda item: (_job_time(item[1]) or epoch, item[0]),
         )
-        active = [
-            j for j in pair_jobs_sorted
-            if _enum_value(getattr(j, "status", "")) in _ACTIVE_STATUSES
-        ]
-        terminal = [
-            j for j in pair_jobs_sorted
-            if _enum_value(getattr(j, "status", "")) not in _ACTIVE_STATUSES
-        ]
-        latest = terminal[-1] if terminal else None
-        raw[(enricher, target)] = {
-            "active": active[-1] if active else None,
-            "latest": latest,
-            "run_count": len(pair_jobs_sorted),
-        }
-
-    def pair_done(enricher: str, target: str) -> bool:
-        """True when a pair's latest terminal run checked its sources."""
-        info = raw.get((enricher, target))
-        if not info or info["latest"] is None:
-            return False
-        status = _enum_value(getattr(info["latest"], "status", ""))
-        if status in _SUCCESS_STATUSES:
-            return True
-        if status != "incomplete":
-            return False
-        outcome = _job_outcome(info["latest"])
-        if outcome.get("ledger_exhausted"):
-            return True
-        unchecked = [
-            str(s) for s in (outcome.get("sources_unchecked") or [])
-        ]
-        prerequisites = [
-            str(p) for p in (outcome.get("suggested_prerequisites") or [])
-        ]
-        if not unchecked and not prerequisites:
-            # Ran cleanly, checked everything it could (includes
-            # leads-only/no-match outcomes): exhausted.
-            return True
-        if not prerequisites:
-            # Unchecked sources but nothing named that could
-            # unlock them: re-running the same inputs cannot
-            # change the outcome.
-            return True
-        finished = _job_finished_at(info["latest"])
-        for prereq in prerequisites:
-            prereq_info = raw.get((prereq, target))
-            if not prereq_info or prereq_info["latest"] is None:
-                return False
-            if not pair_done(prereq, target):
-                return False
-            prereq_finished = _job_finished_at(prereq_info["latest"])
-            if (
-                finished is not None and prereq_finished is not None
-                and prereq_finished > finished
-            ):
-                # Prerequisite completed after this run: the
-                # original deserves one re-run (handled by the
-                # workflow chain / rerun state), not exhaustion.
-                return False
-        return True
-
-    for (enricher, target), info in raw.items():
-        entry = LedgerEntry(enricher=enricher, target_uuid=target)
-        entry.run_count = info["run_count"]
-        latest = info["latest"]
-        if info["active"] is not None:
-            entry.state = STATE_ACTIVE
-            entry.last_job_id = str(getattr(info["active"], "id", "") or "")
-            entry.last_status = _enum_value(
-                getattr(info["active"], "status", "")
-            )
-            ledger[(enricher, target)] = entry
-            continue
-        if latest is None:
-            ledger[(enricher, target)] = entry
-            continue
-        entry.last_job_id = str(getattr(latest, "id", "") or "")
-        entry.last_status = _enum_value(getattr(latest, "status", ""))
-        finished = _job_finished_at(latest)
-        entry.finished_at = finished.isoformat() if finished else None
+        _index, latest = ordered[-1]
         outcome = _job_outcome(latest)
         per_target_fp = outcome.get("input_fingerprints")
-        entry.fingerprint = (
+        fingerprint = (
             str(
                 (per_target_fp or {}).get(target)
                 or outcome.get("input_fingerprint")
@@ -545,100 +470,20 @@ def build_ledger(
             )
             or None
         )
-        entry.unchecked_sources = [
-            str(s) for s in (outcome.get("sources_unchecked") or [])
-        ]
-
-        if entry.last_status == "failed":
-            entry.state = STATE_FAILED
-            ledger[(enricher, target)] = entry
-            continue
-        if entry.last_status == "cancelled":
-            entry.state = STATE_ELIGIBLE
-            ledger[(enricher, target)] = entry
-            continue
-        if entry.last_status == "incomplete" and not pair_done(enricher, target):
-            prerequisites = [
-                str(p)
-                for p in (outcome.get("suggested_prerequisites") or [])
-            ]
-            pending = [
-                p for p in prerequisites if not pair_done(p, target)
-            ]
-            rerun_after_prereq = any(
-                (
-                    _job_finished_at(raw[(p, target)]["latest"]) or finished
-                ) > finished
-                for p in prerequisites
-                if (p, target) in raw and raw[(p, target)]["latest"] is not None
-                and finished is not None
-            )
-            if pending:
-                entry.state = STATE_BLOCKED
-                unchecked_text = (
-                    ", ".join(entry.unchecked_sources[:4])
-                    or "some sources"
-                )
-                entry.blocking = (
-                    f"{enricher} could not check {unchecked_text}; "
-                    f"run {', '.join(pending)} first."
-                )
-                ledger[(enricher, target)] = entry
-                continue
-            if rerun_after_prereq:
-                # A prerequisite finishing later only justifies a
-                # re-run when it actually changed the inputs. With
-                # a stamped fingerprint, unchanged inputs mean the
-                # unchecked sources are exhausted, not pending.
-                if entry.fingerprint and target in nodes:
-                    current_fp, _summary = current_fingerprint(
-                        target, nodes, edges
-                    )
-                    if current_fp == entry.fingerprint:
-                        entry.state = STATE_DONE
-                        ledger[(enricher, target)] = entry
-                        continue
-                entry.state = STATE_RERUN
-                entry.rerun_justification = (
-                    "prerequisite completed since last run; "
-                    "unchecked sources can now be attempted"
-                )
-                ledger[(enricher, target)] = entry
-                continue
-            entry.state = STATE_DONE
-            ledger[(enricher, target)] = entry
-            continue
-
-        # Terminal and sources checked: done unless inputs changed.
-        entry.state = STATE_DONE
-        if target in nodes:
-            current_fp, current_summary = current_fingerprint(
-                target, nodes, edges
-            )
-            if entry.fingerprint:
-                if current_fp != entry.fingerprint:
-                    per_target_summary = outcome.get("input_summaries")
-                    old_summary = (
-                        (per_target_summary or {}).get(target)
-                        or outcome.get("input_summary")
-                    )
-                    changes = summary_diff(
-                        old_summary if isinstance(old_summary, dict) else {},
-                        current_summary,
-                    )
-                    entry.state = STATE_RERUN
-                    entry.rerun_justification = (
-                        "; ".join(changes)
-                        or "inputs changed since last run"
-                    )
-            else:
-                justification = _new_identifier_since(
-                    target, nodes, edges, finished
-                )
-                if justification:
-                    entry.state = STATE_RERUN
-                    entry.rerun_justification = justification
-        ledger[(enricher, target)] = entry
+        last_time = _job_time(latest)
+        ledger[(enricher, target)] = LedgerEntry(
+            enricher=enricher,
+            target_uuid=target,
+            state=STATE_EXECUTED,
+            last_job_id=str(getattr(latest, "id", "") or "") or None,
+            last_status=_enum_value(getattr(latest, "status", "")),
+            last_run_at=last_time.isoformat() if last_time else None,
+            fingerprint=fingerprint,
+            unchecked_sources=[
+                str(s) for s in (outcome.get("sources_unchecked") or [])
+            ],
+            run_count=len(ordered),
+        )
     return ledger
 
 
@@ -648,35 +493,63 @@ def ledger_entry(
     target_uuid: str,
     aliases: Optional[Dict[str, str]] = None,
 ) -> Optional[LedgerEntry]:
-    """Ledger entry for one pair (None when never run)."""
+    """Ledger entry for one pair (None when never executed)."""
     canonical = resolve_canonical(target_uuid, aliases or {})
     return ledger.get((enricher, canonical))
 
 
-def already_run_summary(
+def is_executed(
+    ledger: Dict[Tuple[str, str], LedgerEntry],
+    enricher: str,
+    target_uuid: str,
+    aliases: Optional[Dict[str, str]] = None,
+) -> bool:
+    """True when the pair has any execution record."""
+    return ledger_entry(ledger, enricher, target_uuid, aliases) is not None
+
+
+def executed_pairs(
+    ledger: Dict[Tuple[str, str], LedgerEntry],
+) -> Set[Tuple[str, str]]:
+    """The settled (enricher, canonical target) pair set."""
+    return set(ledger.keys())
+
+
+def executed_summary(
     ledger: Dict[Tuple[str, str], LedgerEntry],
     nodes: Dict[str, Dict[str, Any]],
-    limit: int = 40,
+    limit: int = 60,
 ) -> List[Dict[str, Any]]:
-    """Compact already-run list for LLM context and chat results.
+    """Compact executed-pair list for LLM context and chat results.
 
-    Only done/rerun/blocked pairs are listed — the tools the
-    model must not blindly repeat.
+    Every entry is settled forever: the model must not call any
+    of these tools on these targets again. Failed pairs carry
+    ``retryable: true`` — retry is investigator-only (UI), never
+    a chat action.
     """
     summary: List[Dict[str, Any]] = []
     for (enricher, target), entry in sorted(ledger.items()):
-        if entry.state not in (STATE_DONE, STATE_RERUN, STATE_BLOCKED):
-            continue
         label = str((nodes.get(target) or {}).get("label") or target)
         summary.append({
             "enricher": enricher,
             "target": label,
             "target_uuid": target,
-            "state": entry.state,
-            "last_run_at": entry.finished_at,
-            "rerun_justification": entry.rerun_justification,
-            "blocking": entry.blocking,
+            "state": STATE_EXECUTED,
+            "last_status": entry.last_status,
+            "last_run_at": entry.last_run_at,
+            "job_id": entry.last_job_id,
+            "run_count": entry.run_count,
+            "retryable": entry.retryable,
         })
         if len(summary) >= limit:
             break
     return summary
+
+
+def already_run_summary(
+    ledger: Dict[Tuple[str, str], LedgerEntry],
+    nodes: Dict[str, Dict[str, Any]],
+    limit: int = 60,
+) -> List[Dict[str, Any]]:
+    """Back-compat alias of :func:`executed_summary`."""
+    return executed_summary(ledger, nodes, limit=limit)

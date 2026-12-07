@@ -166,6 +166,10 @@ def _install_stubs() -> Dict[str, types.ModuleType]:
         "flowsint_core.core.services.enrichment_phasing",
         CORE / "services" / "enrichment_phasing.py",
     )
+    _load_module(
+        "flowsint_core.core.services.run_ledger",
+        CORE / "services" / "run_ledger.py",
+    )
     post_review = _load_module(
         "flowsint_core.core.services.post_enrichment_review",
         CORE / "services" / "post_enrichment_review.py",
@@ -441,9 +445,14 @@ class WorkflowGuardTests(unittest.TestCase):
             "status": "incomplete",
             "suggested_prerequisites": ["individual_to_tps"],
         }
-        self.assertIsNone(
-            PR.launch_prerequisite_workflow(SimpleNamespace(), job, outcome)
+        record = PR.launch_prerequisite_workflow(
+            SimpleNamespace(), job, outcome
         )
+        # Track H1: no chain ever launches; the no-launch is
+        # recorded and the original pair stays settled.
+        self.assertFalse(record["launched"])
+        self.assertIn("no-rerun rule", record["reason"])
+        self.assertEqual(record["prerequisites"], ["individual_to_tps"])
 
     def test_no_valid_prerequisites_launches_nothing(self) -> None:
         registry = types.ModuleType("flowsint_enrichers")
@@ -461,9 +470,232 @@ class WorkflowGuardTests(unittest.TestCase):
             "status": "incomplete",
             "suggested_prerequisites": ["individual_to_nope"],
         }
-        self.assertIsNone(
-            PR.launch_prerequisite_workflow(SimpleNamespace(), job, outcome)
+        record = PR.launch_prerequisite_workflow(
+            SimpleNamespace(), job, outcome
         )
+        self.assertFalse(record["launched"])
+        self.assertIn("no-rerun rule", record["reason"])
+
+
+class FollowupCancellationTests(unittest.TestCase):
+    """Track H1: legacy follow-ups are cancelled, never dispatched."""
+
+    def test_queued_legacy_followup_cancelled(self) -> None:
+        _FOLLOWUP_ID = uuid.uuid4()
+        finished = SimpleNamespace(
+            id=uuid.uuid4(),
+            sketch_id=uuid.uuid4(),
+            enricher_name="individual_to_tps",
+            outcome={},
+        )
+        parent = SimpleNamespace(
+            id=uuid.uuid4(),
+            sketch_id=finished.sketch_id,
+            enricher_name="individual_to_photos",
+            status="incomplete",
+            outcome={
+                "workflow": {
+                    "prerequisites_launched": [
+                        {"job_id": str(finished.id)}
+                    ],
+                    "followup_job_id": str(_FOLLOWUP_ID),
+                }
+            },
+        )
+        followup = SimpleNamespace(
+            id=str(_FOLLOWUP_ID),
+            sketch_id=finished.sketch_id,
+            enricher_name="individual_to_photos",
+            status="queued",
+            outcome={},
+        )
+        cancelled: List[str] = []
+
+        class _Query:
+            def filter(self, *a):
+                return self
+
+            def order_by(self, *a):
+                return self
+
+            def limit(self, *a):
+                return self
+
+            def all(self):
+                return [parent]
+
+        class _Session:
+            def query(self, *a):
+                return _Query()
+
+        services = sys.modules["flowsint_core.core.services"]
+
+        models = types.ModuleType("flowsint_core.core.models")
+
+        class _Column:
+            def __eq__(self, other):
+                return True
+
+            def desc(self):
+                return self
+
+        models.EnrichmentJob = SimpleNamespace(  # type: ignore[attr-defined]
+            sketch_id=_Column(), created_at=_Column()
+        )
+        sys.modules["flowsint_core.core.models"] = models
+
+        class _JobService:
+            def get_job(self, job_id):
+                return followup
+
+            def merge_outcome(self, job_id, payload):
+                followup.outcome.update(payload)
+
+            def mark_cancelled(self, job_id, **kwargs):
+                cancelled.append(str(job_id))
+                followup.status = "cancelled"
+
+        services.create_enrichment_job_service = (  # type: ignore[attr-defined]
+            lambda session: _JobService()
+        )
+        jobsvc = sys.modules[
+            "flowsint_core.core.services.enrichment_job_service"
+        ]
+        jobsvc.create_enrichment_job_service = (  # type: ignore[attr-defined]
+            lambda session: _JobService()
+        )
+        PR.create_enrichment_job_service = (  # type: ignore[attr-defined]
+            lambda session: _JobService()
+        )
+        result = PR.maybe_dispatch_followup(_Session(), finished)
+        self.assertFalse(result)
+        self.assertEqual(followup.status, "cancelled")
+        self.assertTrue(cancelled)
+
+
+class ValidationTests(unittest.TestCase):
+    """Track G: post-enrichment person validation + writes."""
+
+    def _job(self):
+        return SimpleNamespace(
+            target_node_uuids=["p1"],
+            enricher_name="individual_to_tps",
+        )
+
+    def test_wrong_person_birth_conflict_flagged(self) -> None:
+        before = {"p1": {"full_name": "Farrah L Johnson",
+                         "birth_date": "1974-05"}}
+        after = {"p1": {"full_name": "Farrah L Johnson",
+                        "birth_date": "1995-03"}}
+        result = PR.validate_delta(
+            self._job(), {"new_nodes": []}, before, after,
+            {"p1": "individual"}, {"p1": "Farrah L Johnson"}, [],
+        )
+        flag = next(f for f in result["flags"]
+                    if f["kind"] == "birth_conflict")
+        self.assertEqual(flag["status"], "contradicted")
+        self.assertEqual(flag["node_uuid"], "p1")
+
+    def test_namesake_risk_flagged(self) -> None:
+        before = {"p1": {"full_name": "Farrah L Johnson",
+                         "birth_date": "1974-05"}}
+        after = {
+            "p1": {"full_name": "Farrah L Johnson",
+                   "birth_date": "1974-05"},
+            "p2": {"full_name": "Farrah E Johnson",
+                   "birth_date": "1995-03"},
+        }
+        result = PR.validate_delta(
+            self._job(), {"new_nodes": ["p2"]}, before, after,
+            {"p1": "individual", "p2": "individual"},
+            {"p1": "Farrah L Johnson", "p2": "Farrah E Johnson"}, [],
+        )
+        self.assertIn(
+            "namesake_risk", {f["kind"] for f in result["flags"]}
+        )
+
+    def test_unverified_record_flagged(self) -> None:
+        before = {"p1": {"full_name": "Jane Doe"}}
+        after = {
+            "p1": {"full_name": "Jane Doe"},
+            "p2": {"full_name": "Jane Doe",
+                   "identity_verification": {"status": "unverified"}},
+        }
+        result = PR.validate_delta(
+            self._job(), {"new_nodes": ["p2"]}, before, after,
+            {"p1": "individual", "p2": "individual"},
+            {"p1": "Jane Doe", "p2": "Jane Doe"}, [],
+        )
+        self.assertIn(
+            "unverified_record", {f["kind"] for f in result["flags"]}
+        )
+
+    def test_significance_extracts_new_phone_and_employer(self) -> None:
+        before = {"p1": {"full_name": "Jane Doe"}}
+        after = {
+            "p1": {"full_name": "Jane Doe", "employer": "Acme"},
+            "ph1": {"number": "+18125550123"},
+        }
+        items = PR.extract_significance(
+            self._job(), {"new_nodes": ["ph1"]}, before, after,
+            {"p1": "individual", "ph1": "phone"},
+            {"p1": "Jane Doe", "ph1": "+18125550123"},
+            [("p1", "ph1", "HAS_PHONE")],
+        )
+        kinds = {i["kind"] for i in items}
+        self.assertIn("new_phone", kinds)
+        self.assertIn("employer", kinds)
+        employer_item = next(i for i in items if i["kind"] == "employer")
+        self.assertEqual(
+            employer_item["property_update"]["value"], "Acme"
+        )
+
+    def test_rerank_drops_ledger_done_recommendation(self) -> None:
+        ledger_mod = sys.modules["flowsint_core.core.services.run_ledger"]
+        nodes = {"p1": {"label": "Jane Doe", "type": "individual",
+                        "props": {"full_name": "Jane Doe",
+                                  "investigation_role": "primary_subject"}}}
+        entry = ledger_mod.LedgerEntry(
+            enricher="individual_to_tps", target_uuid="p1",
+            state=ledger_mod.STATE_EXECUTED,
+            last_status="succeeded",
+            last_run_at="2026-12-01T10:05:00+00:00",
+            last_job_id="job-1",
+            run_count=1,
+        )
+        ledger = {("individual_to_tps", "p1"): entry}
+        review = {"next_tools": [{
+            "enricher": "individual_to_tps", "target_uuid": "p1",
+            "target": "Jane Doe", "reason": "find phone",
+        }]}
+        result = PR._rerank_next_tools(review, nodes, [], ledger, {})
+        self.assertEqual(result["next_tools"], [])
+        self.assertEqual(len(result["dropped_next_tools"]), 1)
+        self.assertIn(
+            "Already executed", result["dropped_next_tools"][0]["reason"]
+        )
+        self.assertIn(
+            "never re-run", result["dropped_next_tools"][0]["reason"]
+        )
+
+    def test_sanitize_review_keeps_notes_and_updates(self) -> None:
+        review = PR._sanitize_review({
+            "notes": [{"target": "Jane Doe", "text": "new employer",
+                       "evidence": "TPS record"}],
+            "property_updates": [
+                {"target": "Jane Doe", "field": "employer",
+                 "value": "Acme", "evidence": "TPS record"},
+                {"target": "Jane Doe", "field": "birth_date",
+                 "value": "1990-01-01", "evidence": "guess"},
+            ],
+            "next_tools": [],
+            "inferences": [],
+        }, {"individual_to_tps"}, {"p1": "Jane Doe"})
+        self.assertEqual(len(review["notes"]), 1)
+        self.assertEqual(review["notes"][0]["target_uuid"], "p1")
+        # birth_date is not AI-updatable: dropped by allowlist.
+        self.assertEqual(len(review["property_updates"]), 1)
+        self.assertEqual(review["property_updates"][0]["field"], "employer")
 
 
 if __name__ == "__main__":

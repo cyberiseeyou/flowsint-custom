@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session
@@ -78,16 +78,18 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "same-named stranger. If a run reports leads instead of a "
     "verified match, tell the user which anchors each lead "
     "matched or contradicted and ask for any additional "
-    "identifying facts before re-running.\n"
+    "identifying facts; those facts feed never-executed tools "
+    "and manual review (executed tools never re-run).\n"
     "- Wrong-person matches: if the user says a matched person is "
     "the wrong individual (or a verification scorecard shows hard "
     "contradictions — middle-name conflict, state mismatch — and "
     "the user confirms), call exclude_candidate on that person's "
     "node_id with the reason. It blocks that fingerprint in the "
     "gate permanently and soft-deletes the wrong fan-out; then "
-    "re-run the people-search enrichers on the subject and "
-    "report what verified and what was rejected, with the "
-    "anchor evidence.\n"
+    "run any never-executed people-search enrichers on the "
+    "subject (executed ones stay settled under the no-rerun "
+    "rule) and report what verified and what was rejected, "
+    "with the anchor evidence.\n"
     "- Finding people in the graph: whenever the user names or tags "
     "a person or entity, call search_nodes with that name FIRST and "
     "answer from the result. The graph summary and get_graph are "
@@ -120,17 +122,32 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "merge candidates; contradictions). End substantive answers with "
     "concrete suggested next steps, and when the user's request "
     "implies the work, run those steps instead of only listing them. "
-    "Steps from get_next_steps with an enricher and node_id can be "
-    "executed directly with run_enricher or run_enrichers.\n"
-    "- No duplicate runs: a tool that already ran on a person must "
-    "not be called again. get_next_steps returns already_run — "
-    "tools with state=done are finished for that target; run_enricher "
-    "refuses them with already_run. A re-run is justified only when "
-    "new inputs appeared (the step says 'Re-run justified: …') or "
-    "the investigator explicitly asks to re-run (force=true). After "
-    "a run, the AI review validates the data references the correct "
-    "person and records significant findings as notes — report its "
-    "flags instead of re-running tools to check.\n"
+    "get_next_steps is advisory input, not an order: weigh its "
+    "steps against the investigator's actual goal and each "
+    "enricher's guidance (get_enricher_guidance), run the steps "
+    "that fit, and skip or reorder steps that do not serve the "
+    "goal — saying why. A step that fits can be executed "
+    "directly with run_enricher or run_enrichers.\n"
+    "- No re-runs, ever: a tool that already executed on a node "
+    "(any status — succeeded, failed, incomplete, cancelled, "
+    "running, queued) is settled forever and must not be called "
+    "again. get_next_steps returns the executed list ('already "
+    "ran — do not call'); run_enricher refuses executed pairs "
+    "with already_executed. New inputs or completed "
+    "prerequisites never re-eligible a pair, and there is no "
+    "force override. Settled pairs are absolute: never retry "
+    "the same pair or route around it with a duplicate tool "
+    "for the same data — pick a different tool whose guidance "
+    "fits a remaining gap, or report the gap. The only "
+    "exception in the system is an investigator retry of a "
+    "FAILED job from the UI — you cannot invoke it; if a "
+    "needed pair's latest job failed, tell the investigator a "
+    "Retry button is available in Review/Activity. After a "
+    "run, the AI review validates the data references the "
+    "correct person and records significant findings as "
+    "notes — report its flags instead of re-running tools to "
+    "check. The server enforces settled pairs regardless of "
+    "what you ask for.\n"
     "- Contradictions: find_contradictions lists conflicts with "
     "stable keys; review_contradictions AI-reviews one (by key) or "
     "all of them, producing an evidence-based verdict and a "
@@ -141,9 +158,30 @@ TOOL_SYSTEM_PROMPT_ADDENDUM = (
     "report exactly what was applied (accepted value, merge "
     "candidate created, or distinct-person annotation). Reviews "
     "alone never change graph data.\n"
-    "- Enrichment: use list_enrichers to find the right enricher for "
-    "a node type, run_enricher for one run, run_enrichers for a "
-    "batch. Sketch-wide batch commands: resolve_all_merges checks "
+    "- Selecting enrichers (by fit to the goal, not by habit): "
+    "every enricher has structured guidance. To choose tools: "
+    "(1) call list_enrichers filtered by the target's node "
+    "type and/or goal keywords (for example "
+    "query='court records', 'breach', 'photo') — it returns "
+    "the compact index of ALL matching enrichers, never a "
+    "truncated subset; (2) call get_enricher_guidance for "
+    "each serious candidate and compare its purpose, "
+    "required inputs, expected outputs, when_to_use / "
+    "when_not_to_use, prerequisites, and OPSEC posture "
+    "against the goal and the data actually on the node; "
+    "(3) run the best-fitting tools with run_enricher (one) "
+    "or run_enrichers (batch). Never pick a tool from its "
+    "name alone. Never run a tool whose required inputs the "
+    "node does not have — run the prerequisite enricher that "
+    "produces those inputs first (guidance names them). "
+    "Prefer the narrowest tool that answers the question: an "
+    "Indiana court-records question fits individual_to_mycase, "
+    "a breach-exposure question fits the breach tools, a "
+    "photo question fits individual_to_photos after its "
+    "prerequisites — not a generic people-search sweep. When "
+    "you report a run, state what the guidance said it would "
+    "return and what it actually returned. Sketch-wide batch "
+    "commands: resolve_all_merges checks "
     "every person for duplicates (candidates only — approval stays "
     "with the investigator), geocode_all_addresses adds "
     "coordinates to every address missing them, "
@@ -436,19 +474,20 @@ class ChatService(BaseService):
         api_key = self._vault_service.get_secret(owner_id, vault_key)
         return create_llm_provider(provider=provider_name, api_key=api_key)
 
-    async def _run_tool_loop(
+    async def _stream_tool_loop(
         self,
         llm_messages: List[LLMChatMessage],
         provider: LLMProvider,
         tool_executor: ChatToolExecutor,
-    ) -> str:
-        """Run the assistant's tool loop; return its final text answer.
+        text_id: str,
+    ) -> AsyncIterator[Tuple[str, str]]:
+        """Run the assistant's tool loop, yielding live SSE frames.
 
-        Up to MAX_TOOL_ROUNDS of (model call -> execute tool calls -> feed
-        results back). If the model never produces a final text answer, one
-        last plain completion summarizes what the tools did. A failing tool
-        call never breaks the loop: the executor returns the error as the
-        tool result and the model decides what to do with it.
+        Yields ``(sse_frame, text_chunk)`` tuples using Vercel AI SDK UI
+        message stream chunks (``reasoning-*``, ``tool-input-available``,
+        ``tool-output-available`` / ``tool-output-error``, and final
+        ``text-*``) as each round executes, while mirroring reasoning to
+        the sketch activity feed.
         """
         # Extend the system prompt with the tool instructions + sketch info.
         # NOTE: describe_context() does sync DB/Neo4j work. It runs in a
@@ -478,40 +517,74 @@ class ChatService(BaseService):
 
         # A new chat message is a manual start: clear any stop flag
         # left by an earlier "stop all AI work" so this conversation
-        # can work. The loop re-checks the flag every round, so a
-        # stop pressed mid-conversation still halts it.
+        # can work. The loop re-checks the flag every round and before
+        # every individual tool call, so stop halts it promptly.
         await asyncio.to_thread(_clear_stop_for_executor, tool_executor)
 
         final_text: Optional[str] = None
         for _round in range(MAX_TOOL_ROUNDS):
             if await asyncio.to_thread(_stop_requested_for_executor, tool_executor):
                 final_text = (
-                    "Stopped: AI work on this sketch was halted from "
-                    "the Activity panel, so I stopped before running "
-                    "more tools. Send a new message when you want me "
-                    "to continue."
+                    "Stopped: AI work on this sketch was halted, so I stopped "
+                    "before running more tools. Send a new message when you "
+                    "want me to continue."
                 )
                 break
+
+            reasoning_id = f"reason-{_round + 1}-{uuid4().hex[:8]}"
+            yield (
+                f"data: {json.dumps({'type': 'reasoning-start', 'id': reasoning_id})}\n\n",
+                "",
+            )
+            yield (
+                f"data: {json.dumps({'type': 'reasoning-delta', 'id': reasoning_id, 'delta': f'Step {_round + 1}: '})}\n\n",
+                "",
+            )
+
             try:
                 result = await complete_with_tools(tool_messages, CHAT_TOOL_SCHEMAS)
             except Exception as exc:  # noqa: BLE001 - FLM NPU flakiness: retry once
                 print(f"[chat-tools] LLM tool call failed, retrying once: {exc}")
+                yield (
+                    f"data: {json.dumps({'type': 'reasoning-delta', 'id': reasoning_id, 'delta': 'Retrying LLM call... '})}\n\n",
+                    "",
+                )
                 await asyncio.sleep(5)
                 result = await complete_with_tools(tool_messages, CHAT_TOOL_SCHEMAS)
 
+            narration = str(result.get("content") or "").strip()
             tool_calls = result.get("tool_calls")
+            if narration and tool_calls:
+                await asyncio.to_thread(
+                    _record_reasoning, tool_executor, narration, _round + 1
+                )
+                yield (
+                    f"data: {json.dumps({'type': 'reasoning-delta', 'id': reasoning_id, 'delta': narration})}\n\n",
+                    "",
+                )
+            elif tool_calls:
+                names = ", ".join(
+                    str((c.get("function") or {}).get("name") or "")
+                    for c in tool_calls
+                )
+                yield (
+                    f"data: {json.dumps({'type': 'reasoning-delta', 'id': reasoning_id, 'delta': f'Running {names}'})}\n\n",
+                    "",
+                )
+            else:
+                yield (
+                    f"data: {json.dumps({'type': 'reasoning-delta', 'id': reasoning_id, 'delta': 'Preparing final answer.'})}\n\n",
+                    "",
+                )
+            yield (
+                f"data: {json.dumps({'type': 'reasoning-end', 'id': reasoning_id})}\n\n",
+                "",
+            )
+
             if not tool_calls:
                 final_text = result.get("content") or ""
                 break
 
-            # The model's between-round narration is its visible
-            # reasoning: mirror it to the activity feed so the
-            # investigator can follow what it is doing and why.
-            narration = str(result.get("content") or "").strip()
-            if narration:
-                await asyncio.to_thread(
-                    _record_reasoning, tool_executor, narration, _round + 1
-                )
             tool_messages.append(
                 LLMChatMessage(
                     role=MessageRole.ASSISTANT,
@@ -520,15 +593,67 @@ class ChatService(BaseService):
                 )
             )
             for call in tool_calls:
+                if await asyncio.to_thread(_stop_requested_for_executor, tool_executor):
+                    final_text = (
+                        "Stopped: AI work on this sketch was halted before "
+                        "running the next tool."
+                    )
+                    break
+
                 function = call.get("function", {})
+                fn_name = str(function.get("name", "") or "")
+                raw_args = function.get("arguments", "{}")
+                call_id = str(call.get("id") or uuid4())
+                try:
+                    parsed_args = (
+                        json.loads(raw_args)
+                        if isinstance(raw_args, str)
+                        else raw_args
+                    )
+                except Exception:
+                    parsed_args = {"raw": str(raw_args)}
+
+                yield (
+                    f"data: {json.dumps({'type': 'tool-input-available', 'toolCallId': call_id, 'toolName': fn_name, 'input': parsed_args, 'providerExecuted': True})}\n\n",
+                    "",
+                )
+
                 # Blocking I/O (HTTP to the host API, Neo4j, time.sleep
                 # polling) must not run on the event loop thread: tools
                 # that call back into this API would deadlock against it.
                 tool_result = await asyncio.to_thread(
                     tool_executor.execute,
-                    function.get("name", ""),
-                    function.get("arguments", "{}"),
+                    fn_name,
+                    raw_args,
                 )
+                try:
+                    parsed_out = (
+                        json.loads(tool_result)
+                        if isinstance(tool_result, str)
+                        else tool_result
+                    )
+                except Exception:
+                    parsed_out = {"summary": str(tool_result)[:500]}
+
+                is_stopped_out = (
+                    isinstance(parsed_out, dict)
+                    and parsed_out.get("status") == "stopped"
+                )
+                if (
+                    isinstance(parsed_out, dict)
+                    and parsed_out.get("error")
+                    and not is_stopped_out
+                ):
+                    yield (
+                        f"data: {json.dumps({'type': 'tool-output-error', 'toolCallId': call_id, 'errorText': str(parsed_out['error']), 'providerExecuted': True})}\n\n",
+                        "",
+                    )
+                else:
+                    yield (
+                        f"data: {json.dumps({'type': 'tool-output-available', 'toolCallId': call_id, 'output': parsed_out, 'providerExecuted': True})}\n\n",
+                        "",
+                    )
+
                 tool_messages.append(
                     LLMChatMessage(
                         role=MessageRole.TOOL,
@@ -537,26 +662,73 @@ class ChatService(BaseService):
                     )
                 )
 
+                if is_stopped_out or await asyncio.to_thread(
+                    _stop_requested_for_executor, tool_executor
+                ):
+                    final_text = (
+                        "Stopped: AI work on this sketch was halted by the "
+                        "investigator."
+                    )
+                    break
+
+            if final_text is not None:
+                break
+
         if final_text is None:
-            # Model kept calling tools; ask it to summarize without tools.
-            tool_messages.append(
-                LLMChatMessage(
-                    role=MessageRole.USER,
-                    content=(
-                        "Summarize what you did with the tools and what you "
-                        "found, using only the tool results above."
-                    ),
-                )
-            )
-            try:
-                final_text = await provider.complete(tool_messages) or ""
-            except Exception as exc:  # noqa: BLE001 - last-resort fallback
-                print(f"[chat-tools] summary completion failed: {exc}")
+            if await asyncio.to_thread(_stop_requested_for_executor, tool_executor):
                 final_text = (
-                    "I ran the requested tools but could not produce a final "
-                    "summary. The tool results are in the server log."
+                    "Stopped: AI work on this sketch was halted before "
+                    "producing a final summary."
                 )
-        return final_text
+            else:
+                # Model kept calling tools; ask it to summarize without tools.
+                tool_messages.append(
+                    LLMChatMessage(
+                        role=MessageRole.USER,
+                        content=(
+                            "Summarize what you did with the tools and what you "
+                            "found, using only the tool results above."
+                        ),
+                    )
+                )
+                try:
+                    final_text = await provider.complete(tool_messages) or ""
+                except Exception as exc:  # noqa: BLE001 - last-resort fallback
+                    print(f"[chat-tools] summary completion failed: {exc}")
+                    final_text = (
+                        "I ran the requested tools but could not produce a final "
+                        "summary. The tool results are in the server log."
+                    )
+
+        yield (
+            f"data: {json.dumps({'type': 'text-start', 'id': text_id})}\n\n",
+            "",
+        )
+        for i in range(0, len(final_text), 200):
+            chunk = final_text[i : i + 200]
+            yield (
+                f"data: {json.dumps({'type': 'text-delta', 'id': text_id, 'delta': chunk})}\n\n",
+                chunk,
+            )
+        yield (
+            f"data: {json.dumps({'type': 'text-end', 'id': text_id})}\n\n",
+            "",
+        )
+
+    async def _run_tool_loop(
+        self,
+        llm_messages: List[LLMChatMessage],
+        provider: LLMProvider,
+        tool_executor: ChatToolExecutor,
+    ) -> str:
+        """Run the assistant's tool loop and return its final text answer."""
+        chunks: list[str] = []
+        async for _frame, text_chunk in self._stream_tool_loop(
+            llm_messages, provider, tool_executor, str(uuid4())
+        ):
+            if text_chunk:
+                chunks.append(text_chunk)
+        return "".join(chunks)
 
     async def stream_response(
         self,
@@ -570,43 +742,66 @@ class ChatService(BaseService):
         message_id = str(_uuid.uuid4())
         text_id = str(_uuid.uuid4())
         accumulated: list[str] = []
+        sketch_id = _executor_sketch_id(tool_executor) if tool_executor else None
 
-        yield f"data: {json.dumps({'type': 'start', 'messageId': message_id})}\n\n"
-        yield f"data: {json.dumps({'type': 'text-start', 'id': text_id})}\n\n"
+        start_packet: Dict[str, Any] = {
+            "type": "start",
+            "messageId": message_id,
+        }
+        if sketch_id:
+            start_packet["messageMetadata"] = {"sketchId": sketch_id}
+        yield f"data: {json.dumps(start_packet)}\n\n"
 
-        if tool_executor is not None and hasattr(provider, "complete_with_tools"):
-            # Tool-capable path: run the tool loop first (non-streaming),
-            # then stream the final answer as text deltas.
-            try:
-                final_text = await self._run_tool_loop(
-                    llm_messages, provider, tool_executor
-                )
-            except Exception as exc:  # noqa: BLE001 - fall back to plain chat
-                print(f"[chat-tools] tool loop failed, falling back: {exc}")
-                final_text = None
-            if final_text is not None:
-                for i in range(0, len(final_text), 200):
-                    chunk = final_text[i : i + 200]
-                    accumulated.append(chunk)
-                    yield (
-                        f"data: {json.dumps({'type': 'text-delta', 'id': text_id, 'delta': chunk})}\n\n"
-                    )
-                yield f"data: {json.dumps({'type': 'text-end', 'id': text_id})}\n\n"
-                yield f"data: {json.dumps({'type': 'finish'})}\n\n"
-                self.add_bot_message(chat_id, "".join(accumulated))
-                yield "data: [DONE]\n\n"
-                return
+        try:
+            if tool_executor is not None and hasattr(provider, "complete_with_tools"):
+                emitted_tool_frame = False
+                try:
+                    async for frame, chunk in self._stream_tool_loop(
+                        llm_messages, provider, tool_executor, text_id
+                    ):
+                        emitted_tool_frame = True
+                        if chunk:
+                            accumulated.append(chunk)
+                        yield frame
+                    yield f"data: {json.dumps({'type': 'finish'})}\n\n"
+                    self.add_bot_message(chat_id, "".join(accumulated))
+                    yield "data: [DONE]\n\n"
+                    return
+                except Exception as exc:  # noqa: BLE001 - fall back to plain chat
+                    print(f"[chat-tools] tool loop failed: {exc}")
+                    if emitted_tool_frame:
+                        err_text = (
+                            f"Error during tool execution: {exc}"
+                        )
+                        yield f"data: {json.dumps({'type': 'text-start', 'id': text_id})}\n\n"
+                        yield f"data: {json.dumps({'type': 'text-delta', 'id': text_id, 'delta': err_text})}\n\n"
+                        yield f"data: {json.dumps({'type': 'text-end', 'id': text_id})}\n\n"
+                        yield f"data: {json.dumps({'type': 'finish'})}\n\n"
+                        self.add_bot_message(
+                            chat_id, "".join(accumulated) or err_text
+                        )
+                        yield "data: [DONE]\n\n"
+                        return
 
-        async for token in provider.stream(llm_messages):
-            accumulated.append(token)
-            yield f"data: {json.dumps({'type': 'text-delta', 'id': text_id, 'delta': token})}\n\n"
+            yield f"data: {json.dumps({'type': 'text-start', 'id': text_id})}\n\n"
+            async for token in provider.stream(llm_messages):
+                accumulated.append(token)
+                yield f"data: {json.dumps({'type': 'text-delta', 'id': text_id, 'delta': token})}\n\n"
 
-        yield f"data: {json.dumps({'type': 'text-end', 'id': text_id})}\n\n"
-        yield f"data: {json.dumps({'type': 'finish'})}\n\n"
+            yield f"data: {json.dumps({'type': 'text-end', 'id': text_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'finish'})}\n\n"
 
-        self.add_bot_message(chat_id, "".join(accumulated))
+            self.add_bot_message(chat_id, "".join(accumulated))
 
-        yield "data: [DONE]\n\n"
+            yield "data: [DONE]\n\n"
+        except asyncio.CancelledError:
+            partial = "".join(accumulated).strip()
+            if partial:
+                try:
+                    self.add_bot_message(chat_id, partial)
+                except Exception:
+                    pass
+            raise
 
 
 def create_chat_service(db: Session) -> ChatService:

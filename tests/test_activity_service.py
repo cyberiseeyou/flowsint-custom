@@ -167,6 +167,29 @@ class _AuditRecorder:
         self.records.append(kwargs)
 
 
+
+def _install_guard_stubs() -> None:
+    """Graph stub + real ledger/guard modules (Track H1)."""
+    graph_types = types.ModuleType("flowsint_core.core.graph.types")
+    graph_types.node_props_dict = (  # type: ignore[attr-defined]
+        lambda node: dict(getattr(node, "nodeProperties", {}) or {})
+    )
+    sys.modules["flowsint_core.core.graph.types"] = graph_types
+    graph_pkg = sys.modules["flowsint_core.core.graph"]
+    graph_pkg.create_graph_service = (  # type: ignore[attr-defined]
+        lambda sketch_id=None, **kw: SimpleNamespace(
+            get_sketch_graph=lambda: SimpleNamespace(nodes=[])
+        )
+    )
+    _load_module(
+        "flowsint_core.core.services.run_ledger",
+        CORE / "services" / "run_ledger.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.execution_guard",
+        CORE / "services" / "execution_guard.py",
+    )
+
 def _install_stubs() -> Dict[str, types.ModuleType]:
     """Load the real activity/job modules with stubbed neighbors."""
     _package("flowsint_core")
@@ -215,6 +238,7 @@ def _install_stubs() -> Dict[str, types.ModuleType]:
     audit.create_audit_service = lambda db: _AuditRecorder(db)  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.audit_service"] = audit
 
+    _install_guard_stubs()
     activity = _load_module(
         "flowsint_core.core.services.activity_service",
         CORE / "services" / "activity_service.py",
@@ -279,6 +303,7 @@ class ActivityServiceTests(unittest.TestCase):
         exceptions = sys.modules["flowsint_core.core.services.exceptions"]
         exceptions.NotFoundError = _NotFoundError  # type: ignore[attr-defined]
         exceptions.PermissionDeniedError = _PermissionDeniedError  # type: ignore[attr-defined]
+        _install_guard_stubs()
         activity = _load_module(
             "flowsint_core.core.services.activity_service",
             CORE / "services" / "activity_service.py",

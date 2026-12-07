@@ -3236,12 +3236,15 @@ class ReviewService(SketchScopedService):
         last. Restricted people earn only a promotion step, and
         only at link strength >= 4; zero-link people earn nothing.
         Every enricher step is titled "Enrich {entity} —
-        {purpose}". An enricher that already succeeded (or is
-        queued/running) on a node is not re-suggested; incomplete
-        jobs contribute their suggested prerequisites; AI-review
-        recommendations merge in under the same phasing rules.
-        Failed jobs, merge candidates, and contradictions ride
-        along as decision steps (phase 0).
+        {purpose}". Under the no-rerun rule (Track H1) steps are
+        generated only from never-executed pairs: any execution
+        record settles a pair forever. Prerequisites suggested
+        by incomplete jobs surface as ordinary steps when they
+        have never executed (the incomplete pair itself never
+        reappears); AI-review recommendations merge in under the
+        same phasing rules. Failed jobs (latest job per pair),
+        merge candidates, and contradictions ride along as
+        decision steps (phase 0).
 
         Args:
             sketch_id: Sketch to analyze.
@@ -3392,17 +3395,15 @@ class ReviewService(SketchScopedService):
                 return (3, phase_label(3), None, [], owner_rank, relevance)
             return None
 
-        # Run ledger (Mat, 2026-12-02): a tool that already ran
-        # on a target with the same inputs is never re-suggested.
-        # Incomplete runs whose sources were checked/exhausted
-        # count as done; blocked runs surface as prerequisites;
-        # changed inputs re-eligible a run with a stated reason.
+        # Run ledger (Mat, 2026-12-07, Track H1): a pair with
+        # ANY execution record is settled forever and is never
+        # re-suggested — no fingerprint re-eligibility, no
+        # prerequisite re-qualification. Next steps are generated
+        # only from never-executed pairs. Failed pairs surface
+        # once as investigator retry steps (see _review_steps);
+        # prerequisites suggested by incomplete runs surface as
+        # ordinary steps on their own merits.
         from .run_ledger import (
-            STATE_ACTIVE,
-            STATE_BLOCKED,
-            STATE_DONE,
-            STATE_FAILED,
-            STATE_RERUN,
             build_ledger,
             canonical_uuid_map,
             resolve_canonical,
@@ -3431,26 +3432,14 @@ class ReviewService(SketchScopedService):
             detail: str,
         ) -> None:
             """Queue one step reason, merging duplicates per node."""
-            entry = ledger_for(enricher, node)
-            if entry is not None:
-                if entry.state in (STATE_DONE, STATE_ACTIVE, STATE_FAILED):
-                    # Done/active never re-suggest; failed runs
-                    # surface once as retry steps (phase 0).
-                    return
-                if entry.state == STATE_BLOCKED:
-                    # The prerequisite steps carry this pair.
-                    return
-                if entry.state == STATE_RERUN:
-                    title = title.replace("Enrich ", "Re-run ", 1)
-                    detail = (
-                        f"Re-run justified: "
-                        f"{entry.rerun_justification or 'inputs changed'} "
-                        f"(last run {str(entry.finished_at or '')[:10]}). "
-                        + detail
-                    )
+            if ledger_for(enricher, node) is not None:
+                # Executed pair: settled forever (H1). Failed
+                # pairs surface once as investigator retry
+                # steps; nothing re-offers the pair itself.
+                return
             key = (enricher, node.uuid or node.id or "")
             pending_entry = pending.setdefault(
-                key, {"node": node, "reasons": [], "ledger": entry}
+                key, {"node": node, "reasons": []}
             )
             pending_entry["reasons"].append((order, priority, title, detail))
 
@@ -3507,10 +3496,12 @@ class ReviewService(SketchScopedService):
             ):
                 add_reason(enricher, node, order, priority, title, detail)
 
-        # Blocked ledger pairs: prerequisite steps become steps
-        # under the target's phase, carrying the blocking reason.
+        # Prerequisites suggested by incomplete runs become
+        # ordinary steps under the target's phase when they have
+        # never executed. The incomplete pair itself stays
+        # settled: running a prerequisite never re-offers it.
         for enricher, node, priority, title, detail in (
-            self._incomplete_prerequisites(jobs, node_by_uuid, ledger)
+            self._prerequisite_steps(jobs, node_by_uuid, ledger)
         ):
             if phase_for(node) is None:
                 continue
@@ -3596,24 +3587,6 @@ class ReviewService(SketchScopedService):
                 "phase_label": label_text,
                 "link_strength": score,
                 "link_evidence": evidence,
-                # Ledger transparency (additive): why this run is
-                # eligible despite any prior run on the target.
-                "rerun_justification": (
-                    entry["ledger"].rerun_justification
-                    if entry.get("ledger") is not None
-                    and entry["ledger"].state == "rerun"
-                    else None
-                ),
-                "last_run_at": (
-                    entry["ledger"].finished_at
-                    if entry.get("ledger") is not None else None
-                ),
-                "blocked_by": (
-                    entry["ledger"].blocking
-                    if entry.get("ledger") is not None
-                    and entry["ledger"].state == "blocked"
-                    else None
-                ),
             }
             steps.append(step)
             sort_keys[step["id"]] = (
@@ -3741,15 +3714,33 @@ class ReviewService(SketchScopedService):
                 step["title"],
             )
 
-        # Uniform step contract: every step carries the ledger
-        # fields (None when not applicable) so API consumers see
-        # one shape regardless of step kind.
-        for step in steps:
-            step.setdefault("rerun_justification", None)
-            step.setdefault("last_run_at", None)
-            step.setdefault("blocked_by", None)
         steps.sort(key=lambda s: sort_keys[s["id"]])
         return steps[:_MAX_NEXT_STEPS]
+
+    def executed_enrichers(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        node_uuid: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Executed (settled) enricher pairs for UI marking.
+
+        Args:
+            sketch_id: Sketch to read.
+            user_id: Requesting user (permission-checked for read).
+            node_uuid: Restrict to one node's pairs when given
+                (merge aliases resolve to the canonical node).
+
+        Returns:
+            Rows with enricher, target uuid/label/element id,
+            last status, last run time, job id, run count, and
+            ``retryable`` (latest job failed — investigator
+            retry only).
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["read"])
+        from .execution_guard import executed_enrichers as _executed
+
+        return _executed(self._db, sketch_id, node_uuid=node_uuid)
 
     def _person_tool_reasons(
         self,
@@ -4229,41 +4220,57 @@ class ReviewService(SketchScopedService):
             ))
         return reasons
 
-    def _incomplete_prerequisites(
+    def _prerequisite_steps(
         self,
         jobs: List[Any],
         node_by_uuid: Dict[str, Any],
         ledger: Optional[Dict[Tuple[str, str], Any]] = None,
     ) -> List[Tuple[str, Any, int, str, str]]:
-        """Prerequisite steps for ledger-blocked (enricher, target) pairs.
+        """Ordinary steps for prerequisites of incomplete runs.
 
-        A blocked pair ran incomplete with unchecked sources and
-        a named prerequisite has not run yet. Each pending
-        prerequisite becomes a step on the target node carrying
-        the blocking reason, so the investigator sees what the
-        prerequisite unlocks instead of a bare re-run suggestion
-        for the blocked tool itself.
+        Under the no-rerun rule (Track H1) an incomplete pair is
+        settled: it never reappears, and running a prerequisite
+        never unlocks a re-run of the original. A prerequisite
+        tool the incomplete run suggested is still worth running
+        on its own merits when it has never executed on the
+        target (e.g. email discovery after photo collection
+        could not check Gravatar), so each never-executed
+        prerequisite becomes a normal step carrying that context.
 
         Args:
             jobs: Enrichment jobs for the sketch (newest first).
             node_by_uuid: Graph nodes indexed by durable uuid.
-            ledger: Run ledger from ``run_ledger.build_ledger``;
-                when omitted, falls back to raw incomplete jobs.
+            ledger: Run ledger from ``run_ledger.build_ledger``.
 
         Returns:
             (enricher, node, priority, title, detail) tuples.
         """
-        from .run_ledger import STATE_BLOCKED, STATE_DONE
-
         reasons: List[Tuple[str, Any, int, str, str]] = []
         seen: Set[Tuple[str, str]] = set()
         if ledger is None:
             ledger = {}
-        for (blocked_enricher, target), entry in sorted(ledger.items()):
-            if entry.state != STATE_BLOCKED:
+        jobs_by_id = {
+            str(getattr(j, "id", "")): j for j in jobs
+        }
+        for (original_enricher, target), entry in sorted(ledger.items()):
+            if entry.last_status != "incomplete":
                 continue
             node = node_by_uuid.get(target)
             if node is None:
+                continue
+            original_job = jobs_by_id.get(entry.last_job_id or "")
+            outcome = (
+                getattr(original_job, "outcome", None) or {}
+                if original_job is not None else {}
+            )
+            if not isinstance(outcome, dict):
+                continue
+            prerequisites = [
+                str(p)
+                for p in (outcome.get("suggested_prerequisites") or [])
+                if str(p) and str(p) != original_enricher
+            ]
+            if not prerequisites:
                 continue
             props = _node_props(node)
             label = str(
@@ -4271,28 +4278,13 @@ class ReviewService(SketchScopedService):
             )
             goal = (
                 "photo collection"
-                if blocked_enricher == "individual_to_photos"
-                else blocked_enricher
+                if original_enricher == "individual_to_photos"
+                else original_enricher
             )
-            # Pending prerequisites are the ones not ledger-done.
-            blocked_job = next(
-                (
-                    j for j in jobs
-                    if str(getattr(j, "id", "")) == (entry.last_job_id or "")
-                ),
-                None,
-            )
-            outcome = (
-                getattr(blocked_job, "outcome", None) or {}
-                if blocked_job is not None else {}
-            )
-            prerequisites = [
-                str(p)
-                for p in (outcome.get("suggested_prerequisites") or [])
-            ]
+            unchecked = ", ".join(entry.unchecked_sources[:4])
             for enricher in prerequisites:
-                prereq_entry = ledger.get((enricher, target))
-                if prereq_entry is not None and prereq_entry.state == STATE_DONE:
+                if (enricher, target) in ledger:
+                    # Prerequisite already executed: settled too.
                     continue
                 key = (enricher, target)
                 if key in seen:
@@ -4300,11 +4292,17 @@ class ReviewService(SketchScopedService):
                 seen.add(key)
                 title = enrich_title(enricher, label)
                 detail = (
-                    f"Prerequisite for {goal}. Blocked: "
-                    f"{entry.blocking or 'sources unchecked'}"
+                    f"Suggested after {goal} ended incomplete"
+                    + (f" (not checked: {unchecked})" if unchecked else "")
+                    + f". {original_enricher} is settled and will "
+                    "not re-run; run this tool on its own merits "
+                    "if its data is still needed."
                 )
                 reasons.append((enricher, node, 2, title, detail[:300]))
         return reasons
+
+    # Pre-H1 name; kept so older callers keep working.
+    _incomplete_prerequisites = _prerequisite_steps
 
     def _document_markers(
         self,
@@ -4393,7 +4391,33 @@ class ReviewService(SketchScopedService):
                 "link_evidence": info[3],
             }
 
-        failed = [j for j in jobs if _enum_value(j.status) == "failed"]
+        # Investigator retry steps (Track H1): only a pair whose
+        # LATEST job failed earns one — a failed job superseded
+        # by a successful retry (or any later job) is history,
+        # not an open action. Retry is investigator-only; the
+        # step's retry_job action is executed from the UI, never
+        # by the AI.
+        from .run_ledger import build_ledger as _build_ledger
+
+        _nodes = {
+            uuid_: {
+                "label": getattr(n, "nodeLabel", "") or "",
+                "type": _effective_node_type(n),
+                "props": _node_props(n),
+            }
+            for uuid_, n in node_by_uuid.items()
+        }
+        _ledger = _build_ledger(jobs, _nodes, [])
+        latest_failed_ids = {
+            entry.last_job_id
+            for entry in _ledger.values()
+            if entry.last_status == "failed" and entry.last_job_id
+        }
+        failed = [
+            j for j in jobs
+            if _enum_value(j.status) == "failed"
+            and str(j.id) in latest_failed_ids
+        ]
         for job in failed[:_MAX_FAILED_JOB_STEPS]:
             targets = list(job.target_node_uuids or [])
             node = node_by_uuid.get(targets[0]) if targets else None
@@ -4406,7 +4430,11 @@ class ReviewService(SketchScopedService):
                 "id": _step_id("retry_failed_job", str(job.id), job.enricher_name),
                 "kind": "retry_failed_job",
                 "title": f"Retry {job.enricher_name}",
-                "detail": (job.error or "The last run failed.")[:200],
+                "detail": (
+                    (job.error or "The last run failed.")[:200]
+                    + " Investigator-only retry of a failed job; "
+                    "the pair stays settled for AI/next steps."
+                ),
                 "priority": 2,
                 "enricher": job.enricher_name,
                 "node_id": node.id if node is not None else None,

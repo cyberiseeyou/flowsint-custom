@@ -264,11 +264,40 @@ export interface Observation {
   created_at: string
 }
 
+/** One executed (enricher, target) pair — settled forever (no-rerun rule). */
+export interface ExecutedEnricher {
+  enricher: string
+  target_uuid: string
+  target_element_id: string | null
+  target_label: string
+  state: 'executed'
+  last_status: string | null
+  last_run_at: string | null
+  job_id: string | null
+  run_count: number
+  /** True only when the latest job failed (investigator may retry). */
+  retryable: boolean
+  unchecked_sources: string[]
+}
+
 const base = (sketchId: string) => `/api/sketches/${sketchId}`
 
 export const investigationRecordsService = {
   listJobs: async (sketchId: string, limit = 50): Promise<EnrichmentJob[]> => {
     return fetchWithAuth(`${base(sketchId)}/jobs?limit=${limit}`, { method: 'GET' })
+  },
+  listExecutedEnrichers: async (
+    sketchId: string
+  ): Promise<{ executed: ExecutedEnricher[]; count: number }> => {
+    return fetchWithAuth(`${base(sketchId)}/executed-enrichers`, { method: 'GET' })
+  },
+  listNodeExecutedEnrichers: async (
+    sketchId: string,
+    nodeUuid: string
+  ): Promise<{ executed: ExecutedEnricher[]; count: number }> => {
+    return fetchWithAuth(`${base(sketchId)}/nodes/${nodeUuid}/executed-enrichers`, {
+      method: 'GET'
+    })
   },
   retryJob: async (
     sketchId: string,

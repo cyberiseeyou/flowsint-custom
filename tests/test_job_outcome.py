@@ -74,11 +74,21 @@ class _BaseService:
 
 
 class _FakeJobRepo:
-    """In-memory EnrichmentJobRepository double."""
+    """In-memory EnrichmentJobRepository double (shared store).
 
-    def __init__(self, status_enum: Any) -> None:
+    The store is class-level so the no-rerun guard's fresh
+    repository instance sees the jobs the service created.
+    """
+
+    _shared_jobs: Dict[uuid.UUID, Any] = {}
+
+    def __init__(self, status_enum: Any = None) -> None:
         self._status_enum = status_enum
-        self.jobs: Dict[uuid.UUID, Any] = {}
+        self.jobs = _FakeJobRepo._shared_jobs
+
+    @classmethod
+    def reset(cls) -> None:
+        cls._shared_jobs.clear()
 
     def add(self, job: Any) -> None:
         if getattr(job, "id", None) is None:
@@ -159,6 +169,29 @@ def _install_job_service_stubs() -> types.ModuleType:
     activity.is_stop_requested = lambda *a, **kw: False  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.activity_service"] = activity
 
+    graph_types = types.ModuleType("flowsint_core.core.graph.types")
+    graph_types.node_props_dict = (  # type: ignore[attr-defined]
+        lambda node: dict(getattr(node, "nodeProperties", {}) or {})
+    )
+    sys.modules["flowsint_core.core.graph.types"] = graph_types
+
+    graph_pkg = sys.modules["flowsint_core.core.graph"]
+    graph_pkg.create_graph_service = (  # type: ignore[attr-defined]
+        lambda sketch_id=None, **kw: SimpleNamespace(
+            get_sketch_graph=lambda: SimpleNamespace(nodes=[])
+        )
+    )
+
+    # No-rerun guard (Track H1): real ledger + guard modules.
+    _load_module(
+        "flowsint_core.core.services.run_ledger",
+        CORE / "services" / "run_ledger.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.execution_guard",
+        CORE / "services" / "execution_guard.py",
+    )
+
     service = _load_module(
         "flowsint_core.core.services.enrichment_job_service",
         CORE / "services" / "enrichment_job_service.py",
@@ -174,6 +207,7 @@ EnrichmentJobStatus = job_service_module._test_enums.EnrichmentJobStatus
 
 def _make_service() -> Any:
     """Build an EnrichmentJobService wired to fakes."""
+    _FakeJobRepo.reset()
     audit = _AuditRecorder()
     service = job_service_module.EnrichmentJobService(
         db=None,
@@ -238,7 +272,9 @@ class MarkIncompleteTests(unittest.TestCase):
         service = _make_service()
         self.assertIsNone(service.mark_incomplete("nope", OUTCOME))
 
-    def test_incomplete_job_does_not_block_relaunch(self) -> None:
+    def test_incomplete_job_blocks_relaunch(self) -> None:
+        # No-rerun rule (Track H1): an incomplete job settles
+        # the pair; create_job refuses with already_executed.
         service = _make_service()
         sketch_id = uuid.uuid4()
         job = service.create_job(
@@ -246,10 +282,49 @@ class MarkIncompleteTests(unittest.TestCase):
         )
         service.attach_task(job.id, "task-123")
         service.mark_incomplete("task-123", OUTCOME)
-        relaunched = service.create_job(
-            sketch_id, "individual_to_photos", ["node-uuid-1"]
+        guard = sys.modules["flowsint_core.core.services.execution_guard"]
+        with self.assertRaises(guard.AlreadyExecutedError) as ctx:
+            service.create_job(
+                sketch_id, "individual_to_photos", ["node-uuid-1"]
+            )
+        self.assertEqual(ctx.exception.payload["status"], "already_executed")
+        self.assertEqual(ctx.exception.payload["last_status"], "incomplete")
+        self.assertFalse(ctx.exception.payload["retryable"])
+
+    def test_failed_job_retry_via_retry_of(self) -> None:
+        service = _make_service()
+        sketch_id = uuid.uuid4()
+        job = service.create_job(
+            sketch_id, "individual_to_tps", ["node-uuid-1"]
         )
-        self.assertNotEqual(relaunched.id, job.id)
+        service.attach_task(job.id, "task-123")
+        service.mark_failed("task-123", "boom")
+        retried = service.create_job(
+            sketch_id, "individual_to_tps", ["node-uuid-1"],
+            retry_of=job.id,
+        )
+        self.assertNotEqual(retried.id, job.id)
+        # The pair stays settled for ordinary launches.
+        guard = sys.modules["flowsint_core.core.services.execution_guard"]
+        with self.assertRaises(guard.AlreadyExecutedError):
+            service.create_job(
+                sketch_id, "individual_to_tps", ["node-uuid-1"]
+            )
+
+    def test_non_failed_retry_refused(self) -> None:
+        service = _make_service()
+        sketch_id = uuid.uuid4()
+        job = service.create_job(
+            sketch_id, "individual_to_tps", ["node-uuid-1"]
+        )
+        service.attach_task(job.id, "task-123")
+        service.mark_succeeded("task-123", records_returned=1)
+        guard = sys.modules["flowsint_core.core.services.execution_guard"]
+        with self.assertRaises(guard.RetryNotAllowedError):
+            service.create_job(
+                sketch_id, "individual_to_tps", ["node-uuid-1"],
+                retry_of=job.id,
+            )
 
     def test_mark_succeeded_unchanged(self) -> None:
         service = _make_service()

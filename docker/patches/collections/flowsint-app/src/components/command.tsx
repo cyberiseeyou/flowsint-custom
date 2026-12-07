@@ -328,6 +328,35 @@ export function Command() {
     }
   })
 
+  const buildDossier = runAction(async () => {
+    if (!sketchCtx) return
+    const toastId = toast.loading('Building LLM dossier from sketch facts…')
+    try {
+      const dossier = await analysisService.buildDossier(
+        sketchCtx.investigationId,
+        sketchCtx.sketchId
+      )
+      queryClient.invalidateQueries({
+        queryKey: [sketchCtx.investigationId, 'analyses']
+      })
+      toast.success('Dossier built. Hypotheses are citation-validated; no edges created.', {
+        id: toastId
+      })
+      navigate({
+        to: '/dashboard/investigations/$investigationId/$type/$id',
+        params: {
+          investigationId: sketchCtx.investigationId,
+          type: 'analysis',
+          id: dossier.id
+        }
+      })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to build dossier.', {
+        id: toastId
+      })
+    }
+  })
+
   const exportToObsidian = runAction(async () => {
     if (!sketchCtx) return
     const toastId = toast.loading('Exporting sketch to Obsidian notes…')
@@ -385,6 +414,7 @@ export function Command() {
       .slice(0, 5)
     if (launchable.length === 0) return toast.info('No launchable next steps right now.')
     let launched = 0
+    let alreadyExecuted = 0
     for (const step of launchable) {
       try {
         await enricherService.launch(
@@ -392,14 +422,24 @@ export function Command() {
           JSON.stringify({ node_ids: [step.nodeId], sketch_id: sketchCtx.sketchId })
         )
         launched++
-      } catch {
-        // Keep going; summary reports the count that launched.
+      } catch (error) {
+        // No-rerun guard refusals are expected skips, not failures.
+        if (
+          error instanceof Error &&
+          error.message.toLowerCase().includes('already executed')
+        ) {
+          alreadyExecuted++
+        }
+        // Keep going; summary reports the counts.
       }
     }
     toast.success(
       launched === launchable.length
         ? `Launched ${launched} Phase ${currentPhase} enricher${launched === 1 ? '' : 's'}.`
-        : `Launched ${launched} of ${launchable.length} Phase ${currentPhase} enrichers.`
+        : `Launched ${launched} of ${launchable.length} Phase ${currentPhase} enrichers` +
+            (alreadyExecuted > 0
+              ? ` (${alreadyExecuted} already executed — settled, not re-run).`
+              : '.')
     )
   })
 
@@ -818,13 +858,13 @@ export function Command() {
                   </div>
                 </CommandItem>
                 <CommandItem
-                  value="build dossier subject"
-                  keywords={['dossier', 'report', 'subject', 'profile']}
-                  onSelect={launchOnSubject('individual_to_dossier', 'Dossier builder')}
+                  value="build dossier subject llm"
+                  keywords={['dossier', 'report', 'subject', 'profile', 'llm', 'ai']}
+                  onSelect={buildDossier}
                 >
                   <div className="flex items-center gap-2">
                     <FileText className="h-4 w-4" />
-                    <span>Build dossier</span>
+                    <span>Build dossier (LLM)</span>
                   </div>
                 </CommandItem>
                 <CommandItem

@@ -18,6 +18,10 @@ import { useLaunchFlow } from '@/hooks/use-launch-flow'
 import { formatDistanceToNow } from 'date-fns'
 import { useQuery } from '@tanstack/react-query'
 import { enricherService } from '@/api/enricher-service'
+import {
+  investigationRecordsService,
+  type ExecutedEnricher
+} from '@/api/investigation-records-service'
 import { flowService } from '@/api/flow-service'
 import { Link, useParams } from '@tanstack/react-router'
 import { capitalizeFirstLetter } from '@/lib/utils'
@@ -90,6 +94,22 @@ const LaunchEnricherOrFlowPanel = memo(
       queryKey: ['enrichers', type],
       queryFn: () => enricherService.get(capitalizeFirstLetter(type))
     })
+
+    // No-rerun rule: pairs with any execution record are
+    // settled forever. Executed enrichers for the selected
+    // node(s) render disabled with their last status/date.
+    const { data: executedData } = useQuery({
+      queryKey: ['executed-enrichers', sketch_id],
+      queryFn: () =>
+        investigationRecordsService.listExecutedEnrichers(sketch_id as string),
+      enabled: !!sketch_id && isOpen
+    })
+    const executedByEnricher = new Map<string, ExecutedEnricher>()
+    for (const row of executedData?.executed ?? []) {
+      if (row.target_element_id && values.includes(row.target_element_id)) {
+        executedByEnricher.set(row.enricher, row)
+      }
+    }
 
     const { data: flows, isLoading: isLoadingFlows } = useQuery({
       queryKey: ['flows', type],
@@ -235,22 +255,59 @@ const LaunchEnricherOrFlowPanel = memo(
                         </Card>
                       ))
                     ) : filteredEnrichers.length > 0 ? (
-                      filteredEnrichers.map((enricher: Enricher) => (
+                      filteredEnrichers.map((enricher: Enricher) => {
+                        const executedRow = executedByEnricher.get(enricher.name)
+                        const executedDate = executedRow?.last_run_at
+                          ? new Date(executedRow.last_run_at).toLocaleDateString()
+                          : null
+                        return (
                         <Card
                           key={enricher.name}
-                          className={`cursor-pointer border py-1 transition-all ${selectedEnricher &&
+                          className={`border py-1 transition-all ${executedRow
+                            ? 'opacity-60 cursor-not-allowed'
+                            : 'cursor-pointer'
+                            } ${selectedEnricher &&
                             'name' in selectedEnricher &&
                             selectedEnricher.name === enricher.name
                             ? 'border-primary bg-primary/5'
-                            : 'hover:border-primary/50'
+                            : executedRow
+                              ? ''
+                              : 'hover:border-primary/50'
                             }`}
-                          onClick={() => handleSelectEnricher(enricher)}
+                          title={
+                            executedRow
+                              ? executedRow.retryable
+                                ? 'Already executed and failed — retry from Review/Activity. Executed pairs never re-run.'
+                                : 'Already executed — executed pairs never re-run (no-rerun rule).'
+                              : undefined
+                          }
+                          onClick={() => {
+                            if (!executedRow) handleSelectEnricher(enricher)
+                          }}
                         >
                           <CardHeader className="p-4">
                             <div className="flex flex-col space-y-4">
                               <div className="flex items-center gap-3">
-                                <RadioGroupItem value={enricher.name} id={enricher.name} />
+                                <RadioGroupItem
+                                  value={enricher.name}
+                                  id={enricher.name}
+                                  disabled={!!executedRow}
+                                />
                                 <CardTitle className="text-base">{enricher.name}</CardTitle>
+                                {executedRow && (
+                                  <Badge
+                                    variant="outline"
+                                    className={
+                                      executedRow.retryable
+                                        ? 'border-destructive/50 text-destructive'
+                                        : 'border-muted-foreground/40 text-muted-foreground'
+                                    }
+                                  >
+                                    {executedRow.retryable
+                                      ? `Failed${executedDate ? ` ${executedDate}` : ''} — retry from Review`
+                                      : `Executed${executedDate ? ` ${executedDate}` : ''} · ${executedRow.last_status ?? 'recorded'}`}
+                                  </Badge>
+                                )}
                                 {enricher.inherited_via && (
                                   <span
                                     className="inline-flex items-center rounded-full border border-primary/30 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary"
@@ -271,7 +328,8 @@ const LaunchEnricherOrFlowPanel = memo(
                             </div>
                           </CardHeader>
                         </Card>
-                      ))
+                        )
+                      })
                     ) : (
                       <div className="p-8 text-center space-y-6">
                         <div className="flex justify-center">
@@ -457,7 +515,12 @@ const LaunchEnricherOrFlowPanel = memo(
               </Button>
               <Button
                 onClick={handleLaunchPanel}
-                disabled={!selectedEnricher}
+                disabled={
+                  !selectedEnricher ||
+                  (activeTab === 'enrichers' &&
+                    'name' in selectedEnricher &&
+                    executedByEnricher.has(selectedEnricher.name))
+                }
                 className="bg-gradient-to-r from-primary to-primary/80 hover:from-primary/90 hover:to-primary"
               >
                 Launch enricher

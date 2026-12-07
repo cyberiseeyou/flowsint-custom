@@ -10,6 +10,7 @@ import {
   Trash2,
   ChevronDown,
   ChevronsRight,
+  Download,
   ExternalLink,
   Link2,
   MoreVertical,
@@ -546,6 +547,26 @@ export const AnalysisEditor = ({
                     {analysis && (
                       <>
                         <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          onClick={async () => {
+                            try {
+                              await analysisService.downloadMarkdown(
+                                analysis.id,
+                                analysis.title
+                              )
+                              toast.success('Markdown downloaded.')
+                            } catch (error) {
+                              toast.error(
+                                error instanceof Error
+                                  ? error.message
+                                  : 'Failed to download Markdown.'
+                              )
+                            }
+                          }}
+                        >
+                          <Download className="w-4 h-4 mr-2" strokeWidth={1.5} />
+                          Download Markdown
+                        </DropdownMenuItem>
                         <DropdownMenuItem
                           onClick={deleteAnalysis}
                           disabled={deleteMutation.isPending}

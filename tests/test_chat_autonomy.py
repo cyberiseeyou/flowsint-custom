@@ -425,7 +425,8 @@ def test_run_enricher_no_longer_returns_approval_required() -> None:
         "flowsint_core.core.services.type_registry_service"
     )
     registry_mod.create_type_registry_service = lambda db: _types.SimpleNamespace(
-        build_type_resolver=lambda uid: None
+        build_type_resolver=lambda uid: None,
+        build_graph_type_resolver=lambda uid: None,
     )
     services_mod = _types.ModuleType("flowsint_core.core.services")
 
@@ -437,6 +438,20 @@ def test_run_enricher_no_longer_returns_approval_required() -> None:
         create_job=lambda *a, **k: _Job(),
         attach_task=lambda *a, **k: None,
     )
+    ledger_mod = _types.ModuleType(
+        "flowsint_core.core.services.run_ledger"
+    )
+    ledger_mod.resolve_canonical = (  # type: ignore[attr-defined]
+        lambda uuid_, aliases: uuid_
+    )
+    activity_mod = _types.ModuleType(
+        "flowsint_core.core.services.activity_service"
+    )
+    activity_mod.is_stop_requested = (  # type: ignore[attr-defined]
+        lambda sketch_id, db=None: False
+    )
+    # Nothing executed yet: the no-rerun guard passes.
+    executor._run_ledger = lambda: ({}, {}, {})  # type: ignore[method-assign]
     core_mod = _types.ModuleType("flowsint_core.core")
     root_mod = _types.ModuleType("flowsint_core")
     saved = {}
@@ -447,6 +462,8 @@ def test_run_enricher_no_longer_returns_approval_required() -> None:
         "flowsint_core.core.graph": graph_mod,
         "flowsint_core.core.services": services_mod,
         "flowsint_core.core.services.type_registry_service": registry_mod,
+        "flowsint_core.core.services.run_ledger": ledger_mod,
+        "flowsint_core.core.services.activity_service": activity_mod,
     }.items():
         saved[name] = sys.modules.get(name)
         sys.modules[name] = mod
@@ -554,7 +571,8 @@ def test_run_enrichers_sequential_results_and_counts() -> None:
     executor = make_executor(family_graph())
     calls: List[str] = []
 
-    def fake_run(enricher_name: str, node_id: str, approved: bool = False):
+    def fake_run(enricher_name: str, node_id: str, approved: bool = False,
+                 force: bool = False):
         calls.append(node_id)
         if node_id == "wife":
             raise ValueError("enrichment is blocked for 'Jenny Doe'")
@@ -568,9 +586,89 @@ def test_run_enrichers_sequential_results_and_counts() -> None:
     ])
     assert calls == ["subj", "wife", "mom"]  # sequential, batch not aborted
     assert result["requested"] == 3
-    assert result["counts"] == {"completed": 2, "running": 0, "failed": 0, "error": 1}
+    assert result["counts"] == {
+        "completed": 2, "running": 0, "failed": 0, "error": 1,
+        "already_executed": 0,
+    }
     assert result["status"] == "partial"
     assert result["results"][1]["status"] == "error"
+
+
+def test_run_enricher_refuses_duplicate_via_ledger() -> None:
+    """Track H1: any executed pair is refused; force never overrides."""
+    import types as _types
+
+    executor = make_executor(family_graph())
+    node = executor._find_node("subj")
+    node_uuid = str(node.get("uuid") or "")
+
+    ledger_mod = _types.ModuleType("flowsint_core.core.services.run_ledger")
+
+    class _Entry:
+        enricher = "individual_to_tps"
+        target_uuid = node_uuid
+        state = "executed"
+        last_status = "failed"
+        last_run_at = "2026-12-01T10:05:00+00:00"
+        last_job_id = "job-1"
+        run_count = 1
+        retryable = True
+
+        def refusal_payload(self):
+            return {
+                "status": "already_executed",
+                "enricher": self.enricher,
+                "target_uuid": self.target_uuid,
+                "last_status": self.last_status,
+                "last_run_at": self.last_run_at,
+                "job_id": self.last_job_id,
+                "run_count": self.run_count,
+                "retryable": self.retryable,
+            }
+
+    ledger_mod.STATE_EXECUTED = "executed"  # type: ignore[attr-defined]
+    ledger_mod.resolve_canonical = (  # type: ignore[attr-defined]
+        lambda uuid_, aliases: uuid_
+    )
+    _previous = sys.modules.get("flowsint_core.core.services.run_ledger")
+    sys.modules["flowsint_core.core.services.run_ledger"] = ledger_mod
+    ledger = {("individual_to_tps", node_uuid): _Entry()}
+    executor._run_ledger = lambda: (ledger, {}, {})  # type: ignore[method-assign]
+
+    try:
+        refusal = executor._ledger_refusal("individual_to_tps", node)
+        assert refusal is not None
+        assert refusal["status"] == "already_executed"
+        assert refusal["last_status"] == "failed"
+        assert refusal["job_id"] == "job-1"
+        assert refusal["retryable"] is True
+        assert "never re-run" in refusal["note"]
+        assert "investigator" in refusal["note"]
+
+        # force=true is ignored: run_enricher still refuses.
+        forced = executor.run_enricher(
+            "individual_to_tps", "subj", force=True
+        )
+        assert forced["status"] == "already_executed"
+
+        # A different tool on the same node is not refused.
+        assert executor._ledger_refusal("individual_to_anywho", node) is None
+
+        # A ledger failure blocks the launch (fail-closed).
+        def _boom():
+            raise RuntimeError("ledger down")
+
+        executor._run_ledger = _boom  # type: ignore[method-assign]
+        blocked = executor._ledger_refusal("individual_to_tps", node)
+        assert blocked is not None
+        assert blocked["status"] == "ledger_unavailable"
+    finally:
+        if _previous is not None:
+            sys.modules["flowsint_core.core.services.run_ledger"] = _previous
+        else:
+            sys.modules.pop(
+                "flowsint_core.core.services.run_ledger", None
+            )
 
 
 # -- two-step removal --------------------------------------------------------

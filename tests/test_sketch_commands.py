@@ -49,14 +49,11 @@ def _install_stubs() -> types.ModuleType:
     this harness cannot leak stub modules into other test files
     that resolve service dependencies lazily.
     """
+    # Package chain stays registered: loaded service modules
+    # resolve relative imports at call time.
     touched = (
-        "flowsint_core",
-        "flowsint_core.core",
-        "flowsint_core.core.graph",
-        "flowsint_core.core.services",
         "flowsint_core.core.enums",
         "flowsint_core.core.graph.types",
-        "flowsint_core.core.repositories",
         "flowsint_core.core.services.exceptions",
         "flowsint_core.core.services.collection_base",
     )
@@ -87,9 +84,21 @@ def _install_stubs_inner() -> types.ModuleType:
     _load_module(
         "flowsint_core.core.graph.types", CORE / "graph" / "types.py"
     )
+    # No-rerun guard modules: loaded for real; kept registered
+    # (not in the restore list) because the service imports
+    # them at call time.
+    _load_module(
+        "flowsint_core.core.services.run_ledger",
+        CORE / "services" / "run_ledger.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.execution_guard",
+        CORE / "services" / "execution_guard.py",
+    )
 
     repos = types.ModuleType("flowsint_core.core.repositories")
     for repo_name in (
+        "EnrichmentJobRepository",
         "InvestigationRepository",
         "MergeCandidateRepository",
         "SketchRepository",
@@ -139,7 +148,13 @@ def _install_stubs_inner() -> types.ModuleType:
 
 
 scs = _install_stubs()
-graph_types = sys.modules["flowsint_core.core.graph.types"]
+# _install_stubs restores sys.modules; reload graph types for
+# direct use by the fakes below.
+graph_types = sys.modules.get("flowsint_core.core.graph.types") or (
+    _load_module(
+        "flowsint_core.core.graph.types", CORE / "graph" / "types.py"
+    )
+)
 GraphNode = graph_types.GraphNode
 GraphEdge = graph_types.GraphEdge
 GraphData = graph_types.GraphData
@@ -179,6 +194,16 @@ def _edge(source: str, target: str, label: str) -> Any:
     )
 
 
+class _FakeJobRepo:
+    """EnrichmentJobRepository double returning preset jobs."""
+
+    def __init__(self, jobs: Optional[List[Any]] = None) -> None:
+        self._jobs = jobs or []
+
+    def get_by_sketch(self, sketch_id: Any, limit: int = 100) -> List[Any]:
+        return list(self._jobs)
+
+
 class _FakeCandidateRepo:
     """MergeCandidateRepository double returning preset open pairs."""
 
@@ -204,6 +229,7 @@ def _make_service(graph: Any, **seams: Any) -> Any:
         investigation_repo=SimpleNamespace(),
         merge_candidate_repo=seams.pop("merge_candidate_repo", _FakeCandidateRepo()),
         activity_recorder=seams.pop("activity_recorder", recorder),
+        job_repo=seams.pop("job_repo", _FakeJobRepo()),
         **seams,
     )
     service._test_graph = graph
@@ -458,6 +484,35 @@ class BatchLaunchTests(unittest.TestCase):
         self.assertEqual(
             sorted(launched),
             ["location_to_imagery:l1", "location_to_imagery:l2"],
+        )
+
+    def test_batch_skips_already_executed_pairs(self) -> None:
+        # No-rerun rule: a cancelled geocode job on l2 settles
+        # the pair; the batch launches only l4.
+        graph = _locations_graph()
+        l2 = next(n for n in graph.nodes if n.id == "l2")
+        job = SimpleNamespace(
+            id="job-old",
+            enricher_name="location_to_geocode",
+            target_node_uuids=[l2.uuid],
+            status="cancelled",
+            outcome=None,
+            created_at="2026-12-01T10:00:00+00:00",
+            updated_at="2026-12-01T10:05:00+00:00",
+            completed_at="2026-12-01T10:05:00+00:00",
+        )
+        launched: List[str] = []
+        service = _make_service(
+            graph,
+            job_launcher=self._launcher(launched),
+            job_repo=_FakeJobRepo([job]),
+        )
+        summary = service.geocode_all(SKETCH_ID, USER_ID)
+        self.assertEqual(summary["launched"], 1)
+        self.assertEqual(summary["skipped_already_executed"], 1)
+        self.assertEqual(launched, ["location_to_geocode:l4"])
+        self.assertEqual(
+            summary["already_executed"][0]["last_status"], "cancelled"
         )
 
     def test_missing_enricher_raises_validation_error(self) -> None:

@@ -1,7 +1,7 @@
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Textarea } from '@/components/ui/textarea'
-import { XIcon, ArrowUp } from 'lucide-react'
+import { XIcon, ArrowUp, Square } from 'lucide-react'
 import { useGraphStore } from '@/stores/graph-store'
 import { useRef, useEffect, memo, useState } from 'react'
 import { useNodesDisplaySettings } from '@/stores/node-display-settings'
@@ -9,6 +9,7 @@ import { ChatContextFormat } from '@/types'
 
 interface ChatPanelProps {
   onSend: (text: string, context?: string[]) => void
+  onStop?: () => void
   isLoading: boolean
 }
 
@@ -19,7 +20,7 @@ const formatContext = (context: ChatContextFormat[]): string[] => {
   })
 }
 
-export const ChatPanel = ({ onSend, isLoading }: ChatPanelProps) => {
+export const ChatPanel = ({ onSend, onStop, isLoading }: ChatPanelProps) => {
   const [input, setInput] = useState('')
   const selectedNodes = useGraphStore((s) => s.selectedNodesWithEdgesAsList)
   const clearSelectedNodes = useGraphStore((s) => s.clearSelectedNodes)
@@ -124,28 +125,38 @@ export const ChatPanel = ({ onSend, isLoading }: ChatPanelProps) => {
                             `}
               disabled={isLoading}
             />
-            <Button
-              onClick={handleSubmit}
-              disabled={!input.trim() || isLoading}
-              size="icon"
-              variant={'ghost'}
-              className={`
+            {isLoading ? (
+              <Button
+                type="button"
+                onClick={onStop}
+                size="icon"
+                variant="destructive"
+                title="Stop AI execution"
+                className="absolute right-2 bottom-2 h-8 w-8 rounded-full transition-all duration-200"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                onClick={handleSubmit}
+                disabled={!input.trim()}
+                size="icon"
+                variant={'ghost'}
+                className={`
                                 absolute bg-muted right-2 bottom-2
                                 h-8 w-8 rounded-full
                                 transition-all duration-200
                                 ${
-                                  input.trim() && !isLoading
+                                  input.trim()
                                     ? 'text-primary-foreground'
                                     : 'bg-muted text-muted-foreground'
                                 }
                             `}
-            >
-              {isLoading ? (
-                <div className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" />
-              ) : (
+              >
                 <ArrowUp className="w-4 h-4" />
-              )}
-            </Button>
+              </Button>
+            )}
           </div>
         </div>
       </div>

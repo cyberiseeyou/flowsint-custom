@@ -786,15 +786,21 @@ class IndividualEnricherTests(unittest.TestCase):
         self.assertEqual(len(enr._results), 1)
         self.assertEqual(enr._results[0].full_name, "Jane Q Public")
 
-    def test_flm_summary_creates_document(self) -> None:
+    def test_flm_summary_retired_no_document(self) -> None:
+        # Track H3: the free-form FLM narrative role is retired in favor
+        # of the user-initiated LLM dossier. The enricher writes nothing
+        # and ends incomplete pointing at Build dossier.
         mock = HostMock()
         enr = run_enricher(
             "enrichers/individual/individual_to_flm_summary.py",
             [authorized_individual()], mock,
         )
-        self.assertIn("FLM", mock.calls)
+        self.assertNotIn("FLM", mock.calls)
         docs = [n for n in enr.created_nodes if type(n).__name__ == "Document"]
-        self.assertTrue(docs or enr._results)
+        self.assertEqual(docs, [])
+        self.assertEqual(enr.created_nodes, [])
+        self.assertEqual(enr._job_outcome["status"], "incomplete")
+        self.assertIn("Build dossier", enr._job_outcome["reason"])
 
     def test_unauthorized_individual_never_reaches_host(self) -> None:
         paths = [

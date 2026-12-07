@@ -29,6 +29,7 @@ import {
 } from '@/api/activity-service'
 import { queryKeys } from '@/api/query-keys'
 import { useActivity } from '@/hooks/use-activity'
+import { investigationRecordsService } from '@/api/investigation-records-service'
 import { usePermissions } from '@/hooks/use-can'
 import { useCollectionStore } from '@/stores/collection-store'
 import { FlowExecutionDialog } from '@/components/flows/flow-execution-dialog'
@@ -123,12 +124,18 @@ const RunningJobRow = ({
 const ActivityRow = ({
   event,
   expanded,
+  canEdit,
+  retrying,
   onToggle,
+  onRetryJob,
   onViewExecution
 }: {
   event: ActivityEvent
   expanded: boolean
+  canEdit: boolean
+  retrying: boolean
   onToggle: (id: string) => void
+  onRetryJob?: (jobId: string) => void
   onViewExecution?: (executionId: string, flowName?: string) => void
 }) => {
   const Icon = KIND_ICONS[event.kind] ?? Info
@@ -164,6 +171,21 @@ const ActivityRow = ({
         <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
           {event.kind}
         </Badge>
+        {/* Retry is investigator-only and failed-only (no-rerun rule). */}
+        {event.kind === 'job_failed' && event.job_id && canEdit && onRetryJob && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-6 px-2 text-[11px]"
+            disabled={retrying}
+            onClick={() => onRetryJob(event.job_id as string)}
+          >
+            {retrying ? (
+              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+            ) : null}
+            Retry
+          </Button>
+        )}
         {flowExecutionId && onViewExecution && (
           <Button
             variant="outline"
@@ -259,6 +281,26 @@ export const ActivityPanel = memo(function ActivityPanel() {
       )
     },
     onSettled: () => setStoppingJobId(null)
+  })
+
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
+  const retryMutation = useMutation({
+    mutationFn: (jobId: string) =>
+      investigationRecordsService.retryJob(sketchId as string, jobId),
+    onMutate: (jobId) => setRetryingJobId(jobId),
+    onSuccess: () => {
+      toast.success('Retry launched.')
+      invalidate()
+      queryClient.invalidateQueries({ queryKey: ['executed-enrichers', sketchId] })
+      queryClient.invalidateQueries({ queryKey: ['jobs', sketchId] })
+      queryClient.invalidateQueries({ queryKey: ['review-queue', sketchId] })
+    },
+    onError: (error) => {
+      toast.error(
+        error instanceof Error ? error.message : 'Retry failed.'
+      )
+    },
+    onSettled: () => setRetryingJobId(null)
   })
 
   const stopAllMutation = useMutation({
@@ -361,9 +403,12 @@ export const ActivityPanel = memo(function ActivityPanel() {
               key={event.id}
               event={event}
               expanded={expandedId === event.id}
+              canEdit={canEdit}
+              retrying={retryingJobId === event.job_id}
               onToggle={(id) =>
                 setExpandedId((prev) => (prev === id ? null : id))
               }
+              onRetryJob={(jobId) => retryMutation.mutate(jobId)}
               onViewExecution={(executionId, flowName) =>
                 setOpenExecution({ executionId, flowName })
               }

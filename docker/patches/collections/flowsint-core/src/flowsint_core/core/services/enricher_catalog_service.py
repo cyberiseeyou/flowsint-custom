@@ -7,6 +7,10 @@ combines:
   params schema) from ``ENRICHER_REGISTRY``;
 - an OPSEC posture label from the curated table in
   ``enricher_posture``;
+- structured AI-facing guidance from ``enricher_guidance``
+  (purpose, required inputs, expected outputs, when to use /
+  not use, prerequisites) so tool selection — by the assistant
+  or the investigator — is by fit to the goal;
 - a ``source`` classification: ``host`` when the enricher
   delegates collection to the host OSINT API (its module calls
   ``host_api_post``), ``core`` when it runs entirely inside the
@@ -36,6 +40,7 @@ from ..enums import EnrichmentJobStatus
 from ..models import EnrichmentJob, InvestigationUserRole
 from ..repositories import EnricherTemplateRepository
 from .base import BaseService
+from .enricher_guidance import guidance_for
 from .enricher_posture import posture_for
 from .exceptions import NotFoundError
 
@@ -255,6 +260,7 @@ class EnricherCatalogService(BaseService):
             "posture": posture["posture"],
             "posture_rationale": posture["rationale"],
             "posture_reviewed": posture["reviewed"] == "true",
+            "guidance": guidance_for(name, meta),
             "required_keys": required_keys,
             "key_status": self._key_status(required_keys),
             "inherited_custom_types": inherited_types,
@@ -289,6 +295,28 @@ class EnricherCatalogService(BaseService):
                 "endpoint the template calls."
             ),
             "posture_reviewed": False,
+            "guidance": guidance_for(
+                template.name,
+                {
+                    "description": (
+                        content.get("description")
+                        if isinstance(content, dict)
+                        else None
+                    ),
+                    "category": template.category,
+                    "inputs": (
+                        inputs
+                        if isinstance(inputs, dict)
+                        else {"type": "Any", "properties": []}
+                    ),
+                    "outputs": (
+                        outputs
+                        if isinstance(outputs, dict)
+                        else {"type": "Any", "properties": []}
+                    ),
+                    "params_schema": [],
+                },
+            ),
             "required_keys": [],
             "key_status": "no_key_needed",
             "stats": stats.get(template.name, self._empty_stats()),
