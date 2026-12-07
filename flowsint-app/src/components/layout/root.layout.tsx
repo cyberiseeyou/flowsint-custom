@@ -7,6 +7,7 @@ import { PersistentLogPanel } from './persistent-log-panel'
 import { useLayoutStore } from '@/stores/layout-store'
 import NotesPanel from '../analyses/notes-panel'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { SHORTCUTS } from '@/lib/keyboard-shortcuts'
 import { useParams } from '@tanstack/react-router'
 import DetailsPanel from '../sketches/details-panel/details-panel'
 import EdgeDetailsPanel from '../sketches/details-panel/edge-details-panel'
@@ -35,20 +36,18 @@ export default function RootLayout({ children }: LayoutProps) {
   // The fixed slots below serve every other route.
   const isGraphWorkspace = type === 'graph' && !!id
 
-  // Set up keyboard shortcut for chat panel
+  // Layout panel toggles (combos from the central shortcut registry;
+  // Ctrl+L/Ctrl+D were remapped off Chrome's address-bar/bookmark keys).
   useKeyboardShortcut({
-    key: 'l',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.notesPanel.spec,
     callback: toggleAnalysis
   })
   useKeyboardShortcut({
-    key: 'b',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.contextPanel.spec,
     callback: togglePanel
   })
   useKeyboardShortcut({
-    key: 'd',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.consolePanel.spec,
     callback: toggleConsole
   })
 

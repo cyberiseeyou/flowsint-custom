@@ -24,6 +24,11 @@ import { toast } from 'sonner'
 import { clearIconTypeCache } from '@/components/sketches/graph/utils/image-cache'
 import { useGraphSettingsStore } from '@/stores/graph-settings-store'
 import { isMacOS } from '@/components/analyses/editor/utils'
+import {
+  SHORTCUTS,
+  formatShortcut,
+  type ShortcutCategory
+} from '@/lib/keyboard-shortcuts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Sketch } from '@/types'
 import { useParams } from '@tanstack/react-router'
@@ -779,63 +784,73 @@ function SelectSetting({
 
 export function KeyboardShortcutsContent() {
   const isMac = isMacOS()
-  const modKey = isMac ? '⌘' : 'Ctrl'
 
-  const shortcuts = [
-    {
-      category: 'Navigation & search',
-      items: [
-        { key: `${modKey}+J`, description: 'Open command palette (navigation, panels, windows)' },
-        { key: `${modKey}+P`, description: 'Search entities across investigations' },
-        { key: `${modKey}+B`, description: 'Toggle context panel (Entities panel in a sketch)' },
-        { key: `${modKey}+L`, description: 'Toggle Notes panel' },
-        { key: `${modKey}+D`, description: 'Toggle Console panel' }
-      ]
-    },
-    {
-      category: 'Workspace windows',
-      items: [
-        { key: 'Alt+1…5', description: 'Apply workspace preset (Investigate, Review, Timeline, Dossier, Automate)' },
-        { key: 'Alt+Shift+E', description: 'Show/hide Entities panel' },
-        { key: 'Alt+Shift+R', description: 'Show/hide Review panel' },
-        { key: 'Alt+Shift+A', description: 'Show/hide Activity panel' },
-        { key: 'Alt+Shift+D', description: 'Show/hide Details panel' },
-        { key: 'Alt+Shift+T', description: 'Show/hide Timeline panel' },
-        { key: 'Alt+Shift+N', description: 'Show/hide Notes panel' },
-        { key: 'Alt+Shift+C', description: 'Show/hide Assistant panel' },
-        {
-          key: 'Panels menu',
-          description:
-            'Top bar: show/hide every panel, float it, pop it out, or dock it back into place. Panel headers carry the same window controls.'
-        }
-      ]
-    },
-    {
-      category: 'Graph',
-      items: [
-        { key: `S`, description: 'Hold to activate selection' },
-        { key: `Shift`, description: 'Hold while clicking on nodes to add to selection' }
-      ]
-    },
-    {
-      category: 'Settings',
-      items: [
-        { key: `${modKey}+G`, description: 'Toggle graph settings' },
-        { key: `${modKey}+K`, description: 'Toggle keyboard shortcuts' }
-      ]
-    },
-    {
-      category: 'Chat & assistant',
-      items: [
-        { key: `${modKey}+E`, description: 'Toggle chat assistant' },
-        { key: 'Escape', description: 'Close chat assistant' }
-      ]
-    },
-    {
-      category: 'File operations',
-      items: [{ key: `${modKey}+S`, description: 'Save (Analysis/Flow)' }]
-    }
+  // Global shortcuts render straight from the central registry
+  // (@/lib/keyboard-shortcuts) so this list can never drift from the
+  // handlers. Scoped keys (briefing, triage, mouse selection) are
+  // listed after the registry categories they belong with.
+  const categoryOrder: ShortcutCategory[] = [
+    'Navigation & search',
+    'Workspace windows',
+    'Graph',
+    'Timeline',
+    'Settings',
+    'Chat & assistant',
+    'File operations'
   ]
+
+  const shortcuts: { category: string; items: { key: string; description: string }[] }[] =
+    categoryOrder.map((category) => ({
+      category,
+      items: Object.values(SHORTCUTS)
+        .filter((definition) => definition.category === category)
+        .map((definition) => ({
+          key: formatShortcut(definition.spec, isMac),
+          description: definition.description
+        }))
+    }))
+
+  const workspace = shortcuts.find((entry) => entry.category === 'Workspace windows')
+  workspace?.items.push({
+    key: 'Panels menu',
+    description:
+      'Top bar: show/hide every panel, float it, pop it out, or dock it back into place. Panel headers carry the same window controls. The adjacent group toggles hide/show the whole left, right, or bottom panel group.'
+  })
+
+  const graph = shortcuts.find((entry) => entry.category === 'Graph')
+  graph?.items.push({
+    key: 'Shift / Ctrl+click',
+    description:
+      'Add nodes to the selection. Lasso/rectangle selection modes live on the graph toolbar.'
+  })
+
+  const timeline = shortcuts.find((entry) => entry.category === 'Timeline')
+  timeline?.items.push(
+    {
+      key: '← / → · PgUp / PgDn · Space',
+      description: 'Step through briefing highlights (while briefing mode is open)'
+    },
+    { key: 'Home / End', description: 'First / last briefing highlight (briefing open)' },
+    { key: 'Escape', description: 'Close briefing mode' }
+  )
+
+  shortcuts.splice(4, 0, {
+    category: 'Review triage (while triage mode is focused)',
+    items: [
+      { key: 'J / ↓', description: 'Next item' },
+      { key: 'K / ↑', description: 'Previous item' },
+      { key: 'Shift+J / Shift+K', description: 'Extend selection while moving' },
+      { key: 'X', description: 'Select / deselect current item' },
+      { key: 'A', description: 'Accept (merge · AI recommendation · suggestion · step · retry)' },
+      { key: 'M', description: 'Merge' },
+      { key: 'P', description: 'Promote to family member' },
+      { key: 'R', description: 'Reject / dismiss (otherwise skip)' },
+      { key: 'E', description: 'Exclude wrong person (then 1/2 to choose, Enter to confirm)' },
+      { key: 'Enter', description: 'Inspect: expand evidence, center node, open details' },
+      { key: 'Escape', description: 'Clear selection · collapse · exit triage' },
+      { key: '?', description: 'Triage shortcut help' }
+    ]
+  })
 
   return (
     <div className="space-y-6">
@@ -885,7 +900,7 @@ export function KeyboardShortcuts() {
 /**
  * Graph display settings (general + graph categories and node colors),
  * rendered without the sketch-settings sheet chrome so the Settings →
- * Display page can embed the same controls as the in-sketch Ctrl+G modal.
+ * Display page can embed the same controls as the in-sketch Alt+Shift+G modal.
  * The sketch-only "information" section is intentionally excluded.
  */
 export function GraphDisplaySettings() {

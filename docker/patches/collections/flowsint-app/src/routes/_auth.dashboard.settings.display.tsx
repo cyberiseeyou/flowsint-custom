@@ -3,6 +3,7 @@ import { PageLayout } from '@/components/layout/page-layout'
 import { ModeToggle } from '@/components/mode-toggle'
 import { GraphDisplaySettings } from '@/components/sketches/settings/settings'
 import { isMac } from '@/lib/utils'
+import { shortcutLabel } from '@/lib/keyboard-shortcuts'
 
 export const Route = createFileRoute('/_auth/dashboard/settings/display')({
   component: DisplaySettingsPage
@@ -27,7 +28,7 @@ function DisplaySettingsPage() {
             <h2 className="text-sm font-semibold text-foreground">Graph appearance</h2>
             <p className="text-sm text-muted-foreground">
               The same controls as the in-sketch graph settings (
-              {isMac ? '⌘' : 'Ctrl'}G while a sketch is open).
+              {shortcutLabel('graphSettings', isMac)} while a sketch is open).
             </p>
           </div>
           <GraphDisplaySettings />

@@ -13,6 +13,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { SHORTCUTS } from '@/lib/keyboard-shortcuts'
 
 /** Recommended per-step input cap for new flows. */
 export const DEFAULT_MAX_STEP_INPUTS = 200
@@ -46,8 +47,7 @@ export function SaveModal({ open, onOpenChange, onSave, isLoading, initialName, 
   }, [open, initialName, initialDescription, initialMaxStepInputs])
 
   useKeyboardShortcut({
-    key: 's',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.save.spec,
     callback: () => {
       handleSave()
     }

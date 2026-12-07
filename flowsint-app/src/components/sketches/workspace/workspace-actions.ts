@@ -11,6 +11,23 @@ import {
   type ResolvedPlacement
 } from './panel-state'
 import { buildPreset } from './presets'
+import {
+  createRegionSnapshot,
+  findHiddenRegionForPanel,
+  flattenEntryBuild,
+  insertRegionIntoLayout,
+  layoutPanelIds,
+  leafTargets,
+  mergeHiddenRegionsIntoLayout,
+  regionForPanelDefault,
+  regionPanelIdsFromLayout,
+  removePanelFromSnapshot,
+  sortEntriesForBuild,
+  verifyRegionRestored,
+  type DockRegionId,
+  type HiddenRegions,
+  type RegionSnapshot
+} from './group-state'
 import { useWorkspaceStore } from '@/stores/workspace-store'
 import { useLayoutStore } from '@/stores/layout-store'
 
@@ -36,6 +53,18 @@ import { useLayoutStore } from '@/stores/layout-store'
  * moves go through guarded casts with a close+reopen fallback —
  * the observable result (panel docked at the default position)
  * is the same either way.
+ *
+ * Panel groups (left/right/bottom dock groups as units):
+ * `hideRegion` snapshots the region (see `group-state.ts`) and
+ * closes its panels so the center expands without remounting;
+ * `showRegion` rebuilds the snapshot panel-by-panel at its
+ * anchors, restores group sizes, and verifies the result
+ * structurally — falling back to a serialized merge + `fromJSON`
+ * when leaf-split insertion cannot express the snapshot's tree.
+ * Showing, floating, popping out, or docking back a panel whose
+ * group is hidden unhides the group first, so per-panel controls
+ * keep working while a group is hidden. Floating/pop-out windows
+ * are never part of a region and are unaffected by group toggles.
  */
 let dockApi: DockviewApi | null = null
 let currentSketchId: string | null = null
@@ -274,9 +303,40 @@ export function openPanel(
     existing.api.setActive()
     return existing
   }
-  const gridIds = getGridPanelIds()
-  const placement =
-    options?.placement === 'default'
+  // A panel whose dock group is hidden unhides the group first;
+  // the panel then either exists (it was in the snapshot) or joins
+  // the restored group below.
+  let unhiddenRegion = ensurePanelRegionVisible(id)
+  if (options?.placement === 'default' && !regionShowInProgress) {
+    // Docking at the default position must not recreate a hidden
+    // group's territory while its snapshot still exists.
+    const defaultRegion = regionForPanelDefault(id)
+    if (defaultRegion && isRegionHidden(defaultRegion)) {
+      showRegion(defaultRegion)
+      unhiddenRegion = defaultRegion
+    }
+  }
+  const restored = dockApi.getPanel(id)
+  if (restored) {
+    restored.api.setActive()
+    return restored
+  }
+  if (unhiddenRegion && options?.placement !== 'default') {
+    const regionPanelIds = regionPanelIdsFromLayout(
+      dockApi.toJSON(),
+      unhiddenRegion
+    )
+    if (regionPanelIds.length > 0) {
+      return addPanelAtPlacement(id, {
+        mode: 'within',
+        referencePanelId: regionPanelIds[0],
+        index: Number.MAX_SAFE_INTEGER
+      })
+    }
+  }
+  const resolvePlacement = (): ResolvedPlacement => {
+    const gridIds = getGridPanelIds()
+    return options?.placement === 'default'
       ? dockBackPlacement(id, gridIds)
       : resolveOpenPlacement(
           id,
@@ -285,17 +345,80 @@ export function openPanel(
             ? useWorkspaceStore.getState().lastPlacements[currentSketchId]?.[id]
             : undefined
         )
+  }
+  let placement = resolvePlacement()
+  if (placement.mode === 'adjacent') {
+    // Last-placement fallback can still aim at a hidden group's
+    // territory (its former siblings are gone): unhide the group
+    // and resolve again against the restored layout.
+    const targetRegion: DockRegionId | null =
+      placement.direction === 'left'
+        ? 'left'
+        : placement.direction === 'right'
+          ? 'right'
+          : placement.direction === 'below'
+            ? 'bottom'
+            : null
+    if (targetRegion && isRegionHidden(targetRegion) && !regionShowInProgress) {
+      showRegion(targetRegion)
+      const nowOpen = dockApi.getPanel(id)
+      if (nowOpen) {
+        nowOpen.api.setActive()
+        return nowOpen
+      }
+      placement = resolvePlacement()
+    }
+  }
   return addPanelAtPlacement(id, placement)
 }
 
-/** Hide a panel, remembering where it was for the next open. */
+/**
+ * Hide a panel, remembering where it was for the next open. A
+ * panel inside a hidden dock group is closed for real: it leaves
+ * the group snapshot (its placement is recorded so reopening
+ * rejoins the group when the group is shown again).
+ */
 export function closePanel(id: PanelId): void {
-  if (!dockApi?.getPanel(id)) return
+  if (!dockApi) return
+  if (!dockApi.getPanel(id)) {
+    const region = getHiddenRegionForPanel(id)
+    if (region && currentSketchId) {
+      const store = useWorkspaceStore.getState()
+      const snapshot = store.hiddenRegions[currentSketchId]?.[region]
+      if (snapshot) {
+        const leaf = snapshot.entries
+          .flatMap((entry) => leafTargets(entry))
+          .find((target) => target.views.includes(id))
+        if (leaf) {
+          store.setLastPlacement(currentSketchId, id, {
+            location: 'grid',
+            groupPanelIds: leaf.views,
+            index: Math.max(0, leaf.views.indexOf(id)),
+            floating: null
+          })
+        }
+        store.setHiddenRegion(
+          currentSketchId,
+          region,
+          removePanelFromSnapshot(snapshot, id)
+        )
+      }
+    }
+    return
+  }
   storePlacement(id)
   dockApi.getPanel(id)?.api.close()
 }
 
 export function togglePanel(id: PanelId): void {
+  // A panel in a hidden group is not visible, so toggling it
+  // shows it: unhide the group and activate the panel.
+  const hiddenRegion = getHiddenRegionForPanel(id)
+  if (hiddenRegion) {
+    showRegion(hiddenRegion)
+    dockApi?.getPanel(id)?.api.setActive()
+    return
+  }
   if (isPanelOpen(id)) {
     closePanel(id)
   } else {
@@ -314,6 +437,13 @@ export function focusPanel(id: PanelId): void {
  */
 export function dockPanelBack(id: PanelId): void {
   if (!dockApi) return
+  // Docking back into a hidden group unhides it first, so the
+  // panel lands in the restored group instead of a fresh split.
+  ensurePanelRegionVisible(id)
+  const defaultRegion = regionForPanelDefault(id)
+  if (defaultRegion && isRegionHidden(defaultRegion)) {
+    showRegion(defaultRegion)
+  }
   const panel = dockApi.getPanel(id)
   if (!panel) {
     openPanel(id, { placement: 'default' })
@@ -344,9 +474,11 @@ export function applyPreset(name: PresetName): void {
   if (!dockApi || !currentSketchId) return
   buildPreset(dockApi, name)
   useWorkspaceStore.getState().setActivePreset(currentSketchId, name)
-  // A preset redefines every position; stale last-placements from
-  // the previous arrangement no longer describe this layout.
+  // A preset redefines every position; stale last-placements and
+  // hidden-group snapshots from the previous arrangement no longer
+  // describe this layout. All groups start visible in a preset.
   useWorkspaceStore.getState().clearPlacements(currentSketchId)
+  useWorkspaceStore.getState().clearHiddenRegions(currentSketchId)
   persistLayout()
 }
 
@@ -358,13 +490,255 @@ export function resetLayout(): void {
 
 export function saveAsDefaultLayout(): void {
   if (!dockApi) return
-  useWorkspaceStore.getState().setDefaultLayout(dockApi.toJSON())
+  // The default captures the full arrangement, including groups
+  // currently hidden, so new sketches do not lose those panels.
+  const merged = mergeHiddenRegionsIntoLayout(dockApi.toJSON(), getHiddenRegions())
+  useWorkspaceStore.getState().setDefaultLayout(merged ?? dockApi.toJSON())
 }
 
 export function persistLayout(): void {
   if (!dockApi || !currentSketchId) return
   snapshotPlacements()
   useWorkspaceStore.getState().setLayout(currentSketchId, dockApi.toJSON())
+}
+
+// --- Dock groups (left/right/bottom regions) ---------------------------
+
+export type RegionState = 'visible' | 'hidden' | 'empty'
+
+/** Hidden-group snapshots for the mounted sketch. */
+export function getHiddenRegions(): HiddenRegions {
+  if (!currentSketchId) return {}
+  return useWorkspaceStore.getState().hiddenRegions[currentSketchId] ?? {}
+}
+
+export function isRegionHidden(region: DockRegionId): boolean {
+  return !!getHiddenRegions()[region]
+}
+
+/** Hidden group holding a panel, if any. */
+export function getHiddenRegionForPanel(id: PanelId): DockRegionId | null {
+  return findHiddenRegionForPanel(getHiddenRegions(), id)
+}
+
+/** Panel ids occupying a region in the live layout (visible only). */
+export function getRegionPanelIds(region: DockRegionId): PanelId[] {
+  if (!dockApi) return []
+  return regionPanelIdsFromLayout(dockApi.toJSON(), region)
+}
+
+/**
+ * Region state for controls: `hidden` (snapshot stored), `visible`
+ * (group present in the layout), or `empty` (no group to toggle —
+ * its panels were closed individually or never opened).
+ */
+export function getRegionState(region: DockRegionId): RegionState {
+  if (isRegionHidden(region)) return 'hidden'
+  return getRegionPanelIds(region).length > 0 ? 'visible' : 'empty'
+}
+
+/**
+ * Hide a whole dock group: snapshot its exact arrangement, then
+ * close its panels so the center expands into the freed space.
+ * Closing goes through the raw panel api (not `closePanel`) so
+ * per-panel placements keep their pre-hide values; the dock's
+ * remove listeners sync the legacy layout-store flags.
+ */
+export function hideRegion(region: DockRegionId): boolean {
+  if (!dockApi || !currentSketchId) return false
+  if (isRegionHidden(region)) return true
+  persistLayout()
+  const created = createRegionSnapshot(dockApi.toJSON(), region)
+  if (!created) return false
+  useWorkspaceStore
+    .getState()
+    .setHiddenRegion(currentSketchId, region, created.snapshot)
+  for (const panelId of created.snapshot.panelIds) {
+    dockApi.getPanel(panelId)?.api.close()
+  }
+  persistLayout()
+  return true
+}
+
+interface SetSizeApiLike {
+  setSize?: (size: { width?: number; height?: number }) => void
+}
+
+function setGroupSize(
+  panelId: PanelId,
+  size: { width?: number; height?: number }
+): void {
+  try {
+    const api = dockApi?.getPanel(panelId)?.group.api as
+      | SetSizeApiLike
+      | undefined
+    api?.setSize?.(size)
+  } catch {
+    // Sizing is best-effort; dockview keeps a sane split.
+  }
+}
+
+/**
+ * Rebuild a hidden group panel-by-panel at its recorded anchors
+ * (the center and other groups stay mounted). Returns false when
+ * the result does not structurally match the snapshot — dockview
+ * leaf splits cannot express every branch insertion — so the
+ * caller can fall back to the serialized merge.
+ */
+function tryImperativeShow(snapshot: RegionSnapshot): boolean {
+  if (!dockApi) return false
+  try {
+    const steps = sortEntriesForBuild(snapshot.entries).flatMap(
+      flattenEntryBuild
+    )
+    for (const step of steps) {
+      if (dockApi.getPanel(step.panelId)) continue
+      if (!dockApi.getPanel(step.referencePanelId)) return false
+      dockApi.addPanel({
+        id: step.panelId,
+        component: step.panelId,
+        title: PANEL_DEFS[step.panelId].title,
+        position: {
+          referencePanel: step.referencePanelId,
+          direction: step.direction
+        },
+        initialWidth: step.initialWidth,
+        initialHeight: step.initialHeight,
+        inactive: step.inactive
+      })
+    }
+    for (const entry of snapshot.entries) {
+      for (const target of leafTargets(entry)) {
+        const size: { width?: number; height?: number } = {}
+        if (target.width !== undefined) size.width = target.width
+        if (target.height !== undefined) size.height = target.height
+        setGroupSize(target.views[0], size)
+      }
+    }
+    for (const entry of snapshot.entries) {
+      for (const target of leafTargets(entry)) {
+        dockApi.getPanel(target.activeView)?.api.setActive()
+      }
+    }
+    return verifyRegionRestored(dockApi.toJSON(), snapshot)
+  } catch {
+    return false
+  }
+}
+
+// Guards the last-resort reopen loop in showRegion against
+// re-entering the unhide-first logic in openPanel.
+let regionShowInProgress = false
+
+/**
+ * Show a hidden dock group, restoring the exact arrangement from
+ * its snapshot: imperative rebuild first (no remount of the
+ * center), serialized merge + `fromJSON` as the exact fallback,
+ * and per-panel default opens as the last resort so panels are
+ * never lost.
+ */
+export function showRegion(region: DockRegionId): boolean {
+  if (!dockApi || !currentSketchId) return false
+  const snapshot = getHiddenRegions()[region]
+  if (!snapshot) return false
+
+  const baseLayout = dockApi.toJSON()
+  let restored = tryImperativeShow(snapshot)
+  if (!restored) {
+    // Prune panels a partial earlier restore already opened, so
+    // the merge never duplicates a panel in the grid tree.
+    let effective: RegionSnapshot | null = snapshot
+    const present = new Set(layoutPanelIds(baseLayout))
+    for (const panelId of snapshot.panelIds) {
+      if (present.has(panelId) && effective) {
+        effective = removePanelFromSnapshot(effective, panelId)
+      }
+    }
+    if (!effective) {
+      restored = snapshot.panelIds.every((panelId) => isPanelOpen(panelId))
+    } else {
+      const merged = insertRegionIntoLayout(baseLayout, effective)
+      if (merged) {
+        try {
+          dockApi.fromJSON(merged)
+          restored =
+            verifyRegionRestored(dockApi.toJSON(), effective) ||
+            snapshot.panelIds.every((panelId) => isPanelOpen(panelId))
+        } catch {
+          restored = false
+        }
+      }
+    }
+  }
+  if (!restored) {
+    regionShowInProgress = true
+    try {
+      for (const panelId of snapshot.panelIds) {
+        if (!isPanelOpen(panelId)) {
+          openPanel(panelId, { placement: 'default' })
+        }
+      }
+    } finally {
+      regionShowInProgress = false
+    }
+    restored = snapshot.panelIds.every((panelId) => isPanelOpen(panelId))
+  }
+  if (!restored) return false
+
+  useWorkspaceStore.getState().setHiddenRegion(currentSketchId, region, null)
+  const target = snapshot.activePanelId ?? snapshot.centerPanelId
+  dockApi.getPanel(target)?.api.setActive()
+  persistLayout()
+  return true
+}
+
+export function toggleRegion(region: DockRegionId): void {
+  if (isRegionHidden(region)) {
+    showRegion(region)
+  } else {
+    hideRegion(region)
+  }
+}
+
+/**
+ * Unhide the group a panel belongs to, when it is hidden: the
+ * panel is in a group snapshot, its last group-mates are, or it
+ * has never been placed and its default group is hidden. Returns
+ * the unhidden region, or null when nothing was hidden. This is
+ * the rule that keeps per-panel show/float/pop-out/dock-back
+ * working while a group is hidden: the group comes back first.
+ */
+export function ensurePanelRegionVisible(id: PanelId): DockRegionId | null {
+  if (!dockApi || !currentSketchId || regionShowInProgress) return null
+  const hidden = getHiddenRegions()
+  const holding = findHiddenRegionForPanel(hidden, id)
+  if (holding) {
+    showRegion(holding)
+    return holding
+  }
+  const last =
+    useWorkspaceStore.getState().lastPlacements[currentSketchId]?.[id]
+  if (last) {
+    for (const region of Object.keys(hidden) as DockRegionId[]) {
+      const snapshot = hidden[region]
+      if (
+        snapshot &&
+        last.groupPanelIds.some((panelId) =>
+          snapshot.panelIds.includes(panelId)
+        )
+      ) {
+        showRegion(region)
+        return region
+      }
+    }
+    return null
+  }
+  const defaultRegion = regionForPanelDefault(id)
+  if (defaultRegion && hidden[defaultRegion]) {
+    showRegion(defaultRegion)
+    return defaultRegion
+  }
+  return null
 }
 
 export function popOutPanel(id: PanelId): void {

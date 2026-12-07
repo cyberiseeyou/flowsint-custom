@@ -88,29 +88,15 @@ export interface EnricherTreeResponse {
   job_limit: number
 }
 
-async function readError(res: Response, fallback: string): Promise<Error> {
-  try {
-    const body = await res.json()
-    const detail = body?.detail ?? body?.message
-    if (typeof detail === 'string' && detail.trim()) {
-      return new Error(detail)
-    }
-  } catch {
-    // Non-JSON error body — fall through to the status text.
-  }
-  return new Error(`${fallback} (HTTP ${res.status})`)
-}
-
+// fetchWithAuth returns the parsed JSON body and already throws an
+// Error with the server detail on non-OK responses — it does NOT
+// return a Response. Treating its result as one made `res.ok`
+// undefined (always falsy), so every tree fetch threw
+// "Failed to fetch enricher tree (HTTP undefined)".
 export const lineageService = {
-  getLineage: async (sketchId: string): Promise<LineageResponse> => {
-    const res = await fetchWithAuth(`/api/sketches/${sketchId}/lineage`)
-    if (!res.ok) throw await readError(res, 'Failed to fetch lineage')
-    return res.json()
-  },
+  getLineage: async (sketchId: string): Promise<LineageResponse> =>
+    fetchWithAuth(`/api/sketches/${sketchId}/lineage`),
 
-  getEnricherTree: async (sketchId: string): Promise<EnricherTreeResponse> => {
-    const res = await fetchWithAuth(`/api/sketches/${sketchId}/enricher-tree`)
-    if (!res.ok) throw await readError(res, 'Failed to fetch enricher tree')
-    return res.json()
-  }
+  getEnricherTree: async (sketchId: string): Promise<EnricherTreeResponse> =>
+    fetchWithAuth(`/api/sketches/${sketchId}/enricher-tree`)
 }

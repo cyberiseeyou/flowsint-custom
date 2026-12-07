@@ -16,6 +16,8 @@ import { useLayoutStore } from '@/stores/layout-store'
 import { useGraphStore } from '@/stores/graph-store'
 import { useGraphControls } from '@/stores/graph-controls-store'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { isMac } from '@/lib/utils'
+import { SHORTCUTS, shortcutLabel } from '@/lib/keyboard-shortcuts'
 import { buildPreset } from './presets'
 import {
   applyPreset,
@@ -29,9 +31,11 @@ import {
   persistLayout,
   popOutPanel,
   registerDockApi,
-  togglePanel
+  togglePanel,
+  toggleRegion
 } from './workspace-actions'
 import { sanitizeDockLayout } from './panel-state'
+import { reconcileHiddenRegions } from './group-state'
 import { PANEL_DEFS, type PanelId } from './panel-defs'
 import {
   ActivityPanelView,
@@ -73,12 +77,14 @@ const PANEL_TO_TAB: Partial<Record<PanelId, string>> = {
 }
 const VIEW_PANELS: PanelId[] = ['graph', 'table', 'map', 'relationships']
 
+
+
 /**
  * Panel-header window controls (Track I5). Acts on the group's
  * active panel: float it, pop it out to a separate window, dock
  * it back into place at its default position, or close (hide)
  * it. Hidden panels reopen from the top-bar Panels launcher,
- * Ctrl+J, or their toggle shortcut, restoring the last position.
+ * Ctrl+K, or their toggle shortcut, restoring the last position.
  * The native tab close button remains as well; both paths record
  * the placement first (tab closes via the persist snapshot).
  */
@@ -142,7 +148,8 @@ const HeaderActions = (props: IDockviewHeaderActionsProps) => {
 const Watermark = () => (
   <div className="h-full w-full flex items-center justify-center">
     <p className="text-sm text-muted-foreground">
-      Workspace is empty — use the Panels menu in the top bar or Ctrl+J to open panels.
+      Workspace is empty — use the Panels menu in the top bar or{' '}
+      {shortcutLabel('commandPalette', isMac)} to open panels.
     </p>
   </div>
 )
@@ -270,23 +277,37 @@ export const DockWorkspace = ({ sketchId, isLoading }: DockWorkspaceProps) => {
       scheduleSave()
     })
 
-    const { layouts, defaultLayout } = useWorkspaceStore.getState()
+    const { layouts, defaultLayout, hiddenRegions } = useWorkspaceStore.getState()
     // Sanitize before restore: layouts saved before the left menu
     // bar was removed may reference unknown/`sidebar` panels.
     // Unusable layouts fall back to the Investigate preset.
     const saved = sanitizeDockLayout(layouts[sketchId] ?? defaultLayout)
     let restored = false
     if (saved) {
+      // Hidden dock groups persist as snapshots beside the visible
+      // layout; reconcile them against the layout being restored
+      // so a group hidden at last save stays hidden (and panels
+      // are never duplicated or lost across versions).
+      const reconciled = reconcileHiddenRegions(
+        saved,
+        hiddenRegions[sketchId] ?? {}
+      )
       try {
-        api.fromJSON(saved)
+        api.fromJSON(reconciled.layout)
         restored = api.panels.length > 0
       } catch {
         restored = false
+      }
+      if (restored) {
+        useWorkspaceStore
+          .getState()
+          .setHiddenRegions(sketchId, reconciled.hidden)
       }
     }
     if (!restored) {
       buildPreset(api, 'Investigate')
       useWorkspaceStore.getState().setActivePreset(sketchId, 'Investigate')
+      useWorkspaceStore.getState().clearHiddenRegions(sketchId)
     }
     if (!api.getPanel('graph')) {
       openPanel('graph')
@@ -379,63 +400,73 @@ export const DockWorkspace = ({ sketchId, isLoading }: DockWorkspaceProps) => {
     if (getDockApi() && !isPanelOpen('details')) openPanel('details')
   }, [currentNodeId, currentEdgeId])
 
-  useKeyboardShortcut({ key: '1', alt: true, callback: () => applyPreset('Investigate') })
-  useKeyboardShortcut({ key: '2', alt: true, callback: () => applyPreset('Review') })
-  useKeyboardShortcut({ key: '3', alt: true, callback: () => applyPreset('Timeline') })
-  useKeyboardShortcut({ key: '4', alt: true, callback: () => applyPreset('Dossier') })
-  useKeyboardShortcut({ key: '5', alt: true, callback: () => applyPreset('Automate') })
+  // Workspace presets on Alt+Shift+1…5 (registry specs match by
+  // `code`; plain Alt+1…5 switches tabs on ChromeOS/Firefox).
+  useKeyboardShortcut({
+    ...SHORTCUTS.presetInvestigate.spec,
+    callback: () => applyPreset('Investigate')
+  })
+  useKeyboardShortcut({ ...SHORTCUTS.presetReview.spec, callback: () => applyPreset('Review') })
+  useKeyboardShortcut({
+    ...SHORTCUTS.presetTimeline.spec,
+    callback: () => applyPreset('Timeline')
+  })
+  useKeyboardShortcut({ ...SHORTCUTS.presetDossier.spec, callback: () => applyPreset('Dossier') })
+  useKeyboardShortcut({
+    ...SHORTCUTS.presetAutomate.spec,
+    callback: () => applyPreset('Automate')
+  })
 
   // Panel show/hide toggles (Track I5; documented in Settings →
   // Keyboard Shortcuts). Every panel is also toggleable from the
-  // top-bar Panels launcher and Ctrl+J.
+  // top-bar Panels launcher and Ctrl+K.
   useKeyboardShortcut({
-    key: 'e',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelEntities.spec,
     callback: () => togglePanel('entities')
   })
   useKeyboardShortcut({
-    key: 'r',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelReview.spec,
     callback: () => togglePanel('review')
   })
   useKeyboardShortcut({
-    key: 'a',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelActivity.spec,
     callback: () => togglePanel('activity')
   })
   useKeyboardShortcut({
-    key: 'd',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelDetails.spec,
     callback: () => togglePanel('details')
   })
   useKeyboardShortcut({
-    key: 't',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelTimeline.spec,
     callback: () => togglePanel('timeline')
   })
   useKeyboardShortcut({
-    key: 'n',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelNotes.spec,
     callback: () => togglePanel('notes')
   })
   useKeyboardShortcut({
-    key: 'c',
-    alt: true,
-    shift: true,
-    ctrlOrCmd: false,
+    ...SHORTCUTS.panelChat.spec,
     callback: () => togglePanel('chat')
+  })
+
+  // Dock-group toggles: hide/show the whole left, right, or bottom
+  // group as a unit (top-bar group toggles do the same). The
+  // Ctrl/Cmd+Shift+Arrow combos are also word/line selection in
+  // text fields, so they never fire while typing.
+  useKeyboardShortcut({
+    ...SHORTCUTS.groupLeft.spec,
+    ignoreWhenTyping: true,
+    callback: () => toggleRegion('left')
+  })
+  useKeyboardShortcut({
+    ...SHORTCUTS.groupRight.spec,
+    ignoreWhenTyping: true,
+    callback: () => toggleRegion('right')
+  })
+  useKeyboardShortcut({
+    ...SHORTCUTS.groupBottom.spec,
+    ignoreWhenTyping: true,
+    callback: () => toggleRegion('bottom')
   })
 
   return (

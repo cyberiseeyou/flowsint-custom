@@ -20,9 +20,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { usePermissions } from '@/hooks/use-can'
 import { useWorkspaceStore } from '@/stores/workspace-store'
 import { PANEL_DEFS, PANEL_MENU_ORDER, type PanelId } from './panel-defs'
+import { REGION_LABELS } from './group-state'
 import {
   dockPanelBack,
   floatPanel,
+  getHiddenRegionForPanel,
   getPanelLocation,
   isPanelOpen,
   popOutPanel,
@@ -33,8 +35,11 @@ import {
  * Top-bar panel launcher (Track I5): every workspace panel with a
  * visibility toggle (show/hide) plus float, pop-out, and
  * dock-back window controls. Reopening a hidden panel restores
- * its last position (see workspace-actions). Rendered only on
- * sketch graph routes, where the dock workspace is mounted.
+ * its last position (see workspace-actions). Panels inside a
+ * hidden dock group stay checked and are labeled as such;
+ * clicking one unhides its group and activates it, and the
+ * float/pop-out controls unhide the group first. Rendered only
+ * on sketch graph routes, where the dock workspace is mounted.
  */
 export const PanelLauncher = ({ sketchId }: { sketchId: string }) => {
   const { canEdit } = usePermissions()
@@ -74,7 +79,8 @@ export const PanelLauncher = ({ sketchId }: { sketchId: string }) => {
       <DropdownMenuContent align="end" className="min-w-[300px] max-h-[70vh] overflow-y-auto">
         <DropdownMenuLabel>Panels</DropdownMenuLabel>
         {PANEL_MENU_ORDER.filter((id) => !PANEL_DEFS[id].requiresEdit || canEdit).map((id) => {
-          const open = isPanelOpen(id)
+          const hiddenRegion = getHiddenRegionForPanel(id)
+          const open = isPanelOpen(id) || hiddenRegion !== null
           const location = getPanelLocation(id)
           const title = PANEL_DEFS[id].title
           return (
@@ -89,14 +95,21 @@ export const PanelLauncher = ({ sketchId }: { sketchId: string }) => {
               <span className="w-4 shrink-0">{open && <Check className="h-3.5 w-3.5" />}</span>
               <span className="flex-1 min-w-0">
                 <span className="block truncate">{title}</span>
-                {open && location !== 'grid' && (
+                {hiddenRegion ? (
                   <span className="block text-[0.65rem] text-muted-foreground">
-                    {location === 'floating' ? 'Floating window' : 'Separate window'}
+                    {REGION_LABELS[hiddenRegion]} group hidden — click to show
                   </span>
+                ) : (
+                  open &&
+                  location !== 'grid' && (
+                    <span className="block text-[0.65rem] text-muted-foreground">
+                      {location === 'floating' ? 'Floating window' : 'Separate window'}
+                    </span>
+                  )
                 )}
               </span>
               <span className="flex items-center gap-0.5 shrink-0">
-                {open && location !== 'grid' ? (
+                {open && location !== 'grid' && !hiddenRegion ? (
                   <button
                     type="button"
                     title={`Dock ${title} back into place`}
@@ -143,7 +156,8 @@ export const PanelLauncher = ({ sketchId }: { sketchId: string }) => {
         })}
         <DropdownMenuSeparator />
         <p className="px-2 py-1 text-[0.65rem] text-muted-foreground">
-          Hidden panels reopen where they were. Ctrl+J lists the same controls.
+          Hidden panels reopen where they were. Whole left/right/bottom
+          groups toggle from the top bar. Ctrl+K lists the same controls.
         </p>
       </DropdownMenuContent>
     </DropdownMenu>

@@ -49,21 +49,24 @@ import { useConfirm } from '../use-confirm-dialog'
 import { sketchService } from '@/api/sketch-service'
 import { toast } from 'sonner'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { SHORTCUTS, shortcutLabel } from '@/lib/keyboard-shortcuts'
 import { usePermissions } from '@/hooks/use-can'
 import { NavUser } from '../nav-user'
 import { ENRICHERS_ROUTE, SETTINGS_ROUTES } from '@/lib/settings-routes'
 import { PanelLauncher } from '../sketches/workspace/panel-launcher'
 import { PresetMenu } from '../sketches/workspace/workspace-menu'
+import { GroupToggles } from '../sketches/workspace/group-toggles'
 
 /**
  * Top bar — the app's only global navigation (Track I5 removed
  * the left menu bar). Everything the old sidebar reached lives
- * here or in Ctrl+J:
+ * here or in Ctrl+K:
  *
  * - Dashboard / Flows / Enrichers registry links (Work + Library)
  * - Investigation + sketch switchers
- * - Command palette (Ctrl+J) and entity search (Ctrl+P)
+ * - Command palette (Ctrl+K) and entity search (Ctrl+Shift+K)
  * - Context-panel toggle (Ctrl+B; Entities panel on graph pages)
+ * - Dock-group toggles (left/right/bottom groups; graph pages)
  * - Workspace preset menu + Panels launcher (graph pages)
  * - Settings menu (every Settings section) + sketch settings
  * - User menu (profile, vault, theme, log out)
@@ -198,7 +201,7 @@ export const TopNavbar = memo(() => {
               <Search className="h-4 w-4" />
               <span className="hidden md:inline">Search entities</span>
               <kbd className="pointer-events-none inline-flex h-5 select-none items-center gap-1 rounded bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground">
-                <span className="text-xs">⌘</span>P
+                {shortcutLabel('globalSearch', isMac)}
               </kbd>
             </Button>
           </TooltipTrigger>
@@ -218,7 +221,9 @@ export const TopNavbar = memo(() => {
             <Switch checked={isOpenAnalysis} onCheckedChange={handleToggleAnalysis} id="notes" />
             <Label htmlFor="notes">
               Toggle notes
-              <span className="text-[.7rem] -ml-1 opacity-60">({isMac ? '⌘' : 'ctrl'}L)</span>
+              <span className="text-[.7rem] -ml-1 opacity-60">
+                ({shortcutLabel('notesPanel', isMac)})
+              </span>
             </Label>
           </div>
         )}
@@ -237,11 +242,14 @@ export const TopNavbar = memo(() => {
           </TooltipTrigger>
           <TooltipContent>
             {isGraphWorkspace ? 'Toggle Entities panel' : 'Toggle context panel'}
-            <span className="text-[.7rem] ml-1 opacity-60">({isMac ? '⌘' : 'ctrl'}B)</span>
+            <span className="text-[.7rem] ml-1 opacity-60">
+              ({shortcutLabel('contextPanel', isMac)})
+            </span>
           </TooltipContent>
         </Tooltip>
         {isGraphWorkspace && id && (
           <>
+            <GroupToggles sketchId={id} />
             <PresetMenu sketchId={id} />
             <PanelLauncher sketchId={id} />
           </>
@@ -269,14 +277,12 @@ export function InvestigationMenu({
   const { confirm } = useConfirm()
 
   useKeyboardShortcut({
-    key: 'g',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.graphSettings.spec,
     callback: toggleSettingsModal
   })
 
   useKeyboardShortcut({
-    key: 'k',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.shortcutsHelp.spec,
     callback: toggleKeyboardShortcutsModal
   })
 
@@ -332,11 +338,11 @@ export function InvestigationMenu({
         <DropdownMenuGroup>
           <DropdownMenuItem onClick={toggleSettingsModal}>
             Sketch & graph settings
-            <DropdownMenuShortcut>⌘G</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{shortcutLabel('graphSettings', isMac)}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem onClick={toggleKeyboardShortcutsModal}>
             Keyboard shortcuts
-            <DropdownMenuShortcut>⌘K</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{shortcutLabel('shortcutsHelp', isMac)}</DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => navigate({ to: SETTINGS_ROUTES.display })}>
             All settings

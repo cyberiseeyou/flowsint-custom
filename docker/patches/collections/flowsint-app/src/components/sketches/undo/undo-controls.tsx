@@ -11,6 +11,8 @@ import {
   TooltipTrigger
 } from '@/components/ui/tooltip'
 import { useGraphControls } from '@/stores/graph-controls-store'
+import { isMac } from '@/lib/utils'
+import { SHORTCUTS, matchesShortcut } from '@/lib/keyboard-shortcuts'
 import { undoService, type UndoStack } from '@/api/undo-service'
 
 /**
@@ -108,13 +110,14 @@ export function useUndoKeyboard(sketchId: string | undefined) {
   useEffect(() => {
     if (!sketchId) return
     const handler = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
       if (isEditableTarget(event.target)) return
-      const key = event.key.toLowerCase()
-      if (key === 'z' && !event.shiftKey) {
+      if (matchesShortcut(event, SHORTCUTS.undo.spec, isMac)) {
         event.preventDefault()
         doUndo()
-      } else if ((key === 'z' && event.shiftKey) || key === 'y') {
+      } else if (
+        matchesShortcut(event, SHORTCUTS.redo.spec, isMac) ||
+        matchesShortcut(event, SHORTCUTS.redoAlternate.spec, isMac)
+      ) {
         event.preventDefault()
         doRedo()
       }

@@ -18,7 +18,7 @@ import { applyPreset, resetLayout, saveAsDefaultLayout } from './workspace-actio
  * Top-bar workspace preset menu (Track I5): the five preset
  * arrangements plus layout persistence actions. Panel show/hide
  * and window controls live in the sibling PanelLauncher; presets
- * also remain on the status bar and Alt+1…5.
+ * also remain on the status bar and Alt+Shift+1…5.
  */
 export const PresetMenu = ({ sketchId }: { sketchId: string }) => {
   const activePreset = useWorkspaceStore((s) => s.activePreset[sketchId])
@@ -58,7 +58,7 @@ export const PresetMenu = ({ sketchId }: { sketchId: string }) => {
           >
             <span className="w-4">{activePreset === name && <Check className="h-3.5 w-3.5" />}</span>
             <span className="flex-1">{name}</span>
-            <span className="text-xs text-muted-foreground">Alt+{i + 1}</span>
+            <span className="text-xs text-muted-foreground">Alt+Shift+{i + 1}</span>
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />

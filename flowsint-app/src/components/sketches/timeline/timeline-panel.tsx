@@ -17,7 +17,8 @@ import { useDeclutterStore } from '@/stores/graph-declutter-store'
 import { useCoordinationStore } from '@/stores/coordination-store'
 import { focusEntities } from '@/lib/entity-focus'
 import { Button } from '@/components/ui/button'
-import { cn } from '@/lib/utils'
+import { cn, isMac } from '@/lib/utils'
+import { SHORTCUTS, matchesShortcut } from '@/lib/keyboard-shortcuts'
 import {
   buildTimeScale,
   computeTemporalBrush,
@@ -153,10 +154,10 @@ export const TimelinePanel = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (briefingOpen || isTypingTarget(e.target)) return
-      if (e.key === '[') {
+      if (matchesShortcut(e, SHORTCUTS.timelinePrevious.spec, isMac)) {
         e.preventDefault()
         stepEvent(-1)
-      } else if (e.key === ']') {
+      } else if (matchesShortcut(e, SHORTCUTS.timelineNext.spec, isMac)) {
         e.preventDefault()
         stepEvent(1)
       }

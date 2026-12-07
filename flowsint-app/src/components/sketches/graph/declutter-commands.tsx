@@ -9,7 +9,7 @@ import {
 } from './utils/apply-view'
 
 /**
- * Command-palette (Ctrl+J) declutter actions: clusters, focus mode,
+ * Command-palette (Ctrl+K) declutter actions: clusters, focus mode,
  * minimap, and saved graph views. Mirrors the toolbar declutter menu.
  */
 export const DeclutterCommands = ({

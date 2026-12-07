@@ -18,13 +18,15 @@ import {
   DialogTitle
 } from '@/components/ui/dialog'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { SHORTCUTS } from '@/lib/keyboard-shortcuts'
 import { useIcon } from '@/hooks/use-icon'
 import { searchService, type SearchResultNode } from '@/api/search-service'
 
 /**
- * Ctrl+P quick-open: entity search across every investigation the
- * user can read. Selecting a result opens its sketch and focuses
- * the node via the ?focus= deep link.
+ * Ctrl+Shift+K quick-open: entity search across every investigation
+ * the user can read. Selecting a result opens its sketch and focuses
+ * the node via the ?focus= deep link. (Remapped from Ctrl+P, which is
+ * Chrome's print shortcut.)
  */
 
 function ResultIcon({ type }: { type: string }) {
@@ -43,8 +45,7 @@ export function GlobalSearch() {
   const navigate = useNavigate()
 
   useKeyboardShortcut({
-    key: 'p',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.globalSearch.spec,
     callback: () => setOpen((prev) => !prev)
   })
 

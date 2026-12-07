@@ -6,6 +6,12 @@ import {
   type LastPlacements,
   type PanelPlacement
 } from '@/components/sketches/workspace/panel-state'
+import {
+  sanitizeHiddenRegions,
+  type DockRegionId,
+  type HiddenRegions,
+  type RegionSnapshot
+} from '@/components/sketches/workspace/group-state'
 import type { PanelId } from '@/components/sketches/workspace/panel-defs'
 
 /**
@@ -23,6 +29,13 @@ import type { PanelId } from '@/components/sketches/workspace/panel-defs'
  * menu bar was removed (unknown/`sidebar` panel references are
  * stripped, unusable layouts dropped per sketch — see
  * `panel-state.ts`).
+ *
+ * Panel groups: `hiddenRegions` stores the hide-time snapshot of
+ * each hidden left/right/bottom dock group per sketch (see
+ * `group-state.ts`). The persisted `layouts` entry always holds
+ * the visible layout; a hidden group's panels live only in its
+ * snapshot until the group is shown again, so group visibility
+ * survives reloads exactly like panel arrangements do.
  */
 interface WorkspaceStore {
   /** Serialized dockview layout per sketch id. */
@@ -33,6 +46,8 @@ interface WorkspaceStore {
   activePreset: Record<string, string>
   /** Last known placement per sketch id, then panel id. */
   lastPlacements: Record<string, LastPlacements>
+  /** Hidden dock-group snapshots per sketch id, then region. */
+  hiddenRegions: Record<string, HiddenRegions>
   /** True while the dock workspace is mounted (graph route). */
   dockActive: boolean
   setLayout: (sketchId: string, layout: SerializedDockview) => void
@@ -47,6 +62,13 @@ interface WorkspaceStore {
   ) => void
   setLastPlacements: (sketchId: string, placements: LastPlacements) => void
   clearPlacements: (sketchId: string) => void
+  setHiddenRegion: (
+    sketchId: string,
+    region: DockRegionId,
+    snapshot: RegionSnapshot | null
+  ) => void
+  setHiddenRegions: (sketchId: string, hidden: HiddenRegions) => void
+  clearHiddenRegions: (sketchId: string) => void
 }
 
 export const useWorkspaceStore = create<WorkspaceStore>()(
@@ -56,6 +78,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
       defaultLayout: null,
       activePreset: {},
       lastPlacements: {},
+      hiddenRegions: {},
       dockActive: false,
       setLayout: (sketchId, layout) =>
         set((state) => ({ layouts: { ...state.layouts, [sketchId]: layout } })),
@@ -88,19 +111,49 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           const lastPlacements = { ...state.lastPlacements }
           delete lastPlacements[sketchId]
           return { lastPlacements }
+        }),
+      setHiddenRegion: (sketchId, region, snapshot) =>
+        set((state) => {
+          const hidden = { ...state.hiddenRegions[sketchId] }
+          if (snapshot) {
+            hidden[region] = snapshot
+          } else {
+            delete hidden[region]
+          }
+          return {
+            hiddenRegions: { ...state.hiddenRegions, [sketchId]: hidden }
+          }
+        }),
+      setHiddenRegions: (sketchId, hidden) =>
+        set((state) => ({
+          hiddenRegions: { ...state.hiddenRegions, [sketchId]: hidden }
+        })),
+      clearHiddenRegions: (sketchId) =>
+        set((state) => {
+          const hiddenRegions = { ...state.hiddenRegions }
+          delete hiddenRegions[sketchId]
+          return { hiddenRegions }
         })
     }),
     {
       name: 'workspace-storage',
-      version: 2,
+      version: 3,
       // Persist merges this over the live store (actions survive).
       migrate: (persisted) =>
-        migrateWorkspaceStorage(persisted) as unknown as WorkspaceStore,
+        ({
+          ...migrateWorkspaceStorage(persisted),
+          hiddenRegions: sanitizeHiddenRegions(
+            persisted && typeof persisted === 'object'
+              ? (persisted as Record<string, unknown>).hiddenRegions
+              : undefined
+          )
+        }) as unknown as WorkspaceStore,
       partialize: (state) => ({
         layouts: state.layouts,
         defaultLayout: state.defaultLayout,
         activePreset: state.activePreset,
-        lastPlacements: state.lastPlacements
+        lastPlacements: state.lastPlacements,
+        hiddenRegions: state.hiddenRegions
       })
     }
   )
