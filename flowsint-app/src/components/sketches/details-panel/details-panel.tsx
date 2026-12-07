@@ -34,6 +34,7 @@ import { useActionItems } from '@/hooks/use-action-items'
 import { Switch } from '@/components/ui/switch'
 import type { GraphNode, NodeProperties, NodeMetadata, NodeShape } from '@/types'
 import { sketchService } from '@/api/sketch-service'
+import { investigationRecordsService } from '@/api/investigation-records-service'
 import { toast } from 'sonner'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/api/query-keys'
@@ -184,6 +185,83 @@ function TitleInput({
       }}
       placeholder="Untitled"
     />
+  )
+}
+
+/**
+ * Executed enrichers for this node (no-rerun rule): every pair
+ * with an execution record is settled forever. Failed pairs
+ * expose the investigator-only Retry action.
+ */
+function ExecutedEnrichersSection({ node }: { node: GraphNode }) {
+  const { id: sketchId } = useParams({ strict: false })
+  const { canEdit } = usePermissions()
+  const queryClient = useQueryClient()
+  const nodeUuid = node.uuid ?? ''
+  const { data } = useQuery({
+    queryKey: ['executed-enrichers', sketchId, nodeUuid],
+    queryFn: () =>
+      investigationRecordsService.listNodeExecutedEnrichers(
+        sketchId as string,
+        nodeUuid
+      ),
+    enabled: !!sketchId && !!nodeUuid
+  })
+  const retryMutation = useMutation({
+    mutationFn: (jobId: string) =>
+      investigationRecordsService.retryJob(sketchId as string, jobId),
+    onSuccess: () => {
+      toast.success('Retry launched.')
+      queryClient.invalidateQueries({ queryKey: ['executed-enrichers', sketchId] })
+      queryClient.invalidateQueries({ queryKey: ['jobs', sketchId] })
+      queryClient.invalidateQueries({ queryKey: ['review-queue', sketchId] })
+    },
+    onError: (error: Error) =>
+      toast.error(error?.message || 'Retry failed.')
+  })
+  const rows = data?.executed ?? []
+  if (!nodeUuid || rows.length === 0) return null
+  return (
+    <CollapsibleSection label={`Executed enrichers (${rows.length})`} defaultOpen>
+      <div className="px-6 pb-3 flex flex-col gap-1.5">
+        <p className="text-xs text-muted-foreground">
+          Executed pairs never re-run. A failed job can be retried here by the
+          investigator only.
+        </p>
+        {rows.map((row) => (
+          <div
+            key={`${row.enricher}-${row.target_uuid}`}
+            className="flex items-center gap-2 text-sm"
+          >
+            <span className="font-medium truncate">{row.enricher}</span>
+            <span
+              className={
+                row.retryable
+                  ? 'text-xs text-destructive'
+                  : 'text-xs text-muted-foreground'
+              }
+            >
+              {row.last_status ?? 'recorded'}
+              {row.last_run_at
+                ? ` · ${new Date(row.last_run_at).toLocaleDateString()}`
+                : ''}
+              {row.run_count > 1 ? ` · ${row.run_count} runs` : ''}
+            </span>
+            {row.retryable && canEdit && row.job_id && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="ml-auto h-6 px-2 text-xs"
+                disabled={retryMutation.isPending}
+                onClick={() => retryMutation.mutate(row.job_id as string)}
+              >
+                Retry
+              </Button>
+            )}
+          </div>
+        ))}
+      </div>
+    </CollapsibleSection>
   )
 }
 
@@ -794,6 +872,7 @@ const DetailsPanel = memo(() => {
           {(node.nodeType ?? '').toLowerCase() === 'individual' && (
             <InvestigationPanel node={node} />
           )}
+          <ExecutedEnrichersSection node={node} />
           <CollapsibleSection label="Properties" defaultOpen noBorderTop>
             {propertiesFields.length > 0 ? (
               propertiesFields.map(([key, value]) => (

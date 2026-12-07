@@ -39,6 +39,26 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
   )
 }
 
+function GuidanceList({
+  title,
+  items
+}: {
+  title: string
+  items: string[]
+}) {
+  if (!items || items.length === 0) return null
+  return (
+    <div>
+      <p className="mb-1 text-xs font-medium">{title}</p>
+      <ul className="list-disc space-y-0.5 pl-4 text-xs text-muted-foreground">
+        {items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 function StatCell({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg border p-3">
@@ -120,6 +140,37 @@ export function EnricherDetailSheet({
                 />
               </div>
               <p className="text-sm text-muted-foreground">{data.posture_rationale}</p>
+
+              {/* Guidance */}
+              {data.guidance && (
+                <div className="space-y-3">
+                  <SectionTitle>Guidance</SectionTitle>
+                  <p className="text-sm">{data.guidance.purpose}</p>
+                  {!data.guidance.reviewed && (
+                    <p className="text-xs text-amber-600 dark:text-amber-400">
+                      Guidance not yet curated for this enricher — verify
+                      behavior from the description before running.
+                    </p>
+                  )}
+                  <GuidanceList
+                    title={`Required inputs (${data.guidance.required_inputs.node_type})`}
+                    items={data.guidance.required_inputs.identifier_requirements}
+                  />
+                  <GuidanceList
+                    title={`Expected outputs (${data.guidance.expected_outputs.node_type})`}
+                    items={data.guidance.expected_outputs.key_data}
+                  />
+                  <GuidanceList title="When to use" items={data.guidance.when_to_use} />
+                  <GuidanceList
+                    title="When not to use"
+                    items={data.guidance.when_not_to_use}
+                  />
+                  <GuidanceList
+                    title="Prerequisites"
+                    items={data.guidance.prerequisites}
+                  />
+                </div>
+              )}
 
               {/* I/O */}
               <div className="space-y-2">

@@ -3,17 +3,24 @@ import { useChat as useAIChat } from '@ai-sdk/react'
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { chatCRUDService } from '@/api/chat-service'
+import { activityService } from '@/api/activity-service'
 import { createChatTransport } from '@/api/chat-transport'
 import { useChatState } from '@/stores/use-chat-store'
+import { useCollectionStore } from '@/stores/collection-store'
 import { useParams } from '@tanstack/react-router'
 import { queryKeys } from '@/api/query-keys'
-import { toUIMessage } from '@/types/chat'
+import type { UIMessage } from 'ai'
+import { toUIMessage, type ChatMessage } from '@/types/chat'
 
 export const useChat = () => {
   const currentChatId = useChatState((s) => s.currentChatId)
   const setCurrentChatId = useChatState((s) => s.setCurrentChatId)
   const deleteChat = useChatState((s) => s.deleteChat)
-  const { investigationId } = useParams({ strict: false })
+  const { investigationId, id: paramSketchId } = useParams({ strict: false }) as {
+    investigationId?: string
+    id?: string
+  }
+  const storeSketchId = useCollectionStore((s) => s.sketchId)
   const queryClient = useQueryClient()
 
   const transport = useMemo(
@@ -56,9 +63,41 @@ export const useChat = () => {
   }, [currentChatId, setMessages])
 
   useEffect(() => {
-    if (currentChat?.messages?.length) {
-      setMessages(currentChat.messages.map(toUIMessage))
-    }
+    if (!currentChat?.messages?.length) return
+    const loaded: UIMessage[] = currentChat.messages.map((m: ChatMessage) => toUIMessage(m))
+    setMessages((prev) => {
+      if (prev.length === 0) return loaded
+      const lastPrev = prev[prev.length - 1]
+      const lastLoaded = loaded[loaded.length - 1]
+      if (lastPrev?.role === 'assistant' && lastLoaded?.role === 'assistant') {
+        const extraParts = lastPrev.parts.filter(
+          (p: { type: string }) =>
+            p.type === 'reasoning' ||
+            p.type.startsWith('tool-') ||
+            p.type === 'dynamic-tool'
+        )
+        if (extraParts.length > 0) {
+          const prevText = lastPrev.parts
+            .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+            .map((p) => p.text)
+            .join('')
+          const loadedText = lastLoaded.parts
+            .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+            .map((p) => p.text)
+            .join('')
+          if (prevText && prevText === loadedText) {
+            const updated = [...loaded]
+            updated[updated.length - 1] = {
+              ...lastLoaded,
+              metadata: lastPrev.metadata,
+              parts: [...extraParts, ...lastLoaded.parts]
+            }
+            return updated
+          }
+        }
+      }
+      return loaded
+    })
   }, [currentChat, setMessages])
 
   // Mutation to create a new chat
@@ -102,13 +141,31 @@ export const useChat = () => {
     }
   })
 
+  const resolvedSketchId = useMemo(() => {
+    if (storeSketchId) return storeSketchId
+    if (paramSketchId) return paramSketchId
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const meta = messages[i]?.metadata as { sketchId?: string } | undefined
+      if (meta?.sketchId) return meta.sketchId
+    }
+    return null
+  }, [storeSketchId, paramSketchId, messages])
+
+  const buildBodyOptions = (context?: string[]) => {
+    const sketchId = storeSketchId || paramSketchId
+    const body: Record<string, unknown> = {}
+    if (context?.length) body.context = context
+    if (sketchId) body.sketch_id = sketchId
+    return Object.keys(body).length > 0 ? { body } : undefined
+  }
+
   const handleSendMessage = async (text: string, context?: string[]) => {
     if (!text.trim()) {
       toast.error('Please enter a prompt')
       return
     }
 
-    const bodyOptions = context?.length ? { body: { context } } : undefined
+    const bodyOptions = buildBodyOptions(context)
 
     // Auto-create chat if none exists
     if (!currentChatId) {
@@ -138,12 +195,26 @@ export const useChat = () => {
     if (queuedMessageRef.current && currentChatId && transport) {
       const { text, context } = queuedMessageRef.current
       queuedMessageRef.current = null
-      const bodyOptions = context?.length ? { body: { context } } : undefined
+      const bodyOptions = buildBodyOptions(context)
       setTimeout(() => {
         sendMessage({ role: 'user', parts: [{ type: 'text', text }] }, bodyOptions)
       }, 50)
     }
   }, [currentChatId, transport, sendMessage])
+
+  const stopAIWork = async () => {
+    stop()
+    if (resolvedSketchId) {
+      try {
+        await activityService.stopAll(resolvedSketchId, 'Stopped from chat panel')
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.activity.bySketch(resolvedSketchId)
+        })
+      } catch (error) {
+        console.error('Failed to send backend stop signal:', error)
+      }
+    }
+  }
 
   const createNewChat = async (title?: string) => {
     const chatTitle = title || 'New Chat #' + (Math.floor(Math.random() * 900) + 1000)
@@ -178,7 +249,8 @@ export const useChat = () => {
     messages,
     status,
     sendMessage: handleSendMessage,
-    stop,
+    stop: stopAIWork,
+    activeSketchId: resolvedSketchId,
     setMessages,
     currentChat,
     isLoadingChat,

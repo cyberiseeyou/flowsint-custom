@@ -145,6 +145,29 @@ export interface EnricherRunStats {
   last_status: string | null
 }
 
+/** Structured AI-facing guidance for one enricher (enricher_guidance). */
+export interface EnricherGuidance {
+  name: string
+  reviewed: boolean
+  purpose: string
+  category: string | null
+  input_type: string
+  output_type: string
+  required_inputs: {
+    node_type: string
+    identifier_requirements: string[]
+  }
+  expected_outputs: {
+    node_type: string
+    key_data: string[]
+  }
+  when_to_use: string[]
+  when_not_to_use: string[]
+  prerequisites: string[]
+  posture: EnricherPosture
+  posture_rationale: string
+}
+
 export interface RegistryEntry {
   name: string
   class_name: string | null
@@ -161,6 +184,7 @@ export interface RegistryEntry {
   posture: EnricherPosture
   posture_rationale: string
   posture_reviewed: boolean
+  guidance: EnricherGuidance
   required_keys: RequiredKey[]
   key_status: EnricherKeyStatus
   /** Custom types that inherit this enricher via their base type. */

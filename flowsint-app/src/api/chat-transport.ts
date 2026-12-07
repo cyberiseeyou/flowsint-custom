@@ -18,9 +18,15 @@ export function createChatTransport(chatId: string) {
         .map((p) => p.text)
         .join('') ?? ''
 
-      const context = (body as Record<string, unknown> | undefined)?.context
+      const rawBody = body as Record<string, unknown> | undefined
+      const context = rawBody?.context
+      const sketch_id = rawBody?.sketch_id
       return {
-        body: { prompt, ...(context ? { context } : {}) },
+        body: {
+          prompt,
+          ...(context ? { context } : {}),
+          ...(sketch_id ? { sketch_id } : {})
+        }
       }
     },
   })
