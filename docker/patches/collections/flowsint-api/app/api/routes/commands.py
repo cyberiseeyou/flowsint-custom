@@ -88,6 +88,57 @@ def imagery_all(
         _handle_errors(e)
 
 
+@router.post("/{sketch_id}/commands/repair-names")
+def repair_names(
+    sketch_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Backfill-repair defective person name fields (initial+surname)."""
+    try:
+        return create_sketch_commands_service(db).repair_names(
+            sketch_id, current_user.id
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.post("/{sketch_id}/commands/dedup-partials")
+def dedup_partials(
+    sketch_id: UUID,
+    dry_run: bool = Query(True),
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Reconcile partial data: fuller values absorb lesser ones.
+
+    Defaults to a dry run (plan only); pass dry_run=false to
+    apply. Ambiguous partials are reported, never guessed.
+    """
+    try:
+        return create_sketch_commands_service(db).dedup_partials(
+            sketch_id, current_user.id, dry_run=dry_run
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
+@router.post("/{sketch_id}/commands/resync-properties")
+def resync_properties(
+    sketch_id: UUID,
+    dry_run: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Recompute person properties (addresses/phones/emails) from the graph."""
+    try:
+        return create_sketch_commands_service(db).resync_properties(
+            sketch_id, current_user.id, dry_run=dry_run
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
 @router.get("/{sketch_id}/export/structured")
 def export_structured(
     sketch_id: UUID,
