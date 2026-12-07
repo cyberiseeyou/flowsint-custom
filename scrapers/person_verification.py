@@ -52,7 +52,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import partial_identifiers as pi
 from name_variants import NICKNAME_TO_FORMAL
@@ -94,6 +94,137 @@ _STREET_SUFFIXES = {
     "sw": "southwest", "southwest": "southwest",
 }
 
+# --- Surname variants (Track J, 2026-12-07) ---------------------------------
+#
+# A subject's records may sit under a surname other than the seed
+# surname: maiden vs married names, a name kept after divorce, a
+# former legal name. Variants are structured, provenance-carrying
+# alternate surnames. They widen SEARCHING (every people-search
+# runs each variant surname) and name AGREEMENT (a candidate
+# matching a variant surname agrees on name), but corroboration
+# tiers are unchanged: a variant match with zero corroborators
+# still does not verify.
+
+#: Human labels for variant provenance sources (scorecards).
+VARIANT_SOURCE_LABELS = {
+    "investigator_seed": "investigator-seeded",
+    "investigator": "investigator-seeded",
+    "marriage_license": "marriage license",
+    "mycase_dissolution": "MyCase dissolution",
+    "mycase_marriage": "MyCase marriage case",
+    "mycase_party": "MyCase party record",
+    "obituary_inferred": "obituary (inferred)",
+    "obituary": "obituary",
+    "candidate_alias": "candidate alias",
+    "alternate_surname": "seeded alternate surname",
+}
+
+
+def variant_source_label(source: Any) -> str:
+    """Human-readable provenance label for one variant source."""
+    key = str(source or "").strip().lower()
+    return VARIANT_SOURCE_LABELS.get(key, key or "unspecified source")
+
+
+def _surname_key(surname: Any) -> str:
+    """Normalized comparison key for one surname string."""
+    tokens = _name_tokens(str(surname or ""))
+    return tokens[-1] if tokens else ""
+
+
+def normalize_name_variant(
+    entry: Any, default_source: str = "investigator_seed"
+) -> Optional[Dict[str, Any]]:
+    """Normalize one raw variant entry to the canonical dict shape.
+
+    Accepts a bare surname string or a dict with ``surname`` /
+    ``last_name`` / ``name`` plus optional ``full_name``,
+    ``source``, ``source_url``, ``collected_at``, ``inferred``,
+    and ``citation``. Returns None when no surname survives.
+    """
+    if entry is None:
+        return None
+    if isinstance(entry, str):
+        entry = {"surname": entry}
+    if not isinstance(entry, dict):
+        return None
+    surname_raw = str(
+        entry.get("surname") or entry.get("last_name")
+        or entry.get("name") or ""
+    ).strip()
+    full_name = str(entry.get("full_name") or "").strip()
+    if not surname_raw and full_name:
+        tokens = _name_tokens(full_name)
+        surname_raw = tokens[-1].title() if tokens else ""
+    key = _surname_key(surname_raw)
+    if not key:
+        return None
+    surname_tokens = _name_tokens(surname_raw)
+    surname = " ".join(
+        t.title() if len(t) > 1 else t.upper() for t in surname_tokens
+    ) or surname_raw
+    source = str(entry.get("source") or default_source).strip()
+    return {
+        "surname": surname,
+        "surname_key": key,
+        "full_name": full_name,
+        "source": source,
+        "source_url": str(entry.get("source_url") or "").strip(),
+        "collected_at": str(entry.get("collected_at") or "").strip(),
+        "inferred": bool(entry.get("inferred"))
+        or source.endswith("_inferred"),
+        "citation": str(entry.get("citation") or "").strip(),
+    }
+
+
+def parse_name_variants(
+    *sources: Any, primary_surname: str = ""
+) -> List[Dict[str, Any]]:
+    """Collect normalized surname variants from raw variant sources.
+
+    Each source may be a list of entries (dicts or surname
+    strings), a JSON string of such a list, or a single entry.
+    Entries are deduped by surname key; on collision the richer
+    provenance wins (a cited record beats a bare surname, an
+    investigator seed beats an inference). A variant equal to
+    the primary surname is dropped — it is the primary name,
+    not an alternate, and must never read as a "new variant".
+    """
+    primary_key = _surname_key(primary_surname)
+    by_key: Dict[str, Dict[str, Any]] = {}
+
+    def _richness(variant: Dict[str, Any]) -> Tuple[int, int, int]:
+        # Evidence first: a cited record (even an inferred one)
+        # outranks a bare surname whose "investigator_seed"
+        # source is only the flat-list default — otherwise the
+        # bare alternate_surnames entry would relabel a cited
+        # inference as seed-authoritative and drop its citation.
+        # Among evidenced entries, a non-inferred seed/record
+        # beats an inference.
+        return (
+            1 if variant["citation"] or variant["source_url"] else 0,
+            0 if variant["inferred"] else 1,
+            1 if variant["full_name"] else 0,
+        )
+
+    for source in sources:
+        if source is None:
+            continue
+        if isinstance(source, str) and source.strip().startswith("["):
+            source = _parse_json_list(source)
+        entries = source if isinstance(source, (list, tuple)) else [source]
+        for raw in entries:
+            variant = normalize_name_variant(raw)
+            if variant is None:
+                continue
+            key = variant["surname_key"]
+            if primary_key and key == primary_key:
+                continue
+            existing = by_key.get(key)
+            if existing is None or _richness(variant) > _richness(existing):
+                by_key[key] = variant
+    return [by_key[key] for key in sorted(by_key)]
+
 
 @dataclass
 class SubjectFacts:
@@ -116,6 +247,13 @@ class SubjectFacts:
     last: str = ""
     middle_names: List[str] = field(default_factory=list)
     aliases: List[str] = field(default_factory=list)
+    # Alternate surnames the subject is known by (maiden/married/
+    # former names), each a normalized variant dict from
+    # parse_name_variants: {surname, surname_key, full_name,
+    # source, source_url, collected_at, inferred, citation}.
+    # Variants widen searching and name agreement; they never
+    # lower the corroboration bar (Track J, 2026-12-07).
+    name_variants: List[Dict[str, Any]] = field(default_factory=list)
     birth_year: Optional[int] = None
     birth_month: Optional[int] = None
     birth_year_exact: bool = False
@@ -320,6 +458,13 @@ class SubjectFacts:
             last=last,
             middle_names=middle_names,
             aliases=_str_list("aliases"),
+            name_variants=parse_name_variants(
+                data.get("name_variants"),
+                anchors.get("name_variants"),
+                data.get("alternate_surnames"),
+                anchors.get("alternate_surnames"),
+                primary_surname=last,
+            ),
             birth_year=birth_year,
             birth_month=birth_month,
             birth_year_exact=birth_year_exact,
@@ -343,12 +488,70 @@ class SubjectFacts:
             exclusions=exclusions,
         )
 
+    def surname_variants(self) -> List[Dict[str, Any]]:
+        """Normalized alternate-surname variants (never the primary)."""
+        return parse_name_variants(
+            self.name_variants, primary_surname=self.last
+        )
+
+    def variant_name_forms(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """(full name form, variant) for each surname variant.
+
+        The form is the variant's recorded full name when known,
+        else the subject's first + middle names under the variant
+        surname — the name records are actually filed under.
+        """
+        forms: List[Tuple[str, Dict[str, Any]]] = []
+        for variant in self.surname_variants():
+            full = str(variant.get("full_name") or "").strip()
+            if not full:
+                parts = [self.first] + list(self.middle_names) + [
+                    variant["surname"]
+                ]
+                full = " ".join(p for p in parts if p and p.strip()).strip()
+            if full:
+                forms.append((full, variant))
+        return forms
+
+    def search_surnames(self) -> List[Dict[str, Any]]:
+        """Ordered surnames to search: primary first, then variants.
+
+        Each entry: {surname, full_name, source, source_url,
+        is_primary}. People-search scrapers run one search per
+        entry and pool the candidates (Track J).
+        """
+        out: List[Dict[str, Any]] = []
+        if self.last:
+            out.append({
+                "surname": self.last,
+                "full_name": self.primary_name(),
+                "source": "primary",
+                "source_url": "",
+                "is_primary": True,
+            })
+        for form, variant in self.variant_name_forms():
+            out.append({
+                "surname": variant["surname"],
+                "full_name": form,
+                "source": variant["source"],
+                "source_url": variant["source_url"],
+                "is_primary": False,
+            })
+        return out
+
     def subject_names(self) -> List[str]:
-        """All name forms the subject is known by (primary + aliases)."""
+        """All name forms the subject is known by.
+
+        Primary name first, then surname-variant forms (structured
+        seed anchors — authoritative), then aliases.
+        """
         names = []
         primary = self.primary_name()
         if primary:
             names.append(primary)
+        for form, _variant in self.variant_name_forms():
+            if form not in names:
+                names.append(form)
         names.extend(a for a in self.aliases if a.strip())
         return names
 
@@ -597,6 +800,23 @@ def seed_anchors(node: Any) -> Dict[str, Any]:
         "emails": _strings(_pick("emails")),
         "relative_names": _strings(_pick("relative_names")),
         "aliases": _strings(_pick("aliases")),
+        "name_variants": parse_name_variants(
+            _pick("name_variants"),
+            _pick("alternate_surnames"),
+            props.get("name_variants"),
+            props.get("alternate_surnames"),
+            primary_surname=last,
+        ),
+        "alternate_surnames": [
+            v["surname"]
+            for v in parse_name_variants(
+                _pick("name_variants"),
+                _pick("alternate_surnames"),
+                props.get("name_variants"),
+                props.get("alternate_surnames"),
+                primary_surname=last,
+            )
+        ],
     }
 
 
@@ -794,6 +1014,12 @@ def _name_verdict(
                 if t not in cand_middles and t not in cand_surnames:
                     cand_middles.append(t)
     subj_surnames = _surname_tokens_of([subj_primary] + subj_aliases)
+    # Surname-variant tokens are surname-side too: a candidate
+    # "Racheal Kimberling Strickland" carries the maiden surname
+    # in middle position, not a middle name.
+    variant_forms = facts.variant_name_forms()
+    for _form, variant in variant_forms:
+        subj_surnames.add(variant["surname_key"])
     # A maiden surname in middle position ("Jane Public-Smith" for
     # subject Jane Public) is surname-side, not a middle name: the
     # subject's surnames are excluded from candidate middles too.
@@ -807,6 +1033,26 @@ def _name_verdict(
     conflict = _middle_conflict(subj_middles, cand_middles)
     level = _pair_level(subj_primary, cand_primary, subj_middles, cand_middles)
     basis = "primary"
+    matched_variant: Optional[Dict[str, Any]] = None
+    if level == "none" and not conflict:
+        # Surname variant (maiden/married/former name): a
+        # structured seed anchor, authoritative like the primary
+        # name. The variant form's own middles must also be
+        # compatible — a variant never explains away a middle
+        # conflict.
+        for form, variant in variant_forms:
+            form_middles = (
+                _middle_tokens(form, subj_surnames)
+                if variant.get("full_name") else subj_middles
+            )
+            pair = _pair_level(form, cand_primary, form_middles, cand_middles)
+            if pair != "none" and not _middle_conflict(
+                form_middles, cand_middles
+            ):
+                level = "first_last" if pair == "exact" else pair
+                basis = "surname_variant"
+                matched_variant = variant
+                break
     if level == "none" and not conflict:
         # Investigator-known alternate name (e.g. maiden name)
         # against the candidate's primary name: authoritative.
@@ -844,6 +1090,7 @@ def _name_verdict(
         "subject_middles": subj_middles,
         "candidate_middles": cand_middles,
         "basis": basis,
+        "matched_variant": matched_variant,
     }
 
 
@@ -992,6 +1239,28 @@ def normalize_name_parts(
     }
 
 
+def name_parts_of(facts: SubjectFacts) -> Dict[str, Any]:
+    """Name parts for a SubjectFacts, including surname variants.
+
+    Wraps :func:`normalize_name_parts` over the subject's primary
+    name and aliases, then attaches ``surname_variants`` (variant
+    surname keys + display forms) so :func:`name_match` agrees
+    via any known surname — used by record-party checks (MyCase
+    direct-fetch) where the subject may be a party under a
+    married/maiden name.
+    """
+    parts = normalize_name_parts(
+        first=facts.first,
+        last=facts.last,
+        full_name=facts.primary_name(),
+        aliases=facts.aliases,
+    )
+    variants = facts.surname_variants()
+    parts["surname_variants"] = [v["surname"] for v in variants]
+    parts["variant_forms"] = [form for form, _v in facts.variant_name_forms()]
+    return parts
+
+
 def name_match(
     candidate_name: Any, parts: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -999,20 +1268,37 @@ def name_match(
 
     Args:
         candidate_name: Candidate display name.
-        parts: Output of :func:`normalize_name_parts`.
+        parts: Output of :func:`normalize_name_parts` (optionally
+            carrying ``surname_variants`` from
+            :func:`name_parts_of`).
 
     Returns:
-        Dict with ``agrees`` (first + surname token agreement),
-        ``middle_match`` (a subject middle token matches a
-        candidate middle token or its initial), and ``score``
-        (0..0.75 name-only component: surname 0.35, first 0.25,
-        middle 0.15).
+        Dict with ``agrees`` (first + surname token agreement,
+        surname matched against the primary surname or any
+        surname variant), ``middle_match`` (a subject middle
+        token matches a candidate middle token or its initial),
+        ``matched_surname`` (the surname that agreed, primary
+        first), and ``score`` (0..0.75 name-only component:
+        surname 0.35, first 0.25, middle 0.15).
     """
     c_tokens = _name_tokens(candidate_name)
     if not c_tokens or not parts.get("first") or not parts.get("last"):
-        return {"agrees": False, "middle_match": False, "score": 0.0}
+        return {
+            "agrees": False, "middle_match": False,
+            "matched_surname": "", "score": 0.0,
+        }
     c_first, c_surnames = _first_and_surnames(c_tokens)
-    surname_ok = _surname_agrees(c_surnames, _name_tokens(parts["last"]))
+    matched_surname = ""
+    if _surname_agrees(c_surnames, _name_tokens(parts["last"])):
+        matched_surname = str(parts["last"])
+    else:
+        for variant_surname in parts.get("surname_variants") or []:
+            if _surname_agrees(
+                c_surnames, _name_tokens(str(variant_surname))
+            ):
+                matched_surname = str(variant_surname)
+                break
+    surname_ok = bool(matched_surname)
     first_ok = _first_names_equivalent(
         c_first, _name_tokens(parts["first"])[0]
     )
@@ -1034,8 +1320,99 @@ def name_match(
     return {
         "agrees": bool(surname_ok and first_ok),
         "middle_match": middle_match,
+        "matched_surname": matched_surname,
         "score": round(score, 3),
     }
+
+
+def search_name_forms(
+    first: str,
+    last: str,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Ordered name forms a people search must run (Track J).
+
+    The primary name first, then one form per surname variant
+    known for the subject (from ``subject_facts``). Each form:
+    {first, last, full_name, surname, source, source_url,
+    is_primary}. Scrapers search every form with the same
+    city/state, annotate candidates with the form's surname,
+    pool, and score once — records filed under a married or
+    maiden name are found instead of missed.
+    """
+    facts = SubjectFacts.from_dict(subject_facts or {})
+    if not (facts.first and facts.last):
+        facts.first = facts.first or str(first or "").strip()
+        facts.last = facts.last or str(last or "").strip()
+    forms: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for entry in facts.search_surnames():
+        key = _surname_key(entry["surname"])
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        forms.append({
+            "first": facts.first or str(first or "").strip(),
+            "last": entry["surname"],
+            "full_name": entry["full_name"],
+            "surname": entry["surname"],
+            "source": entry["source"],
+            "source_url": entry.get("source_url") or "",
+            "is_primary": bool(entry.get("is_primary")),
+        })
+    if not forms and (first or last):
+        forms.append({
+            "first": str(first or "").strip(),
+            "last": str(last or "").strip(),
+            "full_name": f"{first} {last}".strip(),
+            "surname": str(last or "").strip(),
+            "source": "primary",
+            "source_url": "",
+            "is_primary": True,
+        })
+    return forms
+
+
+def dedupe_pooled_candidates(
+    candidates: List[Dict[str, Any]],
+    key_fields: Sequence[str] = ("record_url", "detail_url", "name", "age"),
+) -> List[Dict[str, Any]]:
+    """Dedupe pooled candidates across surname-variant searches.
+
+    The same record can surface under two surname searches
+    (e.g. a profile listing both names). Identity is the
+    record/detail URL when present, else name + age + city.
+    The first occurrence wins (primary-surname searches run
+    first), but a later duplicate's searched_surname is kept
+    in ``also_found_via`` so provenance is not lost.
+    """
+    seen: Dict[str, Dict[str, Any]] = {}
+    pooled: List[Dict[str, Any]] = []
+    for cand in candidates or []:
+        url = str(cand.get("record_url") or cand.get("detail_url") or "")
+        if url:
+            # URL + age: the same record under two surname
+            # searches carries the same age; distinct cards
+            # sharing a URL with different ages stay distinct
+            # so gate ambiguity is preserved.
+            key = f"url:{url}|{cand.get('age') or ''}"
+        else:
+            key = "nc:" + "|".join(
+                _norm_place(cand.get(field)) if field != "age"
+                else str(cand.get(field) or "")
+                for field in ("name", "age", "city", "current_city")
+            )
+        existing = seen.get(key)
+        if existing is None:
+            seen[key] = cand
+            pooled.append(cand)
+            continue
+        via = str(cand.get("searched_surname") or "")
+        if via and via != str(existing.get("searched_surname") or ""):
+            also = existing.setdefault("also_found_via", [])
+            if via not in also:
+                also.append(via)
+    return pooled
 
 
 def _norm_place(value: Any) -> str:
@@ -1456,6 +1833,11 @@ def verify_candidate(
                 "verified": False,
                 "score": 0.0,
                 "name_agreement": "none",
+                "name_basis": "excluded",
+                "matched_variant": None,
+                "searched_surname": str(
+                    candidate.get("searched_surname") or ""
+                ),
                 "tier": "none",
                 "strong_count": 0,
                 "weak_count": 0,
@@ -1502,6 +1884,13 @@ def verify_candidate(
         reasons.append(
             f"candidate name {candidate.get('name')!r} does not agree "
             f"with subject {facts.primary_name()}"
+        )
+    matched_variant = name_verdict.get("matched_variant")
+    if matched_variant and agreement != "none":
+        reasons.append(
+            "matched via alternate surname: "
+            f"{matched_variant['surname']} "
+            f"({variant_source_label(matched_variant.get('source'))})"
         )
 
     # --- Birth / age.
@@ -1843,6 +2232,9 @@ def verify_candidate(
         "verified": verified,
         "score": round(max(0.0, min(1.0, score)), 3),
         "name_agreement": agreement,
+        "name_basis": name_verdict.get("basis"),
+        "matched_variant": matched_variant,
+        "searched_surname": str(candidate.get("searched_surname") or ""),
         "tier": tier,
         "strong_count": strong_count,
         "weak_count": weak_count,
@@ -1941,6 +2333,9 @@ def verdict_summary(verdict: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "verified": bool(verdict.get("verified")),
         "score": verdict.get("score"),
         "name_agreement": verdict.get("name_agreement"),
+        "name_basis": verdict.get("name_basis"),
+        "matched_variant": verdict.get("matched_variant"),
+        "searched_surname": verdict.get("searched_surname"),
         "tier": verdict.get("tier"),
         "strong_count": verdict.get("strong_count"),
         "weak_count": verdict.get("weak_count"),

@@ -27,16 +27,31 @@ How the site works (verified 2026-11-25):
 
 Pure HTTP (httpx + lxml.html). No browser, no cookies beyond the
 session the site itself sets.
+
+Surname variants (Track J, 2026-12-07): a subject's licenses may
+sit under a maiden, married, or former surname. When
+``subject_facts`` carries surname variants, the search runs once
+per surname form (primary first), pools the licenses, dedupes by
+license ID, and annotates each record with the surname that
+produced it (``searched_surname`` / ``variant_source``).
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from lxml import html as lxml_html
+
+try:  # Surname-variant forms + nickname equivalence (host scrapers).
+    import person_verification as pv
+except ImportError:  # pragma: no cover - standalone mlpl use
+    pv = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://public.courts.in.gov/mlpl"
 SEARCH_URL = f"{BASE_URL}/Search/"
@@ -68,6 +83,12 @@ class MarriageRecord:
     book: str | None = None
     page: str | None = None
     officiant: str | None = None
+    # Surname-variant provenance (Track J): which searched surname
+    # form produced this record, and any other forms that also
+    # surfaced it (filled in when pooled results dedupe).
+    searched_surname: str = ""
+    variant_source: str = ""
+    also_found_via: list[str] = field(default_factory=list)
     detail_url: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -87,6 +108,9 @@ class MarriageRecord:
             "officiant": self.officiant,
             "detail_url": self.detail_url,
             "record_url": self.detail_url,
+            "searched_surname": self.searched_surname,
+            "variant_source": self.variant_source,
+            "also_found_via": list(self.also_found_via),
         }
 
 
@@ -109,6 +133,27 @@ def _split_applicant(name: str) -> tuple[str, str]:
     return parts[-1], parts[0]
 
 
+def _first_agrees(applicant_first: str, subject_first: str | None) -> bool:
+    """First-name agreement: exact or nickname-equivalent.
+
+    Nickname equivalence ("Kenny" ~ "Kenneth") uses the shared
+    nickname map when person_verification is importable; without
+    it, agreement is exact (the pre-Track-J behavior).
+    """
+    if not subject_first:
+        return True
+    a = (applicant_first or "").strip().casefold()
+    b = subject_first.strip().casefold()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    nicknames = getattr(pv, "NICKNAME_TO_FORMAL", {}) if pv else {}
+    formal_a = str(nicknames.get(a) or a).casefold()
+    formal_b = str(nicknames.get(b) or b).casefold()
+    return formal_a == formal_b
+
+
 def _name_matches(
     applicant: str, last_name: str, first_name: str | None
 ) -> bool:
@@ -120,15 +165,76 @@ def _name_matches(
         first_name: Searched first name, or None to ignore it.
 
     Returns:
-        True when the last names match (and the first names match,
+        True when the last names match (and the first names agree,
         when a first name was given).
     """
     last, first = _split_applicant(applicant)
-    if last.casefold() != last_name.casefold():
+    if last.casefold() != (last_name or "").casefold():
         return False
-    if first_name and first.casefold() != first_name.casefold():
+    return _first_agrees(first, first_name)
+
+
+def _surname_forms(
+    first_name: str | None,
+    last_name: str,
+    subject_facts: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Ordered surname forms to search: primary first, then variants.
+
+    Delegates to ``pv.search_name_forms`` when person_verification
+    is available; otherwise (standalone use) only the primary
+    surname is searched, exactly as before Track J.
+    """
+    if pv is not None:
+        return pv.search_name_forms(
+            first_name or "", last_name or "", subject_facts
+        )
+    if subject_facts:
+        logger.warning(
+            "person_verification unavailable; surname variants in "
+            "subject_facts cannot be searched"
+        )
+    return [{
+        "first": (first_name or "").strip(),
+        "last": (last_name or "").strip(),
+        "full_name": f"{first_name or ''} {last_name or ''}".strip(),
+        "surname": (last_name or "").strip(),
+        "source": "primary",
+        "source_url": "",
+        "is_primary": True,
+    }]
+
+
+def searched_names_for(
+    first_name: str | None,
+    last_name: str,
+    subject_facts: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """The ``searched_names`` annotation for a license search.
+
+    Host endpoints include this in their result dict so the
+    enricher (and the investigator) can see every surname form
+    that was searched, primary first.
+    """
+    return [
+        {
+            "surname": form["surname"],
+            "full_name": form["full_name"],
+            "source": form["source"],
+        }
+        for form in _surname_forms(first_name, last_name, subject_facts)
+    ]
+
+
+def _applicant_matches_form(
+    applicant: str, form: dict[str, Any], first_name: str | None
+) -> bool:
+    """True when an applicant matches one searched surname form."""
+    last, first = _split_applicant(applicant)
+    if last.casefold() != str(form.get("surname") or "").casefold():
         return False
-    return True
+    subject_first = form.get("first") or first_name
+    return _first_agrees(first, subject_first or None)
 
 
 def _parse_results_page(page_html: str) -> tuple[list[MarriageRecord], int]:
@@ -238,17 +344,67 @@ def _parse_detail_page(page_html: str, license_id: str) -> dict[str, str | None]
     return detail
 
 
+def subject_applicant(
+    record: MarriageRecord,
+    last_name: str,
+    first_name: str | None,
+    subject_facts: dict[str, Any] | None = None,
+) -> str | None:
+    """Return the applicant who is the subject, or None.
+
+    Variant-aware (Track J): the subject may appear under any
+    known surname form — the primary surname, a surname variant
+    from ``subject_facts``, or the surname whose search produced
+    this record (``record.searched_surname``). An applicant is
+    the subject when their surname matches one of those forms
+    AND their first name agrees with the subject's. A
+    primary-surname match outranks a variant match when both
+    applicants somehow qualify.
+    """
+    forms = _surname_forms(first_name, last_name, subject_facts)
+    searched = (record.searched_surname or "").strip()
+    if searched and all(
+        searched.casefold() != str(f.get("surname") or "").casefold()
+        for f in forms
+    ):
+        forms.append({
+            "first": (first_name or "").strip(),
+            "last": searched,
+            "full_name": f"{first_name or ''} {searched}".strip(),
+            "surname": searched,
+            "source": record.variant_source or "searched_surname",
+            "source_url": "",
+            "is_primary": False,
+        })
+    applicants = [record.applicant1, record.applicant2]
+    best: tuple[int, str] | None = None
+    for applicant in applicants:
+        if not applicant:
+            continue
+        for rank, form in enumerate(forms):
+            if _applicant_matches_form(applicant, form, first_name):
+                score = 100 - rank
+                if best is None or score > best[0]:
+                    best = (score, applicant)
+                break
+    return best[1] if best else None
+
+
 def record_spouse(
     record: MarriageRecord,
     last_name: str,
     first_name: str | None,
+    subject_facts: dict[str, Any] | None = None,
 ) -> str | None:
     """Return the other applicant on a license (the subject's spouse).
 
     Args:
         record: A marriage license record.
-        last_name: The subject's last name.
+        last_name: The subject's primary last name.
         first_name: The subject's first name, or None.
+        subject_facts: Optional subject facts carrying surname
+            variants; the subject is identified under EITHER
+            surname (see :func:`subject_applicant`).
 
     Returns:
         The raw applicant name of the spouse, or None when neither
@@ -256,14 +412,11 @@ def record_spouse(
         results are filtered — but a changed page layout could
         produce it).
     """
-    applicants = [record.applicant1, record.applicant2]
-    subject_idx = None
-    for idx, applicant in enumerate(applicants):
-        if _name_matches(applicant, last_name, first_name):
-            subject_idx = idx
-            break
-    if subject_idx is None:
+    subject = subject_applicant(record, last_name, first_name, subject_facts)
+    if subject is None:
         return None
+    applicants = [record.applicant1, record.applicant2]
+    subject_idx = applicants.index(subject)
     return applicants[1 - subject_idx]
 
 
@@ -330,6 +483,148 @@ def fetch_record(
     )
 
 
+def _search_one_form(
+    client: httpx.Client,
+    form: dict[str, Any],
+    first_name: str | None,
+    *,
+    year_from: str | None,
+    year_to: str | None,
+    county: str | None,
+    max_results: int,
+) -> list[MarriageRecord]:
+    """Run one MLPL search for a single surname form.
+
+    Each surname form needs its own form POST: the criteria live
+    in the server-side session, so the GET-form → POST → paged
+    Results flow repeats per form inside the shared client
+    session. Rows are filtered to this form (an applicant with
+    the form's surname whose first name agrees) and annotated
+    with ``searched_surname`` / ``variant_source``.
+    """
+    surname = str(form.get("surname") or "").strip()
+    try:
+        form_resp = client.get(SEARCH_URL)
+        form_resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise MLPLError(f"MLPL search page fetch failed: {exc}") from exc
+
+    # Hidden form fields (e.g. anti-forgery token) must round-trip.
+    # The form's own action is the POST target: the search page's
+    # form posts to /mlpl/ (not to /mlpl/Search/Results) and the
+    # server redirects to Results. Posting to Results directly
+    # does not start a search.
+    form_tree = lxml_html.fromstring(form_resp.text)
+    form_el = form_tree.xpath("//form")[0] if form_tree.xpath("//form") else None
+    action = (form_el.get("action") if form_el is not None else None) or "/mlpl/"
+    post_url = httpx.URL(SEARCH_URL).join(action)
+    payload: dict[str, str] = {}
+    for hidden in form_tree.xpath("//form//input[@type='hidden']"):
+        name = hidden.get("name")
+        if name:
+            payload[name] = hidden.get("value") or ""
+    payload["GroomNameLast"] = surname
+    payload["GroomNameFirst"] = (form.get("first") or first_name or "").strip()
+    payload["BrideNameLast"] = ""
+    payload["BrideNameFirst"] = ""
+    payload["MarriageYearFrom"] = (year_from or "").strip()
+    payload["MarriageYearTo"] = (year_to or "").strip()
+    if county:
+        payload["County"] = county
+
+    try:
+        resp = client.post(post_url, data=payload)
+        resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise MLPLError(f"MLPL search POST failed: {exc}") from exc
+
+    records: list[MarriageRecord] = []
+    # The POST response carries only the default 10 rows per page,
+    # so re-fetch from page 1 with PageSize=100 and page forward.
+    # The POST established the criteria in the server-side session;
+    # these GETs replay it.
+    page_index = 1
+    total = -1
+    while len(records) < max_results:
+        try:
+            page_resp = client.get(
+                RESULTS_URL,
+                params={"PageIndex": page_index, "PageSize": 100},
+            )
+            page_resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise MLPLError(
+                f"MLPL results page {page_index} fetch failed: {exc}"
+            ) from exc
+        page_records, total = _parse_results_page(page_resp.text)
+        for record in page_records:
+            if _applicant_matches_form(
+                record.applicant1, form, first_name
+            ) or _applicant_matches_form(record.applicant2, form, first_name):
+                record.searched_surname = surname
+                record.variant_source = str(form.get("source") or "")
+                records.append(record)
+                if len(records) >= max_results:
+                    break
+        if not page_records:
+            break
+        if total != -1 and page_index * 100 >= total:
+            break
+        if len(page_records) < 100:
+            break
+        page_index += 1
+    return records
+
+
+def _record_pool_key(record: MarriageRecord) -> str:
+    """Dedupe identity for pooled licenses: LicenseID, else content."""
+    if record.license_id:
+        return f"id:{record.license_id}"
+    if record.license_number:
+        return f"num:{record.license_number}"
+    return (
+        f"content:{record.applicant1}|{record.applicant2}|"
+        f"{record.marriage_date or ''}"
+    )
+
+
+def _pool_records(
+    per_form: list[list[MarriageRecord]], max_results: int
+) -> list[MarriageRecord]:
+    """Pool per-form results: dedupe, interleave, cap.
+
+    The same license can surface under two surname searches
+    (e.g. the subject's maiden name is the spouse's surname on
+    the record). The first form to surface it wins the
+    ``searched_surname`` annotation; later forms are kept in
+    ``also_found_via``. Records interleave by rank within their
+    form (primary rank 0, variant rank 0, primary rank 1, ...)
+    so a prolific primary search cannot starve variant results
+    out of the ``max_results`` cap.
+    """
+    seen: dict[str, MarriageRecord] = {}
+    pooled: list[MarriageRecord] = []
+    max_rank = max((len(records) for records in per_form), default=0)
+    for rank in range(max_rank):
+        for records in per_form:
+            if rank >= len(records):
+                continue
+            record = records[rank]
+            key = _record_pool_key(record)
+            existing = seen.get(key)
+            if existing is None:
+                seen[key] = record
+                pooled.append(record)
+                if len(pooled) >= max_results:
+                    return pooled
+                continue
+            via = record.searched_surname
+            if via and via != existing.searched_surname:
+                if via not in existing.also_found_via:
+                    existing.also_found_via.append(via)
+    return pooled
+
+
 def search_licenses(
     last_name: str,
     first_name: str | None = None,
@@ -340,13 +635,20 @@ def search_licenses(
     max_results: int = 20,
     fetch_detail: bool = True,
     timeout: float = 30.0,
+    subject_facts: dict[str, Any] | None = None,
 ) -> list[MarriageRecord]:
     """Search MLPL marriage licenses by applicant name.
 
     Searches by last name (the site matches either applicant) and
-    filters rows client-side to those matching the name. Optionally
-    enriches each kept row from its detail page (license number,
-    book/page, officiant) — detail failures never drop the row.
+    filters rows client-side to those matching the name. With
+    ``subject_facts`` carrying surname variants (Track J), every
+    surname form is searched — primary first — and the licenses
+    are pooled, deduped by LicenseID, and annotated with
+    ``searched_surname`` / ``variant_source``. Without variants
+    the behavior is the original single-surname search.
+    Optionally enriches each kept row from its detail page
+    (license number, book/page, officiant) — detail failures
+    never drop the row.
 
     Args:
         last_name: Applicant last name (required by the site).
@@ -354,10 +656,13 @@ def search_licenses(
         year_from: Marriage year range start, or None.
         year_to: Marriage year range end, or None.
         county: County option value, or None for all counties.
-        max_results: Maximum records to return.
+        max_results: Maximum records to return (pooled cap).
         fetch_detail: Fetch each kept row's detail page for the
             license number, book/page and officiant.
         timeout: HTTP timeout in seconds.
+        subject_facts: Optional subject-facts dict; surname
+            variants in it widen the search to every known
+            surname form.
 
     Returns:
         List of MarriageRecord objects (possibly empty — an honest
@@ -365,85 +670,34 @@ def search_licenses(
 
     Raises:
         MLPLError: The site could not be reached or its pages could
-            not be parsed.
+            not be parsed. A failure on any surname form raises:
+            the source was not fully checked, so the run must not
+            read as a clean no-match.
     """
     last_name = (last_name or "").strip()
     if not last_name:
         raise MLPLError("a last name is required to search MLPL")
+    forms = _surname_forms(first_name, last_name, subject_facts)
 
     with httpx.Client(
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
         timeout=timeout,
     ) as client:
-        try:
-            form_resp = client.get(SEARCH_URL)
-            form_resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise MLPLError(f"MLPL search page fetch failed: {exc}") from exc
-
-        # Hidden form fields (e.g. anti-forgery token) must round-trip.
-        # The form's own action is the POST target: the search page's
-        # form posts to /mlpl/ (not to /mlpl/Search/Results) and the
-        # server redirects to Results. Posting to Results directly
-        # does not start a search.
-        form_tree = lxml_html.fromstring(form_resp.text)
-        form = form_tree.xpath("//form")[0] if form_tree.xpath("//form") else None
-        action = (form.get("action") if form is not None else None) or "/mlpl/"
-        post_url = httpx.URL(SEARCH_URL).join(action)
-        payload: dict[str, str] = {}
-        for hidden in form_tree.xpath("//form//input[@type='hidden']"):
-            name = hidden.get("name")
-            if name:
-                payload[name] = hidden.get("value") or ""
-        payload["GroomNameLast"] = last_name
-        payload["GroomNameFirst"] = (first_name or "").strip()
-        payload["BrideNameLast"] = ""
-        payload["BrideNameFirst"] = ""
-        payload["MarriageYearFrom"] = (year_from or "").strip()
-        payload["MarriageYearTo"] = (year_to or "").strip()
-        if county:
-            payload["County"] = county
-
-        try:
-            resp = client.post(post_url, data=payload)
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise MLPLError(f"MLPL search POST failed: {exc}") from exc
-
-        records: list[MarriageRecord] = []
-        # The POST response carries only the default 10 rows per page,
-        # so re-fetch from page 1 with PageSize=100 and page forward.
-        # The POST established the criteria in the server-side session;
-        # these GETs replay it.
-        page_index = 1
-        total = -1
-        while len(records) < max_results:
-            try:
-                page_resp = client.get(
-                    RESULTS_URL,
-                    params={"PageIndex": page_index, "PageSize": 100},
+        per_form: list[list[MarriageRecord]] = []
+        for form in forms:
+            per_form.append(
+                _search_one_form(
+                    client,
+                    form,
+                    first_name,
+                    year_from=year_from,
+                    year_to=year_to,
+                    county=county,
+                    max_results=max_results,
                 )
-                page_resp.raise_for_status()
-            except httpx.HTTPError as exc:
-                raise MLPLError(
-                    f"MLPL results page {page_index} fetch failed: {exc}"
-                ) from exc
-            page_records, total = _parse_results_page(page_resp.text)
-            for record in page_records:
-                if _name_matches(
-                    record.applicant1, last_name, first_name
-                ) or _name_matches(record.applicant2, last_name, first_name):
-                    records.append(record)
-                    if len(records) >= max_results:
-                        break
-            if not page_records:
-                break
-            if total != -1 and page_index * 100 >= total:
-                break
-            if len(page_records) < 100:
-                break
-            page_index += 1
+            )
+        records = _pool_records(per_form, max_results)
 
         if fetch_detail:
             for record in records:

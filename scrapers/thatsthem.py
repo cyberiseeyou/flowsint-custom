@@ -12,6 +12,15 @@ or ambiguous candidates carry their verdicts and are never
 chosen. The reverse phone lookup likewise only chooses a record
 actually tied to the queried number.
 
+Surname-variant pooling (Track J): every known surname variant
+(primary + alternate surnames from the subject facts) is searched
+with the same city/state URL chain, each candidate is annotated
+with the surname that produced it (``searched_surname`` /
+``variant_source``), candidates are pooled and deduped, and one
+verification pass over the pool decides identity — records filed
+under a maiden/married name are found instead of missed, at the
+same gate strength.
+
 Free-tier reality (verified live 2026-12-01): birth month/year,
 age, aliases, city/state, address street names + city/state/ZIP,
 family names, phone area/exchange prefixes, and email
@@ -374,6 +383,9 @@ def _verification_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "name": cand.get("name") or "",
         "aliases": list(cand.get("aliases") or []),
+        # Track J: the surname whose search produced this card;
+        # the gate echoes it into the verdict for audit.
+        "searched_surname": str(cand.get("searched_surname") or ""),
         "age": cand.get("age"),
         "birth_year": cand.get("birth_year"),
         "birth_month": cand.get("birth_month"),
@@ -522,6 +534,102 @@ def _normalize_record_url(url: Optional[str]) -> str:
     return (url or "").strip().rstrip("/").lower()
 
 
+def _variant_search_forms(
+    first: str,
+    last: str,
+    subject_facts: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Ordered surname forms to search (primary + variants).
+
+    Wraps ``pv.search_name_forms`` (Track J). The primary form
+    is pinned to the normalized search args so the
+    single-surname URL chain stays byte-identical to the
+    pre-variant search (a subject-facts surname carrying a
+    middle initial must not leak into the /name/ URL); variant
+    forms keep their form first/last from the subject facts.
+
+    Args:
+        first: Normalized primary first name.
+        last: Normalized primary surname.
+        subject_facts: Subject facts dict carrying any surname
+            variants, or None.
+
+    Returns:
+        Form dicts ({first, last, full_name, surname, source,
+        source_url, is_primary}), primary first.
+    """
+    forms = pv.search_name_forms(first, last, subject_facts)
+    primary_key = last.strip().lower()
+    pinned: List[Dict[str, Any]] = []
+    for form in forms:
+        if form["is_primary"]:
+            form = {**form, "first": first, "last": last, "surname": last}
+        elif form["surname"].strip().lower() == primary_key:
+            continue  # variant duplicates the pinned primary
+        pinned.append(form)
+    if not pinned:
+        pinned.append({
+            "first": first, "last": last,
+            "full_name": f"{first} {last}".strip(),
+            "surname": last, "source": "primary",
+            "source_url": "", "is_primary": True,
+        })
+    return pinned
+
+
+def _searched_names(
+    forms: List[Dict[str, Any]],
+) -> List[Dict[str, str]]:
+    """Result-level record of the name forms actually searched."""
+    return [
+        {
+            "surname": form["surname"],
+            "full_name": form["full_name"],
+            "source": form["source"],
+        }
+        for form in forms
+    ]
+
+
+def _embed_searched_names(
+    result: Dict[str, Any], searched_names: List[Dict[str, str]]
+) -> None:
+    """Record searched name forms on the result + verification."""
+    result["searched_names"] = searched_names
+    verification = result.get("verification")
+    if isinstance(verification, dict):
+        verification["searched_names"] = searched_names
+
+
+def _dedupe_pooled(
+    candidates: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Dedupe pooled candidates across surname-variant searches.
+
+    That's Them record URLs are name-page URLs shared by
+    distinct same-name records (the fixture page carries two
+    different Matthew Conders under /name/Matthew-Conder), so
+    URL-keyed dedupe would collapse distinct people. Blank the
+    URL fields so ``pv.dedupe_pooled_candidates`` falls back
+    to name + age + city record identity, then restore them.
+    The first occurrence wins (primary-surname searches run
+    first); later duplicates contribute ``also_found_via``.
+    """
+    stashed = [
+        (cand.get("record_url"), cand.get("detail_url"))
+        for cand in candidates
+    ]
+    for cand in candidates:
+        cand["record_url"] = ""
+        cand["detail_url"] = ""
+    pooled = pv.dedupe_pooled_candidates(candidates)
+    by_id = {id(cand): saved for cand, saved in zip(candidates, stashed)}
+    for cand in pooled:
+        cand["record_url"], cand["detail_url"] = by_id[id(cand)]
+        cand.setdefault("also_found_via", [])
+    return pooled
+
+
 def _direct_fetch_person(
     direct_url: str,
     facts: pv.SubjectFacts,
@@ -548,6 +656,12 @@ def _direct_fetch_person(
         result["error"] = "page fetch failed"
         return result
     candidates = parse_search_html(html)
+    # Track J annotation contract: direct fetch searched no
+    # surname form, so candidates carry the primary surname.
+    for cand in candidates:
+        cand["searched_surname"] = facts.last or ""
+        cand["variant_source"] = "primary"
+        cand["also_found_via"] = []
     wanted = _normalize_record_url(direct_url)
     # ThatsThem records render inline (no per-card hrefs): the
     # stored URL is the name page itself. Candidates inherit
@@ -649,14 +763,24 @@ def search_person(
     consistent with them corroborate identity and are reported per
     candidate as ``partial_corroboration``.
 
+    Every known surname variant (primary + alternates from
+    ``subject_facts``) is searched with the same URL chain;
+    candidates are annotated with the surname that produced
+    them, pooled, deduped, and verified in one pass (Track J).
+    A fetch failure on one variant form never discards
+    candidates pooled from other forms; only when every form
+    fails to fetch does the result carry the fetch error.
+
     Returns:
-        Dict with candidates (each scored + carrying its verdict
-        and record_url), chosen (the verified candidate, else
+        Dict with candidates (each scored + carrying its verdict,
+        record_url, searched_surname, variant_source, and
+        also_found_via), chosen (the verified candidate, else
         None), record_url (the chosen record's canonical URL),
         verification ({verified, ambiguous, chosen_verdict,
-        candidate_verdicts}), search_url, direct_fetch/
-        direct_url when a stored URL was fetched, and error.
-        Never raises.
+        candidate_verdicts, searched_names}), searched_names
+        (every surname form actually searched), search_url,
+        direct_fetch/direct_url when a stored URL was fetched,
+        and error. Never raises.
     """
     # Normalize before building the /name/First-Last URL: a
     # stored surname with a leading middle initial ("A Labaume")
@@ -677,10 +801,11 @@ def search_person(
         "candidates": [], "chosen": None, "search_url": urls[0],
         "search_urls_tried": [], "record_url": None,
         "direct_fetch": False, "direct_url": None, "error": None,
-        "name_parts": parts,
+        "name_parts": parts, "searched_names": [],
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
+            "searched_names": [],
         },
     }
     if not (first and last):
@@ -693,27 +818,74 @@ def search_person(
         subject_facts=subject_facts,
     )
     if direct_url:
-        return _direct_fetch_person(direct_url, facts, result)
-    candidates: List[Dict[str, Any]] = []
-    fetched = False
-    for url in urls:
-        result["search_urls_tried"].append(url)
-        try:
-            html = _fetch_cdp(url)
-        except Exception as exc:  # noqa: BLE001
-            result["error"] = str(exc)
-            continue
-        if not html:
-            continue
-        fetched = True
-        candidates = parse_search_html(html)
-        if candidates:
-            result["search_url"] = url
-            result["error"] = None
-            break
-    if not fetched:
-        result["error"] = result["error"] or "page fetch failed"
+        _direct_fetch_person(direct_url, facts, result)
+        _embed_searched_names(result, result.get("searched_names") or [])
         return result
+    # Track J: search every surname form (primary + variants)
+    # with the same city/state URL chain, annotate each
+    # candidate with the surname that produced it, pool, and
+    # dedupe before the single verification pass.
+    forms = _variant_search_forms(first, last, subject_facts)
+    searched_names = _searched_names(forms)
+    _embed_searched_names(result, searched_names)
+    pooled: List[Dict[str, Any]] = []
+    fetched = False
+    last_error: Optional[str] = None
+    primary_page_url: Optional[str] = None
+    first_page_url: Optional[str] = None
+    for form in forms:
+        form_candidates: List[Dict[str, Any]] = []
+        form_page_url: Optional[str] = None
+        for url in _search_urls(form["first"], form["last"], city, state):
+            result["search_urls_tried"].append(url)
+            try:
+                html = _fetch_cdp(url)
+            except Exception as exc:  # noqa: BLE001
+                last_error = str(exc)
+                logger.warning(
+                    "thatsthem fetch failed for surname %s (%s): %s",
+                    form["surname"], url, exc,
+                )
+                continue
+            if not html:
+                continue
+            fetched = True
+            form_candidates = parse_search_html(html)
+            if form_candidates:
+                form_page_url = url
+                break
+        if form_page_url:
+            if first_page_url is None:
+                first_page_url = form_page_url
+            if form["is_primary"]:
+                primary_page_url = form_page_url
+        for raw_cand in form_candidates:
+            # Copy before annotating: pooled forms must never
+            # share a candidate dict, or one form's annotation
+            # would overwrite another's.
+            cand = dict(raw_cand)
+            cand["searched_surname"] = form["surname"]
+            cand["variant_source"] = form["source"]
+            cand["also_found_via"] = []
+            cand["_page_url"] = form_page_url
+            pooled.append(cand)
+    result["search_url"] = primary_page_url or first_page_url or urls[0]
+    if not fetched:
+        result["error"] = last_error or "page fetch failed"
+        return result
+    # Matches the pre-variant semantics: pooled candidates
+    # clear the error; a fetched-but-empty run keeps the last
+    # fetch error (if any) alongside its empty candidate list.
+    result["error"] = None if pooled else last_error
+    candidates = _dedupe_pooled(pooled)
+    # ThatsThem renders records inline on the name page. A
+    # card's decoded record URL stays canonical when present;
+    # otherwise the record URL is the producing variant page
+    # (direct-fetch re-runs the gate on that page's records).
+    for cand in candidates:
+        page_url = cand.pop("_page_url", None)
+        if not cand.get("record_url") and page_url:
+            cand["record_url"] = page_url
     adapted = [_verification_candidate(cand) for cand in candidates]
     selection = pv.select_verified(facts, adapted)
     for cand, verdict in zip(candidates, selection["verdicts"]):
@@ -729,20 +901,15 @@ def search_person(
         if selection["chosen"] is not None
         else None
     )
-    # ThatsThem renders records inline on the name page (no
-    # per-card detail hrefs), so the canonical record URL is
-    # the page that produced the candidates. Direct-fetch
-    # re-runs the gate on that page's candidates.
-    page_url = result.get("search_url")
-    for cand in candidates:
-        if not cand.get("record_url") and page_url:
-            cand["record_url"] = page_url
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
     result["chosen"] = chosen
     if chosen is not None:
-        result["record_url"] = chosen.get("record_url") or page_url
+        result["record_url"] = (
+            chosen.get("record_url") or result["search_url"]
+        )
     result["verification"] = pv.verification_block(selection)
+    _embed_searched_names(result, searched_names)
     return result
 
 

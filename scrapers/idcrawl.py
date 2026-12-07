@@ -248,6 +248,7 @@ def _verification_candidate(record: Dict[str, Any]) -> Dict[str, Any]:
         "partial_phones": [],
         "partial_emails": [],
         "relatives": [str(r) for r in record.get("relatives") or [] if r],
+        "searched_surname": str(record.get("searched_surname") or ""),
     }
 
 
@@ -317,6 +318,133 @@ def _stamp_record_urls(result: Dict[str, Any], page_url: str) -> None:
         record["record_key"] = _record_key(record)
 
 
+def _plan_surname_key(surname: Any) -> str:
+    """Comparison key for plan dedupe (last surname token)."""
+    text = str(surname or "").strip().lower()
+    if not text:
+        return ""
+    return text.replace("-", " ").split()[-1]
+
+
+def _search_plan(
+    first: str,
+    last: str,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Ordered surname searches to run (Track J variant pooling).
+
+    The caller's primary name first (preserving the historical
+    single-surname search exactly), then one entry per distinct
+    surname form from ``pv.search_name_forms``. Every entry
+    searches with the caller's first name under that surname.
+    """
+    plan: List[Dict[str, Any]] = [{
+        "first": first,
+        "last": last,
+        "surname": last,
+        "full_name": f"{first} {last}".strip(),
+        "source": "primary",
+        "is_primary": True,
+    }]
+    seen = {_plan_surname_key(last)}
+    for form in pv.search_name_forms(first, last, subject_facts):
+        key = _plan_surname_key(form.get("surname"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        surname = str(form.get("surname") or "")
+        plan.append({
+            "first": first,
+            "last": surname,
+            "surname": surname,
+            "full_name": f"{first} {surname}".strip(),
+            "source": str(form.get("source") or ""),
+            "is_primary": False,
+        })
+    return plan
+
+
+def _searched_names(
+    attempted: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Result-level searched_names entries for attempted forms."""
+    return [
+        {
+            "surname": entry["surname"],
+            "full_name": entry["full_name"],
+            "source": entry["source"],
+        }
+        for entry in attempted
+    ]
+
+
+def _annotate_candidate(
+    candidate: Dict[str, Any], entry: Optional[Dict[str, Any]]
+) -> None:
+    """Stamp Track J provenance on one candidate dict."""
+    candidate["searched_surname"] = (
+        str(entry["surname"]) if entry else ""
+    )
+    candidate["variant_source"] = (
+        str(entry["source"]) if entry else ""
+    )
+    candidate["also_found_via"] = []
+
+
+def _dedupe_page_records(
+    records: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Dedupe pooled IDCrawl records by record fingerprint.
+
+    IDCrawl stamps every record on a page with the same page
+    URL, so ``pv.dedupe_pooled_candidates`` keyed on the raw
+    record_url would collapse distinct records (and the same
+    record on two surname pages carries two page URLs).
+    Temporarily key each record by its record_key alone,
+    dedupe (which merges also_found_via), then restore the
+    kept occurrence's page URL.
+    """
+    for record in records:
+        page_url = str(record.get("record_url") or "")
+        record["_page_url"] = page_url
+        keyed_url = (
+            f"recordkey:{record.get('record_key') or _record_key(record)}"
+        )
+        record["record_url"] = keyed_url
+        if "detail_url" in record:
+            record["detail_url"] = keyed_url
+    pooled = pv.dedupe_pooled_candidates(records)
+    for record in pooled:
+        page_url = str(record.pop("_page_url", "") or "")
+        record["record_url"] = page_url
+        if "detail_url" in record:
+            record["detail_url"] = page_url
+        record.setdefault("also_found_via", [])
+    return pooled
+
+
+def _merge_profiles(
+    store: Dict[str, Dict[str, Any]],
+    profiles: List[Dict[str, Any]],
+    entry: Dict[str, Any],
+) -> None:
+    """Merge one form's profile candidates into the pool by URL."""
+    for profile in profiles or []:
+        _annotate_candidate(profile, entry)
+        key = str(profile.get("url") or "") or (
+            f"{profile.get('platform')}:{profile.get('handle')}"
+        )
+        existing = store.get(key)
+        if existing is None:
+            store[key] = profile
+            continue
+        via = str(profile.get("searched_surname") or "")
+        if via and via != str(existing.get("searched_surname") or ""):
+            also = existing.setdefault("also_found_via", [])
+            if via not in also:
+                also.append(via)
+
+
 def search_person(
     first: str,
     last: str,
@@ -342,6 +470,13 @@ def search_person(
     still verify and, when ``direct_record_key`` is given, must
     be that same record — a different record verifying instead
     means the stored URL no longer identifies the subject.
+
+    Track J: without ``direct_url`` every known surname variant
+    (primary + alternates from ``subject_facts``) is searched,
+    candidates are annotated with the surname that produced
+    them, pooled and deduped, and the gate runs once over the
+    pool. A failed variant search never discards records pooled
+    from other surnames; only failure on every form errors.
     """
     first, last = (first or "").strip(), (last or "").strip()
     url = direct_url or f"{BASE}/{quote(first.lower())}-{quote(last.lower())}"
@@ -351,29 +486,111 @@ def search_person(
         "image_sources": [], "people_found": None,
         "chosen": None, "search_url": url, "record_url": None,
         "direct_fetch": bool(direct_url), "direct_url": direct_url,
-        "error": None,
+        "error": None, "searched_names": [],
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
+            "searched_names": [],
         },
     }
     if not (first and last):
         result["error"] = "first and last name required"
         return result
-    try:
-        html = _fetch_cdp(url)
-    except Exception as exc:  # noqa: BLE001
-        result["error"] = str(exc)
-        return result
-    if not html:
-        result["error"] = "page fetch failed"
-        return result
-    parsed = parse_people_html(html)
-    result.update(parsed)
-    _stamp_record_urls(result, url)
     facts = _facts_from_args(
         first, last, age, city, state, subject_facts=subject_facts
     )
+    if direct_url:
+        try:
+            html = _fetch_cdp(url)
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = str(exc)
+            return result
+        if not html:
+            result["error"] = "page fetch failed"
+            return result
+        parsed = parse_people_html(html)
+        result.update(parsed)
+        _stamp_record_urls(result, url)
+        for record in result["background_records"]:
+            _annotate_candidate(record, None)
+        for record in result["public_records"]:
+            _annotate_candidate(record, None)
+        for profile in result["social_profiles"]:
+            _annotate_candidate(profile, None)
+        for profile in result["linkedin_profiles"]:
+            _annotate_candidate(profile, None)
+    else:
+        plan = _search_plan(first, last, subject_facts)
+        attempted: List[Dict[str, Any]] = []
+        pooled_background: List[Dict[str, Any]] = []
+        pooled_public: List[Dict[str, Any]] = []
+        social_store: Dict[str, Dict[str, Any]] = {}
+        linkedin_store: Dict[str, Dict[str, Any]] = {}
+        usernames: List[str] = []
+        image_sources: List[str] = []
+        people_found: Optional[int] = None
+        failures: List[str] = []
+        any_success = False
+        for entry in plan:
+            attempted.append(entry)
+            form_url = (
+                f"{BASE}/{quote(entry['first'].lower())}"
+                f"-{quote(entry['last'].lower())}"
+            )
+            try:
+                html = _fetch_cdp(form_url)
+            except Exception as exc:  # noqa: BLE001
+                failures.append(str(exc))
+                continue
+            if not html:
+                failures.append("page fetch failed")
+                continue
+            any_success = True
+            parsed = parse_people_html(html)
+            if parsed.get("people_found") is not None:
+                people_found = (people_found or 0) + int(
+                    parsed["people_found"]
+                )
+            for record in parsed.get("background_records") or []:
+                record["record_url"] = form_url
+                record["detail_url"] = form_url
+                record["record_key"] = _record_key(record)
+                _annotate_candidate(record, entry)
+                pooled_background.append(record)
+            for record in parsed.get("public_records") or []:
+                record["record_url"] = form_url
+                record["record_key"] = _record_key(record)
+                _annotate_candidate(record, entry)
+                pooled_public.append(record)
+            _merge_profiles(
+                social_store, parsed.get("social_profiles") or [], entry
+            )
+            _merge_profiles(
+                linkedin_store,
+                parsed.get("linkedin_profiles") or [],
+                entry,
+            )
+            for username in parsed.get("usernames") or []:
+                if username not in usernames:
+                    usernames.append(username)
+            for source in parsed.get("image_sources") or []:
+                if source not in image_sources:
+                    image_sources.append(source)
+        searched_names = _searched_names(attempted)
+        result["searched_names"] = searched_names
+        result["verification"]["searched_names"] = searched_names
+        if not any_success:
+            result["error"] = failures[0] if failures else "page fetch failed"
+            return result
+        result["background_records"] = _dedupe_page_records(
+            pooled_background
+        )
+        result["public_records"] = _dedupe_page_records(pooled_public)
+        result["social_profiles"] = list(social_store.values())
+        result["linkedin_profiles"] = list(linkedin_store.values())
+        result["usernames"] = usernames
+        result["image_sources"] = image_sources
+        result["people_found"] = people_found
     records = result["background_records"]
     adapted = [_verification_candidate(record) for record in records]
     selection = pv.select_verified(facts, adapted)
@@ -411,6 +628,7 @@ def search_person(
                 "chosen_verdict": None,
                 "candidate_verdicts": selection["verdicts"],
                 "detail_verdict": verdict,
+                "searched_names": result.get("searched_names") or [],
             }
             return result
     records.sort(key=lambda r: r["score"], reverse=True)
@@ -418,6 +636,9 @@ def search_person(
     if chosen is not None:
         result["record_url"] = chosen.get("record_url")
     result["verification"] = pv.verification_block(selection)
+    result["verification"]["searched_names"] = (
+        result.get("searched_names") or []
+    )
     if direct_url and chosen is None:
         # Surface the best record's verdict as the detail verdict
         # so the caller can flag the stored URL suspect with the

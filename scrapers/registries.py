@@ -888,37 +888,81 @@ def search_registries(
         )
 
     registries: List[Dict[str, Any]] = []
-    try:
-        knot_html = _fetch_cdp(knot_url)
-    except Exception as exc:  # noqa: BLE001
-        knot_html = None
-        result["source_errors"]["theknot"] = str(exc)
-    if knot_html:
-        if _is_interstitial(knot_html):
-            result["source_errors"]["theknot"] = (
-                "bot-check page did not clear in the real browser"
-            )
-        else:
-            result["knot_count"] = _match_count(knot_html)
-            registries.extend(parse_knot_html(knot_html))
-    elif "theknot" not in result["source_errors"]:
-        result["source_errors"]["theknot"] = "page fetch failed"
+    # Track J: search per surname variant — a wedding registry
+    # sits under the married name, a baby registry under either.
+    # Pool, annotate the producing surname, dedupe by record
+    # URL, then corroborate once.
+    forms = pv.search_name_forms(first, last, subject_facts)
+    result["searched_names"] = [
+        {
+            "surname": form["surname"],
+            "full_name": form["full_name"],
+            "source": form["source"],
+        }
+        for form in forms
+    ]
+    seen_registries: set = set()
 
-    try:
-        bump_html = _fetch_cdp(bump_url)
-    except Exception as exc:  # noqa: BLE001
-        bump_html = None
-        result["source_errors"]["thebump"] = str(exc)
-    if bump_html:
-        if _is_interstitial(bump_html):
-            result["source_errors"]["thebump"] = (
-                "bot-check page did not clear in the real browser"
+    def _absorb(found: List[Dict[str, Any]], form: Dict[str, Any]) -> None:
+        for registry in found:
+            key = str(
+                registry.get("record_url")
+                or registry.get("url")
+                or registry.get("detail_url")
+                or ""
             )
-        else:
-            result["bump_count"] = _match_count(bump_html)
-            registries.extend(parse_bump_html(bump_html))
-    elif "thebump" not in result["source_errors"]:
-        result["source_errors"]["thebump"] = "page fetch failed"
+            if key and key in seen_registries:
+                continue
+            if key:
+                seen_registries.add(key)
+            registry["searched_surname"] = form["surname"]
+            registry["variant_source"] = form["source"]
+            registries.append(registry)
+
+    for form in forms:
+        form_knot_url = (
+            f"{KNOT_BASE}/registry/couplesearch"
+            f"?firstName={quote(form['first'])}&lastName={quote(form['last'])}"
+        )
+        form_bump_url = (
+            f"{BUMP_BASE}/babyregistrysearch"
+            f"?firstName={quote(form['first'])}&lastName={quote(form['last'])}"
+        )
+        try:
+            knot_html = _fetch_cdp(form_knot_url)
+        except Exception as exc:  # noqa: BLE001
+            knot_html = None
+            result["source_errors"]["theknot"] = str(exc)
+        if knot_html:
+            if _is_interstitial(knot_html):
+                result["source_errors"]["theknot"] = (
+                    "bot-check page did not clear in the real browser"
+                )
+            else:
+                count = _match_count(knot_html)
+                if result["knot_count"] is None:
+                    result["knot_count"] = count
+                _absorb(parse_knot_html(knot_html), form)
+        elif "theknot" not in result["source_errors"]:
+            result["source_errors"]["theknot"] = "page fetch failed"
+
+        try:
+            bump_html = _fetch_cdp(form_bump_url)
+        except Exception as exc:  # noqa: BLE001
+            bump_html = None
+            result["source_errors"]["thebump"] = str(exc)
+        if bump_html:
+            if _is_interstitial(bump_html):
+                result["source_errors"]["thebump"] = (
+                    "bot-check page did not clear in the real browser"
+                )
+            else:
+                count = _match_count(bump_html)
+                if result["bump_count"] is None:
+                    result["bump_count"] = count
+                _absorb(parse_bump_html(bump_html), form)
+        elif "thebump" not in result["source_errors"]:
+            result["source_errors"]["thebump"] = "page fetch failed"
 
     for registry in registries:
         corroborate_registry(

@@ -69,6 +69,13 @@ class Candidate:
         prior_locations: List of prior cities and states where the candidate lived.
         relatives_preview: Names of possible relatives previewed on the search card.
         detail_url: Absolute URL to the candidate's detailed profile page.
+        searched_surname: Surname whose search produced this card
+            (Track J variant pooling; the primary surname unless
+            an alternate-surname search found the record).
+        variant_source: Provenance of that surname ("primary" or
+            the variant's source, e.g. "investigator_seed").
+        also_found_via: Other surnames whose searches also
+            surfaced this record (pooled duplicates).
     """
 
     name: str
@@ -78,6 +85,9 @@ class Candidate:
     prior_locations: list[str] = field(default_factory=list)
     relatives_preview: list[str] = field(default_factory=list)
     detail_url: str = ""
+    searched_surname: str = ""
+    variant_source: str = ""
+    also_found_via: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -215,6 +225,7 @@ class LookupOutcome:
     verification: dict | None = None
     direct_fetch: bool = False
     direct_url: str | None = None
+    searched_names: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """Convert the lookup outcome into a JSON-serializable dictionary.
@@ -3024,6 +3035,7 @@ def _verification_candidate(candidate: Candidate) -> dict:
         "partial_emails": [],
         "relatives": list(candidate.relatives_preview or []),
         "employment": [],
+        "searched_surname": candidate.searched_surname or "",
     }
 
 
@@ -4860,10 +4872,67 @@ class TruePeopleSearch:
                 subject_facts=subject_facts,
             )
 
-        search = self.search(
-            subject_name,
-            citystatezip=citystatezip,
+        # Track J: search every known surname variant (primary +
+        # alternate surnames from subject facts) with the same
+        # location, annotate each card with the surname that
+        # produced it, pool, and dedupe by profile URL. Records
+        # filed under a married/maiden name are found instead of
+        # missed; the gate still decides identity.
+        name_parts = _name_parts(subject_name)
+        forms = pv.search_name_forms(
+            name_parts[0] if name_parts else "",
+            name_parts[-1] if len(name_parts) >= 2 else "",
+            subject_facts,
         )
+        pooled: list[Candidate] = []
+        by_key: dict[str, Candidate] = {}
+        search_url: str | None = None
+        search_http_status: int | None = None
+        for form in forms:
+            search_name = (
+                subject_name if form["is_primary"] else form["full_name"]
+            )
+            form_search = self.search(
+                search_name,
+                citystatezip=citystatezip,
+            )
+            if form["is_primary"] or search_url is None:
+                search_url = form_search.search_url
+                search_http_status = form_search.http_status
+            for cand in form_search.candidates:
+                cand.searched_surname = form["surname"]
+                cand.variant_source = form["source"]
+                # Identity: profile URL + age. The same profile
+                # surfacing under two surname searches carries
+                # the same age; two cards sharing a URL with
+                # different ages are distinct records and must
+                # both reach the gate (ambiguity preserved).
+                key = (
+                    f"url:{cand.detail_url}|{cand.age or ''}"
+                    if cand.detail_url
+                    else "nc:" + "|".join([
+                        (cand.name or "").strip().lower(),
+                        str(cand.age or ""),
+                        (cand.current_city or "").strip().lower(),
+                    ])
+                )
+                existing = by_key.get(key)
+                if existing is None:
+                    by_key[key] = cand
+                    pooled.append(cand)
+                elif (
+                    form["surname"]
+                    and form["surname"] != existing.searched_surname
+                    and form["surname"] not in existing.also_found_via
+                ):
+                    existing.also_found_via.append(form["surname"])
+
+        class _PooledSearch:
+            """SearchOutcome-shaped view over the pooled cards."""
+
+            candidates = pooled
+
+        search = _PooledSearch()
 
         scores = score_candidates(
             search.candidates,
@@ -4876,10 +4945,18 @@ class TruePeopleSearch:
             tool_name=self.TOOL_NAME,
             query_name=subject_name,
             query_location=citystatezip,
-            search_url=search.search_url,
-            search_http_status=search.http_status,
+            search_url=search_url,
+            search_http_status=search_http_status,
             candidates=search.candidates,
             candidate_scores=scores,
+            searched_names=[
+                {
+                    "surname": form["surname"],
+                    "full_name": form["full_name"],
+                    "source": form["source"],
+                }
+                for form in forms
+            ],
         )
 
         if display_candidates or interactive:
@@ -4979,8 +5056,10 @@ class TruePeopleSearch:
             # link, conflicting age/birth year). Re-verify before
             # trusting the match; on failure, drop the person so
             # nothing fans out downstream.
+            person_v = _verification_person(outcome.person)
+            person_v["searched_surname"] = selected.searched_surname or ""
             detail_verdict = pv.verify_candidate(
-                verification["facts"], _verification_person(outcome.person)
+                verification["facts"], person_v
             )
             outcome.verification["detail_verdict"] = detail_verdict
             if outcome.structured_document is not None:
@@ -5001,14 +5080,20 @@ class TruePeopleSearch:
             outcome.verification["chosen_verdict"] = detail_verdict
 
         if query_age is not None and outcome.person:
-            # Nickname-aware agreement (Kenny == Kenneth): the plain
-            # substring check rejected nickname-seeded subjects whose
-            # TPS record carries the formal name.
+            # Nickname- and variant-aware agreement (Kenny ==
+            # Kenneth; a record under a married/maiden surname
+            # variant agrees too): the plain substring check
+            # rejected nickname-seeded subjects whose TPS record
+            # carries the formal name.
             candidate_names = [outcome.person.get("name", "")] + list(
                 outcome.person.get("aliases", [])
             )
+            subject_names = [subject_name]
+            facts_obj = verification.get("facts")
+            if facts_obj is not None:
+                subject_names = facts_obj.subject_names() or subject_names
             name_match = (
-                pv.name_agreement([subject_name], candidate_names) != "none"
+                pv.name_agreement(subject_names, candidate_names) != "none"
             )
 
             if not name_match:

@@ -193,10 +193,9 @@ class ThatsThemScraperTests(unittest.TestCase):
         )
         self.assertEqual(
             urls[0],
-            "https://thatsthem.com/name/Mathew-Conder/IN/Terre-Haute",
+            "https://thatsthem.com/name/Mathew-Conder/Terre-Haute-IN",
         )
-        self.assertIn("/IN", urls[0])
-        self.assertIn("Terre-Haute", urls[0])
+        self.assertIn("Terre-Haute-IN", urls[0])
         self.assertEqual(
             urls[1], "https://thatsthem.com/name/Mathew-Conder/IN"
         )

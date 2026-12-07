@@ -506,14 +506,19 @@ def search_cases(
     """Search JudyRecords for a person's court cases (first page).
 
     Tries strict name matching (middle-name variant first when a
-    middle name is known), then lenient. Preliminarily
+    middle name is known), then lenient. Surname variants from
+    ``subject_facts`` (Track J) each get their own strict/lenient
+    pass; cases pool across forms, dedupe by record URL, and
+    carry ``searched_surname`` / ``variant_source`` (a duplicate
+    keeps the later form in ``also_found_via``). Preliminarily
     corroborated cases (state/city/street/relative overlap with
     subject facts) get their case page fetched and parsed, up
-    to MAX_CASE_FETCHES.
+    to MAX_CASE_FETCHES across the pooled set.
 
     Returns:
         Dict with cases (each carrying record_url), total_results,
-        pages, query_used, search_url, direct_fetch/direct_url
+        pages, query_used, queries_used, searched_names,
+        totals_by_surname, search_url, direct_fetch/direct_url
         when a stored case URL was fetched, and error. Never
         raises. With ``direct_url`` only that case page is
         fetched (no search); corroboration stays with the
@@ -522,11 +527,26 @@ def search_cases(
     parts = pv.normalize_name_parts(first, last)
     first = parts["first"] or (first or "").strip()
     last = parts["last"] or (last or "").strip()
+    # Surname-variant forms (Track J): primary first, then one
+    # form per known alternate surname. Every form is searched
+    # and the cases pooled, so records filed under a married or
+    # maiden name are found instead of missed.
+    forms = pv.search_name_forms(first, last, subject_facts)
     result: Dict[str, Any] = {
         "cases": [],
         "total_results": None,
         "pages": None,
         "query_used": "",
+        "queries_used": [],
+        "searched_names": [
+            {
+                "surname": form["surname"],
+                "full_name": form["full_name"],
+                "source": form["source"],
+            }
+            for form in forms
+        ],
+        "totals_by_surname": {},
         "search_url": BASE + "/",
         "record_url": None,
         "direct_fetch": bool(direct_url),
@@ -553,7 +573,6 @@ def search_cases(
         result["error"] = f"chrome_cdp unavailable: {exc}"
         return result
 
-    parsed: Dict[str, Any] = {"total_results": None, "pages": None, "cases": []}
     try:
         with ChromeSession() as browser:
             ctx = browser.contexts[0]
@@ -561,29 +580,68 @@ def search_cases(
             try:
                 if direct_url:
                     case = _fetch_case_page(page, direct_url)
+                    case["searched_surname"] = last
+                    case["variant_source"] = "primary"
                     result["cases"] = [case]
                     result["record_url"] = direct_url
                     result["search_url"] = direct_url
                     result["total_results"] = 1
                     return result
-                for query in _queries(first, last, parts["middles"]):
-                    html = _run_search(page, query)
-                    if not html:
-                        continue
-                    if _is_interstitial(html):
-                        result["error"] = (
-                            "JudyRecords bot-check page did not clear "
-                            "in the real browser"
+                pooled: List[Dict[str, Any]] = []
+                form_totals: List[int] = []
+                form_pages: List[int] = []
+                for form in forms:
+                    form_parts = pv.normalize_name_parts(
+                        form["first"], form["last"], form["full_name"]
+                    )
+                    middles = form_parts["middles"] or parts["middles"]
+                    parsed: Dict[str, Any] = {
+                        "total_results": None, "pages": None, "cases": [],
+                    }
+                    for query in _queries(form["first"], form["last"], middles):
+                        html = _run_search(page, query)
+                        if not html:
+                            continue
+                        if _is_interstitial(html):
+                            # A surname form went unchecked: the
+                            # source was not fully searched, so
+                            # the run ends in error (incomplete
+                            # upstream) with the cases pooled so
+                            # far kept for the record — never a
+                            # silent partial success.
+                            result["error"] = (
+                                "JudyRecords bot-check page did not clear "
+                                "in the real browser"
+                            )
+                            result["cases"] = pv.dedupe_pooled_candidates(pooled)
+                            return result
+                        parsed = parse_results_html(html)
+                        result["queries_used"].append(query)
+                        if not result["query_used"]:
+                            result["query_used"] = query
+                            result["search_url"] = page.url
+                        if parsed["cases"]:
+                            break
+                    if parsed["total_results"] is not None:
+                        form_totals.append(parsed["total_results"])
+                        result["totals_by_surname"][form["surname"]] = (
+                            parsed["total_results"]
                         )
-                        return result
-                    parsed = parse_results_html(html)
-                    result["query_used"] = query
-                    result["search_url"] = page.url
-                    if parsed["cases"]:
-                        break
-                result["total_results"] = parsed["total_results"]
-                result["pages"] = parsed["pages"]
-                cases = parsed["cases"]
+                    if parsed["pages"] is not None:
+                        form_pages.append(parsed["pages"])
+                    for case in parsed["cases"]:
+                        case["searched_surname"] = form["surname"]
+                        case["variant_source"] = form["source"]
+                        pooled.append(case)
+                # Site-reported totals summed across surname
+                # searches (a case can count under two surnames;
+                # totals_by_surname carries the per-form detail).
+                result["total_results"] = (
+                    sum(form_totals) if form_totals else None
+                )
+                result["pages"] = max(form_pages) if form_pages else None
+                cases = pv.dedupe_pooled_candidates(pooled)
+                result["cases"] = cases
                 fetches = 0
                 for case in cases:
                     case["preliminary_corroborated"] = (

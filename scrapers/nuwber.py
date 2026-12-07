@@ -376,6 +376,7 @@ def _verification_candidate(
         "relatives": [
             str(r.get("name")) for r in detail.get("relatives") or [] if r.get("name")
         ],
+        "searched_surname": str(cand.get("searched_surname") or ""),
     }
 
 
@@ -417,6 +418,79 @@ def _fetch_cdp(url: str, wait_ms: int = 6000) -> Optional[str]:
             page.close()
 
 
+def _plan_surname_key(surname: Any) -> str:
+    """Comparison key for plan dedupe (last surname token)."""
+    text = str(surname or "").strip().lower()
+    if not text:
+        return ""
+    return text.replace("-", " ").split()[-1]
+
+
+def _search_plan(
+    first: str,
+    last: str,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Ordered surname searches to run (Track J variant pooling).
+
+    The caller's primary name first (preserving the historical
+    single-surname search exactly), then one entry per distinct
+    surname form from ``pv.search_name_forms``. Every entry
+    searches with the caller's first name under that surname.
+    """
+    plan: List[Dict[str, Any]] = [{
+        "first": first,
+        "last": last,
+        "surname": last,
+        "full_name": f"{first} {last}".strip(),
+        "source": "primary",
+        "is_primary": True,
+    }]
+    seen = {_plan_surname_key(last)}
+    for form in pv.search_name_forms(first, last, subject_facts):
+        key = _plan_surname_key(form.get("surname"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        surname = str(form.get("surname") or "")
+        plan.append({
+            "first": first,
+            "last": surname,
+            "surname": surname,
+            "full_name": f"{first} {surname}".strip(),
+            "source": str(form.get("source") or ""),
+            "is_primary": False,
+        })
+    return plan
+
+
+def _searched_names(
+    attempted: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Result-level searched_names entries for attempted forms."""
+    return [
+        {
+            "surname": entry["surname"],
+            "full_name": entry["full_name"],
+            "source": entry["source"],
+        }
+        for entry in attempted
+    ]
+
+
+def _annotate_candidate(
+    candidate: Dict[str, Any], entry: Optional[Dict[str, Any]]
+) -> None:
+    """Stamp Track J provenance on one candidate dict."""
+    candidate["searched_surname"] = (
+        str(entry["surname"]) if entry else ""
+    )
+    candidate["variant_source"] = (
+        str(entry["source"]) if entry else ""
+    )
+    candidate["also_found_via"] = []
+
+
 def _direct_fetch_person(
     direct_url: str,
     facts: pv.SubjectFacts,
@@ -452,10 +526,12 @@ def _direct_fetch_person(
         "state": current.get("state"),
         "card_text": "",
     }
+    _annotate_candidate(stub, None)
     verdict = pv.verify_candidate(facts, _verification_candidate(stub, detail))
     stub["verification"] = verdict
     stub["score"] = verdict["score"]
     result["candidates"] = [stub]
+    searched_names = result.get("searched_names") or []
     if verdict["verified"]:
         stub["detail"] = detail
         stub["detail_verification"] = verdict
@@ -465,6 +541,7 @@ def _direct_fetch_person(
             "verified": True, "ambiguous": False,
             "chosen_verdict": verdict,
             "candidate_verdicts": [verdict],
+            "searched_names": searched_names,
         }
     else:
         result["verification"] = {
@@ -472,6 +549,7 @@ def _direct_fetch_person(
             "chosen_verdict": None,
             "candidate_verdicts": [verdict],
             "detail_verdict": verdict,
+            "searched_names": searched_names,
         }
     return result
 
@@ -492,6 +570,13 @@ def search_person(
     before the candidate is returned as chosen. The result
     carries a ``verification`` block ({verified, ambiguous,
     chosen_verdict, candidate_verdicts}).
+
+    Track J: every known surname variant is searched on the
+    same state route, candidates are annotated with the
+    surname that produced them, pooled and deduped, and the
+    gate runs once over the pool. A failed or blocked variant
+    search never discards candidates pooled from other
+    surnames; only failure on every form errors.
     """
     first, last = (first or "").strip(), (last or "").strip()
     # City/state from explicit args, else the subject facts'
@@ -502,45 +587,67 @@ def search_person(
         fact_states = subject_facts.get("states") or []
         city = city or (str(fact_cities[0]) if fact_cities else None)
         state = state or (str(fact_states[0]) if fact_states else None)
-    slug = f"{quote(first.lower())}-{quote(last.lower())}"
-    url = f"{BASE}/name/{slug}"
-    if state:
-        url += f"/{state.lower()}"
+
+    def _form_url(entry: Dict[str, Any]) -> str:
+        slug = f"{quote(entry['first'].lower())}-{quote(entry['last'].lower())}"
+        form_url = f"{BASE}/name/{slug}"
+        if state:
+            form_url += f"/{state.lower()}"
+        return form_url
+
+    url = _form_url({"first": first, "last": last})
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "search_url": url,
         "record_url": None, "direct_fetch": False,
-        "direct_url": None, "error": None,
+        "direct_url": None, "error": None, "searched_names": [],
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
+            "searched_names": [],
         },
     }
     if not (first and last):
         result["error"] = "first and last name required"
         return result
-    if direct_url:
-        facts = _facts_from_args(
-            first, last, age, city, state, subject_facts=subject_facts
-        )
-        return _direct_fetch_person(direct_url, facts, result)
-    try:
-        html = _fetch_cdp(url)
-    except Exception as exc:  # noqa: BLE001
-        result["error"] = str(exc)
-        return result
-    if not html:
-        result["error"] = "page fetch failed"
-        return result
-    if is_blocked(html):
-        result["error"] = (
-            "blocked by Nuwber Cloudflare edge for this IP "
-            "(direct /name route also returns the block page)"
-        )
-        return result
     facts = _facts_from_args(
         first, last, age, city, state, subject_facts=subject_facts
     )
-    candidates = parse_list_html(html)
+    if direct_url:
+        return _direct_fetch_person(direct_url, facts, result)
+    plan = _search_plan(first, last, subject_facts)
+    attempted: List[Dict[str, Any]] = []
+    pooled: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    any_success = False
+    for entry in plan:
+        attempted.append(entry)
+        try:
+            html = _fetch_cdp(_form_url(entry))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(str(exc))
+            continue
+        if not html:
+            failures.append("page fetch failed")
+            continue
+        if is_blocked(html):
+            failures.append(
+                "blocked by Nuwber Cloudflare edge for this IP "
+                "(direct /name route also returns the block page)"
+            )
+            continue
+        any_success = True
+        for cand in parse_list_html(html):
+            _annotate_candidate(cand, entry)
+            pooled.append(cand)
+    searched_names = _searched_names(attempted)
+    result["searched_names"] = searched_names
+    result["verification"]["searched_names"] = searched_names
+    if not any_success:
+        result["error"] = failures[0] if failures else "page fetch failed"
+        return result
+    candidates = pv.dedupe_pooled_candidates(pooled)
+    for cand in candidates:
+        cand.setdefault("also_found_via", [])
     adapted = [_verification_candidate(cand) for cand in candidates]
     selection = pv.select_verified(facts, adapted)
     for cand, verdict in zip(candidates, selection["verdicts"]):
@@ -554,6 +661,7 @@ def search_person(
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
     result["verification"] = pv.verification_block(selection)
+    result["verification"]["searched_names"] = searched_names
     if chosen_ref is None:
         return result
     chosen = dict(chosen_ref)
@@ -572,6 +680,7 @@ def search_person(
                     "chosen_verdict": None,
                     "candidate_verdicts": selection["verdicts"],
                     "detail_verdict": detail_verdict,
+                    "searched_names": searched_names,
                 }
                 logger.info(
                     "nuwber detail re-verification failed for %s %s: %s",
