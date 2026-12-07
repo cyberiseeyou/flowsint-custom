@@ -1,10 +1,24 @@
-import { CalendarRange, LayoutDashboard, PanelBottom, Presentation, RotateCcw, Save } from 'lucide-react'
+import {
+  CalendarRange,
+  ExternalLink,
+  LayoutDashboard,
+  PanelBottom,
+  PictureInPicture2,
+  Presentation,
+  RotateCcw,
+  Save,
+  Undo2
+} from 'lucide-react'
 import { CommandGroup, CommandItem, CommandSeparator } from '@/components/ui/command'
 import { PANEL_DEFS, PANEL_MENU_ORDER, PRESET_NAMES } from './panel-defs'
 import {
   applyPreset,
+  dockPanelBack,
+  floatPanel,
+  getPanelLocation,
   isPanelOpen,
   openPanel,
+  popOutPanel,
   resetLayout,
   saveAsDefaultLayout,
   togglePanel
@@ -15,8 +29,11 @@ import { useParams } from '@tanstack/react-router'
 
 /**
  * Command-palette (Ctrl+J) workspace actions: preset switching,
- * panel toggles, and layout persistence. Rendered inside the
- * palette's sketch context; `onDone` closes the palette.
+ * panel show/hide toggles, float/pop-out/dock-back window
+ * controls, and layout persistence. Rendered inside the palette's
+ * sketch context; `onDone` closes the palette. Mirrors the
+ * top-bar Panels launcher so every window control is reachable
+ * from the keyboard.
  */
 export const WorkspaceCommands = ({ onDone }: { onDone: () => void }) => {
   const params = useParams({ strict: false }) as { id?: string }
@@ -84,14 +101,59 @@ export const WorkspaceCommands = ({ onDone }: { onDone: () => void }) => {
           <CommandItem
             key={id}
             value={`toggle panel ${PANEL_DEFS[id].title.toLowerCase()}`}
-            keywords={['panel', 'toggle', PANEL_DEFS[id].title.toLowerCase()]}
+            keywords={['panel', 'toggle', 'show', 'hide', PANEL_DEFS[id].title.toLowerCase()]}
             onSelect={run(() => togglePanel(id))}
           >
             <div className="flex items-center gap-2">
               <PanelBottom className="h-4 w-4" />
               <span>
-                {isPanelOpen(id) ? 'Close' : 'Open'} panel: {PANEL_DEFS[id].title}
+                {isPanelOpen(id) ? 'Hide' : 'Show'} panel: {PANEL_DEFS[id].title}
               </span>
+            </div>
+          </CommandItem>
+        ))}
+        {PANEL_MENU_ORDER.map((id) => {
+          const location = getPanelLocation(id)
+          const title = PANEL_DEFS[id].title
+          if (location === 'floating' || location === 'popout') {
+            return (
+              <CommandItem
+                key={`dock-${id}`}
+                value={`dock panel back ${title.toLowerCase()}`}
+                keywords={['panel', 'dock', 'back', 'restore', 'window', title.toLowerCase()]}
+                onSelect={run(() => dockPanelBack(id))}
+              >
+                <div className="flex items-center gap-2">
+                  <Undo2 className="h-4 w-4" />
+                  <span>Dock panel back: {title}</span>
+                </div>
+              </CommandItem>
+            )
+          }
+          return (
+            <CommandItem
+              key={`float-${id}`}
+              value={`float panel ${title.toLowerCase()}`}
+              keywords={['panel', 'float', 'window', title.toLowerCase()]}
+              onSelect={run(() => floatPanel(id))}
+            >
+              <div className="flex items-center gap-2">
+                <PictureInPicture2 className="h-4 w-4" />
+                <span>Float panel: {title}</span>
+              </div>
+            </CommandItem>
+          )
+        })}
+        {PANEL_MENU_ORDER.filter((id) => getPanelLocation(id) !== 'popout').map((id) => (
+          <CommandItem
+            key={`popout-${id}`}
+            value={`pop out panel ${PANEL_DEFS[id].title.toLowerCase()}`}
+            keywords={['panel', 'pop out', 'window', 'separate', PANEL_DEFS[id].title.toLowerCase()]}
+            onSelect={run(() => popOutPanel(id))}
+          >
+            <div className="flex items-center gap-2">
+              <ExternalLink className="h-4 w-4" />
+              <span>Pop out panel: {PANEL_DEFS[id].title}</span>
             </div>
           </CommandItem>
         ))}

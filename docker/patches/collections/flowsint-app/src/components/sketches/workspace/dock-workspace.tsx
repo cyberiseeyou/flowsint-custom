@@ -9,7 +9,7 @@ import {
 } from 'dockview-react'
 import 'dockview-react/dist/styles/dockview.css'
 import './dockview-theme.css'
-import { ExternalLink, PictureInPicture2 } from 'lucide-react'
+import { ExternalLink, PictureInPicture2, Undo2, X } from 'lucide-react'
 import { useTheme } from '@/components/theme-provider'
 import { useWorkspaceStore } from '@/stores/workspace-store'
 import { useLayoutStore } from '@/stores/layout-store'
@@ -20,13 +20,19 @@ import { buildPreset } from './presets'
 import {
   applyPreset,
   closePanel,
+  dockPanelBack,
+  floatPanel,
   getDockApi,
+  getPanelLocation,
   isPanelOpen,
   openPanel,
   persistLayout,
-  registerDockApi
+  popOutPanel,
+  registerDockApi,
+  togglePanel
 } from './workspace-actions'
-import type { PanelId } from './panel-defs'
+import { sanitizeDockLayout } from './panel-state'
+import { PANEL_DEFS, type PanelId } from './panel-defs'
 import {
   ActivityPanelView,
   AddPanelView,
@@ -67,32 +73,67 @@ const PANEL_TO_TAB: Partial<Record<PanelId, string>> = {
 }
 const VIEW_PANELS: PanelId[] = ['graph', 'table', 'map', 'relationships']
 
+/**
+ * Panel-header window controls (Track I5). Acts on the group's
+ * active panel: float it, pop it out to a separate window, dock
+ * it back into place at its default position, or close (hide)
+ * it. Hidden panels reopen from the top-bar Panels launcher,
+ * Ctrl+J, or their toggle shortcut, restoring the last position.
+ * The native tab close button remains as well; both paths record
+ * the placement first (tab closes via the persist snapshot).
+ */
 const HeaderActions = (props: IDockviewHeaderActionsProps) => {
-  const { group, containerApi } = props
+  const { group } = props
+  const activePanel =
+    (props as { activePanel?: { id: string } }).activePanel ?? group.activePanel
+  const activeId = activePanel?.id as PanelId | undefined
+  if (!activeId || !(activeId in PANEL_DEFS)) return null
+  const title = PANEL_DEFS[activeId].title
+  const location = getPanelLocation(activeId)
+  const buttonClass =
+    'p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground'
   return (
     <div className="flex items-center gap-0.5 px-1">
+      {location === 'grid' ? (
+        <>
+          <button
+            type="button"
+            title={`Float ${title}`}
+            aria-label={`Float ${title}`}
+            className={buttonClass}
+            onClick={() => floatPanel(activeId)}
+          >
+            <PictureInPicture2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title={`Pop out ${title} to new window`}
+            aria-label={`Pop out ${title} to new window`}
+            className={buttonClass}
+            onClick={() => popOutPanel(activeId)}
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          title={`Dock ${title} back into place`}
+          aria-label={`Dock ${title} back into place`}
+          className={buttonClass}
+          onClick={() => dockPanelBack(activeId)}
+        >
+          <Undo2 className="h-3.5 w-3.5" />
+        </button>
+      )}
       <button
         type="button"
-        title="Float panel group"
-        className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
-        onClick={() =>
-          containerApi.addFloatingGroup(group, {
-            x: Math.max(40, window.innerWidth / 2 - 320),
-            y: 80,
-            width: 640,
-            height: 480
-          })
-        }
+        title={`Close ${title} (hide)`}
+        aria-label={`Close ${title}`}
+        className={buttonClass}
+        onClick={() => closePanel(activeId)}
       >
-        <PictureInPicture2 className="h-3.5 w-3.5" />
-      </button>
-      <button
-        type="button"
-        title="Pop out to new window"
-        className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
-        onClick={() => void containerApi.addPopoutGroup(group)}
-      >
-        <ExternalLink className="h-3.5 w-3.5" />
+        <X className="h-3.5 w-3.5" />
       </button>
     </div>
   )
@@ -101,7 +142,7 @@ const HeaderActions = (props: IDockviewHeaderActionsProps) => {
 const Watermark = () => (
   <div className="h-full w-full flex items-center justify-center">
     <p className="text-sm text-muted-foreground">
-      Workspace is empty — use the Workspace menu or Ctrl+J to open panels.
+      Workspace is empty — use the Panels menu in the top bar or Ctrl+J to open panels.
     </p>
   </div>
 )
@@ -230,7 +271,10 @@ export const DockWorkspace = ({ sketchId, isLoading }: DockWorkspaceProps) => {
     })
 
     const { layouts, defaultLayout } = useWorkspaceStore.getState()
-    const saved = layouts[sketchId] ?? defaultLayout
+    // Sanitize before restore: layouts saved before the left menu
+    // bar was removed may reference unknown/`sidebar` panels.
+    // Unusable layouts fall back to the Investigate preset.
+    const saved = sanitizeDockLayout(layouts[sketchId] ?? defaultLayout)
     let restored = false
     if (saved) {
       try {
@@ -340,6 +384,59 @@ export const DockWorkspace = ({ sketchId, isLoading }: DockWorkspaceProps) => {
   useKeyboardShortcut({ key: '3', alt: true, callback: () => applyPreset('Timeline') })
   useKeyboardShortcut({ key: '4', alt: true, callback: () => applyPreset('Dossier') })
   useKeyboardShortcut({ key: '5', alt: true, callback: () => applyPreset('Automate') })
+
+  // Panel show/hide toggles (Track I5; documented in Settings →
+  // Keyboard Shortcuts). Every panel is also toggleable from the
+  // top-bar Panels launcher and Ctrl+J.
+  useKeyboardShortcut({
+    key: 'e',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('entities')
+  })
+  useKeyboardShortcut({
+    key: 'r',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('review')
+  })
+  useKeyboardShortcut({
+    key: 'a',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('activity')
+  })
+  useKeyboardShortcut({
+    key: 'd',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('details')
+  })
+  useKeyboardShortcut({
+    key: 't',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('timeline')
+  })
+  useKeyboardShortcut({
+    key: 'n',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('notes')
+  })
+  useKeyboardShortcut({
+    key: 'c',
+    alt: true,
+    shift: true,
+    ctrlOrCmd: false,
+    callback: () => togglePanel('chat')
+  })
 
   return (
     <div className="relative h-full w-full">

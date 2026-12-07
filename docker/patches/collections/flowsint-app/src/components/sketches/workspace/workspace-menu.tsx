@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { LayoutDashboard, Check, RotateCcw, Save } from 'lucide-react'
+import { LayoutDashboard, Check, RotateCcw, Save, ChevronDown } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -10,27 +10,19 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { usePermissions } from '@/hooks/use-can'
 import { useWorkspaceStore } from '@/stores/workspace-store'
-import { PANEL_DEFS, PANEL_MENU_ORDER, PRESET_NAMES } from './panel-defs'
-import {
-  applyPreset,
-  floatPanel,
-  isPanelOpen,
-  popOutPanel,
-  resetLayout,
-  saveAsDefaultLayout,
-  togglePanel
-} from './workspace-actions'
+import { PRESET_NAMES } from './panel-defs'
+import { applyPreset, resetLayout, saveAsDefaultLayout } from './workspace-actions'
 
 /**
- * Toolbar Workspace menu: preset switcher, panel checklist, and
- * layout persistence actions. Lives in the graph toolbar's
- * top-right cluster.
+ * Top-bar workspace preset menu (Track I5): the five preset
+ * arrangements plus layout persistence actions. Panel show/hide
+ * and window controls live in the sibling PanelLauncher; presets
+ * also remain on the status bar and Alt+1…5.
  */
-export const WorkspaceMenu = ({ sketchId }: { sketchId: string }) => {
-  const { canEdit } = usePermissions()
+export const PresetMenu = ({ sketchId }: { sketchId: string }) => {
   const activePreset = useWorkspaceStore((s) => s.activePreset[sketchId])
+  const dockActive = useWorkspaceStore((s) => s.dockActive)
   const [, setTick] = useState(0)
   const refresh = () => setTick((t) => t + 1)
 
@@ -41,18 +33,21 @@ export const WorkspaceMenu = ({ sketchId }: { sketchId: string }) => {
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
-              size="icon"
-              title="Workspace layout"
-              className="h-7 w-7 relative items-center shadow-none"
+              size="sm"
+              disabled={!dockActive}
+              className="h-8 gap-1.5 px-2"
+              aria-label="Workspace preset"
             >
-              <LayoutDashboard className="h-4 w-4 opacity-70" />
+              <LayoutDashboard className="h-4 w-4" />
+              <span className="hidden xl:inline">{activePreset ?? 'Workspace'}</span>
+              <ChevronDown className="h-3.5 w-3.5 opacity-60" />
             </Button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
-        <TooltipContent>Workspace layout</TooltipContent>
+        <TooltipContent>Workspace preset layout</TooltipContent>
       </Tooltip>
       <DropdownMenuContent align="end" className="min-w-[220px]">
-        <DropdownMenuLabel>Workspace</DropdownMenuLabel>
+        <DropdownMenuLabel>Workspace preset</DropdownMenuLabel>
         {PRESET_NAMES.map((name, i) => (
           <DropdownMenuItem
             key={name}
@@ -64,43 +59,6 @@ export const WorkspaceMenu = ({ sketchId }: { sketchId: string }) => {
             <span className="w-4">{activePreset === name && <Check className="h-3.5 w-3.5" />}</span>
             <span className="flex-1">{name}</span>
             <span className="text-xs text-muted-foreground">Alt+{i + 1}</span>
-          </DropdownMenuItem>
-        ))}
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel>Panels</DropdownMenuLabel>
-        {PANEL_MENU_ORDER.filter((id) => !PANEL_DEFS[id].requiresEdit || canEdit).map((id) => (
-          <DropdownMenuItem
-            key={id}
-            onSelect={(e) => {
-              e.preventDefault()
-              togglePanel(id)
-              refresh()
-            }}
-          >
-            <span className="w-4">{isPanelOpen(id) && <Check className="h-3.5 w-3.5" />}</span>
-            <span className="flex-1">{PANEL_DEFS[id].title}</span>
-            <button
-              type="button"
-              title={`Float ${PANEL_DEFS[id].title}`}
-              className="text-xs text-muted-foreground hover:text-foreground px-1"
-              onClick={(e) => {
-                e.stopPropagation()
-                floatPanel(id)
-              }}
-            >
-              Float
-            </button>
-            <button
-              type="button"
-              title={`Pop out ${PANEL_DEFS[id].title}`}
-              className="text-xs text-muted-foreground hover:text-foreground px-1"
-              onClick={(e) => {
-                e.stopPropagation()
-                popOutPanel(id)
-              }}
-            >
-              Pop out
-            </button>
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
@@ -119,3 +77,11 @@ export const WorkspaceMenu = ({ sketchId }: { sketchId: string }) => {
     </DropdownMenu>
   )
 }
+
+/**
+ * @deprecated Track I5 split the old combined menu into
+ * PresetMenu (presets) + PanelLauncher (panels/windows), both in
+ * the top bar. Kept as an alias so any remaining importer keeps
+ * compiling during integration; new code uses PresetMenu.
+ */
+export const WorkspaceMenu = PresetMenu

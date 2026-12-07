@@ -90,6 +90,17 @@ export interface FlowConditionResult {
   gate_passed?: boolean
 }
 
+/** One settled pair behind an already_executed skip. */
+export interface FlowExecutedReference {
+  enricher?: string
+  target_uuid?: string
+  target_label?: string
+  job_id?: string
+  last_status?: string
+  /** Run-evidence record of the settled run (Track I3). */
+  evidence_id?: string
+}
+
 /** A step's condition evaluation (conditional recipes). */
 export interface FlowConditionSummary {
   conditions: FlowConditionResult[]
@@ -103,6 +114,10 @@ export interface FlowConditionSummary {
   route?: 'pass' | 'fail'
   /** Skip inherited from an upstream condition block. */
   propagated?: boolean
+  /** already_executed skips: settled pairs + original refs. */
+  executed?: FlowExecutedReference[]
+  original_job_id?: string
+  original_evidence_id?: string
 }
 
 export interface FlowStepExecution {
@@ -116,6 +131,8 @@ export interface FlowStepExecution {
   step_label: string | null
   enricher_name: string
   job_id: string | null
+  /** already_executed skips: the settled run's evidence id. */
+  evidence_id: string | null
   step_index: number
   depth: number
   status: FlowStepStatus

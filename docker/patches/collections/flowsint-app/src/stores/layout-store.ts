@@ -1,13 +1,23 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
+/**
+ * Legacy layout flags shared between the top bar, the dock
+ * workspace, and non-graph routes.
+ *
+ * Track I5 removed the left menu bar: `isSidebarCollapsed` /
+ * `toggleSidebar` are gone, and persisted `layout-storage` is
+ * migrated (version 1) to drop sidebar-era keys. `togglePanel`
+ * now toggles the hideable context panel on non-graph routes
+ * and the Entities dock panel on graph routes (dock-workspace
+ * syncs the flag); its top-bar button lives in top-navbar.tsx.
+ */
 interface LayoutStore {
   isOpenConsole: boolean
   isOpenPanel: boolean
   isOpenDetails: boolean
   isOpenChat: boolean
   isOpenAnalysis: boolean
-  isSidebarCollapsed: boolean
   chatWidth: number
   chatHeight: number
   openConsole: () => void
@@ -16,7 +26,6 @@ interface LayoutStore {
   toggleChat: () => void
   toggleDetails: () => void
   toggleAnalysis: () => void
-  toggleSidebar: () => void
   closePanel: () => void
   openPanel: () => void
   closeChat: () => void
@@ -38,7 +47,6 @@ export const useLayoutStore = create<LayoutStore>()(
       isOpenDetails: false,
       isOpenChat: false,
       isOpenAnalysis: false,
-      isSidebarCollapsed: false,
       chatWidth: 500,
       chatHeight: 600,
       activeTab: 'entities',
@@ -49,7 +57,6 @@ export const useLayoutStore = create<LayoutStore>()(
       toggleDetails: () => set((state) => ({ isOpenDetails: !state.isOpenDetails })),
       toggleChat: () => set((state) => ({ isOpenChat: !state.isOpenChat })),
       toggleAnalysis: () => set((state) => ({ isOpenAnalysis: !state.isOpenAnalysis })),
-      toggleSidebar: () => set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
       closePanel: () => set({ isOpenPanel: false }),
       openPanel: () => set({ isOpenPanel: true }),
       closeChat: () => set({ isOpenChat: false }),
@@ -63,9 +70,19 @@ export const useLayoutStore = create<LayoutStore>()(
     }),
     {
       name: 'layout-storage',
+      version: 1,
+      migrate: (persisted) => {
+        const state =
+          persisted && typeof persisted === 'object'
+            ? { ...(persisted as Record<string, unknown>) }
+            : {}
+        // Sidebar-era keys: the menu bar no longer exists.
+        delete state.isSidebarCollapsed
+        delete state.toggleSidebar
+        return state as unknown as LayoutStore
+      },
       partialize: (state) => ({
         isOpenPanel: state.isOpenPanel,
-        isSidebarCollapsed: state.isSidebarCollapsed,
         isOpenAnalysis: state.isOpenAnalysis,
         isOpenDetails: state.isOpenDetails,
         chatWidth: state.chatWidth,
