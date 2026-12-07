@@ -33,15 +33,21 @@ from flowsint_enrichers.osint_common import (
     ROLE_ORGANIZATION_CONTACT,
     ROLE_RELATED_PERSON,
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     host_api_post,
     mark_family,
     mark_related,
     mark_subject,
     NICKNAME_TO_FORMAL,
+    note_direct_fetch,
     person_key,
     provenance,
+    reject_suspect_url,
     set_legal_name,
     stamp,
+    individual_from_name_string,
+    name_parts_for,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -203,13 +209,9 @@ class IndividualToMyCaseEnricher(Enricher):
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
-                    cleaned.append(
-                        Individual(
-                            first_name=parts[0],
-                            last_name=" ".join(parts[1:]),
-                            full_name=item,
-                        )
-                    )
+                    # Shared parser: "Farrah L Johnson" must not
+                    # become last_name="L Johnson".
+                    cleaned.append(individual_from_name_string(item))
             elif isinstance(item, dict) and item.get("first_name") and item.get("last_name"):
                 cleaned.append(Individual(**item))
             elif isinstance(item, Individual):
@@ -236,11 +238,17 @@ class IndividualToMyCaseEnricher(Enricher):
             "state": state,
         }
         if not payload["first"] or not payload["last"]:
-            if individual.full_name:
-                parts = individual.full_name.split(maxsplit=1)
-                payload["first"] = parts[0]
-                if len(parts) > 1:
-                    payload["last"] = parts[1]
+            # Repaired name parts: a glued middle initial must
+            # never reach the host search as the surname.
+            parts = name_parts_for(individual)
+            payload["first"] = payload["first"] or parts["first"]
+            payload["last"] = payload["last"] or parts["last"]
+
+        stored_url = direct_url_for(
+            individual, enricher="individual_to_mycase", source=SOURCE
+        )
+        if stored_url:
+            payload["direct_url"] = stored_url
 
         Logger.info(
             self.sketch_id,
@@ -248,6 +256,7 @@ class IndividualToMyCaseEnricher(Enricher):
         )
         status, data = host_api_post("/trigger-mycase", payload, timeout=300)
         if status == 200:
+            note_direct_fetch(self, data, source=SOURCE)
             if data.get("error"):
                 Logger.error(self.sketch_id, {"message": f"[MyCase] API returned error: {data['error']}"})
                 return None
@@ -274,6 +283,15 @@ class IndividualToMyCaseEnricher(Enricher):
                     location_param = f"{individual.current_address.city}, {individual.current_address.state}"
 
             outcome = self.__run_on_host(individual, location_param)
+            if outcome and outcome.get("direct_fetch") and not outcome.get("processed"):
+                # The stored case no longer names the subject as
+                # a party: flag the URL suspect, graph nothing.
+                self._job_outcome = reject_suspect_url(
+                    self, individual,
+                    str(outcome.get("direct_url") or ""),
+                    SOURCE, "MyCase", None,
+                )
+                continue
             if not outcome or not outcome.get("processed"):
                 Logger.info(self.sketch_id, {"message": f"[MyCase] No match found for {individual.full_name}"})
                 continue
@@ -292,6 +310,16 @@ class IndividualToMyCaseEnricher(Enricher):
                     parties=case_data.get("parties") or [],
                     charges=case_data.get("charges") or [],
                     url=case_data.get("detail_url") or "",
+                )
+                attach_record_url(
+                    case_obj,
+                    case_data.get("record_url") or case_data.get("detail_url"),
+                    enricher="individual_to_mycase", source=SOURCE,
+                )
+                attach_record_url(
+                    individual,
+                    case_data.get("record_url") or case_data.get("detail_url"),
+                    source=SOURCE, own_record=False,
                 )
                 # Full docket text goes in the evidence field so the
                 # investigator can read the whole case from the node.
@@ -371,6 +399,11 @@ class IndividualToMyCaseEnricher(Enricher):
                 # Names come only from the record — never invented.
                 if "child" in party_role or "minor" in party_role:
                     child = Individual.from_string(party_name)
+                    attach_record_url(
+                        child,
+                        case_data.get("record_url") or case_data.get("detail_url"),
+                        source=SOURCE, own_record=False,
+                    )
                     set_legal_name(child, party_name, "mycase")
                     mark_related(child, ROLE_RELATED_PERSON)
                     try:
@@ -404,6 +437,11 @@ class IndividualToMyCaseEnricher(Enricher):
                     else ROLE_RELATED_PERSON
                 )
                 party_ind = Individual.from_string(party_name)
+                attach_record_url(
+                    party_ind,
+                    case_data.get("record_url") or case_data.get("detail_url"),
+                    source=SOURCE, own_record=False,
+                )
                 # The party name on a court record is that person's
                 # legal name as recorded by the court (organizations
                 # have no legal name to record).

@@ -31,11 +31,19 @@ from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Document, Email, Individual, Location, Phone
+from flowsint_types import Document, Email, Individual, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
+    note_direct_fetch,
+    note_host_failure,
+    note_unverified,
+    record_url_from_result,
+    reject_suspect_url,
+    search_city_state,
     fan_out_family,
     graph_subject_facts,
     host_api_post,
@@ -46,8 +54,9 @@ from flowsint_enrichers.osint_common import (
     name_parts_for,
     provenance,
     reconcile_partials,
-    residence_city_state,
+    reconcile_partials_with_graph,
     stamp,
+    write_address_reconciled,
     unverified_message,
     verification_ok,
     verification_summary,
@@ -140,7 +149,8 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
             if not (first and last):
                 enriched.append(individual)
                 continue
-            _street, city, state = residence_city_state(individual)
+            facts = graph_subject_facts(self, individual)
+            city, state = search_city_state(individual, facts)
             payload = {
                 "first": first,
                 "last": last,
@@ -151,27 +161,57 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                 "city": city,
                 "state": state,
                 **known_identifiers(individual),
-                "subject_facts": graph_subject_facts(self, individual),
+                "subject_facts": facts,
             }
+            stored_url = direct_url_for(
+                individual,
+                enricher="individual_to_fastpeoplesearch", source=SOURCE,
+            )
+            if stored_url:
+                payload["direct_url"] = stored_url
             status, result = host_api_post(API_PATH, payload, timeout=420)
             if status != 200:
                 Logger.error(
                     self.sketch_id,
                     {"message": f"[Fast People Search] failed for {first} {last}: {result.get('error', status)}"},
                 )
+                note_host_failure(
+                    self, "Fast People Search", f"{first} {last}",
+                    status, result.get("error"),
+                )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             chosen = result.get("chosen")
             # Defense in depth: never trust a chosen candidate the
             # verification gate did not confirm.
             if not chosen or not verification_ok(result):
+                if result.get("direct_fetch") and result.get("verification"):
+                    self._job_outcome = reject_suspect_url(
+                        self, individual,
+                        str(result.get("direct_url") or ""),
+                        SOURCE, "Fast People Search",
+                        result.get("verification"),
+                    )
                 Logger.info(
                     self.sketch_id,
                     {"message": unverified_message("Fast People Search", f"{first} {last}", result)},
                 )
+                if not (result.get("direct_fetch") and result.get("verification")):
+                    note_unverified(
+                        self, individual, "Fast People Search", SOURCE,
+                        result.get("verification"),
+                    )
                 enriched.append(individual)
                 continue
             mark_subject(individual)
+            record_url = record_url_from_result(result)
+            if record_url:
+                attach_record_url(
+                    individual, record_url,
+                    enricher="individual_to_fastpeoplesearch",
+                    source=SOURCE,
+                )
             detail = chosen.get("detail") or {}
             if detail.get("birth_year") and not individual.birth_date:
                 month = detail.get("birth_month") or 1
@@ -200,6 +240,7 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                 "detail": detail,
                 "candidates": result.get("candidates") or [],
                 "search_url": result.get("search_url"),
+                "record_url": record_url,
                 "verification": result.get("verification"),
             })
             enriched.append(individual)
@@ -239,7 +280,7 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                 known["known_phones"] + full_phones,
                 known["known_emails"] + full_emails,
                 SOURCE,
-            )
+            ) + reconcile_partials_with_graph(self, individual, SOURCE)
             if completions:
                 Logger.info(
                     self.sketch_id,
@@ -255,6 +296,10 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                     continue
                 key = f"phone:{num}"
                 phone_obj = Phone(number=num)
+                attach_record_url(
+                    phone_obj, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
                     self.create_node(stamp(phone_obj, source=SOURCE))
@@ -277,6 +322,10 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
             for email in full_emails:
                 key = f"email:{email.strip().lower()}"
                 email_obj = Email(email=email)
+                attach_record_url(
+                    email_obj, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
                     self.create_node(stamp(email_obj, source=SOURCE))
@@ -286,7 +335,10 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                         properties=provenance(SOURCE),
                     )
 
-            self._write_addresses(individual, detail, tracker, src_key)
+            self._write_addresses(
+                individual, detail, tracker, src_key,
+                record_url=extraction.get("record_url"),
+            )
 
             people: List[Dict[str, Any]] = []
             for rel in detail.get("relatives") or []:
@@ -301,7 +353,8 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                     person["birth_year"] = rel["birth_year"]
                 people.append(person)
             created = fan_out_family(
-                self, individual, people, SOURCE, tracker
+                self, individual, people, SOURCE, tracker,
+                record_url=extraction.get("record_url"),
             )
             # FPS gives birth month too; sharpen YYYY to YYYY-MM.
             for rel in detail.get("relatives") or []:
@@ -327,6 +380,10 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                 if assoc_info.get("age") is not None:
                     assoc.age = assoc_info["age"]
                 mark_related(assoc, ROLE_ASSOCIATE)
+                attach_record_url(
+                    assoc, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 key = f"person:{name.lower()}:"
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
@@ -371,7 +428,7 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                 doc_type="People Search Record",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="fastpeoplesearch",
-                source_url=chosen.get("detail_url") or extraction.get("search_url"),
+                source_url=extraction.get("record_url") or chosen.get("detail_url") or extraction.get("search_url"),
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(
@@ -385,69 +442,40 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
         detail: Dict[str, Any],
         tracker: RelationshipTracker,
         src_key: str,
+        record_url: Optional[str] = None,
     ) -> None:
-        """Create Location nodes + residence edges from FPS addresses."""
+        """Create Location nodes + residence edges from FPS addresses.
+
+        Track I4: writes go through write_address_reconciled —
+        FPS full addresses complete stored partials (That's
+        Them/AnyWho street-name nodes) instead of duplicating
+        them, and equivalent fulls reuse the existing node.
+        """
         current = detail.get("current_address")
         if current:
-            loc = Location(
-                address=current.get("street") or "",
-                city=current.get("city") or "",
-                state=current.get("state") or "",
-                zip=current.get("zip") or "",
-                country="US",
-            )
-            for prop_key, value in (detail.get("property") or {}).items():
-                try:
-                    setattr(loc, prop_key, value)
-                except Exception:
-                    pass
+            extra_props: Dict[str, Any] = dict(detail.get("property") or {})
             if current.get("county"):
-                try:
-                    loc.county = current["county"]
-                except Exception:
-                    pass
-            key = (
-                f"address:{(current.get('street') or '').lower()}_"
-                f"{(current.get('city') or '').lower()}_{current.get('zip') or ''}"
+                extra_props["county"] = current["county"]
+            edge_props: Dict[str, Any] = {"is_current": True}
+            if detail.get("current_since"):
+                edge_props["valid_from"] = detail["current_since"]
+            _outcome, loc = write_address_reconciled(
+                self, individual, current, "LIVES_AT", SOURCE, tracker,
+                edge_props=edge_props, extra_node_props=extra_props,
+                record_url=record_url,
             )
-            if not tracker.node_seen(key):
-                tracker.mark_node(key)
-                self.create_node(stamp(loc, source=SOURCE))
-            if tracker.should_create_relationship(src_key, key, "LIVES_AT"):
-                props = provenance(SOURCE)
-                props["is_current"] = True
-                if detail.get("current_since"):
-                    props["valid_from"] = detail["current_since"]
-                self.create_relationship(
-                    individual, loc, "LIVES_AT", properties=props
-                )
             individual.current_address = loc
 
         for addr in detail.get("previous_addresses") or []:
-            loc = Location(
-                address=addr.get("street") or "",
-                city=addr.get("city") or "",
-                state=addr.get("state") or "",
-                zip=addr.get("zip") or "",
-                country="US",
-            )
+            extra_props = {}
             if addr.get("county"):
-                try:
-                    loc.county = addr["county"]
-                except Exception:
-                    pass
-            key = (
-                f"address:{(addr.get('street') or '').lower()}_"
-                f"{(addr.get('city') or '').lower()}_{addr.get('zip') or ''}"
+                extra_props["county"] = addr["county"]
+            edge_props = {}
+            if addr.get("recorded"):
+                edge_props["last_reported"] = addr["recorded"]
+                edge_props["valid_until"] = addr["recorded"]
+            _outcome, loc = write_address_reconciled(
+                self, individual, addr, "LIVED_AT", SOURCE, tracker,
+                edge_props=edge_props, extra_node_props=extra_props,
+                record_url=record_url,
             )
-            if not tracker.node_seen(key):
-                tracker.mark_node(key)
-                self.create_node(stamp(loc, source=SOURCE))
-            if tracker.should_create_relationship(src_key, key, "LIVED_AT"):
-                props = provenance(SOURCE)
-                if addr.get("recorded"):
-                    props["last_reported"] = addr["recorded"]
-                    props["valid_until"] = addr["recorded"]
-                self.create_relationship(
-                    individual, loc, "LIVED_AT", properties=props
-                )

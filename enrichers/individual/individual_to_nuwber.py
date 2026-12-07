@@ -29,17 +29,28 @@ from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Document, Individual, Location, Phone
+from flowsint_types import Document, Individual, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
+    note_direct_fetch,
+    note_host_failure,
+    note_unverified,
+    record_url_from_result,
+    reject_suspect_url,
+    search_city_state,
     fan_out_family,
     graph_subject_facts,
     host_api_post,
     mark_subject,
+    name_parts_for,
     provenance,
+    reconcile_partials_with_graph,
     stamp,
+    write_address_reconciled,
     unverified_message,
     verification_ok,
     verification_summary,
@@ -118,33 +129,40 @@ class IndividualToNuwberEnricher(Enricher):
         enriched: List[OutputType] = []
         self._extracted_data = []
         for individual in data:
-            first = individual.first_name or ""
-            last = individual.last_name or ""
-            if not (first and last) and individual.full_name:
-                parts = individual.full_name.split()
-                if len(parts) >= 2:
-                    first, last = parts[0], parts[-1]
+            # Normalized name parts: a surname carrying a middle
+            # initial ("A Labaume") searches under the real
+            # surname, the initial kept as a middle token.
+            _parts = name_parts_for(individual)
+            first, last = _parts["first"], _parts["last"]
             if not (first and last):
                 enriched.append(individual)
                 continue
-            city = state = None
-            residence = individual.place_of_residence or ""
-            if "," in residence:
-                bits = [b.strip() for b in residence.split(",")]
-                city = bits[0] or None
-                state = bits[1][:2] if len(bits) > 1 else None
+            # City AND state from seed anchors / known addresses
+            # (Track I1): a name-only search is how same-name
+            # strangers enter the candidate pool.
+            facts = graph_subject_facts(self, individual)
+            city, state = search_city_state(individual, facts)
             payload = {
                 "first": first, "last": last,
                 "age": individual.age, "city": city, "state": state,
                 # Full subject facts (graph locations, relatives,
                 # identifiers) drive the person-verification gate.
-                "subject_facts": graph_subject_facts(self, individual),
+                "subject_facts": facts,
             }
+            stored_url = direct_url_for(
+                individual, enricher="individual_to_nuwber", source=SOURCE
+            )
+            if stored_url:
+                payload["direct_url"] = stored_url
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
                 Logger.error(
                     self.sketch_id,
                     {"message": f"[Nuwber] failed for {first} {last}: {result.get('error', status)}"},
+                )
+                note_host_failure(
+                    self, "Nuwber", f"{first} {last}",
+                    status, result.get("error"),
                 )
                 enriched.append(individual)
                 continue
@@ -155,18 +173,36 @@ class IndividualToNuwberEnricher(Enricher):
                 )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             chosen = result.get("chosen")
             # Defense in depth: never trust a chosen candidate the
             # verification gate did not confirm — no subject stamp,
             # no field writes, nothing for postprocess to fan out.
             if not chosen or not verification_ok(result):
+                if result.get("direct_fetch") and result.get("verification"):
+                    self._job_outcome = reject_suspect_url(
+                        self, individual,
+                        str(result.get("direct_url") or ""),
+                        SOURCE, "Nuwber", result.get("verification"),
+                    )
                 Logger.info(
                     self.sketch_id,
                     {"message": unverified_message("Nuwber", f"{first} {last}", result)},
                 )
+                if not (result.get("direct_fetch") and result.get("verification")):
+                    note_unverified(
+                        self, individual, "Nuwber", SOURCE,
+                        result.get("verification"),
+                    )
                 enriched.append(individual)
                 continue
             mark_subject(individual)
+            record_url = record_url_from_result(result)
+            if record_url:
+                attach_record_url(
+                    individual, record_url,
+                    enricher="individual_to_nuwber", source=SOURCE,
+                )
             detail = chosen.get("detail") or {}
             if detail.get("dob"):
                 individual.birth_date = detail["dob"]
@@ -178,6 +214,7 @@ class IndividualToNuwberEnricher(Enricher):
                 "chosen": chosen,
                 "candidates": result.get("candidates") or [],
                 "search_url": result.get("search_url"),
+                "record_url": record_url,
                 "verification": result.get("verification"),
             })
             enriched.append(individual)
@@ -203,11 +240,18 @@ class IndividualToNuwberEnricher(Enricher):
                     {"message": f"[Nuwber] Skipping unverified record for {individual.full_name}"},
                 )
                 continue
+            # Track I4: Nuwber full phones complete stored
+            # partials from earlier masked sources.
+            reconcile_partials_with_graph(self, individual, SOURCE)
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
 
             for number in detail.get("phones") or []:
                 phone = Phone(number=number)
+                attach_record_url(
+                    phone, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 phone_key = f"phone:{number}"
                 if not tracker.node_seen(phone_key):
                     tracker.mark_node(phone_key)
@@ -225,35 +269,20 @@ class IndividualToNuwberEnricher(Enricher):
                     continue
                 addresses.append(addr)
             for addr in addresses:
-                loc = Location(
-                    address=addr.get("street") or "",
-                    city=addr.get("city") or "",
-                    state=addr.get("state") or "",
-                    zip=addr.get("zip") or "",
-                    country=addr.get("country") or "US",
-                )
-                if addr.get("partial"):
-                    try:
-                        loc.address_partial = True
-                    except Exception:
-                        pass
-                loc_key = (
-                    f"address:{(addr.get('street') or '').lower()}_"
-                    f"{(addr.get('city') or '').lower()}_{addr.get('zip') or ''}"
-                )
-                if not tracker.node_seen(loc_key):
-                    tracker.mark_node(loc_key)
-                    self.create_node(stamp(loc, source=SOURCE))
+                # Track I4: reconciled write — partials matching
+                # a known full address become evidence on it.
                 rel = "LIVES_AT" if addr.get("current") else "LIVED_AT"
-                if tracker.should_create_relationship(src_key, loc_key, rel):
-                    props = provenance(SOURCE)
-                    if addr.get("partial"):
-                        props["address_partial"] = "true"
-                    if addr.get("valid_from"):
-                        props["valid_from"] = str(addr["valid_from"])
-                    if addr.get("valid_until"):
-                        props["valid_until"] = str(addr["valid_until"])
-                    self.create_relationship(individual, loc, rel, properties=props)
+                edge_props: Dict[str, Any] = {}
+                if addr.get("valid_from"):
+                    edge_props["valid_from"] = str(addr["valid_from"])
+                if addr.get("valid_until"):
+                    edge_props["valid_until"] = str(addr["valid_until"])
+                _outcome, loc = write_address_reconciled(
+                    self, individual, addr, rel, SOURCE, tracker,
+                    edge_props=edge_props,
+                    force_partial=bool(addr.get("partial")),
+                    record_url=extraction.get("record_url"),
+                )
 
             people = [
                 {
@@ -264,7 +293,10 @@ class IndividualToNuwberEnricher(Enricher):
                 }
                 for rel in detail.get("relatives") or []
             ]
-            fan_out_family(self, individual, people, SOURCE, tracker)
+            fan_out_family(
+                self, individual, people, SOURCE, tracker,
+                record_url=extraction.get("record_url"),
+            )
 
             doc = Document(
                 title=f"Nuwber record: {detail.get('name') or chosen.get('name') or individual.full_name}",
@@ -281,7 +313,7 @@ class IndividualToNuwberEnricher(Enricher):
                 doc_type="People Search Record",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="nuwber",
-                source_url=extraction.get("search_url"),
+                source_url=extraction.get("record_url") or extraction.get("search_url"),
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(

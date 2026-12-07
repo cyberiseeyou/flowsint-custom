@@ -19,14 +19,20 @@ from flowsint_enrichers.osint_common import (
     ROLE_ORGANIZATION_CONTACT,
     ROLE_RELATED_PERSON,
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     host_api_post,
     mark_family,
     mark_related,
     mark_subject,
+    note_direct_fetch,
     person_key,
     provenance,
+    reject_suspect_url,
     set_legal_name,
     stamp,
+    individual_from_name_string,
+    name_parts_for,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -120,13 +126,9 @@ class IndividualToIMLLEnricher(Enricher):
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
-                    cleaned.append(
-                        Individual(
-                            first_name=parts[0],
-                            last_name=" ".join(parts[1:]),
-                            full_name=item,
-                        )
-                    )
+                    # Shared parser: "Farrah L Johnson" must not
+                    # become last_name="L Johnson".
+                    cleaned.append(individual_from_name_string(item))
             elif isinstance(item, dict) and item.get("first_name") and item.get("last_name"):
                 cleaned.append(Individual(**item))
             elif isinstance(item, Individual):
@@ -143,11 +145,17 @@ class IndividualToIMLLEnricher(Enricher):
             "state": "",
         }
         if not payload["first"] or not payload["last"]:
-            if individual.full_name:
-                parts = individual.full_name.split(maxsplit=1)
-                payload["first"] = parts[0]
-                if len(parts) > 1:
-                    payload["last"] = parts[1]
+            # Repaired name parts: a glued middle initial must
+            # never reach the host search as the surname.
+            parts = name_parts_for(individual)
+            payload["first"] = payload["first"] or parts["first"]
+            payload["last"] = payload["last"] or parts["last"]
+
+        stored_url = direct_url_for(
+            individual, enricher="individual_to_imll", source=SOURCE
+        )
+        if stored_url:
+            payload["direct_url"] = stored_url
 
         Logger.info(
             self.sketch_id,
@@ -155,6 +163,7 @@ class IndividualToIMLLEnricher(Enricher):
         )
         status, data = host_api_post("/trigger-imll", payload, timeout=300)
         if status == 200:
+            note_direct_fetch(self, data, source=SOURCE)
             if data.get("error"):
                 Logger.error(self.sketch_id, {"message": f"[IMLL] API returned error: {data['error']}"})
                 return None
@@ -174,6 +183,15 @@ class IndividualToIMLLEnricher(Enricher):
                 continue
 
             outcome = self.__run_on_host(individual)
+            if outcome and outcome.get("direct_fetch") and not outcome.get("records"):
+                # The stored license no longer names the subject
+                # as an applicant: flag the URL suspect.
+                self._job_outcome = reject_suspect_url(
+                    self, individual,
+                    str(outcome.get("direct_url") or ""),
+                    SOURCE, "IMLL", None,
+                )
+                continue
             if not outcome or not outcome.get("records"):
                 Logger.info(self.sketch_id, {"message": f"[IMLL] No match found for {individual.full_name}"})
                 continue
@@ -191,6 +209,16 @@ class IndividualToIMLLEnricher(Enricher):
                     applicant_1=record.get("applicant_1") or None,
                     applicant_2=record.get("applicant_2") or None,
                     officiant=record.get("officiant") or None,
+                )
+                attach_record_url(
+                    license_obj,
+                    record.get("record_url") or record.get("detail_url"),
+                    enricher="individual_to_imll", source=SOURCE,
+                )
+                attach_record_url(
+                    individual,
+                    record.get("record_url") or record.get("detail_url"),
+                    enricher="individual_to_imll", source=SOURCE,
                 )
                 stamp(
                     license_obj,
@@ -266,6 +294,11 @@ class IndividualToIMLLEnricher(Enricher):
             if other_applicant:
                 spouse_name = _display_name(other_applicant)
                 spouse_ind = Individual.from_string(spouse_name)
+                attach_record_url(
+                    spouse_ind,
+                    record.get("record_url") or record.get("detail_url"),
+                    source=SOURCE, own_record=False,
+                )
                 set_legal_name(spouse_ind, spouse_name, "marriage_license")
                 # A spouse is family: unrestricted (Mat, 2026-12-01).
                 mark_family(spouse_ind)
@@ -291,6 +324,11 @@ class IndividualToIMLLEnricher(Enricher):
                 ):
                     off_ind = Individual.from_string(off_name)
                     mark_related(off_ind, ROLE_ORGANIZATION_CONTACT)
+                    attach_record_url(
+                        off_ind,
+                        record.get("record_url") or record.get("detail_url"),
+                        source=SOURCE, own_record=False,
+                    )
                     okey = person_key(off_name, None)
                     if not tracker.node_seen(okey):
                         tracker.mark_node(okey)

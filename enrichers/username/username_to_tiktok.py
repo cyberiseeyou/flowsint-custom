@@ -22,6 +22,7 @@ from flowsint_types import Document, SocialAccount, Username
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
     host_api_post,
     provenance,
     stamp,
@@ -131,6 +132,14 @@ class UsernameToTikTokEnricher(Enricher):
                     acct.photo_url = result["avatar_url"]
                 except Exception:
                     pass
+            attach_record_url(
+                acct, acct.profile_url,
+                enricher="username_to_tiktok", source=SOURCE,
+            )
+            attach_record_url(
+                username, acct.profile_url,
+                source=SOURCE, own_record=False,
+            )
             self._extracted_data.append({
                 "username": username, "account": acct, "result": result,
             })

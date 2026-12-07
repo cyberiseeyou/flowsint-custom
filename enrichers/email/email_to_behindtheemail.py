@@ -25,6 +25,7 @@ from flowsint_types import Document, Email, Website
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
     host_api_post,
     provenance,
     stamp,
@@ -139,6 +140,11 @@ class EmailToBehindTheEmailEnricher(Enricher):
         for extraction in self._extracted_data:
             email = extraction["email"]
             result = extraction["result"]
+            attach_record_url(
+                email, "https://behindtheemail.com/",
+                enricher="email_to_behindtheemail", source=SOURCE,
+                primary=False,
+            )
             self.create_node(stamp(email, source=SOURCE))
             email_key = f"email:{email.email}"
 

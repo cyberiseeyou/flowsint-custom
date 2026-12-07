@@ -28,7 +28,12 @@ from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Website
 
-from flowsint_enrichers.osint_common import host_api_post, provenance, stamp
+from flowsint_enrichers.osint_common import (
+    attach_record_url,
+    host_api_post,
+    provenance,
+    stamp,
+)
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.report_builder import normalize_graph
 
@@ -294,6 +299,12 @@ class WebsiteToEvidenceEnricher(Enricher):
             return results
         for extraction in self._extracted_data:
             site = extraction["website"]
+            attach_record_url(
+                site,
+                getattr(extraction["document"], "final_url", None)
+                or getattr(site, "url", None),
+                enricher="website_to_evidence", source=SOURCE,
+            )
             self.create_node(site)
             self.create_node(extraction["document"])
             self.create_relationship(

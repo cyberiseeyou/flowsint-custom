@@ -37,12 +37,17 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     graph_subject_facts,
     host_api_post,
     mark_related,
     name_parts_for,
+    note_direct_fetch,
     provenance,
+    reject_suspect_url,
     residence_city_state,
+    search_city_state,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -135,14 +140,22 @@ class IndividualToRegistriesEnricher(Enricher):
             if not (first and last):
                 enriched.append(individual)
                 continue
-            _street, city, state = residence_city_state(individual)
+            facts = graph_subject_facts(self, individual)
+            city, state = search_city_state(individual, facts)
+            stored_url = direct_url_for(
+                individual,
+                enricher="individual_to_registries",
+                source=SOURCE,
+            )
             payload = {
                 "first": first,
                 "last": last,
                 "city": city,
                 "state": state,
-                "subject_facts": graph_subject_facts(self, individual),
+                "subject_facts": facts,
             }
+            if stored_url:
+                payload["direct_url"] = stored_url
             status, result = host_api_post(API_PATH, payload, timeout=420)
             if status != 200:
                 Logger.error(
@@ -151,10 +164,50 @@ class IndividualToRegistriesEnricher(Enricher):
                 )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             corroborated = [
                 r for r in result.get("registries") or []
                 if r.get("corroborated")
             ]
+            if result.get("direct_fetch"):
+                verdict = result.get("direct_verdict") or {}
+                direct_url = str(
+                    result.get("direct_url") or stored_url or ""
+                )
+                if verdict.get("fetch_failed"):
+                    # Fetch failure is not a contradiction: record
+                    # the attempt, flag nothing suspect.
+                    self._job_outcome = {
+                        "status": "incomplete",
+                        "reason": (
+                            f"Gift registries direct fetch of "
+                            f"{direct_url} for {first} {last} failed: "
+                            f"{result.get('error') or 'fetch failed'}"
+                        ),
+                        "sources_checked": ["Gift registries"],
+                        "sources_unchecked": [],
+                        "suggested_prerequisites": [],
+                        "direct_fetch": True,
+                        "direct_url": direct_url,
+                    }
+                    enriched.append(individual)
+                    continue
+                if not corroborated:
+                    verification = result.get("verification") or {
+                        "detail_verdict": verdict,
+                        "candidate_verdicts": [{
+                            "reasons": list(verdict.get("reasons") or []),
+                            "rejects": [
+                                "direct registry failed corroboration"
+                            ],
+                        }],
+                    }
+                    self._job_outcome = reject_suspect_url(
+                        self, individual, direct_url, SOURCE,
+                        "Gift registries", verification,
+                    )
+                    enriched.append(individual)
+                    continue
             uncorroborated = [
                 r for r in result.get("registries") or []
                 if not r.get("corroborated")
@@ -207,6 +260,10 @@ class IndividualToRegistriesEnricher(Enricher):
                 if partner_name:
                     partner = Individual.from_string(partner_name)
                     mark_related(partner, ROLE_PARTNER)
+                    attach_record_url(
+                        partner, registry.get("registry_url"),
+                        source=SOURCE, own_record=False,
+                    )
                     key = f"person:{partner_name.lower()}:"
                     if not tracker.node_seen(key):
                         tracker.mark_node(key)
@@ -262,6 +319,13 @@ class IndividualToRegistriesEnricher(Enricher):
                 individual.baby_due_date = babies[0]["event_date"]
                 changed = True
             if changed:
+                self.create_node(stamp(individual, source=SOURCE))
+            for registry in extraction["corroborated"]:
+                attach_record_url(
+                    individual, registry.get("registry_url"),
+                    enricher="individual_to_registries", source=SOURCE,
+                )
+            if extraction["corroborated"]:
                 self.create_node(stamp(individual, source=SOURCE))
 
             if extraction["uncorroborated"]:
@@ -341,7 +405,9 @@ class IndividualToRegistriesEnricher(Enricher):
         """Record one corroborated registry as a Document."""
         registry_type = registry.get("registry_type") or "gift"
         event_label = (
-            "Wedding" if registry_type == "wedding" else "Baby due"
+            "Wedding" if registry_type == "wedding"
+            else "Baby due" if registry_type == "baby"
+            else "Gift"
         )
         title_bits = [
             f"{event_label} registry: {registry.get('registrant')}"

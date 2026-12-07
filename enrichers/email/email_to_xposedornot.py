@@ -20,6 +20,7 @@ from flowsint_types import Document, Email
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
     host_api_post,
     provenance,
     stamp,
@@ -142,6 +143,10 @@ class EmailToXposedOrNotEnricher(Enricher):
         for extraction in self._extracted_data:
             email = extraction["email"]
             doc = extraction["doc"]
+            attach_record_url(
+                email, f"https://xposedornot.com/email/{email.email}",
+                enricher="email_to_xposedornot", source=SOURCE,
+            )
             self.create_node(stamp(email, source=SOURCE))
             doc_key = f"document:{doc.title}"
             if not tracker.node_seen(doc_key):

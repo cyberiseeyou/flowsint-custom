@@ -596,6 +596,29 @@ def partials_from_props(
             parsed = parse_partial_email(raw)
             if parsed:
                 emails.append(parsed)
+    # Semantically mapped custom fields: a field mapped to phone/
+    # email on a custom type carries masked values the same way
+    # canonical props do. Only mapped fields are scanned — an
+    # unmapped text field is never promoted to an identifier.
+    semantic_map = props.get("semantic_map")
+    if isinstance(semantic_map, str) and semantic_map.strip():
+        try:
+            semantic_map = json.loads(semantic_map)
+        except ValueError:
+            semantic_map = None
+    if isinstance(semantic_map, dict):
+        for field, meaning in semantic_map.items():
+            if meaning not in ("phone", "email"):
+                continue
+            for raw in _raw_list(props.get(field)):
+                if meaning == "phone":
+                    parsed = parse_partial_phone(raw)
+                    if parsed and not parsed.get("complete"):
+                        phones.append(parsed)
+                else:
+                    parsed = parse_partial_email(raw)
+                    if parsed and not parsed.get("complete"):
+                        emails.append(parsed)
     # Re-parse stored dicts that lack a pattern (defensive).
     fixed_phones: List[Dict[str, Any]] = []
     for entry in phones:
@@ -646,3 +669,885 @@ def _raw_list(value: Any) -> List[str]:
                 out.append(str(item))
         return out
     return []
+
+
+# ---------------------------------------------------------------------------
+# Partial (masked) street addresses
+#
+# People-search sources mask street addresses the same way they
+# mask phones: That's Them and AnyWho show the street name +
+# city/state/ZIP with the house number withheld, and other
+# sources emit token-masked streets ("1501 xxx xxx, Terre
+# Haute"). A partial address that matches a fuller address
+# already known for the same person must not become a second
+# address: the full value wins and the partial becomes evidence
+# on it. Conversely, a full address arriving later completes a
+# stored partial. The rules below are the single implementation
+# of that matching, shared by enrichers, entity resolution, and
+# the core reconciliation pass.
+#
+# Matching rule (Mat, 2026-12-07): a partial matches a full
+# address when the house number agrees (when visible), the
+# locality (city/state/ZIP) agrees on every field both sides
+# carry, and every visible street-name token of the partial is
+# a token of the full street. Suffixes and directionals are
+# normalized (Ave/Avenue, N/North) before comparison, so
+# "1501 5th Avenue" and "1501 5TH AVE" are the same address.
+# A match is only acted on when it is unique: a partial
+# consistent with two different full addresses is ambiguous
+# evidence, never a merge.
+# ---------------------------------------------------------------------------
+
+_STREET_SUFFIXES = {
+    "street": "st", "st": "st", "str": "st",
+    "avenue": "ave", "ave": "ave", "av": "ave",
+    "boulevard": "blvd", "blvd": "blvd",
+    "drive": "dr", "dr": "dr",
+    "lane": "ln", "ln": "ln",
+    "road": "rd", "rd": "rd",
+    "court": "ct", "ct": "ct",
+    "place": "pl", "pl": "pl",
+    "highway": "hwy", "hwy": "hwy",
+    "parkway": "pkwy", "pkwy": "pkwy",
+    "terrace": "ter", "ter": "ter",
+    "circle": "cir", "cir": "cir",
+    "trail": "trl", "trl": "trl",
+    "way": "way", "alley": "aly", "aly": "aly",
+    "square": "sq", "sq": "sq", "loop": "loop",
+    "row": "row", "walk": "walk", "crossing": "xing",
+    "xing": "xing", "extension": "ext", "ext": "ext",
+    "point": "pt", "pt": "pt", "ridge": "rdg", "rdg": "rdg",
+    "cove": "cv", "cv": "cv", "landing": "lndg", "lndg": "lndg",
+    "commons": "cmns", "cmns": "cmns",
+}
+
+_DIRECTIONALS = {
+    "n": "n", "north": "n", "s": "s", "south": "s",
+    "e": "e", "east": "e", "w": "w", "west": "w",
+    "ne": "ne", "northeast": "ne", "nw": "nw", "northwest": "nw",
+    "se": "se", "southeast": "se", "sw": "sw", "southwest": "sw",
+}
+
+_ORDINAL_WORDS = {
+    "first": "1", "second": "2", "third": "3", "fourth": "4",
+    "fifth": "5", "sixth": "6", "seventh": "7", "eighth": "8",
+    "ninth": "9", "tenth": "10", "eleventh": "11", "twelfth": "12",
+    "thirteenth": "13", "fourteenth": "14", "fifteenth": "15",
+    "sixteenth": "16", "seventeenth": "17", "eighteenth": "18",
+    "nineteenth": "19", "twentieth": "20",
+}
+
+_STATE_NAMES = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ",
+    "arkansas": "AR", "california": "CA", "colorado": "CO",
+    "connecticut": "CT", "delaware": "DE", "florida": "FL",
+    "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+    "illinois": "IL", "indiana": "IN", "iowa": "IA",
+    "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
+    "maine": "ME", "maryland": "MD", "massachusetts": "MA",
+    "michigan": "MI", "minnesota": "MN", "mississippi": "MS",
+    "missouri": "MO", "montana": "MT", "nebraska": "NE",
+    "nevada": "NV", "new hampshire": "NH", "new jersey": "NJ",
+    "new mexico": "NM", "new york": "NY", "north carolina": "NC",
+    "north dakota": "ND", "ohio": "OH", "oklahoma": "OK",
+    "oregon": "OR", "pennsylvania": "PA", "rhode island": "RI",
+    "south carolina": "SC", "south dakota": "SD",
+    "tennessee": "TN", "texas": "TX", "utah": "UT",
+    "vermont": "VT", "virginia": "VA", "washington": "WA",
+    "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+    "district of columbia": "DC",
+}
+
+_UNIT_MARKERS = {"apt", "apartment", "ste", "suite", "unit", "lot", "trlr", "bldg", "fl", "rm"}
+
+_MASK_TOKEN_RE = re.compile(r"^[xX*#•·_]+$")
+_ZIP_RE = re.compile(r"\b(\d{5})(?:-\d{4})?\b")
+_STATE_ABBR_RE = re.compile(r"^(?:[A-Z]{2})$")
+
+
+def _norm_token(token: str) -> str:
+    """Normalize one street token (case, punctuation, ordinals)."""
+    text = re.sub(r"[^a-z0-9]", "", str(token or "").lower())
+    if text in _ORDINAL_WORDS:
+        return _ORDINAL_WORDS[text]
+    ordinal = re.match(r"^(\d+)(?:st|nd|rd|th)$", text)
+    if ordinal:
+        return ordinal.group(1)
+    return text
+
+
+def _is_mask_token(token: str) -> bool:
+    """True when a token is a mask run ("xxx", "***", "###")."""
+    cleaned = str(token or "").strip().strip(",")
+    return bool(cleaned) and bool(_MASK_TOKEN_RE.match(cleaned))
+
+
+def _house_pattern(token: str) -> Optional[str]:
+    """Digit pattern for a house-number token, or None.
+
+    "1501" -> "1501"; "15xx" -> "15??"; "xxx" -> "?" (length
+    unknown, represented by a single "?" so any house number
+    stays consistent on the house dimension alone).
+    """
+    cleaned = str(token or "").strip().strip(",")
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        return cleaned
+    if any(c in "xX*#•·" for c in cleaned) and any(
+        c.isdigit() or c in "xX*#•·" for c in cleaned
+    ):
+        if all(c in "xX*#•·" for c in cleaned):
+            return "?"
+        return "".join(c if c.isdigit() else "?" for c in cleaned)
+    return None
+
+
+def _parse_street_tokens(street_text: str) -> Dict[str, Any]:
+    """Split street text into house/street/suffix/directional/unit."""
+    tokens = [t for t in re.split(r"[\s,]+", str(street_text or "").strip()) if t]
+    house_number = ""
+    house_pattern = ""
+    name_tokens: List[str] = []
+    suffix = ""
+    directional = ""
+    unit = ""
+    masked_tokens = 0
+    street_masked = False
+    idx = 0
+    if tokens:
+        pattern = _house_pattern(tokens[0])
+        if pattern is not None:
+            house_pattern = pattern
+            house_number = pattern if pattern.isdigit() else ""
+            if pattern != house_number:
+                street_masked = True
+            idx = 1
+    while idx < len(tokens):
+        raw_token = tokens[idx]
+        idx += 1
+        if raw_token.startswith("#"):
+            unit = _norm_token(raw_token[1:]) or unit
+            continue
+        if _is_mask_token(raw_token):
+            masked_tokens += 1
+            street_masked = True
+            continue
+        token = _norm_token(raw_token)
+        if not token:
+            continue
+        if token in _UNIT_MARKERS:
+            if idx < len(tokens):
+                unit = _norm_token(tokens[idx]) or unit
+                idx += 1
+            continue
+        if token in _DIRECTIONALS and not name_tokens and not suffix:
+            directional = _DIRECTIONALS[token]
+            continue
+        if token in _STREET_SUFFIXES and not suffix:
+            # A suffix token ends the street name; a trailing
+            # directional ("5th Ave N") may still follow.
+            suffix = _STREET_SUFFIXES[token]
+            continue
+        if token in _DIRECTIONALS and suffix and not directional:
+            directional = _DIRECTIONALS[token]
+            continue
+        name_tokens.append(token)
+    return {
+        "house_number": house_number,
+        "house_pattern": house_pattern,
+        "street_tokens": name_tokens,
+        "suffix": suffix,
+        "directional": directional,
+        "unit": unit,
+        "masked_tokens": masked_tokens,
+        "street_masked": street_masked,
+    }
+
+
+def _norm_state(value: Any) -> str:
+    """Normalize a state value to its USPS abbreviation, or ""."""
+    text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    if not text:
+        return ""
+    if text in _STATE_NAMES:
+        return _STATE_NAMES[text]
+    upper = text.upper()
+    return upper if _STATE_ABBR_RE.match(upper) else ""
+
+
+def _norm_city_key(value: Any) -> str:
+    """Comparison key for a city name."""
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+
+def _split_address_string(text: str) -> Dict[str, str]:
+    """Split a free-form address string into street/city/state/zip.
+
+    Comma forms split on commas. Comma-less forms (Mat's
+    "1501 xxx xxx Terre Haute") take the street as the house
+    number plus tokens through the first suffix token or masked
+    run, and the remainder as the city. The dict form is the
+    primary input for enrichers; this heuristic covers seed
+    anchors and stored string props.
+    """
+    cleaned = re.sub(r"\s+", " ", str(text or "").strip())
+    zip5 = ""
+    zip_match = _ZIP_RE.search(cleaned)
+    if zip_match:
+        zip5 = zip_match.group(1)
+        cleaned = (cleaned[: zip_match.start()] + cleaned[zip_match.end():]).strip(" ,")
+    state = ""
+    state_match = re.search(r"\b([A-Z]{2})\b\.?$", cleaned)
+    if state_match and _norm_state(state_match.group(1)):
+        state = state_match.group(1)
+        cleaned = cleaned[: state_match.start()].strip(" ,")
+    else:
+        for name, abbr in _STATE_NAMES.items():
+            if cleaned.lower().endswith(name):
+                state = abbr
+                cleaned = cleaned[: -len(name)].strip(" ,")
+                break
+    segments = [s.strip() for s in cleaned.split(",") if s.strip()]
+    if len(segments) >= 2:
+        return {
+            "street": ", ".join(segments[:-1]),
+            "city": segments[-1],
+            "state": state,
+            "zip": zip5,
+        }
+    if not segments:
+        return {"street": "", "city": "", "state": state, "zip": zip5}
+    tokens = segments[0].split()
+    street_end = 0
+    seen_house = bool(tokens) and _house_pattern(tokens[0]) is not None
+    idx = 1 if seen_house else 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        idx += 1
+        street_end = idx
+        if _norm_token(token) in _STREET_SUFFIXES:
+            break
+        if _is_mask_token(token):
+            # Consume the rest of the masked run, then stop:
+            # what follows is the city.
+            while idx < len(tokens) and _is_mask_token(tokens[idx]):
+                idx += 1
+                street_end = idx
+            break
+        if not seen_house:
+            # No house number and no suffix yet: a street-name-only
+            # form ("5th Ave Terre Haute") — keep consuming until
+            # a suffix appears; without one the whole text is the
+            # street and the city stays unknown.
+            continue
+        # House + name token(s) with no suffix seen: one name
+        # token is the conservative street ("1501 Main Terre
+        # Haute" is ambiguous; suffix-less streets are rare).
+        if street_end >= 2 and _norm_token(tokens[street_end - 1]) not in _DIRECTIONALS:
+            break
+    street = " ".join(tokens[:street_end]) if street_end else segments[0]
+    city = " ".join(tokens[street_end:]) if street_end else ""
+    return {"street": street, "city": city, "state": state, "zip": zip5}
+
+
+def parse_address_components(raw: Any) -> Optional[Dict[str, Any]]:
+    """Parse an address (string or dict) into normalized components.
+
+    Args:
+        raw: A free-form address string, or a dict with
+            street/address, city, state, zip keys (the shape
+            people-search scrapers and Location props carry).
+
+    Returns:
+        Components dict with ``house_number``, ``house_pattern``,
+        ``street_tokens`` (normalized visible name tokens),
+        ``suffix``, ``directional``, ``unit``, ``city``,
+        ``city_key``, ``state``, ``zip5``, ``masked_tokens``,
+        ``complete``, and ``raw``; or None when nothing usable
+        is present.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        street = str(
+            raw.get("street") or raw.get("address") or raw.get("street_address") or ""
+        ).strip()
+        city = str(raw.get("city") or "").strip()
+        state = _norm_state(raw.get("state"))
+        zip5 = ""
+        zip_match = _ZIP_RE.search(str(raw.get("zip") or raw.get("zipcode") or ""))
+        if zip_match:
+            zip5 = zip_match.group(1)
+        if street and not city and ("," in street or _ZIP_RE.search(street)):
+            split = _split_address_string(street)
+            street = split["street"]
+            city = city or split["city"]
+            state = state or split["state"]
+            zip5 = zip5 or split["zip"]
+        raw_text = street
+    else:
+        raw_text = str(raw).strip()
+        if not raw_text:
+            return None
+        split = _split_address_string(raw_text)
+        street, city, state, zip5 = (
+            split["street"], split["city"], split["state"], split["zip"],
+        )
+    parsed = _parse_street_tokens(street)
+    complete = bool(
+        parsed["house_number"]
+        and parsed["street_tokens"]
+        and not parsed["street_masked"]
+        and parsed["masked_tokens"] == 0
+    )
+    if not (
+        parsed["house_number"]
+        or parsed["house_pattern"]
+        or parsed["street_tokens"]
+        or parsed["masked_tokens"]
+        or city
+        or state
+        or zip5
+    ):
+        return None
+    return {
+        "raw": raw_text,
+        "street_raw": street,
+        "house_number": parsed["house_number"],
+        "house_pattern": parsed["house_pattern"],
+        "street_tokens": parsed["street_tokens"],
+        "suffix": parsed["suffix"],
+        "directional": parsed["directional"],
+        "unit": parsed["unit"],
+        "masked_tokens": parsed["masked_tokens"],
+        "street_masked": parsed["street_masked"],
+        "city": city,
+        "city_key": _norm_city_key(city),
+        "state": state,
+        "zip5": zip5,
+        "complete": complete,
+    }
+
+
+def parse_partial_address(raw: Any) -> Optional[Dict[str, Any]]:
+    """Parse a masked address into a structured partial record.
+
+    Full addresses parse with ``complete=True``. A street-name-
+    only address (house number withheld, the That's Them /
+    AnyWho free-tier shape) is a partial with no house number.
+
+    Args:
+        raw: Address string or dict (see
+            :func:`parse_address_components`).
+
+    Returns:
+        The components dict, or None when unusable.
+    """
+    return parse_address_components(raw)
+
+
+def _house_consistent(partial: Dict[str, Any], full: Dict[str, Any]) -> Optional[bool]:
+    """House-number agreement: True/False, or None when unknown."""
+    p_house = str(partial.get("house_number") or "")
+    f_house = str(full.get("house_number") or "")
+    if p_house and f_house:
+        return p_house == f_house
+    pattern = str(partial.get("house_pattern") or "")
+    if pattern and f_house:
+        if pattern == "?":
+            return None  # fully masked: no discrimination
+        if len(pattern) != len(f_house):
+            return False
+        return all(p == "?" or p == d for p, d in zip(pattern, f_house))
+    return None
+
+
+def address_partial_check(
+    partial: Dict[str, Any], full: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Check one partial address against one full address.
+
+    Args:
+        partial: Components from :func:`parse_partial_address`.
+        full: Components of a complete address.
+
+    Returns:
+        Dict with ``verdict`` ("consistent", "inconsistent", or
+        "insufficient"), ``strength`` ("strong", "weak", "none"),
+        and ``reasons`` (human-readable basis).
+    """
+    reasons: List[str] = []
+    if not full.get("complete"):
+        return {"verdict": "insufficient", "strength": "none",
+                "reasons": ["candidate full address is itself partial"]}
+    house = _house_consistent(partial, full)
+    if house is False:
+        return {"verdict": "inconsistent", "strength": "none",
+                "reasons": ["house numbers differ"]}
+    p_tokens = list(partial.get("street_tokens") or [])
+    f_tokens = list(full.get("street_tokens") or [])
+    if p_tokens and not set(p_tokens) <= set(f_tokens):
+        return {"verdict": "inconsistent", "strength": "none",
+                "reasons": ["visible street tokens are not part of the full street"]}
+    for field, label in (
+        ("suffix", "street suffixes differ"),
+        ("directional", "directionals differ"),
+        ("state", "states differ"),
+        ("zip5", "ZIP codes differ"),
+    ):
+        p_val = str(partial.get(field) or "")
+        f_val = str(full.get(field) or "")
+        if p_val and f_val and p_val != f_val:
+            return {"verdict": "inconsistent", "strength": "none",
+                    "reasons": [label]}
+    p_city = str(partial.get("city_key") or "")
+    f_city = str(full.get("city_key") or "")
+    if p_city and f_city and p_city != f_city:
+        return {"verdict": "inconsistent", "strength": "none",
+                "reasons": ["cities differ"]}
+    locality_agree = bool(
+        (p_city and p_city == f_city)
+        or (partial.get("state") and partial.get("state") == full.get("state"))
+        or (partial.get("zip5") and partial.get("zip5") == full.get("zip5"))
+    )
+    house_agree = house is True
+    street_agree = bool(p_tokens)
+    if house_agree:
+        reasons.append(f"house number {full.get('house_number')} agrees")
+    if street_agree:
+        reasons.append("visible street tokens match the full street")
+    if partial.get("street_masked") and house_agree:
+        reasons.append("street masked; house number + locality carry the match")
+    if locality_agree:
+        reasons.append("locality agrees")
+    if not (house_agree or (street_agree and locality_agree)):
+        # City-level partial (no house/street evidence at all,
+        # e.g. IDCrawl "lived in Terre Haute"): locality
+        # agreement alone is weak consistency. The uniqueness
+        # gate in find_address_match decides whether it may
+        # attach (exactly one full in that city) or stays
+        # ambiguous evidence.
+        if not p_tokens and house is None and p_city and p_city == f_city:
+            return {"verdict": "consistent", "strength": "weak",
+                    "reasons": ["city-level partial; locality agrees"]}
+        return {"verdict": "insufficient", "strength": "none",
+                "reasons": reasons or ["no discriminating agreement"]}
+    strength = (
+        "strong"
+        if house_agree and (locality_agree or street_agree)
+        else "weak"
+    )
+    return {"verdict": "consistent", "strength": strength, "reasons": reasons}
+
+
+def addresses_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when two complete addresses denote the same address.
+
+    Normalized comparison: house numbers equal, street-name
+    token sets equal, suffix/directional equal or missing on
+    one side, locality equal or missing on one side with at
+    least one locality field (city or ZIP) present and equal.
+    """
+    if not (a.get("complete") and b.get("complete")):
+        return False
+    if str(a.get("house_number") or "") != str(b.get("house_number") or ""):
+        return False
+    if set(a.get("street_tokens") or []) != set(b.get("street_tokens") or []):
+        return False
+    for field in ("suffix", "directional", "state", "zip5"):
+        a_val = str(a.get(field) or "")
+        b_val = str(b.get(field) or "")
+        if a_val and b_val and a_val != b_val:
+            return False
+    a_city = str(a.get("city_key") or "")
+    b_city = str(b.get("city_key") or "")
+    if a_city and b_city and a_city != b_city:
+        return False
+    locality_equal = bool(
+        (a_city and a_city == b_city)
+        or (a.get("zip5") and a.get("zip5") == b.get("zip5"))
+    )
+    return locality_equal
+
+
+def address_partial_covers(
+    fuller: Dict[str, Any], lesser: Dict[str, Any]
+) -> bool:
+    """True when a partial adds no visible info beyond another partial.
+
+    The lesser partial is a duplicate representation of the
+    fuller one: every visible fact it carries (house number or
+    pattern, street tokens, suffix, directional, locality) is
+    already present in, or consistent with and implied by, the
+    fuller partial. Used to dedupe partial-vs-partial repeats
+    (e.g. two city-level or street-name-only nodes for the
+    same residence).
+    """
+    house = _house_consistent(lesser, fuller)
+    if house is False:
+        return False
+    lesser_tokens = set(lesser.get("street_tokens") or [])
+    fuller_tokens = set(fuller.get("street_tokens") or [])
+    if not lesser_tokens <= fuller_tokens:
+        return False
+    for field in ("suffix", "directional", "state", "zip5"):
+        lesser_val = str(lesser.get(field) or "")
+        fuller_val = str(fuller.get(field) or "")
+        if lesser_val and lesser_val != fuller_val:
+            return False
+    lesser_city = str(lesser.get("city_key") or "")
+    fuller_city = str(fuller.get("city_key") or "")
+    if lesser_city and lesser_city != fuller_city:
+        return False
+    # The lesser must carry at least one fact the fuller also
+    # carries; two empty partials do not cover each other.
+    shared = bool(
+        (lesser.get("house_number") and lesser.get("house_number") == fuller.get("house_number"))
+        or (lesser_tokens and lesser_tokens <= fuller_tokens)
+        or (lesser_city and lesser_city == fuller_city)
+    )
+    return shared
+
+
+def address_fullness(components: Dict[str, Any]) -> float:
+    """Fullness score: higher means a more complete address form."""
+    score = 0.0
+    if components.get("house_number"):
+        score += 4.0
+    elif components.get("house_pattern"):
+        score += 1.0
+    score += min(len(components.get("street_tokens") or []), 3)
+    if components.get("suffix"):
+        score += 1.0
+    if components.get("directional"):
+        score += 0.5
+    if components.get("city_key"):
+        score += 1.0
+    if components.get("state"):
+        score += 1.0
+    if components.get("zip5"):
+        score += 1.0
+    if components.get("unit"):
+        score += 0.5
+    if components.get("complete"):
+        score += 2.0
+    score -= 0.5 * int(components.get("masked_tokens") or 0)
+    return score
+
+
+def find_address_match(
+    candidate: Dict[str, Any],
+    existing: List[Tuple[Any, Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Find the unique full address a candidate matches, if any.
+
+    Args:
+        candidate: Partial (or full) address components.
+        existing: (identifier, components) pairs for known full
+            addresses in scope (same person's addresses first;
+            callers widen scope explicitly).
+
+    Returns:
+        Dict with ``match`` (identifier or None), ``ambiguous``
+        (True when 2+ fulls are equally consistent), ``strength``
+        of the match, and per-candidate ``checks``.
+    """
+    checks: List[Dict[str, Any]] = []
+    consistent: List[Tuple[Any, str]] = []
+    for ident, full in existing or []:
+        if candidate.get("complete"):
+            equivalent = addresses_equivalent(candidate, full)
+            check = {
+                "verdict": "consistent" if equivalent else "inconsistent",
+                "strength": "strong" if equivalent else "none",
+                "reasons": ["normalized full-address equality"] if equivalent else [],
+            }
+        else:
+            check = address_partial_check(candidate, full)
+        checks.append({"id": ident, **check})
+        if check["verdict"] == "consistent":
+            consistent.append((ident, check["strength"]))
+    strong = [ident for ident, strength in consistent if strength == "strong"]
+    if len(strong) == 1:
+        return {"match": strong[0], "ambiguous": False,
+                "strength": "strong", "checks": checks}
+    if len(strong) > 1:
+        return {"match": None, "ambiguous": True,
+                "strength": "none", "checks": checks}
+    if len(consistent) == 1:
+        return {"match": consistent[0][0], "ambiguous": False,
+                "strength": "weak", "checks": checks}
+    return {"match": None, "ambiguous": len(consistent) > 1,
+            "strength": "none", "checks": checks}
+
+
+def _ordinal_token(token: str) -> str:
+    """Render a numeric street token as an ordinal ("5" -> "5th")."""
+    if not token.isdigit():
+        return token
+    number = int(token)
+    if 11 <= number % 100 <= 13:
+        suffix = "th"
+    elif number % 10 == 1:
+        suffix = "st"
+    elif number % 10 == 2:
+        suffix = "nd"
+    elif number % 10 == 3:
+        suffix = "rd"
+    else:
+        suffix = "th"
+    return f"{token}{suffix}"
+
+
+def format_address(components: Dict[str, Any]) -> str:
+    """Human-readable one-line address from components."""
+    street_bits = [
+        str(components.get("house_number") or ""),
+        str(components.get("directional") or "").upper(),
+        " ".join(_ordinal_token(str(t)) for t in components.get("street_tokens") or []),
+        str(components.get("suffix") or "").title(),
+    ]
+    street = " ".join(b for b in street_bits if b).strip()
+    if not street:
+        street = str(components.get("street_raw") or components.get("raw") or "")
+    locality = ", ".join(
+        b for b in (
+            str(components.get("city") or ""),
+            " ".join(
+                x for x in (
+                    str(components.get("state") or ""),
+                    str(components.get("zip5") or ""),
+                ) if x
+            ),
+        ) if b
+    )
+    return ", ".join(b for b in (street, locality) if b)
+
+
+def complete_address_partial(
+    partial: Dict[str, Any], full: Dict[str, Any], source: str = ""
+) -> Optional[Dict[str, Any]]:
+    """Return a completion record when a full address satisfies a mask.
+
+    Args:
+        partial: Partial address components.
+        full: Full address components.
+        source: Source that supplied the full address.
+
+    Returns:
+        Completion dict, or None when the full address does not
+        satisfy the partial.
+    """
+    check = address_partial_check(partial, full)
+    if check["verdict"] != "consistent":
+        return None
+    return {
+        "kind": "address",
+        "partial_raw": partial.get("raw") or partial.get("street_raw"),
+        "full": format_address(full),
+        "full_components": {
+            k: full.get(k)
+            for k in ("house_number", "street_tokens", "suffix",
+                      "directional", "city", "state", "zip5")
+        },
+        "strength": check["strength"],
+        "reasons": check["reasons"],
+        "completed_by_source": source,
+    }
+
+
+def address_components_from_props(props: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Address components from Location node properties.
+
+    Reads address/street, city, state, zip props. A node
+    flagged ``address_partial`` whose street carries no mask
+    tokens (house number withheld by the source) stays partial:
+    completeness already requires a visible house number.
+    """
+    if not isinstance(props, dict):
+        return None
+    components = parse_address_components({
+        "street": props.get("address") or props.get("street") or "",
+        "city": props.get("city") or "",
+        "state": props.get("state") or "",
+        "zip": props.get("zip") or "",
+    })
+    if components is None:
+        return None
+    if props.get("address_partial") in (True, "true", "True"):
+        components["complete"] = False
+        components["flagged_partial"] = True
+    return components
+
+
+def merge_address_partials(
+    existing: List[Dict[str, Any]],
+    new: List[Dict[str, Any]],
+    source: str,
+    collected_at: str,
+) -> List[Dict[str, Any]]:
+    """Merge new address partials into an existing list, accumulating.
+
+    Compatible partials (no conflicting house/locality/token
+    evidence) merge their visible tokens into one stronger
+    partial; when the merged tokens jointly complete the
+    address it is flagged ``assembled`` (built from masks, not
+    directly observed whole). Conflicting partials stay
+    separate entries.
+    """
+    merged: List[Dict[str, Any]] = []
+    for entry in existing or []:
+        item = dict(entry)
+        item.setdefault("sources", [])
+        merged.append(item)
+    for partial in new or []:
+        placed = False
+        for item in merged:
+            combined = _merge_address_components(item, partial)
+            if combined is None:
+                continue
+            was_complete = bool(item.get("complete"))
+            sources = list(item.get("sources") or [])
+            if source and source not in sources:
+                sources.append(source)
+            first_seen = item.get("collected_at") or collected_at
+            item.update(combined)
+            item["sources"] = sources
+            item["collected_at"] = first_seen
+            if item.get("complete") and not was_complete and not partial.get("complete"):
+                item["assembled"] = True
+                raws = list(item.get("assembled_from") or [])
+                for r in (item.get("raw"), partial.get("raw")):
+                    if r and r not in raws:
+                        raws.append(r)
+                item["assembled_from"] = raws
+            placed = True
+            break
+        if not placed:
+            item = dict(partial)
+            item["sources"] = [source] if source else []
+            item["collected_at"] = collected_at
+            merged.append(item)
+    return merged
+
+
+def _merge_address_components(
+    a: Dict[str, Any], b: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Merge two address component dicts; None on conflict."""
+    house_a = str(a.get("house_number") or "")
+    house_b = str(b.get("house_number") or "")
+    if house_a and house_b and house_a != house_b:
+        return None
+    pattern_a = str(a.get("house_pattern") or "")
+    pattern_b = str(b.get("house_pattern") or "")
+    house = house_a or house_b
+    if not house and pattern_a and pattern_b and pattern_a != "?" and pattern_b != "?":
+        if len(pattern_a) != len(pattern_b):
+            return None
+        merged_pattern = _merge_phone_patterns(pattern_a, pattern_b)
+        if merged_pattern is None:
+            return None
+        house = merged_pattern if merged_pattern.isdigit() else ""
+        pattern = merged_pattern
+    else:
+        pattern = house or (pattern_a if pattern_a != "?" else pattern_b) or pattern_a or pattern_b
+    for field in ("suffix", "directional", "state", "zip5"):
+        a_val = str(a.get(field) or "")
+        b_val = str(b.get(field) or "")
+        if a_val and b_val and a_val != b_val:
+            return None
+    a_city = str(a.get("city_key") or "")
+    b_city = str(b.get("city_key") or "")
+    if a_city and b_city and a_city != b_city:
+        return None
+    tokens = list(a.get("street_tokens") or [])
+    for token in b.get("street_tokens") or []:
+        if token not in tokens:
+            tokens.append(token)
+    # Masked street elements remaining after the union: the
+    # fuller visible street (tokens + suffix) reveals masked
+    # elements one-for-one. "1501 xxx xxx" (2 masked) merged
+    # with "5th Ave" (token + suffix visible) leaves none.
+    def _visible_street(side: Dict[str, Any]) -> int:
+        return len(side.get("street_tokens") or []) + (
+            1 if side.get("suffix") else 0
+        )
+
+    masked = max(
+        0,
+        max(int(a.get("masked_tokens") or 0), int(b.get("masked_tokens") or 0))
+        - max(_visible_street(a), _visible_street(b)),
+    )
+    complete = bool(house and tokens and masked == 0)
+    return {
+        "raw": b.get("raw") or a.get("raw"),
+        "street_raw": b.get("street_raw") or a.get("street_raw"),
+        "house_number": house,
+        "house_pattern": pattern,
+        "street_tokens": tokens,
+        "suffix": a.get("suffix") or b.get("suffix") or "",
+        "directional": a.get("directional") or b.get("directional") or "",
+        "unit": a.get("unit") or b.get("unit") or "",
+        "masked_tokens": masked,
+        "street_masked": bool(masked) or not house,
+        "city": a.get("city") or b.get("city") or "",
+        "city_key": a_city or b_city,
+        "state": a.get("state") or b.get("state") or "",
+        "zip5": a.get("zip5") or b.get("zip5") or "",
+        "complete": complete,
+    }
+
+
+def address_partials_from_props(props: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Read structured address partials from node properties.
+
+    Reads the ``partial_addresses`` prop (JSON string or list of
+    component dicts); entries lacking components are re-parsed
+    from their raw text.
+    """
+    partials = _coerce_partial_list(props.get("partial_addresses"))
+    fixed: List[Dict[str, Any]] = []
+    for entry in partials:
+        if entry.get("street_tokens") is not None or entry.get("house_pattern"):
+            fixed.append(entry)
+            continue
+        parsed = parse_partial_address(entry.get("raw") or entry.get("street_raw") or "")
+        if parsed:
+            parsed.update({k: v for k, v in entry.items() if k not in parsed})
+            fixed.append(parsed)
+    return fixed
+
+
+def reconcile_address_partials(
+    partials: List[Dict[str, Any]],
+    fulls: List[Dict[str, Any]],
+    source: str = "",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Complete address partials that known full addresses satisfy.
+
+    Args:
+        partials: Partial address components.
+        fulls: Full address components already known.
+        source: Source credited with the completions.
+
+    Returns:
+        (completion records, remaining partials). A partial
+        consistent with two different fulls stays remaining
+        (ambiguous evidence is never completed by guessing).
+    """
+    completions: List[Dict[str, Any]] = []
+    remaining: List[Dict[str, Any]] = []
+    full_pairs = [(i, f) for i, f in enumerate(fulls or []) if f.get("complete")]
+    for partial in partials or []:
+        result = find_address_match(partial, full_pairs)
+        if result["match"] is not None:
+            record = complete_address_partial(
+                partial, full_pairs[result["match"]][1], source
+            )
+            if record:
+                completions.append(record)
+                continue
+        remaining.append(partial)
+    return completions, remaining

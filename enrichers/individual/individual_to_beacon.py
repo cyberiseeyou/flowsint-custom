@@ -22,14 +22,20 @@ from flowsint_types import Document, Individual, Location
 from flowsint_enrichers.osint_common import (
     ROLE_RELATED_PERSON,
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     formal_first_name,
     host_api_post,
     mark_related,
     mark_subject,
     names_match,
+    note_direct_fetch,
     person_key,
     provenance,
+    record_url_from_result,
+    reject_suspect_url,
     stamp,
+    write_address_reconciled,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -265,15 +271,21 @@ class IndividualToBeaconEnricher(Enricher):
             return name
         return (ind.full_name or "").strip()
 
-    def __run_on_host(self, name: str) -> Optional[Dict[str, Any]]:
+    def __run_on_host(
+        self, name: str, direct_url: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         Logger.info(
             self.sketch_id,
             {"message": f"[Beacon] Searching parcels owned by {name}..."},
         )
+        payload: Dict[str, Any] = {"name": name}
+        if direct_url:
+            payload["direct_url"] = direct_url
         status, data = host_api_post(
-            "/trigger-beacon-name", {"name": name}, timeout=300
+            "/trigger-beacon-name", payload, timeout=300
         )
         if status == 200:
+            note_direct_fetch(self, data, source=SOURCE)
             if data.get("status") == "error":
                 Logger.error(
                     self.sketch_id,
@@ -296,7 +308,17 @@ class IndividualToBeaconEnricher(Enricher):
             name = self._full_name(ind)
             if not name:
                 continue
-            outcome = self.__run_on_host(name)
+            stored_url = direct_url_for(
+                ind, enricher="individual_to_beacon", source=SOURCE
+            )
+            outcome = self.__run_on_host(name, direct_url=stored_url)
+            if outcome and outcome.get("direct_fetch") and outcome.get("status") != "success":
+                self._job_outcome = reject_suspect_url(
+                    self, ind,
+                    str(outcome.get("direct_url") or stored_url or ""),
+                    SOURCE, "Beacon", None,
+                )
+                continue
             if not outcome or outcome.get("status") != "success":
                 Logger.info(
                     self.sketch_id,
@@ -310,8 +332,18 @@ class IndividualToBeaconEnricher(Enricher):
             if not loc:
                 continue
             mark_subject(ind)
+            record_url = record_url_from_result(outcome) or parcel.get("report_url")
+            attach_record_url(
+                loc, record_url,
+                enricher="location_to_beacon", source=SOURCE,
+            )
+            attach_record_url(
+                ind, record_url,
+                enricher="individual_to_beacon", source=SOURCE,
+            )
             self._extracted_data.append(
-                {"individual": ind, "location": loc, "parcel": parcel}
+                {"individual": ind, "location": loc, "parcel": parcel,
+                 "record_url": record_url}
             )
             enriched.append(stamp(loc, source=SOURCE))
 
@@ -363,11 +395,39 @@ class IndividualToBeaconEnricher(Enricher):
             if not tracker.node_seen(seed_key):
                 tracker.mark_node(seed_key)
                 self.create_node(stamp(ind, source=SOURCE))
-            if not tracker.node_seen(loc_key):
-                tracker.mark_node(loc_key)
-                self.create_node(stamp(loc, source=SOURCE))
-            if tracker.should_create_relationship(seed_key, loc_key, "OWNS"):
-                self.create_relationship(ind, loc, "OWNS", properties=prov)
+            # Track I4: resolve the parcel Location against the
+            # seed person's known addresses before writing — a
+            # county-record full address completes a stored
+            # partial and reuses an equivalent full instead of
+            # duplicating it. Parcel props ride along onto the
+            # canonical node; the seed OWNS edge is written by
+            # the helper. Co-owner/media edges below attach to
+            # the returned canonical Location.
+            parcel_addr = parcel.get("address") or {}
+            parcel_props = {
+                field: getattr(loc, field, "")
+                for field in (
+                    "parcel_id", "tax_id", "legal_description",
+                    "acreage", "property_class", "taxing_district",
+                    "year_built", "bed_rooms", "full_baths",
+                    "finished_area", "assessed_value",
+                    "assessed_year", "beacon_url", "photo_urls",
+                    "sketch_url", "photo_files", "sketch_file",
+                )
+            }
+            _outcome, loc = write_address_reconciled(
+                self, ind,
+                {
+                    "street": parcel_addr.get("street", ""),
+                    "city": parcel_addr.get("city", ""),
+                    "state": parcel_addr.get("state", ""),
+                    "zip": parcel_addr.get("zip", ""),
+                },
+                "OWNS", SOURCE, tracker,
+                extra_node_props=parcel_props,
+                src_key=seed_key,
+            )
+            tracker.mark_node(loc_key)
 
             # Photo + sketch Document nodes for review.
             for doc, edge in parcel_media_documents(parcel):
@@ -393,11 +453,19 @@ class IndividualToBeaconEnricher(Enricher):
                         full_name=full,
                     )
                     mark_related(owner_ind, ROLE_RELATED_PERSON)
+                    attach_record_url(
+                        owner_ind, extraction.get("record_url"),
+                        source=SOURCE, own_record=False,
+                    )
                     owner_key = person_key(full, None)
                     if not tracker.node_seen(owner_key):
                         tracker.mark_node(owner_key)
                         self.create_node(stamp(owner_ind, source=SOURCE))
-                if tracker.should_create_relationship(owner_key, loc_key, "OWNS"):
+                # The seed owner's OWNS edge was written by
+                # write_address_reconciled above.
+                if owner_ind is not ind and tracker.should_create_relationship(
+                    owner_key, loc_key, "OWNS"
+                ):
                     self.create_relationship(
                         owner_ind, loc, "OWNS", properties=prov
                     )

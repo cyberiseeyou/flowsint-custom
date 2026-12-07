@@ -26,18 +26,29 @@ from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Document, Individual, Location, SocialAccount, Username
+from flowsint_types import Document, Individual, SocialAccount, Username
 
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
+    note_direct_fetch,
+    note_host_failure,
+    note_unverified,
+    record_url_from_result,
+    reject_suspect_url,
+    search_city_state,
     fan_out_family,
     graph_subject_facts,
     host_api_post,
     mark_subject,
+    name_parts_for,
     provenance,
+    reconcile_partials_with_graph,
     stamp,
+    write_address_reconciled,
     unverified_message,
     verification_ok,
     verification_summary,
@@ -116,54 +127,90 @@ class IndividualToIdcrawlEnricher(Enricher):
         enriched: List[OutputType] = []
         self._extracted_data = []
         for individual in data:
-            first = individual.first_name or ""
-            last = individual.last_name or ""
-            if not (first and last) and individual.full_name:
-                parts = individual.full_name.split()
-                if len(parts) >= 2:
-                    first, last = parts[0], parts[-1]
+            # Normalized name parts: a surname carrying a middle
+            # initial ("A Labaume") searches under the real
+            # surname, the initial kept as a middle token.
+            _parts = name_parts_for(individual)
+            first, last = _parts["first"], _parts["last"]
             if not (first and last):
                 enriched.append(individual)
                 continue
-            city = state = None
-            residence = individual.place_of_residence or ""
-            if "," in residence:
-                bits = [b.strip() for b in residence.split(",")]
-                city = bits[0] or None
-                state = bits[1][:2] if len(bits) > 1 else None
+            # City AND state from seed anchors / known addresses
+            # (Track I1): a name-only search is how same-name
+            # strangers enter the candidate pool.
+            facts = graph_subject_facts(self, individual)
+            city, state = search_city_state(individual, facts)
             payload = {
                 "first": first, "last": last,
                 "age": individual.age, "city": city, "state": state,
                 # Full subject facts (graph locations, relatives,
                 # identifiers) drive the person-verification gate.
-                "subject_facts": graph_subject_facts(self, individual),
+                "subject_facts": facts,
             }
+            stored_url = direct_url_for(
+                individual, enricher="individual_to_idcrawl", source=SOURCE
+            )
+            if stored_url:
+                payload["direct_url"] = stored_url
+                # IDCrawl records share one page URL; the record
+                # fingerprint pins direct-fetch to the same record.
+                stored_key = getattr(individual, "idcrawl_record_key", None)
+                if stored_key:
+                    payload["direct_record_key"] = stored_key
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
                 Logger.error(
                     self.sketch_id,
                     {"message": f"[IDCrawl] failed for {first} {last}: {result.get('error', status)}"},
                 )
+                note_host_failure(
+                    self, "IDCrawl", f"{first} {last}",
+                    status, result.get("error"),
+                )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             chosen = result.get("chosen")
             # Defense in depth: never trust a chosen record the
             # verification gate did not confirm — no subject stamp,
             # no field writes, nothing for postprocess to fan out
             # (candidate accounts included).
             if not chosen or not verification_ok(result):
+                if result.get("direct_fetch") and result.get("verification"):
+                    self._job_outcome = reject_suspect_url(
+                        self, individual,
+                        str(result.get("direct_url") or ""),
+                        SOURCE, "IDCrawl", result.get("verification"),
+                    )
                 Logger.info(
                     self.sketch_id,
                     {"message": unverified_message("IDCrawl", f"{first} {last}", result)},
                 )
+                if not (result.get("direct_fetch") and result.get("verification")):
+                    note_unverified(
+                        self, individual, "IDCrawl", SOURCE,
+                        result.get("verification"),
+                    )
                 enriched.append(individual)
                 continue
             mark_subject(individual)
+            record_url = record_url_from_result(result)
+            if record_url:
+                attach_record_url(
+                    individual, record_url,
+                    enricher="individual_to_idcrawl", source=SOURCE,
+                )
             if chosen.get("age") is not None and individual.age is None:
                 individual.age = chosen["age"]
+            if chosen.get("record_key"):
+                try:
+                    individual.idcrawl_record_key = chosen["record_key"]
+                except Exception:
+                    pass
             self._extracted_data.append({
                 "individual": individual,
                 "result": result,
+                "record_url": record_url,
             })
             enriched.append(individual)
         return enriched
@@ -188,6 +235,7 @@ class IndividualToIdcrawlEnricher(Enricher):
                     {"message": f"[IDCrawl] Skipping unverified record for {individual.full_name}"},
                 )
                 continue
+            reconcile_partials_with_graph(self, individual, SOURCE)
             self.create_node(stamp(individual, source=SOURCE))
             src_key = f"person:{(individual.full_name or '').lower()}:"
 
@@ -200,29 +248,32 @@ class IndividualToIdcrawlEnricher(Enricher):
             for place in chosen.get("lived_in") or []:
                 places.append({"city": place, "state": "", "current": False})
             for place in places:
-                loc = Location(
-                    address=place["city"], city=place["city"], state=place["state"], zip="",
-                    country="US",
-                )
-                try:
-                    loc.address_partial = True
-                except Exception:
-                    pass
-                loc_key = f"address:_{place['city'].lower()}_{place['state'].lower()}"
-                if not tracker.node_seen(loc_key):
-                    tracker.mark_node(loc_key)
-                    self.create_node(stamp(loc, source=SOURCE))
+                # Track I4: city-level partials. When the subject
+                # has exactly one full address in that city, the
+                # place attaches to it as evidence; otherwise it
+                # stays a flagged city-level partial node.
                 rel = "LIVES_AT" if place["current"] else "LIVED_AT"
-                if tracker.should_create_relationship(src_key, loc_key, rel):
-                    props = provenance(SOURCE)
-                    props["address_partial"] = "true"
-                    self.create_relationship(individual, loc, rel, properties=props)
+                _outcome, loc = write_address_reconciled(
+                    self, individual,
+                    {
+                        "street": "",
+                        "city": place["city"],
+                        "state": place["state"],
+                        "zip": "",
+                        "country": "US",
+                    },
+                    rel, SOURCE, tracker, force_partial=True,
+                    record_url=extraction.get("record_url"),
+                )
 
             people = [
                 {"name": name, "relationship": "relative", "basis": "stated"}
                 for name in chosen.get("relatives") or []
             ]
-            fan_out_family(self, individual, people, SOURCE, tracker)
+            fan_out_family(
+                self, individual, people, SOURCE, tracker,
+                record_url=extraction.get("record_url"),
+            )
 
             candidate_props = provenance(SOURCE)
             candidate_props["information_classification"] = CLASS_INFERRED
@@ -240,6 +291,10 @@ class IndividualToIdcrawlEnricher(Enricher):
                     username=profile.get("handle") or "",
                     platform=profile.get("platform") or "",
                     profile_url=url,
+                )
+                attach_record_url(
+                    acct, url, enricher="individual_to_idcrawl",
+                    source=SOURCE,
                 )
                 for key, value in (
                     ("display_name", profile.get("display_name")),
@@ -263,6 +318,10 @@ class IndividualToIdcrawlEnricher(Enricher):
 
             for handle in result.get("usernames") or []:
                 user = Username(value=handle)
+                attach_record_url(
+                    user, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 try:
                     user.candidate = True
                     user.needs_review = True
@@ -294,7 +353,7 @@ class IndividualToIdcrawlEnricher(Enricher):
                 doc_type="People Search Record",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="idcrawl",
-                source_url=result.get("search_url"),
+                source_url=extraction.get("record_url") or result.get("search_url"),
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(

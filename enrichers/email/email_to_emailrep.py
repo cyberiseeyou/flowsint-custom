@@ -13,18 +13,18 @@ unauthenticated API — unauthenticated calls return 429 with
 "the unauthenticated API is currently disabled. please use an
 API key". A free key requires registration, which Mat's
 no-registration rule excludes as a requirement, so the key is
-optional: when ``EMAILREP_API_KEY`` is set in the environment
-it is sent as the ``Key`` header; otherwise the enricher closes
-INCOMPLETE with the exact reason instead of fabricating data.
-Rate limiting (429) is handled the same way — polite spacing,
-no retry loop.
+optional: it resolves vault-first (Settings → Vault, key name
+``EMAILREP_API_KEY``) with an environment fallback of the same
+name, and is sent as the ``Key`` header. Without a key the
+enricher closes INCOMPLETE with the exact reason instead of
+fabricating data. Rate limiting (429) is handled the same way —
+polite spacing, no retry loop.
 
 Container-side HTTP (no bot wall on the API itself).
 """
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
@@ -39,6 +39,9 @@ from flowsint_types import Document, Email, SocialAccount, Website
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
+    mark_url_suspect,
     provenance,
     set_node_prop,
     stamp,
@@ -101,8 +104,22 @@ PLATFORM_URLS = {
 }
 
 
-def fetch_emailrep(email: str, timeout: int = 30) -> Dict[str, Any]:
+def fetch_emailrep(
+    email: str,
+    api_key: Optional[str] = None,
+    timeout: int = 30,
+    url: Optional[str] = None,
+) -> Dict[str, Any]:
     """One EmailRep API call.
+
+    Args:
+        email: Address to look up.
+        api_key: Resolved EmailRep key (vault-first, env
+            fallback), or None for a keyless call. Never logged.
+        timeout: HTTP timeout in seconds.
+        url: Stored record URL to fetch directly (Track I1
+            direct-fetch); defaults to the canonical per-email
+            endpoint.
 
     Returns:
         ``{"ok": True, "data": {...}}`` on success, or
@@ -111,12 +128,12 @@ def fetch_emailrep(email: str, timeout: int = 30) -> Dict[str, Any]:
         so the enricher can close incomplete with the real cause.
     """
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
-    api_key = os.environ.get("EMAILREP_API_KEY", "").strip()
-    if api_key:
-        headers["Key"] = api_key
+    key = (api_key or "").strip()
+    if key:
+        headers["Key"] = key
     try:
         response = requests.get(
-            f"{API_BASE}/{quote(email, safe='@.')}",
+            url or f"{API_BASE}/{quote(email, safe='@.')}",
             headers=headers,
             timeout=timeout,
         )
@@ -226,7 +243,20 @@ class EmailToEmailrepEnricher(Enricher):
 
     @classmethod
     def get_params_schema(cls) -> List[Dict[str, Any]]:
-        return []
+        return [
+            {
+                "name": "EMAILREP_API_KEY",
+                "type": "vaultSecret",
+                "description": (
+                    "EmailRep API key (optional; without it the "
+                    "enricher closes incomplete because EmailRep "
+                    "disabled its unauthenticated API)"
+                ),
+                "default": None,
+                "required": False,
+                "provider": "EmailRep",
+            }
+        ]
 
     @classmethod
     def name(cls) -> str:
@@ -261,10 +291,46 @@ class EmailToEmailrepEnricher(Enricher):
         enriched: List[OutputType] = []
         self._extracted_data = []
         failures: List[str] = []
+        api_key = self.get_secret("EMAILREP_API_KEY")
         for index, email in enumerate(data):
             if index:
                 time.sleep(REQUEST_SPACING_SECONDS)
-            outcome = fetch_emailrep(email.email)
+            stored_url = direct_url_for(
+                email, enricher="email_to_emailrep", source=SOURCE
+            )
+            record_url = stored_url or f"{API_BASE}/{quote(email.email, safe='@.')}"
+            outcome = fetch_emailrep(
+                email.email, api_key=api_key, url=stored_url
+            )
+            if stored_url:
+                payload_email = str(
+                    (outcome.get("data") or {}).get("email") or ""
+                ).strip().lower()
+                verified = bool(
+                    outcome["ok"]
+                    and (
+                        not payload_email
+                        or payload_email == email.email.strip().lower()
+                    )
+                )
+                self.record_direct_fetch(
+                    stored_url, source=SOURCE, verified=verified
+                )
+                if outcome["ok"] and not verified:
+                    # The stored record now describes a different
+                    # address: flag it suspect, fan out nothing.
+                    reason = (
+                        f"EmailRep direct fetch of {stored_url} "
+                        f"returned data for {payload_email}, not "
+                        f"{email.email}; stored URL flagged suspect"
+                    )
+                    mark_url_suspect(email, stored_url, reason)
+                    try:
+                        self.create_node(stamp(email, source=SOURCE))
+                    except Exception:
+                        pass
+                    failures.append(reason)
+                    continue
             if not outcome["ok"]:
                 status = outcome["status"]
                 reason = outcome["reason"]
@@ -272,7 +338,8 @@ class EmailToEmailrepEnricher(Enricher):
                     failures.append(
                         f"{email.email}: EmailRep unauthenticated API is "
                         "disabled (API key required; free key is "
-                        "registration-gated) — set EMAILREP_API_KEY to enable"
+                        "registration-gated) — add an EMAILREP_API_KEY "
+                        "under Settings → Vault to enable"
                     )
                 elif status == 429:
                     failures.append(
@@ -293,6 +360,7 @@ class EmailToEmailrepEnricher(Enricher):
             parsed = parse_emailrep(outcome["data"])
             self._extracted_data.append({
                 "email": email, "parsed": parsed, "raw": outcome["data"],
+                "record_url": record_url,
             })
             for site in parsed["websites"]:
                 enriched.append(Website(url=site["url"]))
@@ -335,6 +403,11 @@ class EmailToEmailrepEnricher(Enricher):
         for extraction in self._extracted_data:
             email = extraction["email"]
             parsed = extraction["parsed"]
+            record_url = extraction.get("record_url")
+            attach_record_url(
+                email, record_url,
+                enricher="email_to_emailrep", source=SOURCE,
+            )
             for field in prop_fields:
                 value = parsed.get(field)
                 if value is not None:
@@ -347,6 +420,9 @@ class EmailToEmailrepEnricher(Enricher):
             email_key = f"email:{email.email}"
             for site in parsed["websites"]:
                 website = Website(url=site["url"])
+                attach_record_url(
+                    website, record_url, source=SOURCE, own_record=False
+                )
                 key = f"website:{site['url']}"
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
@@ -361,6 +437,9 @@ class EmailToEmailrepEnricher(Enricher):
                     username=account["username"] or None,
                     platform=account["platform"],
                     profile_url=account["url"] or None,
+                )
+                attach_record_url(
+                    acct, record_url, source=SOURCE, own_record=False
                 )
                 set_node_prop(acct, "candidate", True)
                 key = f"account:{account['platform']}:{account['username'] or account['url']}"
@@ -381,7 +460,7 @@ class EmailToEmailrepEnricher(Enricher):
                 doc_type="Email Reputation",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="emailrep",
-                source_url=f"https://emailrep.io/{email.email}",
+                source_url=record_url or f"https://emailrep.io/{email.email}",
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(

@@ -152,6 +152,98 @@ def _set_prop(node: Any, key: str, value: Any) -> None:
     setattr(node, key, value)
 
 
+# ---------------------------------------------------------------------------
+# Person-name parsing/repair (shared with host scrapers + core)
+# ---------------------------------------------------------------------------
+
+try:
+    from flowsint_core.core.services import name_normalization as _nn
+except Exception:  # noqa: BLE001 - enrichers must not fail to import
+    _nn = None  # type: ignore[assignment]
+
+
+def normalize_individual_names(individual: Any) -> Any:
+    """Repair defective name fields on an Individual, in place.
+
+    Splits a glued middle initial out of ``last_name``
+    (``"L Johnson"`` -> middle ``L`` + surname ``Johnson``),
+    derives ``middle_initial``, rebuilds a defective
+    ``full_name``, and preserves original defective forms as
+    aliases with a ``name_repair`` provenance note. Idempotent;
+    non-Individual nodes pass through untouched. Applied by
+    ``stamp`` so every enricher-created person is repaired at
+    the creation boundary regardless of which parser produced
+    the fields.
+
+    Args:
+        individual: FlowsintType Individual (or lookalike).
+
+    Returns:
+        The same object, repaired.
+    """
+    if _nn is None:
+        return individual
+    try:
+        props = {
+            key: _get_prop(individual, key)
+            for key in (
+                "full_name", "first_name", "middle_name",
+                "middle_initial", "last_name", "aliases",
+                "name_repair",
+            )
+        }
+        if not (props.get("last_name") or props.get("full_name")):
+            return individual
+        repaired, repairs = _nn.normalize_person_name_fields(props)
+        if not repairs:
+            return individual
+        for key in (
+            "full_name", "first_name", "middle_name",
+            "middle_initial", "last_name", "aliases", "name_repair",
+        ):
+            if key in repaired:
+                _set_prop(individual, key, repaired[key])
+        logger.info(
+            "name repair on %r: %s",
+            repaired.get("full_name"), "; ".join(repairs),
+        )
+    except Exception as exc:  # noqa: BLE001 - never break creation
+        logger.warning("name repair failed: %s", exc)
+    return individual
+
+
+def individual_from_name_string(name: str) -> Any:
+    """Build an Individual from a name string with correct parsing.
+
+    Replaces the ``first=parts[0], last=" ".join(parts[1:])``
+    split that glued middle initials into surnames
+    (``"Farrah L Johnson"`` -> last ``"L Johnson"``).
+
+    Args:
+        name: Full name string, either order (comma form ok).
+
+    Returns:
+        Individual with first/middle/last/full_name parsed.
+    """
+    from flowsint_types import Individual
+
+    if _nn is not None:
+        parsed = _nn.parse_person_name(full_name=name)
+        return Individual(
+            first_name=parsed["first_name"],
+            middle_name=parsed["middle_name"],
+            last_name=parsed["last_name"],
+            full_name=parsed["full_name"] or name,
+        )
+    parts = str(name or "").strip().split()
+    return Individual(
+        first_name=parts[0] if parts else "",
+        middle_name=" ".join(parts[1:-1]) if len(parts) > 2 else "",
+        last_name=parts[-1] if len(parts) >= 2 else "",
+        full_name=name,
+    )
+
+
 def stamp(
     node: Any,
     source: Optional[str] = None,
@@ -176,6 +268,9 @@ def stamp(
         source_reported_at: Date the source itself reports for the
             fact (e.g. a record date), when the source provides one.
     """
+    # Creation-boundary name repair: a person node never
+    # enters the graph carrying the initial+surname defect.
+    normalize_individual_names(node)
     try:
         _set_prop(node, "collected_at", now_iso())
         sources: Set[str] = set()
@@ -220,6 +315,270 @@ def provenance(source: str) -> Dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Source-record URL persistence + direct fetch (Track I1)
+#
+# Nodes created from a source record carry the record's URL
+# (source_url / source_urls / source_url_by_enricher) so later
+# runs fetch the correct record directly instead of searching
+# again. The canonical logic lives in
+# flowsint_core.core.source_url; these wrappers adapt it to
+# FlowsintType node objects. Direct fetch never bypasses the
+# person-verification gate: a contradicting record is rejected
+# and its URL flagged suspect.
+# ---------------------------------------------------------------------------
+
+_SOURCE_URL_PROP_KEYS = (
+    "source_url", "source_urls", "source_url_by_enricher",
+    "source_url_suspect", "source_url_suspect_url",
+    "source_url_suspect_reason", "source_url_suspect_at",
+    "tps_url",
+)
+
+
+def _source_url_module() -> Any:
+    """The core source_url module (canonical URL logic)."""
+    from flowsint_core.core import source_url
+
+    return source_url
+
+
+def _node_url_props(node: Any) -> Dict[str, Any]:
+    """Current source-URL props of a node object or dict."""
+    if isinstance(node, dict):
+        props = node.get("nodeProperties") or node
+        return {k: props.get(k) for k in _SOURCE_URL_PROP_KEYS}
+    return {k: _get_prop(node, k) for k in _SOURCE_URL_PROP_KEYS}
+
+
+def _write_url_props(node: Any, props: Dict[str, Any]) -> None:
+    """Write source-URL props back onto a node object or dict."""
+    if isinstance(node, dict):
+        target = node.get("nodeProperties")
+        if not isinstance(target, dict):
+            target = node
+        for key, value in props.items():
+            if value is not None:
+                target[key] = value
+        return
+    for key, value in props.items():
+        if value is not None:
+            _set_prop(node, key, value)
+
+
+def attach_record_url(
+    node: Any,
+    url: Any,
+    enricher: Optional[str] = None,
+    source: Optional[str] = None,
+    primary: bool = True,
+    own_record: bool = True,
+) -> bool:
+    """Store a source record's URL on a node being created/updated.
+
+    ``own_record=True`` (the URL is this node's own record page
+    for the enricher) also keys the URL in
+    ``source_url_by_enricher`` so a later run direct-fetches it.
+    Identifier nodes reported by a person record pass
+    ``own_record=False``: provenance without a direct-fetch
+    claim on the person page.
+
+    Returns:
+        True when a stored value changed.
+    """
+    if not url:
+        return False
+    try:
+        su = _source_url_module()
+    except Exception as exc:  # noqa: BLE001 - degrade to primary only
+        logger.warning("source_url module unavailable: %s", exc)
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            _write_url_props(node, {"source_url": url})
+            return True
+        return False
+    props = _node_url_props(node)
+    changed = su.attach_source_url(
+        props, url, enricher=enricher, source=source,
+        primary=primary, own_record=own_record,
+    )
+    if changed:
+        _write_url_props(node, props)
+    return changed
+
+
+def direct_url_for(
+    node: Any,
+    enricher: Optional[str] = None,
+    source: Optional[str] = None,
+) -> Optional[str]:
+    """Stored record URL an enricher may direct-fetch for a node."""
+    try:
+        su = _source_url_module()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("source_url module unavailable: %s", exc)
+        return None
+    return su.direct_url_for(
+        _node_url_props(node), enricher=enricher, source=source
+    )
+
+
+def mark_url_suspect(node: Any, url: Any, reason: str) -> None:
+    """Flag a stored URL the verification gate rejected."""
+    try:
+        su = _source_url_module()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("source_url module unavailable: %s", exc)
+        return
+    props = _node_url_props(node)
+    su.mark_source_url_suspect(props, url, reason)
+    _write_url_props(node, props)
+
+
+def record_url_from_result(result: Any) -> Optional[str]:
+    """Canonical record URL from a host/scraper result dict."""
+    try:
+        return _source_url_module().record_url_from_result(result)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("source_url module unavailable: %s", exc)
+        return None
+
+
+def search_city_state(
+    individual: Any, facts: Optional[Dict[str, Any]] = None
+) -> Tuple[Optional[str], Optional[str]]:
+    """Best (city, state) for a people search, anchors first.
+
+    Order: residence/current address, investigator seed anchors
+    (known addresses, then prior cities — paired city/state),
+    then subject-facts cities/states (graph locations). People
+    searches must pass city AND state when either is known:
+    a name-only search is how same-name strangers enter the
+    candidate pool.
+    """
+    _street, city, state = residence_city_state(individual)
+    if city and state:
+        return city, state
+    anchors = _seed_anchor_props(individual)
+    for addr in anchors["addresses"]:
+        a_city = str(addr.get("city") or "").strip() or None
+        a_state = str(addr.get("state") or "").strip().upper()[:2] or None
+        if a_city and a_state:
+            return a_city, a_state
+        city = city or a_city
+        state = state or a_state
+    for prior in anchors["prior_cities"]:
+        p_city = str(prior.get("city") or "").strip() or None
+        p_state = str(prior.get("state") or "").strip().upper()[:2] or None
+        if p_city and p_state:
+            return p_city, p_state
+        city = city or p_city
+        state = state or p_state
+    if facts:
+        cities = [str(c).strip() for c in facts.get("cities") or [] if c]
+        states = [
+            str(s).strip().upper()[:2]
+            for s in facts.get("states") or [] if s
+        ]
+        if not city and cities:
+            city = cities[0]
+        if not state and states:
+            state = states[0]
+    return city, state
+
+
+def note_direct_fetch(
+    enricher: Any, result: Dict[str, Any], source: Optional[str] = None
+) -> Optional[str]:
+    """Record a host direct-fetch on the enricher; returns its URL.
+
+    Host results echo ``direct_fetch``/``direct_url`` when a
+    stored URL was fetched instead of searched. The event is
+    recorded for the job-outcome audit (the enricher base logs
+    ``direct_fetch=true url=...`` and folds it into
+    ``_job_outcome``).
+    """
+    if not isinstance(result, dict) or not result.get("direct_fetch"):
+        return None
+    url = result.get("direct_url") or record_url_from_result(result)
+    if not url:
+        return None
+    verified = verification_ok(result)
+    record = getattr(enricher, "record_direct_fetch", None)
+    if callable(record):
+        record(url, source=source, verified=verified)
+    else:
+        events = getattr(enricher, "_direct_fetch_events", None)
+        if events is None:
+            events = []
+            enricher._direct_fetch_events = events
+        events.append({
+            "direct_fetch": True, "url": url,
+            "source": source, "verified": verified,
+        })
+    return str(url)
+
+
+def suspect_url_outcome(
+    source_label: str,
+    name: str,
+    url: str,
+    verification: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Incomplete job outcome for a gate-rejected direct fetch."""
+    reasons: List[str] = []
+    verdict = (verification or {}).get("chosen_verdict") or (
+        (verification or {}).get("detail_verdict") or {}
+    )
+    if isinstance(verdict, dict):
+        reasons = [str(r) for r in verdict.get("reasons") or []]
+    detail = f" ({'; '.join(reasons)})" if reasons else ""
+    return {
+        "status": "incomplete",
+        "reason": (
+            f"{source_label} direct fetch of stored record for "
+            f"{name} failed person verification{detail}; the "
+            f"stored URL was flagged suspect and nothing fanned out"
+        ),
+        "sources_checked": [source_label],
+        "sources_unchecked": [],
+        "suggested_prerequisites": [],
+        "direct_fetch": True,
+        "direct_url": url,
+        "source_url_suspect": True,
+    }
+
+
+def reject_suspect_url(
+    enricher: Any,
+    individual: Any,
+    url: str,
+    source: str,
+    source_label: str,
+    verification: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Flag a rejected direct-fetch URL suspect; persist + outcome.
+
+    Marks the subject node, writes it back so the flag sticks,
+    records the leads Document, and returns the incomplete job
+    outcome for the caller to assign to ``_job_outcome``.
+    """
+    outcome = suspect_url_outcome(
+        source_label,
+        str(_get_prop(individual, "full_name") or ""),
+        url,
+        verification,
+    )
+    mark_url_suspect(individual, url, outcome["reason"])
+    try:
+        enricher.create_node(stamp(individual, source=source))
+    except Exception as exc:  # noqa: BLE001 - flag write must not crash run
+        logger.warning("suspect flag write failed: %s", exc)
+    write_leads_document(
+        enricher, individual, source_label, source, verification
+    )
+    return outcome
+
+
+# ---------------------------------------------------------------------------
 # Partial (masked) identifiers
 #
 # People-search sources mask phones/emails server-side. The masks are
@@ -232,7 +591,7 @@ def provenance(source: str) -> Dict[str, str]:
 # ---------------------------------------------------------------------------
 
 _PARTIAL_PROP_KEYS = (
-    "partial_phones", "partial_emails",
+    "partial_phones", "partial_emails", "partial_addresses",
     "phone_prefixes_partial", "masked_emails_partial",
     "completed_partials",
 )
@@ -892,6 +1251,83 @@ def unverified_outcome(
     }
 
 
+def note_host_failure(
+    enricher: Any,
+    source_label: str,
+    subject_name: str,
+    status: Any,
+    error: Any,
+) -> None:
+    """Record a host-lookup failure as an incomplete job outcome.
+
+    A people-search host failure (transport error, HTTP 5xx,
+    scraper crash) means the source was NOT checked. The job
+    must end incomplete with the source listed unchecked —
+    never a silent success with zero changes (Track I3: no
+    silent runs). Accumulates across subjects.
+    """
+    failures = getattr(enricher, "_host_failures", None)
+    if failures is None:
+        failures = []
+        enricher._host_failures = failures
+    failures.append({
+        "subject": subject_name,
+        "status": status,
+        "error": str(error or "")[:300],
+    })
+    enricher._job_outcome = {
+        "status": "incomplete",
+        "reason": "; ".join(
+            f"{source_label} host lookup failed for "
+            f"{f['subject']} (status {f['status']}): "
+            f"{f['error'] or 'no error detail'}"
+            for f in failures
+        ),
+        "sources_checked": [],
+        "sources_unchecked": [source_label],
+        "suggested_prerequisites": [],
+        "host_failures": failures,
+    }
+
+
+def note_unverified(
+    enricher: Any,
+    individual: Any,
+    source_label: str,
+    source: str,
+    verification: Optional[Dict[str, Any]],
+) -> None:
+    """Record a gate no-match: leads Document + incomplete outcome.
+
+    When the person-verification gate verifies no candidate, the
+    candidates are investigator leads (scorecards on a Document,
+    no fan-out) and the job ends incomplete so the Review tab
+    surfaces them instead of a silent success.
+    """
+    write_leads_document(enricher, individual, source_label, source,
+                         verification)
+    name = str(_get_prop(individual, "full_name") or "subject")
+    outcome = unverified_outcome(source_label, name, verification)
+    existing = getattr(enricher, "_job_outcome", None)
+    if isinstance(existing, dict) and existing.get("subjects"):
+        existing["subjects"].append(outcome)
+        existing["reason"] = "; ".join(
+            o["reason"] for o in existing["subjects"]
+        )
+        return
+    if isinstance(existing, dict) and existing.get("status") == "incomplete":
+        enricher._job_outcome = {
+            "status": "incomplete",
+            "reason": f"{existing.get('reason', '')}; {outcome['reason']}",
+            "sources_checked": [source_label],
+            "sources_unchecked": [],
+            "suggested_prerequisites": [],
+            "subjects": [existing, outcome],
+        }
+        return
+    enricher._job_outcome = outcome
+
+
 def unverified_message(source_label: str, name: str, result: Dict[str, Any]) -> str:
     """Log line explaining why a people-search result was not used."""
     verification = result.get("verification") or {}
@@ -944,6 +1380,23 @@ def merge_partial_identifiers(
             _set_prop(node, "partial_emails", json.dumps(merged_e))
     except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
         logger.warning("merge_partial_identifiers failed: %s", exc)
+        return merged_p, merged_e
+    # Track I4: a partial satisfied by a full value the node
+    # already carries must not persist as an open partial —
+    # complete it immediately (full wins, partial becomes
+    # evidence). Graph-neighbor fulls are reconciled by
+    # reconcile_partials_with_graph at fan-out time.
+    try:
+        known_phones = _identifier_strings(_get_prop(node, "phones"), "number") + \
+            _identifier_strings(_get_prop(node, "phone_numbers"), "number")
+        known_emails = _identifier_strings(_get_prop(node, "emails"), "email") + \
+            _identifier_strings(_get_prop(node, "email_addresses"), "email")
+        if known_phones or known_emails:
+            completions = reconcile_partials(node, known_phones, known_emails, source)
+            if completions:
+                merged_p, merged_e = _pi.partials_from_props(_node_props_dict(node))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("merge_partial_identifiers reconcile failed: %s", exc)
     return merged_p, merged_e
 
 
@@ -1016,6 +1469,640 @@ def reconcile_partials(
             record.get("kind"), record.get("partial_raw"),
             record.get("full"), source,
         )
+    return completions
+
+
+# ---------------------------------------------------------------------------
+# Partial-address reconciliation at write time (Track I4)
+#
+# A partial address matching a fuller address already known for
+# the same person must not become a second Location node: the
+# full value wins and the partial attaches as evidence on it.
+# A full address arriving later completes a stored partial
+# (in place when the partial node is exclusively this person's,
+# otherwise flagged for the core reconciliation pass, which
+# merges nodes with full edge transfer + audit). Equivalent
+# full forms ("5th Ave" vs "5TH AVENUE") reuse the existing
+# node. Matching rules live in partial_identifiers.
+# ---------------------------------------------------------------------------
+
+
+def _location_obj(props: Dict[str, Any]) -> Any:
+    """Build a Location entity from address props."""
+    from flowsint_types import Location
+
+    return Location(
+        address=str(props.get("address") or props.get("street") or ""),
+        city=str(props.get("city") or ""),
+        state=str(props.get("state") or ""),
+        zip=str(props.get("zip") or ""),
+        country=str(props.get("country") or "US"),
+    )
+
+
+def _address_key(components: Dict[str, Any]) -> str:
+    """Run-scoped dedup key for an address (normalized form)."""
+    tokens = " ".join(components.get("street_tokens") or [])
+    return (
+        f"address:{components.get('house_number') or components.get('house_pattern') or ''}"
+        f"|{tokens}|{components.get('suffix') or ''}"
+        f"|{components.get('directional') or ''}"
+        f"|{components.get('city_key') or ''}|{components.get('zip5') or ''}"
+    )
+
+
+def person_graph_records(
+    enricher: Any, individual: Any
+) -> Dict[str, Any]:
+    """The person's graph identifier/address records (best-effort).
+
+    Reads the sketch graph through the enricher's graph
+    service and returns the anchor person's Location records
+    (components + props + element id + exclusivity), full
+    phone digits, and full emails. Any failure degrades to
+    empty records (logged): write-time reconciliation then
+    relies on the run tracker alone, and the core pass still
+    guarantees the invariant after the job.
+    """
+    records: Dict[str, Any] = {
+        "locations": [], "phones": [], "emails": [],
+        "person_element_id": None,
+    }
+    graph_service = getattr(enricher, "_graph_service", None)
+    if graph_service is None:
+        return records
+    try:
+        from flowsint_enrichers.report_builder import find_anchor, normalize_graph
+
+        nodes, edges = normalize_graph(graph_service.get_sketch_graph())
+        anchor = find_anchor(
+            nodes,
+            str(_get_prop(individual, "full_name") or ""),
+            birth_date=str(_get_prop(individual, "birth_date") or "") or None,
+            age=_get_prop(individual, "age"),
+        )
+        if not anchor:
+            return records
+        records["person_element_id"] = anchor["id"]
+        by_id = {n["id"]: n for n in nodes}
+        edges_by_node: Dict[str, List[Dict[str, Any]]] = {}
+        for edge in edges:
+            edges_by_node.setdefault(edge["source"], []).append(edge)
+            edges_by_node.setdefault(edge["target"], []).append(edge)
+        for edge in edges:
+            if edge["source"] == anchor["id"]:
+                other = by_id.get(edge["target"])
+            elif edge["target"] == anchor["id"]:
+                other = by_id.get(edge["source"])
+            else:
+                continue
+            if not other:
+                continue
+            props = other["props"]
+            ntype = other["type"]
+            if "location" in ntype:
+                components = _pi.address_components_from_props(props)
+                if not components:
+                    continue
+                touching = edges_by_node.get(other["id"], [])
+                exclusive = all(
+                    anchor["id"] in (e["source"], e["target"])
+                    and e["label"].upper() in ("LIVES_AT", "LIVED_AT")
+                    for e in touching
+                )
+                records["locations"].append({
+                    "components": components,
+                    "props": dict(props),
+                    "element_id": other["id"],
+                    "exclusive": exclusive,
+                    "from_graph": True,
+                })
+            elif "phone" in ntype:
+                digits = _pi.normalize_phone_digits(
+                    props.get("number") or props.get("phone") or props.get("value")
+                )
+                if digits and digits not in records["phones"]:
+                    records["phones"].append(digits)
+            elif "email" in ntype:
+                email = str(props.get("email") or props.get("value") or "").strip().lower()
+                parsed = _pi.parse_partial_email(email) if email else None
+                if parsed and parsed.get("complete") and email not in records["emails"]:
+                    records["emails"].append(email)
+    except Exception as exc:  # noqa: BLE001 - degrade, never fatal
+        logger.warning("person_graph_records failed: %s", exc)
+    return records
+
+
+def _person_key(individual: Any) -> str:
+    """Run-scoped identity key for one subject person.
+
+    UUID when the node carries one; otherwise normalized full
+    name + birth date/age. Several enrichers reuse one tracker
+    across multiple extractions/people, so every cached record
+    is keyed by this — one person's addresses must never match
+    another person's partials.
+    """
+    uuid_value = _get_prop(individual, "uuid")
+    if uuid_value:
+        return f"uuid:{uuid_value}"
+    name = str(_get_prop(individual, "full_name") or "").strip().lower()
+    discriminator = (
+        str(_get_prop(individual, "birth_date") or "").strip()
+        or str(_get_prop(individual, "age") or "").strip()
+    )
+    return f"{name}|{discriminator}"
+
+
+def _tracker_records(
+    enricher: Any, individual: Any, tracker: Any
+) -> Dict[str, Any]:
+    """Graph records cached per person on the tracker + run writes."""
+    key = _person_key(individual)
+    cache = getattr(tracker, "_graph_records_by_person", None)
+    if cache is None:
+        cache = {}
+        try:
+            tracker._graph_records_by_person = cache
+        except Exception:
+            pass
+    cached = cache.get(key)
+    if cached is None:
+        cached = person_graph_records(enricher, individual)
+        cache[key] = cached
+        try:
+            tracker._graph_records = cached
+        except Exception:
+            pass
+    merged = {
+        "locations": list(cached.get("locations") or []),
+        "phones": list(cached.get("phones") or []),
+        "emails": list(cached.get("emails") or []),
+        "person_element_id": cached.get("person_element_id"),
+    }
+    for record in getattr(tracker, "address_records", []) or []:
+        if record.get("person_key") in (None, key):
+            merged["locations"].append(record)
+    return merged
+
+
+def _append_address_evidence(
+    loc: Any, entry: Dict[str, Any]
+) -> None:
+    """Append an evidence record to a Location object's props."""
+    try:
+        existing = _pi._coerce_partial_list(_get_prop(loc, "address_evidence"))
+        signature = json.dumps(
+            {k: entry.get(k) for k in ("partial_raw", "full", "reason")},
+            sort_keys=True, default=str,
+        )
+        for item in existing:
+            item_sig = json.dumps(
+                {k: item.get(k) for k in ("partial_raw", "full", "reason")},
+                sort_keys=True, default=str,
+            )
+            if item_sig == signature:
+                return
+        existing.append(entry)
+        _set_prop(loc, "address_evidence", json.dumps(existing[-50:], default=str))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("address evidence append failed: %s", exc)
+
+
+def write_address_reconciled(
+    enricher: Any,
+    individual: Any,
+    addr: Dict[str, Any],
+    rel_label: str,
+    source: str,
+    tracker: Any,
+    edge_props: Optional[Dict[str, Any]] = None,
+    force_partial: bool = False,
+    extra_node_props: Optional[Dict[str, Any]] = None,
+    src_key: Optional[str] = None,
+    record_url: Optional[str] = None,
+    record_url_enricher: Optional[str] = None,
+    record_url_own_record: bool = False,
+) -> Tuple[str, Any]:
+    """Write one address without duplicating a fuller form.
+
+    Outcomes:
+    * ``evidence`` — incoming partial matches a known full:
+      no new node; the partial attaches as evidence on the
+      full Location and the residence edge points at it.
+    * ``duplicate`` — incoming full is equivalent to a known
+      full: the existing node is reused (sources union).
+    * ``completed_in_place`` — incoming full completes a
+      stored partial Location owned exclusively by this
+      person: the node is updated to the full address.
+    * ``completed`` — incoming full completes a shared
+      partial: the full node is written and the partial is
+      flagged; the core pass merges them with audit.
+    * ``ambiguous`` — partial consistent with 2+ fulls: the
+      partial node is written flagged; never guessed.
+    * ``partial`` / ``full`` — no match: written as a new
+      Location (partials flagged + structured record stored).
+
+    Args:
+        enricher: Running enricher (create_node/create_relationship).
+        individual: Subject Individual the address belongs to.
+        addr: Address dict {street, city, state, zip, ...}.
+        rel_label: "LIVES_AT" or "LIVED_AT".
+        source: Provenance source identifier.
+        tracker: Run-scoped RelationshipTracker.
+        edge_props: Extra residence-edge props (periods etc.);
+            provenance is added here.
+        force_partial: Treat the address as partial even when
+            it parses complete (sources that mask house
+            numbers by design).
+        extra_node_props: Extra Location props (county,
+            property details) applied on new/duplicate writes.
+        src_key: Tracker source key for edge dedup; defaults to
+            a name-derived key. Enrichers that key people by
+            name+age (FTN) pass their own so dedup state lines
+            up with their other writes.
+        record_url: Source record URL to persist on the written
+            Location as provenance (Track I1). Attached here,
+            before the node is serialized by create_node — an
+            attach after this helper returns would mutate an
+            already-written node and never reach the graph.
+        record_url_enricher: Enricher key for the URL when it is
+            the Location's own record page (direct-fetchable).
+        record_url_own_record: True when record_url is the
+            Location's own record; False for a person record
+            that merely reported the address.
+
+    Returns:
+        (outcome, Location object written or reused).
+    """
+    if not src_key:
+        src_key = f"person:{(getattr(individual, 'full_name', '') or '').lower()}:"
+    extra_edge = dict(edge_props or {})
+
+    def _attach_url(loc: Any) -> None:
+        if record_url:
+            attach_record_url(
+                loc, record_url,
+                enricher=record_url_enricher, source=source,
+                own_record=record_url_own_record,
+            )
+
+    def _write_loc(loc: Any) -> None:
+        _attach_url(loc)
+        enricher.create_node(stamp(loc, source=source))
+
+    try:
+        components = _pi.parse_address_components(addr)
+        if components is None:
+            raise ValueError(f"unusable address: {addr!r}")
+        if force_partial or addr.get("partial"):
+            components["complete"] = False
+            components["flagged_partial"] = True
+        records = _tracker_records(enricher, individual, tracker)
+        full_records = [
+            r for r in records["locations"] if r["components"].get("complete")
+        ]
+        partial_records = [
+            r for r in records["locations"] if not r["components"].get("complete")
+        ]
+
+        person_key = _person_key(individual)
+
+        def _register(record: Dict[str, Any]) -> None:
+            record["person_key"] = person_key
+            try:
+                tracker.address_records.append(record)
+            except Exception:
+                pass
+
+        def _write_edge(loc: Any, key: str, props: Dict[str, Any]) -> None:
+            if tracker.should_create_relationship(src_key, key, rel_label):
+                enricher.create_relationship(
+                    individual, loc, rel_label, properties=props
+                )
+
+        def _new_location_record(loc: Any, comps: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "components": comps,
+                "props": {
+                    "address": str(getattr(loc, "address", "") or ""),
+                    "city": str(getattr(loc, "city", "") or ""),
+                    "state": str(getattr(loc, "state", "") or ""),
+                    "zip": str(getattr(loc, "zip", "") or ""),
+                    "country": str(getattr(loc, "country", "") or "US"),
+                },
+                "element_id": None,
+                "exclusive": True,
+                "from_graph": False,
+            }
+
+        if components.get("complete"):
+            # Equivalent full already known? Reuse it.
+            match = _pi.find_address_match(
+                components,
+                [(i, r["components"]) for i, r in enumerate(full_records)],
+            )
+            if match["match"] is not None:
+                existing = full_records[match["match"]]
+                loc = _location_obj(existing["props"])
+                for key, value in (extra_node_props or {}).items():
+                    set_node_prop(loc, key, value)
+                _append_address_evidence(loc, {
+                    "kind": "address",
+                    "partial_raw": components.get("raw"),
+                    "full": _pi.format_address(existing["components"]),
+                    "reason": "duplicate full write folded into existing address",
+                    "recorded_at": now_iso(),
+                    "recorded_by": source,
+                })
+                key = _address_key(existing["components"])
+                tracker.mark_node(key)
+                _write_loc(loc)
+                props = provenance(source)
+                props.update(extra_edge)
+                _write_edge(loc, key, props)
+                return "duplicate", loc
+            # Completes a stored partial?
+            completing = [
+                r for r in partial_records
+                if _pi.address_partial_check(r["components"], components)["verdict"]
+                == "consistent"
+            ]
+            loc = _location_obj({
+                "address": addr.get("street") or addr.get("address") or "",
+                "city": addr.get("city") or "",
+                "state": addr.get("state") or "",
+                "zip": addr.get("zip") or "",
+                "country": addr.get("country") or "US",
+            })
+            for key, value in (extra_node_props or {}).items():
+                set_node_prop(loc, key, value)
+            key = _address_key(components)
+            if len(completing) == 1:
+                partial_record = completing[0]
+                record = _pi.complete_address_partial(
+                    partial_record["components"], components, source
+                )
+                if record:
+                    record["completed_at"] = now_iso()
+                    existing_completed = _pi._coerce_partial_list(
+                        _get_prop(loc, "completed_partials")
+                    )
+                    existing_completed.append(record)
+                    set_node_prop(
+                        loc, "completed_partials",
+                        json.dumps(existing_completed[-50:], default=str),
+                    )
+                _append_address_evidence(loc, {
+                    "kind": "address",
+                    "partial_raw": partial_record["components"].get("raw"),
+                    "full": _pi.format_address(components),
+                    "reason": "full address completes stored partial",
+                    "recorded_at": now_iso(),
+                    "recorded_by": source,
+                })
+                graph_service = getattr(enricher, "_graph_service", None)
+                if (
+                    partial_record.get("element_id")
+                    and partial_record.get("exclusive")
+                    and graph_service is not None
+                    and hasattr(graph_service, "update_node")
+                ):
+                    # In-place completion: same node, full props,
+                    # label moved to the full form so future
+                    # writes MERGE onto it.
+                    _attach_url(loc)
+                    full_props = {
+                        "address": str(getattr(loc, "address", "") or ""),
+                        "city": str(getattr(loc, "city", "") or ""),
+                        "state": str(getattr(loc, "state", "") or ""),
+                        "zip": str(getattr(loc, "zip", "") or ""),
+                        "country": str(getattr(loc, "country", "") or "US"),
+                        "address_partial": False,
+                        "partial_address": "",
+                        "completed_partials": _get_prop(loc, "completed_partials"),
+                        "address_evidence": _get_prop(loc, "address_evidence"),
+                        "source": source,
+                        "collected_at": now_iso(),
+                    }
+                    for _url_key, _url_value in _node_url_props(loc).items():
+                        if _url_value is not None:
+                            full_props[_url_key] = _url_value
+                    updates: Dict[str, Any] = {"nodeProperties": full_props}
+                    label = getattr(loc, "nodeLabel", None)
+                    if label:
+                        updates["nodeLabel"] = str(label)
+                    graph_service.update_node(
+                        element_id=partial_record["element_id"], updates=updates
+                    )
+                    if not tracker.node_seen(key):
+                        tracker.mark_node(key)
+                        _write_loc(loc)
+                    props = provenance(source)
+                    props.update(extra_edge)
+                    person_element = records.get("person_element_id")
+                    if (
+                        person_element
+                        and hasattr(graph_service, "create_relationship_by_element_id")
+                        and tracker.should_create_relationship(src_key, key, rel_label)
+                    ):
+                        graph_service.create_relationship_by_element_id(
+                            from_element_id=str(person_element),
+                            to_element_id=str(partial_record["element_id"]),
+                            rel_label=rel_label,
+                            properties=props or None,
+                        )
+                    else:
+                        _write_edge(loc, key, props)
+                    partial_record["components"] = components
+                    partial_record["props"] = full_props
+                    return "completed_in_place", loc
+                if not tracker.node_seen(key):
+                    tracker.mark_node(key)
+                    _write_loc(loc)
+                props = provenance(source)
+                props.update(extra_edge)
+                _write_edge(loc, key, props)
+                _register(_new_location_record(loc, components))
+                return "completed", loc
+            if not tracker.node_seen(key):
+                tracker.mark_node(key)
+                _write_loc(loc)
+            props = provenance(source)
+            props.update(extra_edge)
+            _write_edge(loc, key, props)
+            _register(_new_location_record(loc, components))
+            return "full", loc
+
+        # Partial candidate: match against known fulls.
+        match = _pi.find_address_match(
+            components,
+            [(i, r["components"]) for i, r in enumerate(full_records)],
+        )
+        if match["match"] is not None:
+            existing = full_records[match["match"]]
+            loc = _location_obj(existing["props"])
+            for key, value in (extra_node_props or {}).items():
+                set_node_prop(loc, key, value)
+            _append_address_evidence(loc, {
+                "kind": "address",
+                "partial_raw": components.get("raw") or components.get("street_raw"),
+                "full": _pi.format_address(existing["components"]),
+                "reason": (
+                    f"partial address matches known full "
+                    f"({match['strength']}); kept as evidence only"
+                ),
+                "recorded_at": now_iso(),
+                "recorded_by": source,
+            })
+            key = _address_key(existing["components"])
+            tracker.mark_node(key)
+            _write_loc(loc)
+            props = provenance(source)
+            props.update(extra_edge)
+            props["partial_evidence"] = "true"
+            _write_edge(loc, key, props)
+            return "evidence", loc
+
+        # Partial-vs-partial: an existing partial that already
+        # covers this one absorbs it as evidence.
+        covering = [
+            r for r in partial_records
+            if _pi.address_partial_covers(r["components"], components)
+        ]
+        if covering:
+            existing = covering[0]
+            loc = _location_obj(existing["props"])
+            for key, value in (extra_node_props or {}).items():
+                set_node_prop(loc, key, value)
+            try:
+                loc.address_partial = True
+            except Exception:
+                pass
+            _append_address_evidence(loc, {
+                "kind": "address",
+                "partial_raw": components.get("raw") or components.get("street_raw"),
+                "full": _pi.format_address(existing["components"]),
+                "reason": "duplicate partial address; fuller partial covers it",
+                "recorded_at": now_iso(),
+                "recorded_by": source,
+            })
+            key = _address_key(existing["components"])
+            tracker.mark_node(key)
+            _write_loc(loc)
+            props = provenance(source)
+            props.update(extra_edge)
+            props["address_partial"] = "true"
+            _write_edge(loc, key, props)
+            return "evidence", loc
+
+        loc = _location_obj({
+            "address": addr.get("street") or addr.get("address") or "",
+            "city": addr.get("city") or "",
+            "state": addr.get("state") or "",
+            "zip": addr.get("zip") or "",
+            "country": addr.get("country") or "US",
+        })
+        try:
+            loc.address_partial = True
+        except Exception:
+            pass
+        set_node_prop(loc, "partial_address", json.dumps(components, default=str))
+        if match["ambiguous"]:
+            set_node_prop(loc, "address_match_ambiguous", json.dumps({
+                "candidates": [
+                    _pi.format_address(r["components"]) for r in full_records
+                ],
+                "recorded_at": now_iso(),
+                "recorded_by": source,
+            }, default=str))
+        for key, value in (extra_node_props or {}).items():
+            set_node_prop(loc, key, value)
+        key = _address_key(components)
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            _write_loc(loc)
+        props = provenance(source)
+        props.update(extra_edge)
+        props["address_partial"] = "true"
+        _write_edge(loc, key, props)
+        _register(_new_location_record(loc, components))
+        return ("ambiguous" if match["ambiguous"] else "partial"), loc
+    except Exception as exc:  # noqa: BLE001 - never lose the write
+        logger.warning(
+            "write_address_reconciled fell back to legacy write: %s", exc
+        )
+        loc = _location_obj({
+            "address": addr.get("street") or addr.get("address") or "",
+            "city": addr.get("city") or "",
+            "state": addr.get("state") or "",
+            "zip": addr.get("zip") or "",
+            "country": addr.get("country") or "US",
+        })
+        if force_partial or addr.get("partial"):
+            try:
+                loc.address_partial = True
+            except Exception:
+                pass
+        key = (
+            f"address:{(addr.get('street') or '').lower()}_"
+            f"{(addr.get('city') or '').lower()}_{addr.get('zip') or ''}"
+        )
+        if not tracker.node_seen(key):
+            tracker.mark_node(key)
+            _write_loc(loc)
+        if tracker.should_create_relationship(src_key, key, rel_label):
+            props = provenance(source)
+            props.update(extra_edge)
+            enricher.create_relationship(
+                individual, loc, rel_label, properties=props
+            )
+        return "fallback", loc
+
+
+def reconcile_partials_with_graph(
+    enricher: Any, individual: Any, source: str
+) -> List[Dict[str, Any]]:
+    """Complete stored partials against graph-known full values.
+
+    Phone/email partials complete against Phone/Email graph
+    neighbors plus node-prop fulls; address partials (the
+    ``partial_addresses`` prop) complete against full Location
+    neighbors. Returns every completion record created.
+    """
+    completions: List[Dict[str, Any]] = []
+    try:
+        records = person_graph_records(enricher, individual)
+        known = known_identifiers(individual)
+        full_phones = sorted(set(records["phones"]) | set(known["known_phones"]))
+        full_emails = sorted(set(records["emails"]) | set(known["known_emails"]))
+        completions.extend(
+            reconcile_partials(individual, full_phones, full_emails, source)
+        )
+        full_locations = [
+            r["components"] for r in records["locations"]
+            if r["components"].get("complete")
+        ]
+        prop_partials = _pi.address_partials_from_props(_node_props_dict(individual))
+        if prop_partials and full_locations:
+            addr_completions, remaining = _pi.reconcile_address_partials(
+                prop_partials, full_locations, source
+            )
+            if addr_completions:
+                for record in addr_completions:
+                    record["completed_at"] = now_iso()
+                _set_prop(
+                    individual, "partial_addresses", json.dumps(remaining)
+                )
+                existing = _pi._coerce_partial_list(
+                    _get_prop(individual, "completed_partials")
+                )
+                _set_prop(
+                    individual, "completed_partials",
+                    json.dumps((existing + addr_completions)[-50:], default=str),
+                )
+                completions.extend(addr_completions)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reconcile_partials_with_graph failed: %s", exc)
     return completions
 
 
@@ -1210,6 +2297,15 @@ class RelationshipTracker:
     def __init__(self) -> None:
         self._nodes: Set[str] = set()
         self._relationships: Set[Tuple[str, str, str]] = set()
+        # Track I4: address records written this run (components
+        # + props), so write_address_reconciled can match later
+        # writes against earlier ones before the batch flushes.
+        self.address_records: List[Dict[str, Any]] = []
+        self._graph_records: Optional[Dict[str, Any]] = None
+        # Per-person graph-record cache: one tracker serves many
+        # people in a postprocess loop; records must never leak
+        # across subjects.
+        self._graph_records_by_person: Dict[str, Dict[str, Any]] = {}
 
     def node_seen(self, node_key: str) -> bool:
         """True when this node key was already created in this run."""
@@ -1253,15 +2349,25 @@ def normalize_tps_url(value: Any) -> Optional[str]:
 
 
 def extract_tps_url(individual: Any) -> Optional[str]:
-    """Extract a preserved TruePeopleSearch person profile URL from an Individual."""
-    candidates: List[Any] = [
-        _get_prop(individual, "tps_url"),
-    ]
+    """Extract a preserved TruePeopleSearch person profile URL.
+
+    Delegates to the source-URL direct-fetch resolution
+    (by-enricher map, host-matched primary, legacy ``tps_url``)
+    and normalizes to the canonical /find/person/ form.
+    """
+    url = direct_url_for(
+        individual, enricher="individual_to_tps", source="truepeoplesearch"
+    )
+    normalized = normalize_tps_url(url)
+    if normalized:
+        return normalized
+    # Legacy shapes the generic resolver may not key: a dict-form
+    # source_urls or a social-media profile entry.
+    candidates: List[Any] = []
     source_urls = _get_prop(individual, "source_urls")
     if isinstance(source_urls, dict):
         candidates.append(source_urls.get("truepeoplesearch"))
         candidates.append(source_urls.get("tps"))
-    candidates.append(_get_prop(individual, "source_url"))
     social_profiles = _get_prop(individual, "social_media_profiles")
     if isinstance(social_profiles, list):
         candidates.extend(social_profiles)
@@ -1306,7 +2412,10 @@ def tps_person_to_individual(person: Dict[str, Any]) -> Any:
     tps_url = normalize_tps_url(person.get("detail_url") or person.get("url"))
     if tps_url:
         _set_prop(ind, "tps_url", tps_url)
-        _set_prop(ind, "source_url", tps_url)
+        attach_record_url(
+            ind, tps_url,
+            enricher="individual_to_tps", source="truepeoplesearch",
+        )
     return ind
 
 
@@ -1375,6 +2484,11 @@ def fan_out_tps_person(
         getattr(individual, "age", None),
     )
     prov = provenance(source)
+    # The TPS person record every node below was read from: its
+    # URL rides on each created node (Track I1).
+    record_url = normalize_tps_url(
+        tps_data.get("detail_url") or tps_data.get("url")
+    )
     full_phones: List[str] = []
     full_emails: List[str] = []
 
@@ -1385,6 +2499,9 @@ def fan_out_tps_person(
         full_phones.append(str(num))
         key = f"phone:{num}"
         phone_obj = Phone(number=num)
+        attach_record_url(
+            phone_obj, record_url, source=source, own_record=False
+        )
         if not tracker.node_seen(key):
             tracker.mark_node(key)
             enricher.create_node(stamp(phone_obj, source=source))
@@ -1412,6 +2529,9 @@ def fan_out_tps_person(
         full_emails.append(str(em))
         key = f"email:{em.strip().lower()}"
         email_obj = Email(email=em)
+        attach_record_url(
+            email_obj, record_url, source=source, own_record=False
+        )
         if not tracker.node_seen(key):
             tracker.mark_node(key)
             enricher.create_node(stamp(email_obj, source=source))
@@ -1426,56 +2546,75 @@ def fan_out_tps_person(
 
     curr_addr = tps_data.get("current_address")
     if curr_addr:
-        loc = _tps_address_to_location(curr_addr)
-        key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
-        if not tracker.node_seen(key):
-            tracker.mark_node(key)
-            enricher.create_node(stamp(loc, source=source))
-        if tracker.should_create_relationship(src_key, key, "LIVES_AT"):
-            lives_props = provenance(source)
-            lives_props["is_current"] = True
-            curr_period = _tr.period_from_reported(
-                curr_addr.get("reported_period")
-            )
-            valid_from = _tr.format_month_index(curr_period.start)
-            if valid_from:
-                lives_props["valid_from"] = valid_from
-            enricher.create_relationship(
-                individual, loc, "LIVES_AT", properties=lives_props
-            )
+        # Track I4: reconciled write — a fuller form already in
+        # the graph absorbs this one instead of duplicating.
+        lives_props: Dict[str, Any] = {"is_current": True}
+        curr_period = _tr.period_from_reported(
+            curr_addr.get("reported_period")
+        )
+        valid_from = _tr.format_month_index(curr_period.start)
+        if valid_from:
+            lives_props["valid_from"] = valid_from
+        addr_url = curr_addr.get("url") or curr_addr.get("detail_url")
+        _outcome, loc = write_address_reconciled(
+            enricher, individual, curr_addr, "LIVES_AT", source,
+            tracker, edge_props=lives_props,
+            # The address's own TPS page is direct-fetchable by
+            # location_to_tps; otherwise the person record is
+            # provenance only (Track I1).
+            record_url=addr_url or record_url,
+            record_url_enricher="location_to_tps" if addr_url else None,
+            record_url_own_record=bool(addr_url),
+        )
         individual.current_address = loc
 
     for prev_addr in tps_data.get("previous_addresses", []):
-        loc = _tps_address_to_location(prev_addr)
-        key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
-        if not tracker.node_seen(key):
-            tracker.mark_node(key)
-            enricher.create_node(stamp(loc, source=source))
-        if tracker.should_create_relationship(src_key, key, "LIVED_AT"):
-            lived_props = provenance(source)
-            period = _tr.period_from_reported(
-                prev_addr.get("reported_period")
-            )
-            valid_from = _tr.format_month_index(period.start)
-            valid_until = _tr.format_month_index(period.end)
-            if valid_from:
-                lived_props["valid_from"] = valid_from
-            if valid_until:
-                lived_props["valid_until"] = valid_until
-            reported = prev_addr.get("reported_period")
-            raw = (
-                reported.get("raw")
-                if isinstance(reported, dict)
-                else reported
-            )
-            if raw:
-                lived_props["reported_period_raw"] = str(raw)
-            enricher.create_relationship(
-                individual, loc, "LIVED_AT", properties=lived_props
-            )
+        lived_props: Dict[str, Any] = {}
+        period = _tr.period_from_reported(
+            prev_addr.get("reported_period")
+        )
+        valid_from = _tr.format_month_index(period.start)
+        valid_until = _tr.format_month_index(period.end)
+        if valid_from:
+            lived_props["valid_from"] = valid_from
+        if valid_until:
+            lived_props["valid_until"] = valid_until
+        reported = prev_addr.get("reported_period")
+        raw = (
+            reported.get("raw")
+            if isinstance(reported, dict)
+            else reported
+        )
+        if raw:
+            lived_props["reported_period_raw"] = str(raw)
+        addr_url = prev_addr.get("url") or prev_addr.get("detail_url")
+        _outcome, loc = write_address_reconciled(
+            enricher, individual, prev_addr, "LIVED_AT", source,
+            tracker, edge_props=lived_props,
+            record_url=addr_url or record_url,
+            record_url_enricher="location_to_tps" if addr_url else None,
+            record_url_own_record=bool(addr_url),
+        )
         if not individual.previous_addresses:
             individual.previous_addresses = []
-        if loc not in individual.previous_addresses:
+        new_components = _pi.parse_address_components(prev_addr)
+        already_listed = False
+        for existing_loc in individual.previous_addresses:
+            existing_components = _pi.address_components_from_props({
+                "address": getattr(existing_loc, "address", ""),
+                "city": getattr(existing_loc, "city", ""),
+                "state": getattr(existing_loc, "state", ""),
+                "zip": getattr(existing_loc, "zip", ""),
+            })
+            if (
+                new_components and existing_components
+                and new_components.get("complete")
+                and existing_components.get("complete")
+                and _pi.addresses_equivalent(new_components, existing_components)
+            ):
+                already_listed = True
+                break
+        if not already_listed:
             individual.previous_addresses.append(loc)
 
     people_categories = (
@@ -1501,7 +2640,17 @@ def fan_out_tps_person(
             )
             if rel_tps_url:
                 _set_prop(rel_individual, "tps_url", rel_tps_url)
-                _set_prop(rel_individual, "source_url", rel_tps_url)
+                # The relative's own TPS record: a later TPS run
+                # on them direct-fetches it.
+                attach_record_url(
+                    rel_individual, rel_tps_url,
+                    enricher="individual_to_tps", source=source,
+                )
+            else:
+                attach_record_url(
+                    rel_individual, record_url,
+                    source=source, own_record=False,
+                )
             if is_family and subject_authorized:
                 mark_family(rel_individual)
             elif is_family:
@@ -1522,6 +2671,9 @@ def fan_out_tps_person(
     # satisfy (e.g. a That's Them prefix completed by a TPS number).
     if full_phones or full_emails:
         reconcile_partials(individual, full_phones, full_emails, source)
+    # Track I4: graph-neighbor fulls (written by earlier
+    # enrichers) complete stored partials too.
+    reconcile_partials_with_graph(enricher, individual, source)
 
     # Plain-string identifier props: Phone/Email objects do not
     # survive graph serialization as node props (they live as nodes
@@ -1546,13 +2698,12 @@ def fan_out_tps_person(
     except Exception as exc:  # noqa: BLE001 - log, never hide a write failure
         logger.warning("identifier string props failed: %s", exc)
 
-    primary_tps_url = normalize_tps_url(
-        tps_data.get("detail_url") or tps_data.get("url")
-    )
-    if primary_tps_url:
-        _set_prop(individual, "tps_url", primary_tps_url)
-        if not _get_prop(individual, "source_url"):
-            _set_prop(individual, "source_url", primary_tps_url)
+    if record_url:
+        _set_prop(individual, "tps_url", record_url)
+        attach_record_url(
+            individual, record_url,
+            enricher="individual_to_tps", source=source,
+        )
 
     # The subject node was created before this fan-out ran; persist
     # the props mutated above (phones/emails strings, reconciled
@@ -2040,6 +3191,7 @@ def fan_out_family(
     people: List[Dict[str, Any]],
     source: str,
     tracker: RelationshipTracker,
+    record_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create family-member nodes + RELATED_TO edges from an anchor.
 
@@ -2098,7 +3250,23 @@ def fan_out_family(
         if person.get("memorial_id"):
             _set_prop(ind, "findagrave_memorial_id", str(person["memorial_id"]))
         if person.get("url"):
-            _set_prop(ind, "source_url", person["url"])
+            # The person's own record page (e.g. their memorial):
+            # keyed for direct fetch by the calling enricher.
+            enricher_name = None
+            name_fn = getattr(enricher, "name", None)
+            if callable(name_fn):
+                try:
+                    enricher_name = name_fn()
+                except Exception:  # noqa: BLE001
+                    enricher_name = None
+            attach_record_url(
+                ind, person["url"],
+                enricher=enricher_name, source=source,
+            )
+        elif record_url:
+            attach_record_url(
+                ind, record_url, source=source, own_record=False
+            )
         mark_family(ind)
         basis = person.get("basis") or "stated"
         classification = CLASS_OBSERVED if basis == "stated" else CLASS_INFERRED
@@ -2119,6 +3287,10 @@ def fan_out_family(
         city = person.get("city")
         if city:
             loc = Location(address=city, city=city, state=person.get("state") or "", zip="", country=person.get("country") or "US")
+            attach_record_url(
+                loc, person.get("url") or record_url,
+                source=source, own_record=False,
+            )
             loc_key = f"address:_{city}_{person.get('state') or ''}".lower()
             if not tracker.node_seen(loc_key):
                 tracker.mark_node(loc_key)
@@ -2137,6 +3309,8 @@ def fan_out_obituary(
     tracker: RelationshipTracker,
     poi: Any = None,
     poi_relationships: Optional[List[Dict[str, Any]]] = None,
+    record_url: Optional[str] = None,
+    enricher_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fan out a parsed obituary: deceased + survivors + inferred links.
 
@@ -2169,6 +3343,13 @@ def fan_out_obituary(
             deceased_node = Individual.from_string(deceased_name)
             mark_family(deceased_node)
         deceased_node.is_deceased = True
+        if record_url:
+            # The obituary/memorial page is the deceased's own
+            # record: a later run on them direct-fetches it.
+            attach_record_url(
+                deceased_node, record_url,
+                enricher=enricher_name, source=source,
+            )
         if deceased_info.get("death_date"):
             deceased_node.death_date = deceased_info["death_date"]
         if deceased_info.get("death_place"):
@@ -2188,7 +3369,10 @@ def fan_out_obituary(
             entry = dict(person)
             entry["relationship"] = person.get("relationship_to_deceased")
             survivors.append(entry)
-        people = fan_out_family(enricher, deceased_node, survivors, source, tracker)
+        people = fan_out_family(
+            enricher, deceased_node, survivors, source, tracker,
+            record_url=record_url,
+        )
         predeceased = []
         for person in parsed.get("predeceased", []):
             entry = dict(person)
@@ -2198,7 +3382,10 @@ def fan_out_obituary(
         for entry in predeceased:
             if entry.get("death_year") == "unknown":
                 entry.pop("death_year", None)
-            pre = fan_out_family(enricher, deceased_node, [entry], source, tracker)
+            pre = fan_out_family(
+                enricher, deceased_node, [entry], source, tracker,
+                record_url=record_url,
+            )
             for nm, node in pre.items():
                 node.is_deceased = True
                 people[nm] = node

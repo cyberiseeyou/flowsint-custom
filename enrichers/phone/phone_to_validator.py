@@ -21,7 +21,12 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.osint_common import host_api_post, provenance, stamp
+from flowsint_enrichers.osint_common import (
+    attach_record_url,
+    host_api_post,
+    provenance,
+    stamp,
+)
 
 API_PATH = "/trigger-phone-validate"
 SOURCE = "phone-validator"
@@ -135,6 +140,11 @@ class PhoneToValidatorEnricher(Enricher):
         for extraction in self._extracted_data:
             phone = extraction["phone"]
             result = extraction["result"]
+            attach_record_url(
+                phone,
+                (result.get("thisnumber") or {}).get("url"),
+                enricher="phone_to_validator", source=SOURCE,
+            )
             self.create_node(stamp(phone, source=SOURCE))
             doc = Document(
                 title=f"Phone validation: {phone.number}",

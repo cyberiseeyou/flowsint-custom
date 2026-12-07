@@ -19,6 +19,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Document, Individual
 
 from flowsint_enrichers.registry import flowsint_enricher
+from flowsint_enrichers.osint_common import individual_from_name_string
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 
 RETIRED_REASON = (
@@ -99,13 +100,9 @@ class IndividualToFLMSummaryEnricher(Enricher):
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
-                    cleaned.append(
-                        Individual(
-                            first_name=parts[0],
-                            last_name=" ".join(parts[1:]),
-                            full_name=item,
-                        )
-                    )
+                    # Shared parser: "Farrah L Johnson" must not
+                    # become last_name="L Johnson".
+                    cleaned.append(individual_from_name_string(item))
             elif isinstance(item, dict) and item.get("first_name") and item.get("last_name"):
                 cleaned.append(Individual(**item))
             elif isinstance(item, Individual):

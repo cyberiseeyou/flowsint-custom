@@ -20,22 +20,32 @@ from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Individual, Location, Phone
+from flowsint_types import Individual, Phone
 
 from flowsint_enrichers.osint_common import (
     ROLE_ASSOCIATE,
-    ROLE_RELATED_PERSON,
     RelationshipTracker,
     age_from_yyyy_mm,
+    attach_record_url,
+    direct_url_for,
     graph_subject_facts,
     host_api_post,
     mark_family,
     mark_related,
     mark_subject,
+    name_parts_for,
     names_match,
+    note_direct_fetch,
+    note_host_failure,
+    note_unverified,
     person_key,
     provenance,
+    reconcile_partials_with_graph,
+    record_url_from_result,
+    reject_suspect_url,
+    search_city_state,
     stamp,
+    write_address_reconciled,
     unverified_message,
     verification_ok,
     verification_summary,
@@ -115,33 +125,47 @@ class IndividualToFtnEnricher(Enricher):
         return cleaned
 
     def _name_parts(self, ind: Individual) -> Dict[str, str]:
-        """Split the Individual's name into first/middle/last."""
-        first = (ind.first_name or "").strip()
-        middle = (ind.middle_name or "").strip()
-        last = (ind.last_name or "").strip()
-        if not first and not last and ind.full_name:
-            parts = ind.full_name.strip().split()
-            if parts:
-                first = parts[0]
-                last = parts[-1] if len(parts) > 1 else ""
-                if len(parts) > 2:
-                    middle = " ".join(parts[1:-1])
-        return {"first": first, "middle": middle, "last": last}
+        """Split the Individual's name into first/middle/last.
+
+        Delegates to name_parts_for so the bad surname shape
+        ("A Labaume") searches under the real surname.
+        """
+        parts = name_parts_for(ind)
+        return {
+            "first": parts["first"],
+            "middle": " ".join(
+                m.title() if len(m) > 1 else m.upper()
+                for m in parts.get("middles") or []
+            ),
+            "last": parts["last"],
+        }
 
     def __run_on_host(self, ind: Individual) -> Optional[Dict[str, Any]]:
         """Call the host API FamilyTreeNow endpoint."""
         parts = self._name_parts(ind)
         if not parts["first"] or not parts["last"]:
             return None
+        facts = graph_subject_facts(self, ind)
+        city, state = search_city_state(ind, facts)
+        citystatezip = (ind.place_of_residence or "").strip()
+        if city and state:
+            # City AND state from seed anchors / known addresses
+            # (Track I1) beat a bare residence string.
+            citystatezip = f"{city}, {state}"
         body: Dict[str, Any] = {
             "first": parts["first"],
             "middle": parts["middle"],
             "last": parts["last"],
-            "citystatezip": (ind.place_of_residence or "").strip(),
+            "citystatezip": citystatezip,
             # Full subject facts (graph locations, relatives,
             # identifiers) drive the person-verification gate.
-            "subject_facts": graph_subject_facts(self, ind),
+            "subject_facts": facts,
         }
+        stored_url = direct_url_for(
+            ind, enricher="individual_to_ftn", source=SOURCE
+        )
+        if stored_url:
+            body["direct_url"] = stored_url
         if ind.age is not None:
             body["age"] = ind.age
         Logger.info(
@@ -150,18 +174,19 @@ class IndividualToFtnEnricher(Enricher):
         )
         status, data = host_api_post("/trigger-ftn", body, timeout=300)
         if status == 200:
+            note_direct_fetch(self, data, source=SOURCE)
             if data.get("status") == "error":
                 Logger.error(
                     self.sketch_id,
                     {"message": f"[FTN] API returned error: {data.get('error')}"},
                 )
-                return None
+                return {"host_error": data.get("error"), "host_status": status}
             return data
         Logger.error(
             self.sketch_id,
             {"message": f"[FTN] API request failed with status {status}: {data.get('error', '')}"},
         )
-        return None
+        return {"host_error": data.get("error"), "host_status": status}
 
     def _person_to_individual(self, person: Dict[str, Any]) -> Individual:
         """Build an Individual from an FTN person dict."""
@@ -192,15 +217,6 @@ class IndividualToFtnEnricher(Enricher):
                     ind.age = computed
         return ind
 
-    def _addr_to_location(self, addr: Dict[str, Any]) -> Location:
-        return Location(
-            address=addr.get("street", ""),
-            city=addr.get("city", ""),
-            state=addr.get("state", ""),
-            zip=addr.get("zip", ""),
-            country="US",
-        )
-
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Search individuals on FamilyTreeNow."""
         enriched: List[OutputType] = []
@@ -208,16 +224,36 @@ class IndividualToFtnEnricher(Enricher):
 
         for ind in data:
             outcome = self.__run_on_host(ind)
+            if outcome and "host_status" in outcome:
+                note_host_failure(
+                    self, "FTN", ind.full_name or ind.first_name or "",
+                    outcome.get("host_status"), outcome.get("host_error"),
+                )
+                continue
             if not outcome:
                 Logger.info(
                     self.sketch_id,
                     {"message": f"[FTN] No match for {ind.full_name or ind.first_name}"},
+                )
+                note_unverified(
+                    self, ind, "FTN", SOURCE, None,
                 )
                 continue
             # Defense in depth: a "success" the verification gate
             # did not confirm must not fan out (no subject stamp,
             # no name rewrite, nothing for postprocess).
             if outcome.get("status") != "success" or not verification_ok(outcome):
+                if outcome.get("direct_fetch") and outcome.get("verification"):
+                    self._job_outcome = reject_suspect_url(
+                        self, ind,
+                        str(outcome.get("direct_url") or ""),
+                        SOURCE, "FTN", outcome.get("verification"),
+                    )
+                else:
+                    note_unverified(
+                        self, ind, "FTN", SOURCE,
+                        outcome.get("verification"),
+                    )
                 if outcome.get("status") == "no_verified_match" or outcome.get("verification"):
                     Logger.info(
                         self.sketch_id,
@@ -234,8 +270,21 @@ class IndividualToFtnEnricher(Enricher):
                 continue
             # The seed is the subject; its FTN profile is the same person.
             mark_subject(ind)
+            record_url = record_url_from_result(outcome) or (
+                person.get("url") if isinstance(person, dict) else None
+            )
+            if record_url:
+                attach_record_url(
+                    ind, record_url,
+                    enricher="individual_to_ftn", source=SOURCE,
+                )
             enriched_ind = self._person_to_individual(person)
             mark_subject(enriched_ind)
+            if record_url:
+                attach_record_url(
+                    enriched_ind, record_url,
+                    enricher="individual_to_ftn", source=SOURCE,
+                )
             # Name-variant update: if FTN found a different (formal) name
             # than the seed (e.g. seed "Jim Behnke", found "James Behnke"),
             # update the seed node to the formal name and keep the seed
@@ -266,6 +315,7 @@ class IndividualToFtnEnricher(Enricher):
                     "individual": ind,
                     "enriched": enriched_ind,
                     "person": person,
+                    "record_url": record_url,
                     "verification": outcome.get("verification"),
                 }
             )
@@ -302,6 +352,7 @@ class IndividualToFtnEnricher(Enricher):
                 continue
 
             self.create_node(stamp(ind, source=SOURCE))
+            reconcile_partials_with_graph(self, enriched, SOURCE)
             self.create_node(stamp(enriched, source=SOURCE))
             src_key = person_key(
                 enriched.full_name or "", getattr(enriched, "age", None)
@@ -312,30 +363,24 @@ class IndividualToFtnEnricher(Enricher):
                     enriched, ind, "SAME_AS", properties=prov
                 )
 
+            # Track I4: reconciled writes against the seed
+            # person's known addresses (enriched mirrors it).
             curr = person.get("current_address") or {}
             if curr.get("street"):
-                loc = self._addr_to_location(curr)
-                key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
-                if not tracker.node_seen(key):
-                    tracker.mark_node(key)
-                    self.create_node(stamp(loc, source=SOURCE))
-                if tracker.should_create_relationship(src_key, key, "LIVES_AT"):
-                    self.create_relationship(
-                        enriched, loc, "LIVES_AT", properties=prov
-                    )
+                _outcome, loc = write_address_reconciled(
+                    self, enriched, curr, "LIVES_AT", SOURCE, tracker,
+                    src_key=src_key,
+                    record_url=extraction.get("record_url"),
+                )
 
             for addr in person.get("past_addresses", []):
                 if not addr.get("street"):
                     continue
-                loc = self._addr_to_location(addr)
-                key = f"address:{loc.address}_{loc.city}_{loc.zip}".lower()
-                if not tracker.node_seen(key):
-                    tracker.mark_node(key)
-                    self.create_node(stamp(loc, source=SOURCE))
-                if tracker.should_create_relationship(src_key, key, "LIVED_AT"):
-                    self.create_relationship(
-                        enriched, loc, "LIVED_AT", properties=prov
-                    )
+                _outcome, loc = write_address_reconciled(
+                    self, enriched, addr, "LIVED_AT", SOURCE, tracker,
+                    src_key=src_key,
+                    record_url=extraction.get("record_url"),
+                )
 
             for phone_info in person.get("phones", []):
                 num = phone_info.get("number")
@@ -343,6 +388,10 @@ class IndividualToFtnEnricher(Enricher):
                     continue
                 key = f"phone:{num}"
                 phone_obj = Phone(number=num)
+                attach_record_url(
+                    phone_obj, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
                     self.create_node(stamp(phone_obj, source=SOURCE))
@@ -360,6 +409,18 @@ class IndividualToFtnEnricher(Enricher):
                     if not name:
                         continue
                     rel_ind = self._person_to_individual(rel)
+                    if rel.get("url"):
+                        # The relative's own FTN profile: a later
+                        # FTN run on them direct-fetches it.
+                        attach_record_url(
+                            rel_ind, rel["url"],
+                            enricher="individual_to_ftn", source=SOURCE,
+                        )
+                    else:
+                        attach_record_url(
+                            rel_ind, extraction.get("record_url"),
+                            source=SOURCE, own_record=False,
+                        )
                     if is_family:
                         mark_family(rel_ind)
                     else:
