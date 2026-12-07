@@ -147,10 +147,107 @@ class StubEnricher:
     def log_graph_message(self, message: str) -> None:
         self.graph_messages.append(message)
 
+    def record_direct_fetch(
+        self, url: str, source: str | None = None, verified: bool = False
+    ) -> None:
+        """Mirror the real base's direct-fetch audit recording."""
+        events = getattr(self, "_direct_fetch_events", None)
+        if events is None:
+            events = []
+            self._direct_fetch_events = events
+        events.append({
+            "direct_fetch": True, "url": url,
+            "source": source, "verified": bool(verified),
+        })
+
+    # Primary-value attributes per stub type, mirroring the real
+    # base's empty-primary partition (enricher_base.execute).
+    _PRIMARY_ATTRS = {
+        "Username": ("value", "username"),
+        "Email": ("email", "value"),
+        "Phone": ("number", "value"),
+        "Location": ("address",),
+        "Individual": ("full_name",),
+        "Document": ("title",),
+        "Image": ("url",),
+    }
+
+    def _stub_primary_value(self, item: Any) -> Any:
+        """Primary value of a stub input (str/dict/object safe)."""
+        if isinstance(item, str):
+            return item
+        attrs = self._PRIMARY_ATTRS.get(type(self).InputType.__name__, ())
+        if not attrs:
+            # Unmapped input type: mirror the real base's
+            # no-primary-field pass-through.
+            return "usable"
+        if isinstance(item, dict):
+            props = item.get("nodeProperties") or item
+            for attr in attrs:
+                if props.get(attr):
+                    return props.get(attr)
+            return None
+        for attr in attrs:
+            value = item.__dict__.get(attr)
+            if value:
+                return value
+        if type(self).InputType.__name__ == "Individual":
+            parts = [
+                str(item.__dict__.get(part) or "").strip()
+                for part in ("first_name", "middle_name", "last_name")
+            ]
+            joined = " ".join(part for part in parts if part)
+            if joined:
+                return joined
+        return None
+
     async def execute(self, values: List[Any]) -> List[Any]:
         data = self.preprocess(values)
-        results = await self.scan(data)
-        return self.postprocess(results, data)
+        usable = [
+            item for item in data
+            if str(self._stub_primary_value(item) or "").strip()
+        ]
+        dropped = len(data) - len(usable)
+        if not usable:
+            reasons = []
+            if not values:
+                reasons.append("no input nodes were provided")
+            if dropped:
+                reasons.append(
+                    f"{dropped} input node(s) had an empty primary value"
+                )
+            if not reasons:
+                reasons.append(
+                    "no valid input nodes remained after preprocessing"
+                )
+            self._job_outcome = {
+                "status": "incomplete",
+                "reason": (
+                    f"enricher {type(self).name()} did not run: "
+                    + "; ".join(reasons)
+                ),
+                "sources_checked": [],
+                "sources_unchecked": [],
+                "suggested_prerequisites": [],
+            }
+            return []
+        results = await self.scan(usable)
+        processed = self.postprocess(results, usable)
+        # Mirror the real base: fold direct-fetch events into the
+        # job outcome when the enricher set one.
+        events = getattr(self, "_direct_fetch_events", None) or []
+        if events and isinstance(self._job_outcome, dict):
+            self._job_outcome.setdefault("direct_fetch", True)
+            self._job_outcome.setdefault("direct_url", events[-1].get("url"))
+            self._job_outcome.setdefault("direct_fetch_events", events)
+        elif events:
+            self._job_outcome = {
+                "status": "succeeded",
+                "direct_fetch": True,
+                "direct_url": events[-1].get("url"),
+                "direct_fetch_events": events,
+            }
+        return processed
 
 
 class _Logger:
@@ -215,6 +312,15 @@ def install_stubs() -> Dict[str, Any]:
     sys.modules["flowsint_core.core"] = core_pkg
     sys.modules["flowsint_core.core.enricher_base"] = base_mod
     sys.modules["flowsint_core.core.logger"] = logger_mod
+    # Real core source_url module (pure stdlib): osint_common's
+    # URL helpers delegate to it, so tests exercise production
+    # logic rather than a stub.
+    source_url_mod = _load_module(
+        "flowsint_core.core.source_url",
+        ROOT / "docker" / "patches" / "collections" / "flowsint-core"
+        / "src" / "flowsint_core" / "core" / "source_url.py",
+    )
+    core_pkg.source_url = source_url_mod
 
     # flowsint_enrichers package with the real helper modules
     pkg = types.ModuleType("flowsint_enrichers")
@@ -245,12 +351,17 @@ def install_stubs() -> Dict[str, Any]:
         "flowsint_enrichers.report_builder",
         ROOT / "enrichers" / "report_builder.py",
     )
+    geocoding = _load_module(
+        "flowsint_enrichers.geocoding",
+        ROOT / "enrichers" / "geocoding.py",
+    )
     _INSTALLED_HANDLES = {
         "types": type_classes,
         "osint_common": osint_common,
         "osint_policy": osint_policy,
         "host_api_client": host_api_client,
         "report_builder": report_builder,
+        "geocoding": geocoding,
         "partial_identifiers": partial_identifiers,
         "temporal_relevance": temporal_relevance,
         "_modules": {
@@ -259,6 +370,7 @@ def install_stubs() -> Dict[str, Any]:
             "flowsint_core.core": core_pkg,
             "flowsint_core.core.enricher_base": base_mod,
             "flowsint_core.core.logger": logger_mod,
+            "flowsint_core.core.source_url": source_url_mod,
             "flowsint_enrichers": pkg,
             "flowsint_enrichers.registry": registry,
             "flowsint_enrichers.osint_policy": osint_policy,
@@ -267,6 +379,7 @@ def install_stubs() -> Dict[str, Any]:
             "flowsint_enrichers.temporal_relevance": temporal_relevance,
             "flowsint_enrichers.osint_common": osint_common,
             "flowsint_enrichers.report_builder": report_builder,
+            "flowsint_enrichers.geocoding": geocoding,
         },
     }
     return _INSTALLED_HANDLES
@@ -285,9 +398,24 @@ def load_enricher(relative_path: str):
             "flowsint_enrichers.individual.to_beacon",
             ROOT / "enrichers" / "individual" / "individual_to_beacon.py",
         )
+    # location_to_imagery imports the geocode enricher's apply
+    # helper from the deployed package path; alias it the same way.
+    if "flowsint_enrichers.location.location_to_geocode" not in sys.modules:
+        location_pkg = types.ModuleType("flowsint_enrichers.location")
+        location_pkg.__path__ = []
+        sys.modules["flowsint_enrichers.location"] = location_pkg
+        _load_module(
+            "flowsint_enrichers.location.location_to_geocode",
+            ROOT / "enrichers" / "location" / "location_to_geocode.py",
+        )
     path = ROOT / relative_path
     module_name = "test_enricher_" + path.stem
     module = _load_module(module_name, path)
+    for value in vars(module).values():
+        if isinstance(value, type) and issubclass(value, StubEnricher) \
+                and value is not StubEnricher \
+                and value.__module__ == module_name:
+            return value
     for value in vars(module).values():
         if isinstance(value, type) and issubclass(value, StubEnricher) \
                 and value is not StubEnricher:

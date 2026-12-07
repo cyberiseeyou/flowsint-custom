@@ -698,5 +698,232 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(review["property_updates"][0]["field"], "employer")
 
 
+class NoPerRunAnalysisTests(unittest.TestCase):
+    """Track I5: a run creates no Analysis, duties still happen.
+
+    Mat (2026-12-07): "Creating an analysis for each enricher run
+    is not helpful and should be removed." The review must still
+    validate the person, write notes + allowlisted property
+    updates with provenance, record Activity, and derive next
+    steps. Explicit Create Analysis (analysis_generation) is a
+    separate path, covered by test_analysis_generation.py.
+    """
+
+    def setUp(self) -> None:
+        self._saved = {
+            name: getattr(PR, name)
+            for name in (
+                "create_graph_service", "_llm_review",
+                "create_enrichment_job_service", "create_audit_service",
+                "record_activity",
+            )
+        }
+        self._saved_enrichers = sys.modules.get("flowsint_enrichers")
+        self._saved_analysis_svc = sys.modules.get(
+            "flowsint_core.core.services.analysis_service"
+        )
+
+        self.node_writes: List[Any] = []
+        self.outcomes: List[Any] = []
+        self.audits: List[Any] = []
+        self.activities: List[Any] = []
+        self.analyses_created: List[Any] = []
+
+        nodes = [
+            SimpleNamespace(
+                uuid="p1", id="e-p1", nodeLabel="Jane Doe",
+                nodeType="individual",
+                properties={
+                    "full_name": "Jane Doe", "birth_date": "1995-03",
+                    "employer": "Acme",
+                    "investigation_role": "primary_subject",
+                },
+                nodeMetadata=None,
+            ),
+            SimpleNamespace(
+                uuid="ph1", id="e-ph1", nodeLabel="+18125550123",
+                nodeType="phone",
+                properties={"number": "+18125550123"},
+                nodeMetadata=None,
+            ),
+        ]
+        edges = [
+            SimpleNamespace(
+                id="e1", source="e-p1", target="e-ph1",
+                label="HAS_PHONE", properties={},
+            )
+        ]
+        graph = SimpleNamespace(nodes=nodes, edges=edges)
+        test_case = self
+
+        class _GraphService:
+            """Fake graph service recording node writes."""
+
+            def get_sketch_graph(self) -> Any:
+                """Return the fake post-run graph."""
+                return graph
+
+            def update_node(self, element_id: Any, updates: Any) -> None:
+                """Record one node write."""
+                test_case.node_writes.append((element_id, updates))
+
+        PR.create_graph_service = (  # type: ignore[attr-defined]
+            lambda sketch_id, enable_batching=False: _GraphService()
+        )
+        PR._llm_review = lambda facts: {  # type: ignore[attr-defined]
+            "inferences": [{
+                "kind": "identity", "summary": "Phone fits the subject.",
+                "confidence": 0.7, "evidence": "New HAS_PHONE edge.",
+                "people": ["Jane Doe"],
+            }],
+            "next_tools": [{
+                "enricher": "individual_to_photos", "target": "Jane Doe",
+                "reason": "Collect a verified photo.", "priority": 1,
+            }],
+            "notes": [{
+                "target": "Jane Doe", "text": "Employer Acme noted.",
+                "evidence": "TPS record",
+            }],
+            "property_updates": [{
+                "target": "Jane Doe", "field": "occupation",
+                "value": "Welder", "evidence": "TPS record",
+            }],
+        }
+        PR.create_enrichment_job_service = (  # type: ignore[attr-defined]
+            lambda session: SimpleNamespace(
+                merge_outcome=lambda job_id, payload: self.outcomes.append(
+                    (job_id, payload)
+                )
+            )
+        )
+        PR.create_audit_service = (  # type: ignore[attr-defined]
+            lambda session: SimpleNamespace(
+                record=lambda **kw: self.audits.append(kw)
+            )
+        )
+        PR.record_activity = (  # type: ignore[attr-defined]
+            lambda *a, **kw: self.activities.append((a, kw))
+        )
+
+        registry = types.ModuleType("flowsint_enrichers")
+        registry.ENRICHER_REGISTRY = SimpleNamespace(  # type: ignore[attr-defined]
+            list=lambda: [
+                {"name": "individual_to_tps"},
+                {"name": "individual_to_photos"},
+            ]
+        )
+        sys.modules["flowsint_enrichers"] = registry
+
+        analysis_svc = types.ModuleType(
+            "flowsint_core.core.services.analysis_service"
+        )
+        analysis_svc.create_analysis_service = (  # type: ignore[attr-defined]
+            lambda session: SimpleNamespace(
+                create=lambda **kw: (
+                    self.analyses_created.append(kw)
+                    or SimpleNamespace(id=uuid.uuid4())
+                )
+            )
+        )
+        sys.modules["flowsint_core.core.services.analysis_service"] = (
+            analysis_svc
+        )
+
+    def tearDown(self) -> None:
+        for name, value in self._saved.items():
+            setattr(PR, name, value)
+        if self._saved_enrichers is None:
+            sys.modules.pop("flowsint_enrichers", None)
+        else:
+            sys.modules["flowsint_enrichers"] = self._saved_enrichers
+        if self._saved_analysis_svc is None:
+            sys.modules.pop(
+                "flowsint_core.core.services.analysis_service", None
+            )
+        else:
+            sys.modules["flowsint_core.core.services.analysis_service"] = (
+                self._saved_analysis_svc
+            )
+
+    def test_run_creates_no_analysis_but_writes_everything_else(self) -> None:
+        job = SimpleNamespace(
+            id=uuid.uuid4(), sketch_id=uuid.uuid4(),
+            enricher_name="individual_to_tps",
+            target_node_uuids=["p1"], target_labels=["Jane Doe"],
+            created_by=uuid.uuid4(),
+        )
+        before = {
+            "p1": {
+                "full_name": "Jane Doe", "birth_date": "1974-05",
+                "investigation_role": "primary_subject",
+            }
+        }
+        after = {
+            "p1": {
+                "full_name": "Jane Doe", "birth_date": "1995-03",
+                "employer": "Acme",
+                "investigation_role": "primary_subject",
+            },
+            "ph1": {"number": "+18125550123"},
+        }
+        record = PR.review_enrichment_delta(
+            SimpleNamespace(get=lambda *a: None), job,
+            before, after, {}, {"e1": ("p1", "ph1", "HAS_PHONE")},
+        )
+
+        self.assertIsNotNone(record)
+        # No Analysis document, and the builder is gone for good.
+        self.assertEqual(self.analyses_created, [])
+        self.assertFalse(hasattr(PR, "_analysis_content"))
+        self.assertIs(record["analysis_created"], False)
+        self.assertIsNone(record["analysis_id"])
+
+        # Duty 1: person validation flags the wrong-person risk.
+        self.assertGreaterEqual(record["validation"]["flags_applied"], 1)
+        flag_kinds = {f["kind"] for f in record["validation"]["flags"]}
+        self.assertIn("birth_conflict", flag_kinds)
+        flagged = [
+            updates["nodeProperties"]
+            for _eid, updates in self.node_writes
+            if updates.get("nodeProperties", {}).get("attribution_status")
+            == "contradicted"
+        ]
+        self.assertTrue(flagged)
+
+        # Duty 2: notes + allowlisted property updates with provenance.
+        self.assertGreaterEqual(record["notes_written"], 2)
+        applied_fields = {u["field"] for u in record["property_updates"]}
+        self.assertIn("occupation", applied_fields)
+        self.assertIn("phones", applied_fields)
+        noted = [
+            updates for _eid, updates in self.node_writes
+            if "ai_notes" in updates.get("nodeProperties", {})
+        ]
+        self.assertTrue(noted)
+        provenanced = [
+            updates for _eid, updates in self.node_writes
+            if "ai_property_updates" in updates.get("nodeProperties", {})
+        ]
+        self.assertTrue(provenanced)
+
+        # Duty 3: next steps derived and persisted on the job outcome.
+        self.assertEqual(
+            [t["enricher"] for t in record["next_tools"]],
+            ["individual_to_photos"],
+        )
+        self.assertEqual(record["next_tools"][0]["phase"], 1)
+        self.assertEqual(len(self.outcomes), 1)
+        self.assertIs(self.outcomes[0][1]["ai_review"], record)
+
+        # Audit + Activity still record the review, analysis-free.
+        self.assertEqual(len(self.audits), 1)
+        self.assertEqual(self.audits[0]["action"], "enrichment.ai_review")
+        self.assertIs(self.audits[0]["details"]["analysis_created"], False)
+        self.assertEqual(len(self.activities), 1)
+        _args, activity_kw = self.activities[0]
+        self.assertIs(activity_kw["meta"]["analysis_created"], False)
+        self.assertGreaterEqual(activity_kw["meta"]["notes_written"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -883,8 +883,10 @@ def test_schemas_have_no_two_step_language_except_deletes() -> None:
         assert "approved=false" not in description
     for name in ("delete_nodes", "delete_relationships"):
         assert "TWO-STEP" in by_name[name]["description"]
-    # get_next_steps advertises actionable steps.
+    # get_next_steps advertises advisory steps (I6): executable
+    # when they fit the gap analysis, never a mechanical run list.
     assert "run_enrichers" in by_name["get_next_steps"]["description"]
+    assert "Advisory input, not an order" in by_name["get_next_steps"]["description"]
 
 
 def test_execute_dispatches_new_tools() -> None:
@@ -1424,3 +1426,82 @@ def test_search_nodes_tool_registered() -> None:
     raw = executor.execute("search_nodes", _json.dumps({"query": "Cosby"}))
     parsed = _json.loads(raw)
     assert parsed["total_matches"] == 1
+
+
+# --- I6: selection from current data ---------------------------------------
+
+
+def test_prompt_selects_from_current_data_not_next_steps() -> None:
+    """Prompt construction: gap-first selection, advisory steps (I6)."""
+    source = (ROOT / "docker" / "patches" / "chat_service.py").read_text()
+    assert "Select tools from current data" in source
+    assert "name the gaps" in source
+    assert "advisory input, not an order" in source
+    assert "selection rationale" in source
+    assert "depart from" in source and "stated reason" in source
+    # Mechanical defaults removed.
+    assert "then follow get_next_steps" not in source
+    assert "run the suggested people-search enrichers" not in source
+    assert "run those steps instead of only listing them" not in source
+    # Settled-pair absoluteness retained (H1).
+    assert "Settled pairs are absolute" in source
+
+
+def test_annotate_advisory_steps_filters_settled() -> None:
+    steps = [
+        {"id": "s1", "kind": "launch_enricher", "enricher": "individual_to_tps",
+         "node_uuid": "u1", "node_id": "n1", "title": "TPS"},
+        {"id": "s2", "kind": "launch_enricher", "enricher": "individual_to_mycase",
+         "node_uuid": "u1", "node_id": "n1", "title": "MyCase"},
+        {"id": "s3", "kind": "review_merge_candidates", "enricher": None,
+         "node_uuid": None, "title": "Merges"},
+    ]
+    executed = [{"enricher": "individual_to_tps", "target_uuid": "u1"}]
+    guidance = {
+        "individual_to_mycase": {
+            "purpose": "Search Indiana court records.",
+            "when_to_use": ["the person has any Indiana tie"],
+        },
+    }
+    actionable, settled = ct.annotate_advisory_steps(steps, executed, guidance)
+    assert [s["id"] for s in settled] == ["s1"]
+    assert settled[0]["settled"] is True
+    assert [s["id"] for s in actionable] == ["s2", "s3"]
+    assert actionable[0]["guidance_purpose"] == "Search Indiana court records."
+    assert "depart with a stated reason" in actionable[0]["selection_hint"]
+    assert all(s["advisory"] is True for s in actionable)
+
+
+def test_graph_summary_labels_steps_advisory() -> None:
+    graph = family_graph()
+    summary = ct.build_graph_summary(
+        graph["nds"], graph["rls"],
+        [{"kind": "launch_enricher", "title": "Run TPS on Jon Doe",
+          "enricher": "individual_to_tps"}],
+    )
+    assert "Advisory next steps" in summary
+    assert "not an order" in summary
+    assert "Top next steps" not in summary
+
+
+def test_create_primary_subject_candidates_not_run_list(monkeypatch) -> None:
+    executor = make_executor(family_graph())
+    monkeypatch.setattr(
+        executor, "_find_node_by_type_label", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        executor, "_add_graph_node",
+        lambda *a, **k: {"node_id": "n1", "uuid": "u1"},
+    )
+    monkeypatch.setattr(
+        executor, "set_investigation_role",
+        lambda *a, **k: {"investigation_role": "primary_subject",
+                         "enrichment_allowed": True},
+    )
+    result = executor.create_primary_subject(
+        "Jon Doe", place_of_residence="Terre Haute, IN"
+    )
+    assert result["candidate_enrichers"] == result["suggested_enrichers"]
+    assert "follow them" not in result["next_action"]
+    assert "guidance" in result["next_action"]
+    assert "advisory" in result["next_action"]

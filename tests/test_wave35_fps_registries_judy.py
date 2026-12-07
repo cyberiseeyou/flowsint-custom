@@ -411,8 +411,18 @@ class FpsEnricherTests(unittest.TestCase):
             "enrichers/individual/individual_to_fastpeoplesearch.py",
             [authorized_individual()], mock,
         )
-        self.assertEqual(enr.created_nodes, [])
-        self.assertEqual(enr.created_relationships, [])
+        # No fan-out: only the candidate-leads Document.
+        non_doc = [
+            n for n in enr.created_nodes
+            if type(n).__name__ != "Document"
+        ]
+        self.assertEqual(non_doc, [])
+        outcome = getattr(enr, "_job_outcome", None) or {}
+        self.assertEqual(outcome.get("status"), "incomplete")
+        self.assertTrue(all(
+            r.get("label") == "HAS_RECORD"
+            for r in enr.created_relationships
+        ))
 
 
 class RegistriesEnricherTests(unittest.TestCase):

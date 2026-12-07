@@ -872,6 +872,55 @@ class IndividualEnricherTests(unittest.TestCase):
                 ]
                 self.assertEqual(created_individuals, [])
 
+    def test_host_failure_ends_incomplete_not_silent_success(self) -> None:
+        """Host 5xx: source unchecked -> incomplete job outcome.
+
+        Regression (Track I live proof): TPS/ThatsThem jobs
+        closed succeeded with zero changes when the host lookup
+        failed or the gate found no match.
+        """
+        cases = (
+            ("enrichers/individual/individual_to_tps.py", "TPS"),
+            ("enrichers/individual/individual_to_thatsthem.py",
+             "That's Them"),
+            ("enrichers/individual/individual_to_anywho.py", "AnyWho"),
+            ("enrichers/individual/individual_to_ftn.py", "FTN"),
+        )
+        for path, label in cases:
+            with self.subTest(enricher=path):
+                mock = HostMock()
+                mock.mode = "http500"
+                enr = run_enricher(path, [authorized_individual()], mock)
+                outcome = getattr(enr, "_job_outcome", None) or {}
+                self.assertEqual(outcome.get("status"), "incomplete")
+                self.assertIn(label, outcome.get("sources_unchecked") or [])
+                self.assertIn("host lookup failed", outcome.get("reason", ""))
+
+    def test_gate_no_match_ends_incomplete(self) -> None:
+        """Gate verifies nobody: incomplete + leads, no fan-out."""
+        mock = HostMock()
+        original = HOST_RESPONSES["/trigger-thatsthem"]
+        HOST_RESPONSES["/trigger-thatsthem"] = {
+            "chosen": None,
+            "candidates": [],
+            "verification": {
+                "verified": False,
+                "ambiguous": False,
+                "leads": [],
+                "candidate_verdicts": [],
+            },
+        }
+        try:
+            enr = run_enricher(
+                "enrichers/individual/individual_to_thatsthem.py",
+                [authorized_individual()], mock,
+            )
+        finally:
+            HOST_RESPONSES["/trigger-thatsthem"] = original
+        outcome = getattr(enr, "_job_outcome", None) or {}
+        self.assertEqual(outcome.get("status"), "incomplete")
+        self.assertIn("That's Them", outcome.get("sources_checked") or [])
+
 
 class IdentifierEnricherTests(unittest.TestCase):
     def _run_phone_tps_with_graph(
@@ -1719,8 +1768,23 @@ class Wave2EnricherTests(unittest.TestCase):
         finally:
             HOST_RESPONSES["/trigger-anywho"] = original
         self.assertIn("/trigger-anywho", mock.calls)
-        self.assertEqual(enr.created_nodes, [])
-        self.assertEqual(enr.created_relationships, [])
+        # No fan-out: the only write is the candidate-leads
+        # Document (evidence), and the job ends incomplete.
+        non_doc = [
+            n for n in enr.created_nodes
+            if type(n).__name__ != "Document"
+        ]
+        self.assertEqual(non_doc, [])
+        self.assertEqual(
+            [type(n).__name__ for n in enr.created_nodes], ["Document"]
+        )
+        outcome = getattr(enr, "_job_outcome", None) or {}
+        self.assertEqual(outcome.get("status"), "incomplete")
+        # Only the leads-Document link may be written.
+        self.assertTrue(all(
+            r.get("label") == "HAS_RECORD"
+            for r in enr.created_relationships
+        ))
         self.assertIsNone(subject.age)
         # The host payload carried subject facts for the gate.
         self.assertIn("subject_facts", mock.payloads["/trigger-anywho"])
@@ -1803,8 +1867,19 @@ class Wave2EnricherTests(unittest.TestCase):
         finally:
             HOST_RESPONSES["/trigger-ftn"] = original
         self.assertIn("/trigger-ftn", mock.calls)
-        self.assertEqual(enr.created_nodes, [])
-        self.assertEqual(enr.created_relationships, [])
+        # No fan-out: only the candidate-leads Document is
+        # written, and the job ends incomplete.
+        non_doc = [
+            n for n in enr.created_nodes
+            if type(n).__name__ != "Document"
+        ]
+        self.assertEqual(non_doc, [])
+        outcome = getattr(enr, "_job_outcome", None) or {}
+        self.assertEqual(outcome.get("status"), "incomplete")
+        self.assertTrue(all(
+            r.get("label") == "HAS_RECORD"
+            for r in enr.created_relationships
+        ))
 
     def test_idcrawl_family_candidates_usernames(self) -> None:
         mock = HostMock()

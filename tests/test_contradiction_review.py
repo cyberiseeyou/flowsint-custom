@@ -73,6 +73,22 @@ def _install_stubs() -> types.ModuleType:
     audit.AuditService = type("AuditService", (), {})  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services.audit_service"] = audit
 
+    activity = types.ModuleType("flowsint_core.core.services.activity_service")
+    activity.RECORDS = []  # type: ignore[attr-defined]
+
+    def _record_activity(sketch_id: Any, kind: Any, actor: Any, title: Any,
+                         detail: Any = None, meta: Any = None,
+                         job_id: Any = None, status: Any = None) -> Any:
+        activity.RECORDS.append({  # type: ignore[attr-defined]
+            "sketch_id": sketch_id, "kind": kind, "actor": actor,
+            "title": title, "detail": detail, "meta": meta or {},
+            "job_id": job_id, "status": status,
+        })
+        return None
+
+    activity.record_activity = _record_activity  # type: ignore[attr-defined]
+    sys.modules["flowsint_core.core.services.activity_service"] = activity
+
     exceptions = types.ModuleType("flowsint_core.core.services.exceptions")
     exceptions.NotFoundError = type("NotFoundError", (Exception,), {})  # type: ignore[attr-defined]
     exceptions.ValidationError = type("ValidationError", (Exception,), {})  # type: ignore[attr-defined]
@@ -107,6 +123,22 @@ def _install_stubs() -> types.ModuleType:
     _load_module(
         "flowsint_core.core.services.enrichment_phasing",
         CORE / "services" / "enrichment_phasing.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.run_ledger",
+        CORE / "services" / "run_ledger.py",
+    )
+    _load_module(
+        "flowsint_core.core.custom_type_projection",
+        CORE / "custom_type_projection.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.name_normalization",
+        CORE / "services" / "name_normalization.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.marriage_linking",
+        CORE / "services" / "marriage_linking.py",
     )
     return _load_module(
         "flowsint_core.core.services.review_service",

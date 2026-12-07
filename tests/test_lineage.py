@@ -99,7 +99,8 @@ def _edge(eid, source, target, label="RELATED", source_tag=None, collected=None)
 
 
 def _job(jid, enricher, targets, started, completed, status="succeeded",
-         created=None, recorded=False, before=None, after=None):
+         created=None, recorded=False, before=None, after=None,
+         changed=None, outcome=None, error=None):
     return {
         "id": jid,
         "enricher": enricher,
@@ -111,10 +112,20 @@ def _job(jid, enricher, targets, started, completed, status="succeeded",
         "created_at": _dt(started),
         "nodes_before": before,
         "nodes_after": after,
-        "outcome": {},
+        "records_returned": None,
+        "error": error,
+        "outcome": outcome or {},
+        "outcome_reason": (outcome or {}).get("reason"),
+        "sources_checked": (outcome or {}).get("sources_checked") or [],
+        "sources_unchecked": (outcome or {}).get("sources_unchecked") or [],
+        "suggested_prerequisites": (
+            (outcome or {}).get("suggested_prerequisites") or []
+        ),
         "recorded": recorded,
         "created_node_ids": created or [],
         "created_edge_ids": [],
+        "changed_node_ids": changed or [],
+        "evidence_id": None,
     }
 
 
@@ -369,4 +380,212 @@ def test_multi_target_job_partitions_created_nodes():
     by_target = {r["target"]["uuid"]: r for r in runs}
     assert [n["uuid"] for n in by_target["r1"]["created_nodes"]] == ["c1"]
     assert [n["uuid"] for n in by_target["r2"]["created_nodes"]] == ["c2"]
-    assert tree[0]["runs_count"] == 1
+    # runs_count counts expanded run entries; jobs_count the jobs.
+    assert tree[0]["runs_count"] == 2
+    assert tree[0]["jobs_count"] == 1
+    assert tree[0]["settled_pairs"] == 2
+
+
+def _multi_level_graph():
+    """Primary -> TPS creates phone + record doc -> phone run
+    creates a location; a reconstructed MyCase run adds a case."""
+    nodes = [
+        _node("primary", "Jane Doe", collected="2026-12-02T10:00:00Z",
+              props={"investigation_role": "primary_subject"}),
+        _node("phone", "812-555-0100", "phone", source="truepeoplesearch",
+              collected="2026-12-02T10:05:00Z"),
+        _node("record", "TPS search record: Jane Doe", "document",
+              source="truepeoplesearch", collected="2026-12-02T10:05:00Z",
+              props={"doc_type": "People Search Record"}),
+        _node("loc", "Terre Haute, IN", "location", source="carrier_lookup",
+              collected="2026-12-02T10:10:00Z"),
+        _node("case1", "84D01-2209-DN-005902", "courtcase",
+              source="indiana_mycase", collected="2026-12-02T10:21:00Z"),
+    ]
+    edges = [
+        _edge("e1", "primary", "phone", "HAS_PHONE", "truepeoplesearch",
+              "2026-12-02T10:05:00Z"),
+        _edge("e2", "primary", "record", "HAS_RECORD", "truepeoplesearch",
+              "2026-12-02T10:05:00Z"),
+        _edge("e3", "phone", "loc", "LOCATED_AT", "carrier_lookup",
+              "2026-12-02T10:10:00Z"),
+        _edge("e4", "primary", "case1", "INVOLVED_IN", "indiana_mycase",
+              "2026-12-02T10:21:00Z"),
+    ]
+    jobs = [
+        _job("job-tps", "individual_to_tps", ["primary"],
+             "2026-12-02T10:04:00Z", "2026-12-02T10:06:00Z",
+             created=["phone", "record"], changed=["primary"],
+             recorded=True, before=1, after=3),
+        _job("job-phone", "phone_to_validator", ["phone"],
+             "2026-12-02T10:09:00Z", "2026-12-02T10:11:00Z",
+             status="incomplete", created=["loc"], changed=["phone"],
+             recorded=True, before=3, after=4,
+             outcome={
+                 "status": "incomplete",
+                 "reason": "carrier lookup unavailable",
+                 "sources_checked": ["thisnumber"],
+                 "sources_unchecked": [
+                     {"source": "carrier", "reason": "no key configured"}
+                 ],
+             }),
+        _job("job-mycase", "individual_to_mycase", ["primary"],
+             "2026-12-02T10:20:00Z", "2026-12-02T10:22:00Z",
+             before=4, after=5),
+        _job("job-update", "individual_to_thatsthem", ["primary"],
+             "2026-12-02T10:30:00Z", "2026-12-02T10:31:00Z",
+             created=[], changed=["primary"], recorded=True,
+             before=5, after=5),
+    ]
+    return nodes, edges, jobs
+
+
+def test_multi_level_tree_settled_updated_and_evidence():
+    nodes, edges, jobs = _multi_level_graph()
+    lineage = compute_lineage(nodes, edges, jobs, ["primary"])
+    entries = lineage["nodes"]
+    assert entries["phone"]["depth"] == 1
+    assert entries["record"]["depth"] == 1
+    assert entries["loc"]["parent_uuid"] == "phone"
+    assert entries["loc"]["depth"] == 2
+    assert entries["case1"]["basis"] == "reconstructed"
+
+    tree = build_enricher_tree(
+        jobs, lineage, nodes, edges,
+        evidence_by_job={"job-tps": "ev-tps", "job-phone": "ev-phone"},
+    )
+    by_name = {g["enricher"]: g for g in tree}
+    tps_run = by_name["individual_to_tps"]["runs"][0]
+    assert tps_run["created_count"] == 1
+    assert tps_run["record_documents"] == 1
+    assert [n["uuid"] for n in tps_run["updated_nodes"]] == ["primary"]
+    assert tps_run["updated_count"] == 1
+    assert tps_run["state"] == "executed"
+    assert tps_run["last_status"] == "succeeded"
+    assert tps_run["retryable"] is False
+    assert tps_run["run_count"] == 1
+    assert tps_run["is_latest"] is True
+    assert tps_run["evidence_id"] == "ev-tps"
+    assert tps_run["canonical_target_uuid"] == "primary"
+
+    phone_run = by_name["phone_to_validator"]["runs"][0]
+    assert [n["uuid"] for n in phone_run["created_nodes"]] == ["loc"]
+    assert [n["uuid"] for n in phone_run["updated_nodes"]] == ["phone"]
+    assert phone_run["status"] == "incomplete"
+    assert phone_run["outcome_reason"] == "carrier lookup unavailable"
+    assert phone_run["sources_unchecked"] == [
+        {"source": "carrier", "reason": "no key configured"}
+    ]
+    assert phone_run["evidence_id"] == "ev-phone"
+
+    # Update-only run: visible through updated_nodes, not a no-op.
+    update_run = by_name["individual_to_thatsthem"]["runs"][0]
+    assert update_run["created_count"] == 0
+    assert update_run["updated_count"] == 1
+    assert by_name["individual_to_thatsthem"]["total_updated"] == 1
+
+
+def test_settled_pair_run_count_and_retryable():
+    nodes, edges, _jobs = _multi_level_graph()
+    jobs = [
+        _job("job-fail", "individual_to_tps", ["primary"],
+             "2026-12-02T10:04:00Z", "2026-12-02T10:05:00Z",
+             status="failed", created=[], changed=[], recorded=True,
+             error="chrome exploded"),
+        _job("job-retry", "individual_to_tps", ["primary"],
+             "2026-12-02T11:04:00Z", "2026-12-02T11:06:00Z",
+             status="succeeded", created=["phone"], recorded=True),
+        _job("job-hibp-fail", "email_to_hibp", ["primary"],
+             "2026-12-02T12:00:00Z", "2026-12-02T12:01:00Z",
+             status="failed", created=[], recorded=True,
+             error="rate limited"),
+    ]
+    lineage = compute_lineage(nodes, edges, jobs, ["primary"])
+    tree = build_enricher_tree(jobs, lineage, nodes, edges)
+    by_name = {g["enricher"]: g for g in tree}
+    tps_runs = {r["job_id"]: r for r in by_name["individual_to_tps"]["runs"]}
+    assert tps_runs["job-fail"]["run_count"] == 2
+    assert tps_runs["job-fail"]["is_latest"] is False
+    assert tps_runs["job-retry"]["is_latest"] is True
+    assert tps_runs["job-retry"]["retryable"] is False
+    # Latest job succeeded, so the pair is not retryable.
+    assert by_name["individual_to_tps"]["retryable_pairs"] == 0
+    assert by_name["individual_to_tps"]["settled_pairs"] == 1
+    hibp_run = by_name["email_to_hibp"]["runs"][0]
+    assert hibp_run["retryable"] is True
+    assert hibp_run["error"] == "rate limited"
+    assert by_name["email_to_hibp"]["retryable_pairs"] == 1
+
+
+def test_merged_target_canonicalizes_to_survivor():
+    nodes = [
+        _node("survivor", "Jane Doe", collected="2026-12-02T10:00:00Z",
+              props={
+                  "investigation_role": "primary_subject",
+                  "merged_from": [{"uuid": "dup-uuid"}],
+              }),
+        _node("breach", "Breach: Example", "breach", source="hibp",
+              collected="2026-12-02T10:05:00Z"),
+    ]
+    edges = [
+        _edge("e1", "survivor", "breach", "FOUND_IN_BREACH", "hibp",
+              "2026-12-02T10:05:00Z"),
+    ]
+    jobs = [
+        _job("job-hibp", "email_to_hibp", ["dup-uuid"],
+             "2026-12-02T10:04:00Z", "2026-12-02T10:06:00Z",
+             created=["breach"], recorded=True),
+    ]
+    lineage = compute_lineage(nodes, edges, jobs, ["survivor"])
+    assert lineage["nodes"]["breach"]["parent_uuid"] == "survivor"
+    tree = build_enricher_tree(jobs, lineage, nodes, edges)
+    run = tree[0]["runs"][0]
+    assert run["canonical_target_uuid"] == "survivor"
+    assert run["target"]["uuid"] == "survivor"
+    assert [n["uuid"] for n in run["created_nodes"]] == ["breach"]
+
+
+def test_bfs_fallback_attributes_to_parent_job():
+    nodes = [
+        _node("root", "Root", collected="2026-12-02T10:00:00Z",
+              props={"investigation_role": "primary_subject"}),
+        _node("a", "A", source="truepeoplesearch",
+              collected="2026-12-02T10:05:00Z"),
+        # Collected long after the job window (reconstruction
+        # tiers skip it) but carries the enricher's source tag.
+        _node("b", "B", source="truepeoplesearch",
+              collected="2026-12-02T18:00:00Z"),
+    ]
+    edges = [
+        _edge("e1", "root", "a", source_tag="truepeoplesearch",
+              collected="2026-12-02T10:05:00Z"),
+        _edge("e2", "a", "b", source_tag="truepeoplesearch",
+              collected="2026-12-02T18:00:00Z"),
+    ]
+    jobs = [
+        _job("job-tps", "individual_to_tps", ["root"],
+             "2026-12-02T10:04:00Z", "2026-12-02T10:06:00Z",
+             created=["a"], recorded=True),
+    ]
+    lineage = compute_lineage(nodes, edges, jobs, ["root"])
+    assert lineage["nodes"]["b"]["basis"] == "bfs"
+    assert lineage["nodes"]["b"]["via_job_id"] == "job-tps"
+    tree = build_enricher_tree(jobs, lineage, nodes, edges)
+    created = [n["uuid"] for n in tree[0]["runs"][0]["created_nodes"]]
+    assert created == ["a", "b"]
+
+
+def test_deep_chain_depths_are_iterative():
+    depth_target = 3000
+    nodes = [
+        _node("n0", "Root", collected="2026-12-02T10:00:00Z",
+              props={"investigation_role": "primary_subject"}),
+    ]
+    edges = []
+    for index in range(1, depth_target + 1):
+        nodes.append(_node(f"n{index}", f"Node {index}",
+                           collected="2026-12-02T10:00:00Z"))
+        edges.append(_edge(f"e{index}", f"n{index - 1}", f"n{index}"))
+    lineage = compute_lineage(nodes, edges, [], ["n0"])
+    assert lineage["nodes"][f"n{depth_target}"]["depth"] == depth_target
+    assert lineage["stats"]["max_depth"] == depth_target

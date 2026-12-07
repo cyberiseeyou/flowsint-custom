@@ -292,6 +292,11 @@ class EmailRepParseTests(unittest.TestCase):
             common.provenance = lambda source: {}
             common.set_node_prop = lambda node, key, value: node
             common.stamp = lambda node, source=None: node
+            # Track I1 source-URL helpers (parse/fetch tests do
+            # not exercise them).
+            common.attach_record_url = lambda *a, **k: False
+            common.direct_url_for = lambda *a, **k: None
+            common.mark_url_suspect = lambda *a, **k: None
             spec = importlib.util.spec_from_file_location(
                 "email_to_emailrep_under_test",
                 ROOT / "enrichers" / "email" / "email_to_emailrep.py",

@@ -474,3 +474,143 @@ class LaunchPermissionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PersonDossierParityTests(unittest.TestCase):
+    """I6: PERSON notes emit the canonical dossier structure."""
+
+    def test_person_note_canonical_sections_in_order(self) -> None:
+        files, _ = _build()
+        _fm, body = files[
+            "02-Entities/Persons/PERSON - Britney Marie Labaume (aaaa1111).md"
+        ]
+        positions = []
+        for heading in export.PERSON_DOSSIER_SECTIONS:
+            marker = f"## {heading}\n"
+            self.assertIn(marker, body, f"missing section {heading}")
+            positions.append(body.index(marker))
+        self.assertEqual(positions, sorted(positions))
+        # Address line carries period, Admiralty grade, confidence.
+        addresses = body.split("## Addresses")[1].split("## Phones")[0]
+        self.assertIn("[[ADDR - 403 W Logan St, Brazil, IN, 47834]]", addresses)
+        self.assertIn("Admiralty B2", addresses)
+        self.assertIn("confidence high", addresses)
+        self.assertIn("Chronological", addresses)
+        # Court + phone sections populated from edges.
+        self.assertIn("[[PHONE - (812) 691-4605]]", body.split("## Phones")[1].split("## Emails")[0])
+        self.assertIn("11D01-2401-CC-000001", body.split("## Court Records")[1].split("## Public Records")[0])
+        # New example sections render explicit-empty when unpopulated.
+        self.assertIn(
+            "None recorded in graph.",
+            body.split("## Public Records")[1].split("## Owned Assets")[0],
+        )
+        self.assertIn(
+            "None recorded in graph.",
+            body.split("## Owned Assets")[1].split("## Social Media")[0],
+        )
+        # Photo renders under Visual Identification with its URL.
+        visual = body.split("## Visual Identification")[1].split("## Timeline")[0]
+        self.assertIn("https://example.test/britney.jpg", visual)
+        self.assertIn("![Britney Marie Labaume](https://example.test/britney.jpg)", visual)
+        # Notes subsections render in example order.
+        notes = body.split("## Notes")[1].split("## Excluded Hypotheses")[0]
+        positions = [notes.index(f"### {label}") for label in export.NOTES_SUBSECTIONS]
+        self.assertEqual(positions, sorted(positions))
+        # Investigation Path + append-only Update section render.
+        path_block = body.split("## Investigation Path")[1].split("## Sources")[0]
+        self.assertIn("source/truepeoplesearch", path_block)
+        self.assertIn("## Update 2026-12-02 15:00", body)
+        self.assertLess(body.index("## Fact Index"), body.index("## Update 2026-12-02 15:00"))
+        # Pending OSINT names real gaps (no email/social in fixture).
+        pending = body.split("## Pending OSINT")[1].split("## Sources")[0]
+        self.assertIn("Gap: no email", pending)
+        # Fact Index + confidence assessment render.
+        self.assertIn("[F001]", body.split("## Fact Index")[1])
+        self.assertIn("Overall:", body.split("## Confidence Assessment")[1].split("## Fact Index")[0])
+        # Verification section present with identity-verification row.
+        self.assertIn("Identity verification", body.split("## Verification / Validation")[1].split("## Excluded")[0])
+
+    def test_person_sections_mirror_dossier_contract(self) -> None:
+        self.assertEqual(
+            export.PERSON_DOSSIER_SECTIONS[0], "Summary"
+        )
+        self.assertEqual(export.PERSON_DOSSIER_SECTIONS[-1], "Fact Index")
+        self.assertEqual(len(export.PERSON_DOSSIER_SECTIONS), 24)
+
+    def test_person_frontmatter_kinship_and_assets(self) -> None:
+        nodes = [
+            _node("p1", "individual", "11111111-0000-0000-0000-000000000001",
+                  full_name="Jon Doe", middle_name="Quincy", age=35,
+                  investigation_role="primary_subject",
+                  source="truepeoplesearch",
+                  collected_at="2026-12-01T10:00:00Z"),
+            _node("p2", "individual", "22222222-0000-0000-0000-000000000002",
+                  full_name="Jane Doe", source="obituary",
+                  collected_at="2026-12-01T10:00:00Z"),
+            _node("p3", "individual", "33333333-0000-0000-0000-000000000003",
+                  full_name="Kid Doe", source="obituary",
+                  collected_at="2026-12-01T10:00:00Z"),
+            _node("p4", "vehicle", "44444444-0000-0000-0000-000000000004",
+                  title="2012 GMC Acadia", make="GMC", model="Acadia",
+                  source="records", collected_at="2026-12-01T10:00:00Z"),
+            _node("p5", "username", "55555555-0000-0000-0000-000000000005",
+                  value="jondoe", platform="GitHub", source="sherlock",
+                  collected_at="2026-12-01T10:00:00Z"),
+        ]
+        edges = [
+            {"id": "x1", "uuid": "edge-x1", "source": "p2", "target": "p1",
+             "label": "PARENT_OF", "properties": {"relationship_basis": "mother"}},
+            {"id": "x2", "uuid": "edge-x2", "source": "p1", "target": "p3",
+             "label": "PARENT_OF", "properties": {}},
+            {"id": "x3", "uuid": "edge-x3", "source": "p1", "target": "p4",
+             "label": "OWNS", "properties": {}},
+            {"id": "x4", "uuid": "edge-x4", "source": "p1", "target": "p5",
+             "label": "HAS_USERNAME", "properties": {}},
+        ]
+        files, _summary = export.build_export_files(
+            nodes=nodes, edges=edges, observations_by_uuid={},
+            classifications={},
+            subjects=[{"node_uuid": "11111111-0000-0000-0000-000000000001",
+                       "node_label": "Jon Doe", "role": "primary_subject"}],
+            sketch_name="Kinship Sketch", investigation_name="Kinship",
+            exported_at="2026-12-02T15:00:00+00:00",
+            pending_merge_candidates=0, contradictions=0,
+        )
+        frontmatter, body = files["02-Entities/Persons/PERSON - Jon Doe.md"]
+        self.assertEqual(frontmatter["middle_name"], "Quincy")
+        self.assertEqual(frontmatter["dob_range"], "1990-1991")
+        self.assertIn("[[PERSON - Jane Doe]]", frontmatter["parents"])
+        self.assertIn("[[PERSON - Kid Doe]]", frontmatter["children"])
+        assets = body.split("## Owned Assets")[1].split("## Social Media")[0]
+        self.assertIn("2012 GMC Acadia", assets)
+        accounts = body.split("## Known Accounts")[1].split("## Visual Identification")[0]
+        self.assertIn("jondoe", accounts)
+
+    def test_reexport_preserves_update_sections(self) -> None:
+        import tempfile
+
+        files, _ = _build()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "vault"
+            export.write_export_directory(files, target)
+            note = target / "02-Entities/Persons/PERSON - Britney Marie Labaume (aaaa1111).md"
+            first_text = note.read_text(encoding="utf-8")
+            self.assertEqual(first_text.count("## Update 2026-12-02 15:00"), 1)
+            # Second export at a later timestamp.
+            nodes, edges, observations, classifications, subjects = _graph()
+            files2, _ = export.build_export_files(
+                nodes=nodes, edges=edges,
+                observations_by_uuid=observations,
+                classifications=classifications, subjects=subjects,
+                sketch_name="Britney Dash", investigation_name="Labaume",
+                exported_at="2026-12-03T09:00:00+00:00",
+                pending_merge_candidates=1, contradictions=2,
+            )
+            export.write_export_directory(files2, target)
+            after = note.read_text(encoding="utf-8")
+            self.assertEqual(after.count("## Update 2026-12-02 15:00"), 1)
+            self.assertEqual(after.count("## Update 2026-12-03 09:00"), 1)
+            self.assertLess(
+                after.index("## Update 2026-12-02 15:00"),
+                after.index("## Update 2026-12-03 09:00"),
+            )

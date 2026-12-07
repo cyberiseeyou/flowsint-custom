@@ -130,6 +130,14 @@ def _install_stubs() -> types.ModuleType:
         "flowsint_core.core.custom_type_projection",
         CORE / "custom_type_projection.py",
     )
+    _load_module(
+        "flowsint_core.core.services.name_normalization",
+        CORE / "services" / "name_normalization.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.marriage_linking",
+        CORE / "services" / "marriage_linking.py",
+    )
     return _load_module(
         "flowsint_core.core.services.review_service",
         CORE / "services" / "review_service.py",

@@ -150,11 +150,11 @@ def _install_stubs_inner() -> types.ModuleType:
 scs = _install_stubs()
 # _install_stubs restores sys.modules; reload graph types for
 # direct use by the fakes below.
-graph_types = sys.modules.get("flowsint_core.core.graph.types") or (
-    _load_module(
+graph_types = sys.modules.get("flowsint_core.core.graph.types")
+if graph_types is None or not hasattr(graph_types, "GraphNode"):
+    graph_types = _load_module(
         "flowsint_core.core.graph.types", CORE / "graph" / "types.py"
     )
-)
 GraphNode = graph_types.GraphNode
 GraphEdge = graph_types.GraphEdge
 GraphData = graph_types.GraphData
@@ -613,6 +613,173 @@ class ExportTests(unittest.TestCase):
             )
         )
         self.assertEqual(len(rel_rows), 2)
+
+
+# ---------------------------------------------------------------------------
+# Track I4: dedup_partials + resync_properties commands
+# ---------------------------------------------------------------------------
+
+def _load_i4_modules() -> None:
+    """Register partial_identifiers + I4 core services for commands."""
+    pkg = types.ModuleType("flowsint_enrichers")
+    pkg.__path__ = []
+    sys.modules.setdefault("flowsint_enrichers", pkg)
+    _load_module(
+        "flowsint_enrichers.partial_identifiers",
+        ROOT / "enrichers" / "partial_identifiers.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.property_sync",
+        CORE / "services" / "property_sync.py",
+    )
+    _load_module(
+        "flowsint_core.core.services.partial_reconciliation",
+        CORE / "services" / "partial_reconciliation.py",
+    )
+
+
+_load_i4_modules()
+
+
+class _WritableFakeGraph:
+    """Writable graph-service double over real GraphNode objects."""
+
+    def __init__(self, graph: Any) -> None:
+        self._nodes = {n.id: n for n in graph.nodes}
+        self._edges = list(graph.edges)
+        self.deleted: set = set()
+        self.update_calls: List[Any] = []
+        self._seq = 0
+
+    def get_sketch_graph(self) -> Any:
+        nodes = [n for n in self._nodes.values() if n.id not in self.deleted]
+        edges = [
+            e for e in self._edges
+            if e.source not in self.deleted and e.target not in self.deleted
+        ]
+        return GraphData(nodes=nodes, edges=edges)
+
+    def update_node(self, element_id: str, updates: Dict[str, Any]) -> None:
+        self.update_calls.append((element_id, updates))
+        node = self._nodes[element_id]
+        props = dict(node.nodeProperties or {})
+        props.update(updates.get("nodeProperties") or {})
+        node.nodeProperties = props
+        if updates.get("nodeLabel"):
+            node.nodeLabel = updates["nodeLabel"]
+
+    def create_relationship_by_element_id(
+        self, from_element_id: str, to_element_id: str,
+        rel_label: str, properties: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self._seq += 1
+        edge = GraphEdge(
+            id=f"e-new-{self._seq}", uuid=str(uuid.uuid4()),
+            source=from_element_id, target=to_element_id,
+            label=rel_label, properties=properties or {},
+        )
+        self._edges.append(edge)
+        return {"id": edge.id, "uuid": edge.uuid}
+
+    def update_relationship(
+        self, element_id: str, properties: Dict[str, Any]
+    ) -> None:
+        for edge in self._edges:
+            if edge.id == element_id:
+                edge.properties = dict(properties)
+
+    def delete_nodes(self, element_ids: List[str]) -> int:
+        count = 0
+        for nid in element_ids:
+            if nid not in self.deleted:
+                self.deleted.add(nid)
+                count += 1
+        return count
+
+
+def _i4_graph() -> Any:
+    """Farrah + full/partial 1501 locations + duplicate phones."""
+    person = _node(
+        "p1", "individual", "Farrah Johnson",
+        {"full_name": "Farrah Johnson", "phones": [], "emails": [],
+         "aliases": []},
+        node_uuid="uuid-farrah",
+    )
+    full = _node(
+        "l-full", "location", "1501 5th Ave, Terre Haute, IN 47805",
+        {"address": "1501 5th Ave", "city": "Terre Haute", "state": "IN",
+         "zip": "47805", "country": "US"},
+        node_uuid="uuid-loc-full",
+    )
+    partial = _node(
+        "l-part", "location", "1501 xxx xxx, Terre Haute",
+        {"address": "1501 xxx xxx", "city": "Terre Haute", "state": "IN",
+         "zip": "", "country": "US", "address_partial": True},
+        node_uuid="uuid-loc-part",
+    )
+    phone_a = _node("ph1", "phone", "8122978184",
+                    {"number": "8122978184"}, node_uuid="uuid-ph1")
+    phone_b = _node("ph2", "phone", "(812) 297-8184",
+                    {"number": "(812) 297-8184"}, node_uuid="uuid-ph2")
+    edges = [
+        _edge("p1", "l-full", "LIVES_AT"),
+        _edge("p1", "l-part", "LIVES_AT"),
+        _edge("p1", "ph1", "HAS_PHONE"),
+        _edge("p1", "ph2", "HAS_PHONE"),
+    ]
+    return GraphData(
+        nodes=[person, full, partial, phone_a, phone_b], edges=edges
+    )
+
+
+def _i4_service(fake: _WritableFakeGraph) -> Any:
+    """SketchCommandsService wired to the writable fake graph."""
+    return _make_service(
+        fake.get_sketch_graph(),
+        graph_service_factory=lambda **_kw: fake,
+    )
+
+
+class DedupPartialsCommandTests(unittest.TestCase):
+    """dedup_partials dry-run/apply + resync_properties (Track I4)."""
+
+    def test_dedup_dry_run_writes_nothing(self) -> None:
+        fake = _WritableFakeGraph(_i4_graph())
+        service = _i4_service(fake)
+        summary = service.dedup_partials(SKETCH_ID, USER_ID, dry_run=True)
+        self.assertTrue(summary["dry_run"])
+        self.assertGreaterEqual(summary["actions_planned"], 2)
+        self.assertEqual(fake.deleted, set())
+        self.assertEqual(fake.update_calls, [])
+        titles = [r["title"] for r in service._activity_rows]
+        self.assertTrue(any("dry run" in t for t in titles))
+
+    def test_dedup_apply_merges_and_resyncs(self) -> None:
+        fake = _WritableFakeGraph(_i4_graph())
+        service = _i4_service(fake)
+        summary = service.dedup_partials(SKETCH_ID, USER_ID, dry_run=False)
+        self.assertFalse(summary["dry_run"])
+        self.assertGreaterEqual(summary["actions_applied"], 2)
+        self.assertIn("merge_location_node", summary["actions_by_kind"])
+        self.assertIn("merge_phone_node", summary["actions_by_kind"])
+        self.assertIn("l-part", fake.deleted)
+        person = fake._nodes["p1"].nodeProperties
+        self.assertEqual(person["current_address"]["address"], "1501 5th Ave")
+        self.assertEqual(person["phones"], ["8122978184"])
+        evidence = json.loads(
+            fake._nodes["l-full"].nodeProperties["address_evidence"]
+        )
+        self.assertTrue(evidence)
+
+    def test_resync_properties_without_merging(self) -> None:
+        fake = _WritableFakeGraph(_i4_graph())
+        service = _i4_service(fake)
+        summary = service.resync_properties(SKETCH_ID, USER_ID)
+        self.assertGreaterEqual(summary["people_changed"], 1)
+        self.assertEqual(fake.deleted, set())  # resync never merges
+        person = fake._nodes["p1"].nodeProperties
+        self.assertEqual(person["phones"], ["8122978184"])
+        self.assertEqual(person["current_address"]["address"], "1501 5th Ave")
 
 
 if __name__ == "__main__":

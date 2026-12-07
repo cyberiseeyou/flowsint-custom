@@ -7,3 +7,4 @@ flowsint-app/src/components/tutorial/tutorial-provider.tsx
 flowsint-app/src/components/tutorial/tutorial-steps.ts
 flowsint-app/src/components/tutorial/use-tutorial.ts
 flowsint-app/src/routes/_auth.dashboard.tools.tsx
+flowsint-app/src/components/layout/sidebar.tsx

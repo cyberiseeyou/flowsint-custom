@@ -365,7 +365,7 @@ def test_collect_facts_sections(ag):
     timeline = facts["timeline"]
     assert timeline[0]["date"] == "1963-05-01"  # Jane born first
     assert any("Jon Doe born" in e["event"] for e in timeline)
-    assert any(e["date"] == "2009" for e in timeline)
+    assert any(e["date"].startswith("2009") for e in timeline)
     assert any("Document collected" in e["event"] for e in timeline)
 
     open_q = facts["open_questions"]
@@ -475,6 +475,223 @@ def test_default_title(ag):
         ag.default_title("", "", now)
         == "AI Analysis — Untitled sketch — 2026-12-01 10:30"
     )
+
+
+# --- Timeline context --------------------------------------------------------
+
+
+def _person(node_id, name, role=None, birth=None, **props):
+    """Build an Individual node dict for timeline tests."""
+    properties = dict(props)
+    if role:
+        properties["investigation_role"] = role
+    if birth:
+        properties["birth_date"] = birth
+    return {
+        "id": node_id,
+        "uuid": f"u-{node_id}",
+        "nodeType": "Individual",
+        "nodeLabel": name,
+        "nodeProperties": properties,
+    }
+
+
+def _edge(edge_id, source, target, label, properties=None):
+    """Build an edge dict for timeline tests."""
+    return {
+        "id": edge_id,
+        "source": source,
+        "target": target,
+        "label": label,
+        "properties": properties or {},
+    }
+
+
+def _birth_event(timeline, name):
+    """Return the birth event text for a person, or None."""
+    for event in timeline:
+        if event["event"].startswith(f"{name} born"):
+            return event["event"]
+    return None
+
+
+def test_timeline_primary_subject_birth_wording(ag):
+    nodes = [_person("p1", "Britney Labaume", "primary_subject", "2001-12-05")]
+    timeline = ag.build_timeline(nodes, [])
+    event = _birth_event(timeline, "Britney Labaume")
+    assert event is not None
+    assert "(primary subject)" in event
+    assert "anchors identity verification and record matching" in event
+    assert "bounds when the subject's records can exist" in event
+
+
+def test_timeline_family_parent_of_with_age_gap(ag):
+    nodes = [
+        _person("p1", "Britney Labaume", "primary_subject", "2001-12-05"),
+        _person("p2", "Roberta Labaume", "family_member", "1969-09-10"),
+    ]
+    edges = [_edge("e1", "p2", "p1", "PARENT_OF")]
+    timeline = ag.build_timeline(nodes, edges)
+    event = _birth_event(timeline, "Roberta Labaume")
+    assert event is not None
+    assert "family member" in event
+    assert "parent of Britney Labaume" in event
+    assert "32 years older than Britney Labaume — parent generation" in event
+    assert "establishes generation and relationship plausibility" in event
+    assert "mother of" not in event.lower()
+
+
+def test_timeline_age_gap_never_asserts_parenthood(ag):
+    # Family member 32 years older, but no stated parent edge: the
+    # wording may say "parent generation", never "parent of".
+    nodes = [
+        _person("p1", "Britney Labaume", "primary_subject", "2001-12-05"),
+        _person("p2", "Roberta Labaume", "family_member", "1969-09-10"),
+    ]
+    timeline = ag.build_timeline(nodes, [])
+    event = _birth_event(timeline, "Roberta Labaume")
+    assert event is not None
+    assert "parent generation" in event
+    assert "parent of" not in event
+    assert "mother" not in event.lower()
+
+
+def test_timeline_unconnected_associate_omitted(ag):
+    nodes = [
+        _person("p1", "Britney Labaume", "primary_subject", "2001-12-05"),
+        _person("p2", "Random Associate", "associate", "1980-01-01"),
+        {
+            "id": "loc1",
+            "uuid": "u-loc1",
+            "nodeType": "Location",
+            "nodeLabel": "1 Nowhere Rd",
+            "nodeProperties": {"year_from": 2015},
+        },
+    ]
+    edges = [_edge("e1", "p2", "loc1", "LIVED_AT")]
+    timeline = ag.build_timeline(nodes, edges)
+    assert _birth_event(timeline, "Random Associate") is None
+    assert all("Random Associate" not in e["event"] for e in timeline)
+    assert _birth_event(timeline, "Britney Labaume") is not None
+
+
+def test_timeline_associate_sharing_phone_included(ag):
+    nodes = [
+        _person(
+            "p1", "Britney Labaume", "primary_subject", "2001-12-05",
+            phones=["8125550100"],
+        ),
+        _person(
+            "p2", "Phone Sharer", "associate", "1995-03-03",
+            phones=["+1 (812) 555-0100"],
+        ),
+    ]
+    timeline = ag.build_timeline(nodes, [])
+    event = _birth_event(timeline, "Phone Sharer")
+    assert event is not None
+    assert "associate" in event
+    assert "shares a phone number with Britney Labaume" in event
+    assert "6 years older than Britney Labaume — same generation" in event
+    assert "identity disambiguation" in event
+    assert "parent of" not in event
+
+
+def test_timeline_related_to_stated_relative(ag):
+    nodes = [
+        _person("p1", "Britney Labaume", "primary_subject", "2001-12-05"),
+        _person("p2", "Distant Cousin", "related_person", "1999-06-15"),
+    ]
+    edges = [
+        _edge(
+            "e1", "p2", "p1", "RELATED_TO",
+            {"relationship_basis": "people-search possible relative"},
+        )
+    ]
+    timeline = ag.build_timeline(nodes, edges)
+    event = _birth_event(timeline, "Distant Cousin")
+    assert event is not None
+    assert "related person" in event
+    assert "stated relative of Britney Labaume" in event
+    assert "recorded basis: people-search possible relative" in event
+
+
+def test_timeline_address_event_relationship_context(ag):
+    nodes = [
+        _person("p1", "Britney Labaume", "primary_subject", "2001-12-05"),
+        _person("p2", "Roberta Labaume", "family_member", "1969-09-10"),
+        {
+            "id": "loc1",
+            "uuid": "u-loc1",
+            "nodeType": "Location",
+            "nodeLabel": "E Oak St, Brazil, IN",
+            "nodeProperties": {"year_from": 2019, "year_to": 2021},
+        },
+    ]
+    edges = [
+        _edge("e1", "p2", "p1", "PARENT_OF"),
+        _edge("e2", "p2", "loc1", "LIVED_AT"),
+    ]
+    timeline = ag.build_timeline(nodes, edges)
+    address_events = [e for e in timeline if "recorded at" in e["event"]]
+    assert len(address_events) == 1
+    assert address_events[0]["event"].startswith(
+        "Roberta Labaume (family member; parent of Britney Labaume) "
+        "recorded at E Oak St, Brazil, IN"
+    )
+    assert "(2019–2021)" in address_events[0]["event"]
+
+
+def test_timeline_court_and_document_linked_subject(ag):
+    nodes = [
+        _person("p1", "Britney Labaume", "primary_subject", "2001-12-05"),
+        {
+            "id": "c1",
+            "uuid": "u-c1",
+            "nodeType": "CourtCase",
+            "nodeLabel": "Case 11D01-2401-CC-000001",
+            "nodeProperties": {"filing_date": "2024-01-15"},
+        },
+        {
+            "id": "d1",
+            "uuid": "u-d1",
+            "nodeType": "Document",
+            "nodeLabel": "Marriage license record",
+            "nodeProperties": {"document_date": "2020-05-01"},
+        },
+    ]
+    edges = [
+        _edge("e1", "p1", "c1", "PARTY_TO"),
+        _edge("e2", "p1", "d1", "HAS_DOCUMENT"),
+    ]
+    timeline = ag.build_timeline(nodes, edges)
+    court = next(e for e in timeline if e["event"].startswith("Court record:"))
+    assert court["event"] == (
+        "Court record: Case 11D01-2401-CC-000001 "
+        "(linked to Britney Labaume, primary subject)"
+    )
+    document = next(e for e in timeline if e["event"].startswith("Document dated:"))
+    assert document["event"] == (
+        "Document dated: Marriage license record "
+        "(linked to Britney Labaume, primary subject)"
+    )
+
+
+def test_timeline_fake_graph_wording(ag):
+    graph = fake_graph()
+    timeline = ag.build_timeline(graph["nds"], graph["rls"])
+    jane = _birth_event(timeline, "Jane Doe")
+    assert jane is not None
+    assert "family member" in jane
+    assert "stated relative of Jon Doe" in jane
+    assert "28 years older than Jon Doe — parent generation" in jane
+    jon = _birth_event(timeline, "Jon Doe")
+    assert jon is not None and "primary subject" in jon
+    address = next(e for e in timeline if "recorded at" in e["event"])
+    assert address["event"].startswith(
+        "Jon Doe (primary subject) recorded at 3312 E Rose Hill Ave"
+    )
+    document = next(e for e in timeline if "Document collected" in e["event"])
+    assert "(linked to Jon Doe, primary subject)" in document["event"]
 
 
 # --- End-to-end generation -----------------------------------------------------

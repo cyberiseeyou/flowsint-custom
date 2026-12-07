@@ -207,6 +207,21 @@ EnrichmentJobStatus = job_service_module._test_enums.EnrichmentJobStatus
 
 def _make_service() -> Any:
     """Build an EnrichmentJobService wired to fakes."""
+    # Combined-suite harness isolation: another test module's
+    # loader may have replaced the repositories stub after this
+    # module installed its doubles at import time. The guard's
+    # lazy ``from ..repositories import EnrichmentJobRepository``
+    # must still resolve to the fake.
+    repos = sys.modules.get("flowsint_core.core.repositories")
+    if repos is not None:
+        repos.EnrichmentJobRepository = _FakeJobRepo  # type: ignore[attr-defined]
+    graph_pkg = sys.modules.get("flowsint_core.core.graph")
+    if graph_pkg is not None:
+        graph_pkg.create_graph_service = (  # type: ignore[attr-defined]
+            lambda sketch_id=None, **kw: SimpleNamespace(
+                get_sketch_graph=lambda: SimpleNamespace(nodes=[])
+            )
+        )
     _FakeJobRepo.reset()
     audit = _AuditRecorder()
     service = job_service_module.EnrichmentJobService(
@@ -340,23 +355,55 @@ class _JobServiceRecorder:
 
     def __init__(self) -> None:
         self.calls: List[Any] = []
+        self.merged: List[Any] = []
+        self._job_obj: Any = None
 
-    def _job(self) -> Any:
-        return SimpleNamespace(
-            id=uuid.uuid4(), target_labels=["Jane Doe"],
-            target_node_uuids=["node-uuid-1"],
-            status=EnrichmentJobStatus.RUNNING,
-        )
+    def _job(self, status: Any = None) -> Any:
+        if self._job_obj is None:
+            self._job_obj = SimpleNamespace(
+                id=uuid.uuid4(), target_labels=["Jane Doe"],
+                target_node_uuids=["node-uuid-1"],
+                status=EnrichmentJobStatus.RUNNING,
+            )
+        if status is not None:
+            self._job_obj.status = status
+        return self._job_obj
 
     def mark_succeeded(self, task_id: str, **kwargs: Any) -> Any:
         self.calls.append(("succeeded", task_id, kwargs))
-        return self._job()
+        return self._job(EnrichmentJobStatus.SUCCEEDED)
 
     def mark_incomplete(
         self, task_id: str, outcome: Dict[str, Any], **kwargs: Any
     ) -> Any:
         self.calls.append(("incomplete", task_id, outcome, kwargs))
-        return self._job()
+        return self._job(EnrichmentJobStatus.INCOMPLETE)
+
+    def mark_failed(self, task_id: str, error: str) -> Any:
+        self.calls.append(("failed", task_id, error))
+        return self._job(EnrichmentJobStatus.FAILED)
+
+    def merge_outcome(self, job_id: Any, patch: Dict[str, Any]) -> Any:
+        self.merged.append((job_id, patch))
+        return None
+
+
+class _EvidenceRecorder:
+    """Evidence-service double recording run-evidence writes."""
+
+    def __init__(self) -> None:
+        self.calls: List[Dict[str, Any]] = []
+
+    def create_run_evidence(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append({
+            "sketch_id": args[0],
+            "job_id": args[1],
+            "enricher": args[2],
+            "target_labels": args[3],
+            "target_uuids": args[4],
+            **kwargs,
+        })
+        return SimpleNamespace(id=uuid.uuid4())
 
 
 class _ObservationRecorder:
@@ -412,7 +459,9 @@ def _install_task_stubs() -> Dict[str, Any]:
     )
     graph_pkg = sys.modules["flowsint_core.core.graph"]
     graph_pkg.create_graph_service = lambda **_kw: SimpleNamespace(  # type: ignore[attr-defined]
-        get_sketch_graph=lambda: SimpleNamespace(nodes=[], edges=[])
+        get_sketch_graph=lambda: SimpleNamespace(
+            nodes=list(CURRENT_GRAPH_NODES), edges=[]
+        )
     )
 
     logger_mod = types.ModuleType("flowsint_core.core.logger")
@@ -436,12 +485,11 @@ def _install_task_stubs() -> Dict[str, Any]:
 
     job_recorder = _JobServiceRecorder()
     observation_recorder = _ObservationRecorder()
+    evidence_recorder = _EvidenceRecorder()
     services = types.ModuleType("flowsint_core.core.services")
     services.create_enrichment_job_service = lambda _s: job_recorder  # type: ignore[attr-defined]
     services.create_observation_service = lambda _s: observation_recorder  # type: ignore[attr-defined]
-    services.create_evidence_service = lambda _s: SimpleNamespace(  # type: ignore[attr-defined]
-        create_retrieval_record=lambda *a, **k: SimpleNamespace(id=uuid.uuid4())
-    )
+    services.create_evidence_service = lambda _s: evidence_recorder  # type: ignore[attr-defined]
     services.create_enricher_template_service = lambda _s: SimpleNamespace()  # type: ignore[attr-defined]
     services.create_vault_service = lambda _s: SimpleNamespace()  # type: ignore[attr-defined]
     sys.modules["flowsint_core.core.services"] = services
@@ -461,11 +509,25 @@ def _install_task_stubs() -> Dict[str, Any]:
         "module": module,
         "jobs": job_recorder,
         "observations": observation_recorder,
+        "evidence": evidence_recorder,
     }
 
 
+CURRENT_GRAPH_NODES: List[Any] = []
+
+
+def _graph_node(node_uuid: str, props: Dict[str, Any]) -> Any:
+    return SimpleNamespace(
+        uuid=node_uuid,
+        id=f"4:{node_uuid}:0",
+        nodeLabel="Jane Doe",
+        nodeType="individual",
+        nodeProperties=dict(props),
+    )
+
+
 class FinalizeRoutingTests(unittest.TestCase):
-    """_finalize_job routes incomplete outcomes to mark_incomplete."""
+    """_finalize_job routes outcomes and always writes run evidence."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -473,9 +535,14 @@ class FinalizeRoutingTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.handles["jobs"].calls.clear()
+        self.handles["jobs"].merged.clear()
+        self.handles["jobs"]._job_obj = None
         self.handles["observations"].diffs.clear()
+        self.handles["evidence"].calls.clear()
+        CURRENT_GRAPH_NODES.clear()
 
-    def _finalize(self, outcome: Any) -> None:
+    def _finalize(self, outcome: Any, before: Any = None,
+                  payload: Any = None) -> None:
         self.handles["module"]._finalize_job(
             session=None,
             task_id="task-1",
@@ -483,9 +550,10 @@ class FinalizeRoutingTests(unittest.TestCase):
             owner_id=None,
             enricher_name="individual_to_photos",
             results=[{"full_name": "Jane Doe"}],
-            before={},
+            before=before if before is not None else {},
             counts_before=(0, 0),
             outcome=outcome,
+            enricher_payload=payload,
         )
 
     def test_incomplete_outcome_routes_to_mark_incomplete(self) -> None:
@@ -506,6 +574,70 @@ class FinalizeRoutingTests(unittest.TestCase):
         self._finalize({"status": "complete", "reason": "all checked"})
         calls = self.handles["jobs"].calls
         self.assertEqual([c[0] for c in calls], ["succeeded"])
+
+    def test_failed_outcome_routes_to_mark_failed(self) -> None:
+        # E2: a crashed enricher is FAILED + retryable, never a
+        # silent success, and still leaves attempt evidence.
+        self._finalize({
+            "status": "failed",
+            "error": "RuntimeError: chrome exploded",
+            "sources_checked": ["truepeoplesearch"],
+        })
+        calls = self.handles["jobs"].calls
+        self.assertEqual([c[0] for c in calls], ["failed"])
+        self.assertIn("chrome exploded", calls[0][2])
+        evidence = self.handles["evidence"].calls
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["status"], "failed")
+        self.assertIn("chrome exploded", evidence[0]["outcome"]["error"])
+
+    def test_evidence_written_when_graph_unchanged(self) -> None:
+        # E1: a no-match run that changed nothing still leaves
+        # run evidence documenting what was checked.
+        CURRENT_GRAPH_NODES.append(
+            _graph_node("node-uuid-1", {"full_name": "Jane Doe"})
+        )
+        self._finalize(
+            None,
+            before={"node-uuid-1": {"full_name": "Jane Doe"}},
+            payload={"sources_checked": ["truepeoplesearch"]},
+        )
+        evidence = self.handles["evidence"].calls
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["status"], "succeeded")
+        self.assertEqual(evidence[0]["created_node_uuids"], [])
+        self.assertEqual(evidence[0]["changed_node_uuids"], [])
+        self.assertEqual(
+            evidence[0]["outcome"]["sources_checked"],
+            ["truepeoplesearch"],
+        )
+
+    def test_evidence_receives_created_and_changed_ids(self) -> None:
+        # E3: the graph delta reaches evidence so created and
+        # updated nodes link to the run.
+        CURRENT_GRAPH_NODES.extend([
+            _graph_node("node-uuid-1", {
+                "full_name": "Jane Doe",
+                "source_url": "https://example.invalid/tps",
+            }),
+            _graph_node("phone-uuid", {"source": "truepeoplesearch"}),
+        ])
+        self._finalize(
+            None,
+            before={"node-uuid-1": {"full_name": "Jane Doe"}},
+        )
+        evidence = self.handles["evidence"].calls
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["created_node_uuids"], ["phone-uuid"])
+        self.assertEqual(evidence[0]["changed_node_uuids"], ["node-uuid-1"])
+        # The recorded graph delta matches what evidence linked.
+        delta = next(
+            patch["graph_delta"]
+            for _job_id, patch in self.handles["jobs"].merged
+            if "graph_delta" in patch
+        )
+        self.assertEqual(delta["created_node_ids"], ["phone-uuid"])
+        self.assertEqual(delta["changed_node_ids"], ["node-uuid-1"])
 
 
 if __name__ == "__main__":

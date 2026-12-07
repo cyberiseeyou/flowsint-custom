@@ -63,7 +63,7 @@ def _down_revision_of(path: Path) -> str | None:
 class MigrationChainTests(unittest.TestCase):
     def test_chain_is_linear_single_head(self) -> None:
         files = sorted(VERSIONS.glob("*.py"))
-        self.assertEqual(len(files), 7, f"unexpected migration set: {files}")
+        self.assertEqual(len(files), 15, f"unexpected migration set: {files}")
         revisions = {_revision_of(f): _down_revision_of(f) for f in files}
         self.assertEqual(
             revisions,
@@ -76,10 +76,73 @@ class MigrationChainTests(unittest.TestCase):
                 "e5f6a7b8c9d0": "d4e5f6a7b8c9",
                 "f6a7b8c9d0e1": "e5f6a7b8c9d0",
                 "b7c8d9e0f1a2": "f6a7b8c9d0e1",
+                "c8d9e0f1a2b3": "b7c8d9e0f1a2",
+                "d9e0f1a2b3c4": "c8d9e0f1a2b3",
+                "e0f1a2b3c4d5": "d9e0f1a2b3c4",
+                "f1a2b3c4d5e6": "e0f1a2b3c4d5",
+                # F1 flow conditions, then F4 custom-type inheritance.
+                "f1c0nd202612": "f1a2b3c4d5e6",
+                "a7b8c9d0e1f2": "f1c0nd202612",
+                # I2 merge-candidate superseded status.
+                "i2a3b4c5d6e7": "a7b8c9d0e1f2",
+                # I3 automatic run-evidence fields.
+                "i3a1b2c3d4e5": "i2a3b4c5d6e7",
             },
         )
         heads = set(revisions) - {d for d in revisions.values() if d}
-        self.assertEqual(heads, {"b7c8d9e0f1a2"})
+        self.assertEqual(heads, {"i3a1b2c3d4e5"})
+
+    def test_merge_candidate_superseded_migration(self) -> None:
+        text = _read(
+            VERSIONS / "i2a3b4c5d6e7_merge_candidate_superseded.py"
+        )
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        self.assertIn("ALTER TYPE mergecandidatestatus", upgrade)
+        self.assertIn("ADD VALUE IF NOT EXISTS 'superseded'", upgrade)
+        self.assertIn("autocommit_block", upgrade)
+        enums = _read(CORE / "enums.py")
+        self.assertIn('SUPERSEDED = "superseded"', enums)
+
+    def test_run_evidence_fields_migration(self) -> None:
+        text = _read(VERSIONS / "i3a1b2c3d4e5_run_evidence_fields.py")
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        for column in ("source_urls", "payload_ref", "outcome"):
+            self.assertIn(f'"{column}"', upgrade,
+                          f"upgrade does not add {column}")
+        self.assertIn('"idx_evidence_records_enrichment_job_id"', upgrade)
+        downgrade = text.split("def downgrade")[1]
+        for column in ("source_urls", "payload_ref", "outcome"):
+            self.assertIn(f'drop_column("evidence_records", "{column}")',
+                          downgrade, f"downgrade does not drop {column}")
+        models = _read(CORE / "models.py")
+        for column in ("source_urls", "payload_ref", "outcome"):
+            self.assertIn(column, models, f"models.py missing {column}")
+        self.assertIn('"idx_evidence_records_enrichment_job_id"', models)
+
+    def test_undo_actions_migration(self) -> None:
+        text = _read(VERSIONS / "f1a2b3c4d5e6_undo_actions.py")
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        self.assertIn('create_table(\n        "undo_actions"', upgrade)
+        self.assertIn('"idx_undo_actions_sketch_id"', upgrade)
+        self.assertIn('"payload"', upgrade)
+        downgrade = text.split("def downgrade")[1]
+        self.assertIn('drop_table("undo_actions")', downgrade)
+        models = _read(CORE / "models.py")
+        self.assertIn('__tablename__ = "undo_actions"', models)
+        self.assertIn("class UndoAction", models)
+
+    def test_candidate_exclusions_migration(self) -> None:
+        text = _read(VERSIONS / "c8d9e0f1a2b3_candidate_exclusions.py")
+        upgrade = text.split("def upgrade")[1].split("def downgrade")[0]
+        self.assertIn('create_table(\n        "candidate_exclusions"', upgrade)
+        self.assertIn('"idx_candidate_exclusions_sketch_id"', upgrade)
+        self.assertIn('"fingerprint"', upgrade)
+        self.assertIn('"snapshot"', upgrade)
+        downgrade = text.split("def downgrade")[1]
+        self.assertIn('drop_table("candidate_exclusions")', downgrade)
+        models = _read(CORE / "models.py")
+        self.assertIn('__tablename__ = "candidate_exclusions"', models)
+        self.assertIn("class CandidateExclusion", models)
 
     def test_activity_events_migration(self) -> None:
         text = _read(VERSIONS / "b7c8d9e0f1a2_activity_events.py")
