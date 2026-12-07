@@ -11,8 +11,8 @@ import inspect
 
 from flowsint_types import Individual
 
-from flowsint_enrichers.individual import to_flm
-from flowsint_enrichers.individual.to_flm import IndividualToFLMSummaryEnricher
+from flowsint_enrichers.individual import individual_to_flm_summary as to_flm
+from flowsint_enrichers.individual.individual_to_flm_summary import IndividualToFLMSummaryEnricher
 
 
 def _enricher() -> IndividualToFLMSummaryEnricher:

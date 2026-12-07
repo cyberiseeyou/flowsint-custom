@@ -1468,10 +1468,14 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "name": "create_sketch",
             "description": (
                 "Create a new sketch in this investigation and make "
-                "it the active sketch for tools. Use when the "
+                "it the active sketch for tools. ONLY when the "
                 "investigation has no sketch yet, or when the user "
-                "asks to start a fresh sketch. Then seed it with "
-                "create_primary_subject."
+                "explicitly asks to start a fresh/new sketch (then "
+                "set investigator_requested_new=true). When a sketch "
+                "already exists, work in it: seed the subject with "
+                "create_primary_subject in the CURRENT sketch — "
+                "never create a second sketch to investigate a "
+                "person."
             ),
             "parameters": {
                 "type": "object",
@@ -1483,6 +1487,15 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "description": {
                         "type": "string",
                         "description": "What this sketch investigates",
+                    },
+                    "investigator_requested_new": {
+                        "type": "boolean",
+                        "description": (
+                            "True ONLY when the investigator "
+                            "explicitly asked for a new/fresh "
+                            "sketch. Required to create a sketch "
+                            "when one already exists."
+                        ),
                     },
                 },
                 "required": ["title"],
@@ -2475,16 +2488,20 @@ class ChatToolExecutor:
         )
         if n_nodes == 0:
             base += (
-                " The sketch is EMPTY. To begin the investigation, call "
-                "create_primary_subject with the subject's name and any "
-                "residence the user stated, then select the first "
-                "enrichers from the seed data just recorded: read the "
-                "seed anchors, list enrichers for the subject's node "
-                "type, compare guidance against the goal and the "
-                "anchors, and run the best-fitting tools with a stated "
-                "rationale (advisory next steps may inform, never "
-                "dictate, that choice). You CAN create nodes — never "
-                "tell the user a node must exist before you can act."
+                " The sketch is EMPTY. Do NOT call create_sketch — "
+                "this sketch already exists and is where the "
+                "investigator is working. To begin the "
+                "investigation, call create_primary_subject with "
+                "the subject's name and any residence the user "
+                "stated, then select the first enrichers from the "
+                "seed data just recorded: read the seed anchors, "
+                "list enrichers for the subject's node type, "
+                "compare guidance against the goal and the "
+                "anchors, and run the best-fitting tools with a "
+                "stated rationale (advisory next steps may inform, "
+                "never dictate, that choice). You CAN create nodes "
+                "— never tell the user a node must exist before "
+                "you can act."
             )
         if graph is None:
             return base
@@ -3553,13 +3570,24 @@ class ChatToolExecutor:
         }
 
     def create_sketch(
-        self, title: str, description: Optional[str] = None
+        self,
+        title: str,
+        description: Optional[str] = None,
+        investigator_requested_new: bool = False,
     ) -> Dict[str, Any]:
         """Create a sketch in this investigation and make it active.
 
+        Gate (2026-12-07): when a sketch already resolves for this
+        chat, creating another one silently abandons the sketch the
+        investigator is looking at — the assistant created a second
+        sketch and ran TPS there while the investigator's sketch
+        stayed empty. Refuse unless the investigator explicitly
+        asked for a new sketch (``investigator_requested_new``).
+
         Raises:
-            ValueError: Chat not bound to an investigation, or a
-                missing title.
+            ValueError: Chat not bound to an investigation, a
+                missing title, or a sketch already exists and the
+                investigator did not ask for a new one.
         """
         if not self._investigation_id:
             raise ValueError("this chat is not bound to an investigation")
@@ -3567,6 +3595,15 @@ class ChatToolExecutor:
         if not title_v:
             raise ValueError("title is required")
         previous = self.resolve_sketch()
+        if previous and not investigator_requested_new:
+            raise ValueError(
+                f"sketch {previous} already exists and is the active "
+                "sketch — do NOT create another one. Work in the "
+                "current sketch: call create_primary_subject there "
+                "to seed the subject, then run enrichers. Only pass "
+                "investigator_requested_new=true when the "
+                "investigator explicitly asked for a NEW sketch."
+            )
         sketch = self._sketch_service().create(
             title_v,
             str(description).strip() if description else None,
@@ -4138,6 +4175,106 @@ class ChatToolExecutor:
             pass
         return payload
 
+    def _completed_run_result(
+        self,
+        *,
+        enricher_name: str,
+        task_id: str,
+        job_id: Any,
+        job_service: Any,
+        before: Dict[str, Any],
+        current: Dict[str, Any],
+        before_counts: Any,
+        after_counts: Any,
+    ) -> Dict[str, Any]:
+        """Completed-run payload with the job outcome surfaced.
+
+        A run that writes nothing must never look like a silent
+        success (2026-12-07 defect): the payload carries the job's
+        outcome status and reason (succeeded / incomplete with
+        leads / failed), the created-node labels, and an
+        ``outcome_summary`` the assistant must relay to the
+        investigator in its reply.
+        """
+        before_ids = {
+            str(n.get("id")) for n in before.get("nds", []) if n.get("id")
+        }
+        created_labels: List[str] = []
+        for node in current.get("nds", []):
+            if str(node.get("id")) not in before_ids:
+                props = _props_of(node)
+                label = (
+                    props.get("full_name")
+                    or node.get("nodeLabel")
+                    or str(node.get("id"))
+                )
+                created_labels.append(str(label))
+        job_status: Optional[str] = None
+        outcome: Dict[str, Any] = {}
+        try:
+            job = job_service.get_job(job_id)
+            job_status = str(getattr(job, "status", "") or "") or None
+            raw_outcome = getattr(job, "outcome", None)
+            if isinstance(raw_outcome, dict):
+                outcome = raw_outcome
+        except Exception:  # noqa: BLE001 - counts still reported
+            pass
+        outcome_status = (
+            outcome.get("status") or outcome.get("verdict") or job_status
+        )
+        outcome_reason = (
+            outcome.get("reason")
+            or outcome.get("outcome_reason")
+            or outcome.get("detail")
+        )
+        leads = outcome.get("leads")
+        leads_count = len(leads) if isinstance(leads, list) else None
+        nodes_added = after_counts[0] - before_counts[0]
+        edges_added = after_counts[1] - before_counts[1]
+        summary_parts = [
+            f"{enricher_name} finished: {outcome_status or 'completed'}",
+            f"{nodes_added} node(s) and {edges_added} edge(s) added",
+        ]
+        if created_labels:
+            shown = ", ".join(created_labels[:8])
+            if len(created_labels) > 8:
+                shown += f", +{len(created_labels) - 8} more"
+            summary_parts.append(f"created: {shown}")
+        if leads_count:
+            summary_parts.append(f"{leads_count} unverified lead(s) recorded")
+        if outcome_reason:
+            summary_parts.append(f"reason: {outcome_reason}")
+        if nodes_added == 0 and not created_labels:
+            summary_parts.append(
+                "no graph writes — report this outcome and its "
+                "reason to the investigator; never present it as "
+                "a successful enrichment"
+            )
+        return {
+            "status": "completed",
+            "enricher": enricher_name,
+            "task_id": task_id,
+            "job_id": str(job_id),
+            "job_status": job_status,
+            "outcome_status": outcome_status,
+            "outcome_reason": outcome_reason,
+            "leads_count": leads_count,
+            "nodes_before": before_counts[0],
+            "nodes_after": after_counts[0],
+            "edges_before": before_counts[1],
+            "edges_after": after_counts[1],
+            "nodes_added": nodes_added,
+            "edges_added": edges_added,
+            "created_node_labels": created_labels[:20],
+            "outcome_summary": "; ".join(summary_parts),
+            "report_to_investigator": (
+                "Relay outcome_summary (status, what was created, "
+                "leads, and the reason when incomplete) in your "
+                "reply. A run that added nothing is not a success "
+                "— say so plainly with its reason."
+            ),
+        }
+
     def run_enricher(
         self, enricher_name: str, node_id: str, approved: bool = False,
         force: bool = False,
@@ -4281,18 +4418,16 @@ class ChatToolExecutor:
                 current = self._get_graph_raw()
                 after_counts = (len(current.get("nds", [])), len(current.get("rls", [])))
                 if task.successful():
-                    return {
-                        "status": "completed",
-                        "enricher": enricher_name,
-                        "task_id": task.id,
-                        "job_id": str(job.id),
-                        "nodes_before": before_counts[0],
-                        "nodes_after": after_counts[0],
-                        "edges_before": before_counts[1],
-                        "edges_after": after_counts[1],
-                        "nodes_added": after_counts[0] - before_counts[0],
-                        "edges_added": after_counts[1] - before_counts[1],
-                    }
+                    return self._completed_run_result(
+                        enricher_name=enricher_name,
+                        task_id=task.id,
+                        job_id=job.id,
+                        job_service=job_service,
+                        before=before,
+                        current=current,
+                        before_counts=before_counts,
+                        after_counts=after_counts,
+                    )
                 task_error = str(task.result or "Celery task failed")
                 return {
                     "status": "failed",

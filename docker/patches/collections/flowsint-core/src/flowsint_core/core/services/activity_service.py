@@ -374,10 +374,42 @@ class ActivityService(BaseService):
         )
         running = self._job_repo.get_active_by_sketch(sketch_id)
         state = SketchAiStateRepository(self._db).get_by_sketch(sketch_id)
+        # AI working = an enricher job is active OR the assistant
+        # is mid-turn (a running AI event, or an AI-actor event in
+        # the last 45s — chat tool calls and reasoning happen
+        # between jobs). Jobs-only made the status bar sit on
+        # "idle" while the assistant worked (2026-12-07 defect).
+        ai_working = len(running) > 0
+        ai_activity: Optional[str] = None
+        now = datetime.now(timezone.utc)
+        for event in events:  # newest first from the repository
+            actor = str(getattr(event, "actor", "") or "")
+            kind = _enum_value(getattr(event, "kind", ""))
+            status = _enum_value(getattr(event, "status", ""))
+            is_ai = actor == "ai_assistant" or kind in (
+                "tool_call", "tool_result", "ai_reasoning", "ai_review",
+            )
+            if not is_ai:
+                continue
+            if ai_activity is None:
+                ai_activity = str(getattr(event, "title", "") or "") or None
+            created = getattr(event, "created_at", None)
+            recent = False
+            if isinstance(created, datetime):
+                stamp = (
+                    created if created.tzinfo else created.replace(
+                        tzinfo=timezone.utc
+                    )
+                )
+                recent = (now - stamp).total_seconds() <= 45
+            if status == "running" or recent:
+                ai_working = True
+            break
         return {
             "events": [serialize_activity(e) for e in reversed(events)],
             "running_jobs": [serialize_running_job(j) for j in running],
-            "ai_working": len(running) > 0,
+            "ai_working": ai_working,
+            "ai_activity": ai_activity if ai_working else None,
             "stop_requested": bool(state and state.stop_requested),
         }
 
