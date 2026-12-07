@@ -372,23 +372,34 @@ class FindAGrave:
         full_name: Optional[str] = None,
         aliases: Optional[List[str]] = None,
         direct_url: Optional[str] = None,
+        subject_facts: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Search memorials and return the best-scoring parsed memorial.
 
         Returns {candidates, chosen (parsed memorial or None),
-        ambiguous, search_urls, name_parts, error}. Only the best
-        candidate is parsed in full (selected-only rule); the
-        candidate list rides along for investigator review. A
-        candidate is chosen only with token name agreement plus
-        at least one corroborator (middle name, birth/death year,
-        or location); two corroborated candidates within 0.1
-        score points are ambiguous and neither is chosen.
+        ambiguous, search_urls, searched_names, name_parts,
+        error}. Only the best candidate is parsed in full
+        (selected-only rule); the candidate list rides along for
+        investigator review. A candidate is chosen only with
+        token name agreement plus at least one corroborator
+        (middle name, birth/death year, or location); two
+        corroborated candidates within 0.1 score points are
+        ambiguous and neither is chosen.
 
         The surname is normalized before searching: a stored
         surname carrying a middle initial ("A Labaume") searches
         as the real surname. Attempts run birth-year-filtered
         first, then unfiltered, until a choosable candidate
         appears.
+
+        Surname variants (Track J): when ``subject_facts``
+        carries alternate surnames (maiden/married/former
+        names), every surname form is searched — a memorial is
+        usually filed under the married name — candidates pool
+        across forms (deduped by memorial ID, annotated with
+        ``searched_surname`` / ``variant_source``), scoring
+        agrees via any known surname, and the ambiguity rule
+        judges the pooled set.
         """
         from chrome_cdp import ChromeSession
         import person_verification as pv
@@ -398,14 +409,33 @@ class FindAGrave:
         if not (first_n and last_n):
             return {
                 "candidates": [], "chosen": None, "ambiguous": False,
-                "search_urls": [], "name_parts": parts,
+                "search_urls": [], "searched_names": [],
+                "name_parts": parts,
                 "error": "findagrave: first and last name required",
             }
+        forms = pv.search_name_forms(first_n, last_n, subject_facts)
+        searched_names = [
+            {
+                "surname": form["surname"],
+                "full_name": form["full_name"],
+                "source": form["source"],
+            }
+            for form in forms
+        ]
+        # Scoring parts agree via any known surname, so a
+        # candidate found under a variant surname is judged
+        # against the subject's full name knowledge.
+        score_parts = parts
+        if subject_facts:
+            facts = pv.SubjectFacts.from_dict(subject_facts)
+            facts.first = facts.first or first_n
+            facts.last = facts.last or last_n
+            score_parts = pv.name_parts_of(facts)
 
-        def _url(with_birth: bool, with_death: bool) -> str:
+        def _url(form: Dict[str, Any], with_birth: bool, with_death: bool) -> str:
             params = [
-                f"firstname={quote_plus(first_n)}",
-                f"lastname={quote_plus(last_n)}",
+                f"firstname={quote_plus(form['first'] or first_n)}",
+                f"lastname={quote_plus(form['surname'])}",
             ]
             if with_birth and birth_year:
                 params.append(f"birthyear={birth_year}")
@@ -415,31 +445,55 @@ class FindAGrave:
                 params.append(f"location={quote_plus(location)}")
             return f"{BASE}/memorial/search?" + "&".join(params)
 
-        attempts = [_url(True, True), _url(False, False)]
-        attempts = list(dict.fromkeys(attempts))
         search_urls: List[str] = []
         try:
             with ChromeSession() as browser:
                 if direct_url:
                     return self._direct_fetch(
                         browser, direct_url, first_n, last_n,
-                        birth_year, death_year, location, parts,
+                        birth_year, death_year, location, score_parts,
+                        searched_names=searched_names,
                     )
                 by_id: Dict[str, Dict[str, Any]] = {}
-                for url in attempts:
-                    search_urls.append(url)
-                    html = self._fetch(browser, url)
-                    for cand in parse_search_results(html, limit=limit):
-                        cand["score"] = score_candidate(
-                            cand, first_n, last_n, birth_year,
-                            death_year, location, parts=parts)
-                        existing = by_id.get(cand["memorial_id"])
-                        if existing is None or cand["score"] > existing["score"]:
-                            by_id[cand["memorial_id"]] = cand
-                    ranked = sorted(
-                        by_id.values(), key=lambda c: c["score"], reverse=True)
-                    if ranked and ranked[0]["score"] >= 0.6 and ranked[0].get("name_agrees") and ranked[0].get("corroborated"):
-                        break
+                for form in forms:
+                    attempts = list(dict.fromkeys([
+                        _url(form, True, True), _url(form, False, False),
+                    ]))
+                    form_cands: List[Dict[str, Any]] = []
+                    for url in attempts:
+                        search_urls.append(url)
+                        html = self._fetch(browser, url)
+                        for cand in parse_search_results(html, limit=limit):
+                            form_cands.append(cand)
+                            cand["searched_surname"] = form["surname"]
+                            cand["variant_source"] = form["source"]
+                            cand["score"] = score_candidate(
+                                cand, first_n, last_n, birth_year,
+                                death_year, location, parts=score_parts)
+                            existing = by_id.get(cand["memorial_id"])
+                            if existing is None:
+                                by_id[cand["memorial_id"]] = cand
+                            elif cand["score"] > existing["score"]:
+                                also = list(existing.get("also_found_via") or [])
+                                prev = existing.get("searched_surname")
+                                if prev and prev != cand["searched_surname"]:
+                                    also.append(prev)
+                                cand["also_found_via"] = also
+                                by_id[cand["memorial_id"]] = cand
+                            elif cand["searched_surname"] != existing.get("searched_surname"):
+                                also = existing.setdefault("also_found_via", [])
+                                if cand["searched_surname"] not in also:
+                                    also.append(cand["searched_surname"])
+                        # Break this form's attempts once THIS form
+                        # yields a choosable candidate; other forms
+                        # still run so the pooled set (and its
+                        # ambiguity check) sees every surname.
+                        if any(
+                            c["score"] >= 0.6 and c.get("name_agrees")
+                            and c.get("corroborated")
+                            for c in form_cands
+                        ):
+                            break
                 candidates = sorted(
                     by_id.values(), key=lambda c: c["score"], reverse=True)
                 chosen = None
@@ -465,9 +519,14 @@ class FindAGrave:
                         mhtml = self._fetch(browser, top["url"])
                         chosen = parse_memorial(mhtml, top["url"])
                         chosen["score"] = top["score"]
+                        chosen["searched_surname"] = top.get("searched_surname", "")
+                        chosen["variant_source"] = top.get("variant_source", "")
+                        if top.get("also_found_via"):
+                            chosen["also_found_via"] = list(top["also_found_via"])
                 return {
                     "candidates": candidates, "chosen": chosen,
                     "ambiguous": ambiguous, "search_urls": search_urls,
+                    "searched_names": searched_names,
                     "name_parts": parts, "error": None,
                     "record_url": (chosen or {}).get("url"),
                     "direct_fetch": False, "direct_url": None,
@@ -475,7 +534,8 @@ class FindAGrave:
         except Exception as exc:  # noqa: BLE001 - surface as structured error
             return {
                 "candidates": [], "chosen": None, "ambiguous": False,
-                "search_urls": search_urls, "name_parts": parts,
+                "search_urls": search_urls,
+                "searched_names": searched_names, "name_parts": parts,
                 "error": f"findagrave: {exc}",
                 "record_url": None,
                 "direct_fetch": bool(direct_url),
@@ -492,6 +552,7 @@ class FindAGrave:
         death_year: Optional[int],
         location: Optional[str],
         parts: Dict[str, Any],
+        searched_names: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Fetch a stored memorial URL directly; score, never search.
 
@@ -514,6 +575,8 @@ class FindAGrave:
             else memorial.get("cemetery"),
             "card_text": memorial.get("bio_text") or "",
         }
+        candidate["searched_surname"] = last
+        candidate["variant_source"] = "primary"
         candidate["score"] = score_candidate(
             candidate, first, last, birth_year, death_year,
             location, parts=parts,
@@ -527,11 +590,14 @@ class FindAGrave:
         if choosable:
             chosen = memorial
             chosen["score"] = candidate["score"]
+            chosen["searched_surname"] = last
+            chosen["variant_source"] = "primary"
         return {
             "candidates": [candidate],
             "chosen": chosen,
             "ambiguous": False,
             "search_urls": [direct_url],
+            "searched_names": searched_names or [],
             "name_parts": parts,
             "error": None,
             "record_url": direct_url if chosen else None,

@@ -471,6 +471,7 @@ def search_obituaries(
     full_name: Optional[str] = None,
     aliases: Optional[List[str]] = None,
     direct_url: Optional[str] = None,
+    subject_facts: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Search Legacy for a person's obituary; fetch the best detail.
 
@@ -481,26 +482,50 @@ def search_obituaries(
     score of at least 0.55, and one corroborator beyond the
     name (middle name, birth/death year, or known city).
 
+    Surname variants (Track J): when ``subject_facts`` carries
+    alternate surnames, every surname form gets its own query
+    pass — obituaries are usually filed under the married name
+    — candidates pool across forms (deduped by URL, annotated
+    with ``searched_surname`` / ``variant_source``), scoring
+    agrees via any known surname, and the best pooled candidate
+    is chosen.
+
     Returns:
         Dict with candidates (scored, each carrying record_url),
         chosen (candidate + detail obituary text), record_url,
-        search_url, search_urls, direct_fetch/direct_url when a
-        stored obituary URL was fetched, name_parts, error.
-        Never raises.
+        search_url, search_urls, searched_names,
+        direct_fetch/direct_url when a stored obituary URL was
+        fetched, name_parts, error. Never raises.
     """
     import person_verification as pv
 
     parts = pv.normalize_name_parts(first, last, full_name, aliases)
     first_n, last_n = parts["first"], parts["last"]
+    forms = pv.search_name_forms(first_n, last_n, subject_facts)
     result: Dict[str, Any] = {
         "candidates": [], "chosen": None, "search_url": "",
         "search_urls": [], "name_parts": parts, "error": None,
+        "searched_names": [
+            {
+                "surname": form["surname"],
+                "full_name": form["full_name"],
+                "source": form["source"],
+            }
+            for form in forms
+        ],
         "record_url": None,
         "direct_fetch": bool(direct_url), "direct_url": direct_url,
     }
     if not (first_n and last_n):
         result["error"] = "first and last name required"
         return result
+    # Scoring parts agree via any known surname (variant-aware).
+    score_parts = parts
+    if subject_facts:
+        facts = pv.SubjectFacts.from_dict(subject_facts)
+        facts.first = facts.first or first_n
+        facts.last = facts.last or last_n
+        score_parts = pv.name_parts_of(facts)
 
     def _choosable(cand: Dict[str, Any]) -> bool:
         return bool(
@@ -512,58 +537,85 @@ def search_obituaries(
     if direct_url:
         return _direct_fetch_obituary(
             direct_url, first_n, last_n, city, state,
-            death_year, birth_year, parts, result, _choosable,
+            death_year, birth_year, score_parts, result, _choosable,
         )
 
-    queries: List[str] = []
-    for variant in parts["variants"]:
-        queries.append(variant)
-    placed = " ".join(
-        p for p in (first_n, last_n, city or "", state or "") if p)
-    if placed not in queries:
-        queries.append(placed)
-    plain = f"{first_n} {last_n}"
-    if plain not in queries:
-        queries.append(plain)
+    def _form_queries(form: Dict[str, Any]) -> List[str]:
+        form_parts = pv.normalize_name_parts(
+            form["first"], form["last"], form["full_name"], aliases
+        )
+        queries: List[str] = []
+        for variant in form_parts["variants"]:
+            queries.append(variant)
+        placed = " ".join(
+            p for p in (form["first"], form["surname"], city or "", state or "") if p)
+        if placed not in queries:
+            queries.append(placed)
+        plain = f"{form['first']} {form['surname']}"
+        if plain not in queries:
+            queries.append(plain)
+        return queries
 
     by_key: Dict[str, Dict[str, Any]] = {}
+    fetched_any = False
 
     def _ranked() -> List[Dict[str, Any]]:
         return sorted(by_key.values(), key=lambda c: c["score"], reverse=True)
 
-    for query in queries:
-        base_url = (
-            f"{BASE}/obituaries/search?query={quote(query)}"
-            "&countryUrl=united-states-of-america&dateRange=All&page=1"
-        )
-        result["search_urls"].append(base_url)
-        if not result["search_url"]:
-            result["search_url"] = base_url
-        for page_no in range(1, max(1, max_pages) + 1):
-            page_url = base_url.replace("page=1", f"page={page_no}")
-            html = fetch_page(page_url)
-            if not html:
-                if page_no == 1 and not by_key and query == queries[-1]:
-                    result["error"] = "search page fetch failed"
+    for form in forms:
+        form_cands: List[Dict[str, Any]] = []
+        for query in _form_queries(form):
+            base_url = (
+                f"{BASE}/obituaries/search?query={quote(query)}"
+                "&countryUrl=united-states-of-america&dateRange=All&page=1"
+            )
+            result["search_urls"].append(base_url)
+            if not result["search_url"]:
+                result["search_url"] = base_url
+            for page_no in range(1, max(1, max_pages) + 1):
+                page_url = base_url.replace("page=1", f"page={page_no}")
+                html = fetch_page(page_url)
+                if not html:
+                    break
+                fetched_any = True
+                page_candidates = parse_search_html(html)
+                if not page_candidates:
+                    break
+                for cand in page_candidates:
+                    cand["record_url"] = cand.get("url")
+                    cand["searched_surname"] = form["surname"]
+                    cand["variant_source"] = form["source"]
+                    cand["score"] = score_candidate(
+                        cand, first_n, last_n, city, state, death_year,
+                        birth_year=birth_year, parts=score_parts)
+                    form_cands.append(cand)
+                    key = cand.get("url") or cand.get("name", "").lower()
+                    existing = by_key.get(key)
+                    if existing is None:
+                        by_key[key] = cand
+                    elif cand["score"] > existing["score"]:
+                        also = list(existing.get("also_found_via") or [])
+                        prev = existing.get("searched_surname")
+                        if prev and prev != cand["searched_surname"]:
+                            also.append(prev)
+                        cand["also_found_via"] = also
+                        by_key[key] = cand
+                    elif cand["searched_surname"] != existing.get("searched_surname"):
+                        also = existing.setdefault("also_found_via", [])
+                        if cand["searched_surname"] not in also:
+                            also.append(cand["searched_surname"])
+                # Stop this form's paging/queries once THIS form
+                # yields a choosable candidate; other surname
+                # forms still run so the pooled choice sees
+                # every surname.
+                if any(_choosable(c) for c in form_cands):
+                    break
+            if any(_choosable(c) for c in form_cands):
                 break
-            page_candidates = parse_search_html(html)
-            if not page_candidates:
-                break
-            for cand in page_candidates:
-                cand["record_url"] = cand.get("url")
-                cand["score"] = score_candidate(
-                    cand, first_n, last_n, city, state, death_year,
-                    birth_year=birth_year, parts=parts)
-                key = cand.get("url") or cand.get("name", "").lower()
-                existing = by_key.get(key)
-                if existing is None or cand["score"] > existing["score"]:
-                    by_key[key] = cand
-            ranked = _ranked()
-            if ranked and _choosable(ranked[0]):
-                break
-        ranked = _ranked()
-        if ranked and _choosable(ranked[0]):
-            break
+    if not fetched_any and not by_key:
+        # No surname form's search page could be fetched: the
+        # source went unchecked, never a silent no-match.
+        result["error"] = "search page fetch failed"
 
     candidates = _ranked()
     result["candidates"] = candidates
@@ -630,6 +682,8 @@ def _direct_fetch_obituary(
         "name": detail.get("name") or "",
         "url": direct_url,
         "record_url": direct_url,
+        "searched_surname": last,
+        "variant_source": "primary",
         "location": detail.get("location") or "",
         "snippet": (detail.get("obituary_text") or "")[:400],
         "death_date": detail.get("death_date") or "",

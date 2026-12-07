@@ -3528,11 +3528,16 @@ class ReviewService(SketchScopedService):
         # only from never-executed pairs. Failed pairs surface
         # once as investigator retry steps (see _review_steps);
         # prerequisites suggested by incomplete runs surface as
-        # ordinary steps on their own merits.
+        # ordinary steps on their own merits. Track J3 exception:
+        # a name-searching pair whose subject gained a surname
+        # variant no prior run searched becomes available again,
+        # labeled with the reason ("new surname variant: X").
         from .run_ledger import (
+            NAME_SEARCHING_ENRICHERS,
             build_ledger,
             canonical_uuid_map,
             resolve_canonical,
+            variant_reeligibility,
         )
 
         ledger = build_ledger(jobs, phasing_nodes, phasing_edges)
@@ -3546,6 +3551,13 @@ class ReviewService(SketchScopedService):
                 (enricher, resolve_canonical(node.uuid, ledger_aliases))
             )
 
+        def rerun_reason_for(enricher: str, node: Any) -> Optional[str]:
+            """J3 re-eligibility reason for one pair, or None."""
+            found = variant_reeligibility(
+                ledger_for(enricher, node), phasing_nodes
+            )
+            return found[1] if found else None
+
         # (enricher, node key) -> {"node": node, "reasons": [...]}
         pending: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
@@ -3558,15 +3570,22 @@ class ReviewService(SketchScopedService):
             detail: str,
         ) -> None:
             """Queue one step reason, merging duplicates per node."""
+            rerun_reason = None
             if ledger_for(enricher, node) is not None:
-                # Executed pair: settled forever (H1). Failed
-                # pairs surface once as investigator retry
-                # steps; nothing re-offers the pair itself.
-                return
+                # Executed pair: settled forever (H1) — except
+                # Track J3: a new surname variant re-eligibles
+                # name-searching pairs, labeled with the reason.
+                # Failed pairs surface once as investigator
+                # retry steps; nothing else re-offers the pair.
+                rerun_reason = rerun_reason_for(enricher, node)
+                if rerun_reason is None:
+                    return
             key = (enricher, node.uuid or node.id or "")
             pending_entry = pending.setdefault(
-                key, {"node": node, "reasons": []}
+                key, {"node": node, "reasons": [], "rerun_reason": None}
             )
+            if rerun_reason:
+                pending_entry["rerun_reason"] = rerun_reason
             pending_entry["reasons"].append((order, priority, title, detail))
 
         # Phase 1: fully enrich each primary target.
@@ -3608,6 +3627,40 @@ class ReviewService(SketchScopedService):
                 )
             ):
                 add_reason(enricher, node, order, priority, title, detail)
+
+        # Track J3: name-searching pairs re-eligible through a
+        # new surname variant become next steps even when gap
+        # analysis alone would not re-offer the tool — records
+        # under the new surname were invisible to the prior run.
+        variant_people: List[Any] = []
+        for primary_uuid in primary_uuids:
+            node = node_by_uuid.get(primary_uuid)
+            if node is not None:
+                variant_people.append(node)
+        for person_uuid, _score, _evidence, _primary in family_ranked:
+            node = node_by_uuid.get(person_uuid)
+            if node is not None:
+                variant_people.append(node)
+        for node in variant_people:
+            label = str(
+                _node_props(node).get("full_name")
+                or node.nodeLabel or "this person"
+            )
+            for enricher in sorted(NAME_SEARCHING_ENRICHERS):
+                reason = rerun_reason_for(enricher, node)
+                if reason is None:
+                    continue
+                add_reason(
+                    enricher,
+                    node,
+                    tool_order_index(enricher),
+                    2,
+                    enrich_title(enricher, label),
+                    f"Available again — {reason}. The prior run "
+                    "searched the earlier surname set only; "
+                    f"records filed under the new surname for "
+                    f"{label} were invisible to it.",
+                )
 
         # Phase 3: deepen entities tied to the primary/current target.
         for node in graph.nodes:
@@ -3714,6 +3767,12 @@ class ReviewService(SketchScopedService):
                 "link_strength": score,
                 "link_evidence": evidence,
             }
+            if entry.get("rerun_reason"):
+                step["rerun_reason"] = entry["rerun_reason"]
+                step["detail"] = (
+                    f"Available again — {entry['rerun_reason']}. "
+                    + step["detail"]
+                )
             steps.append(step)
             sort_keys[step["id"]] = (
                 phase, person_rank, relevance, order, priority,

@@ -148,6 +148,9 @@ class IndividualToLegacyEnricher(Enricher):
                 "birth_year": birth_year,
                 "death_year": death_year or None,
                 "poi_name": individual.full_name or f"{first} {last}",
+                # Track J: surname variants ride in subject_facts
+                # so obituary search tests maiden/married names.
+                "subject_facts": graph_subject_facts(self, individual),
             }
             stored_url = direct_url_for(
                 individual, enricher="individual_to_legacy", source=SOURCE

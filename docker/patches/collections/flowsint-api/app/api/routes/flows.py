@@ -434,7 +434,7 @@ async def launch_flow(
                 load_ledger,
             )
 
-            ledger, aliases, _nodes = load_ledger(
+            ledger, aliases, nodes = load_ledger(
                 db, UUID(payload.sketch_id)
             )
             from flowsint_core.core.orchestrator import (
@@ -455,7 +455,7 @@ async def launch_flow(
                         step_enrichers.append(name)
             for name in step_enrichers:
                 for entry in executed_entries_for(
-                    ledger, aliases, name, target_uuids
+                    ledger, aliases, name, target_uuids, nodes
                 ):
                     executed_steps.append(entry.refusal_payload())
         except Exception:

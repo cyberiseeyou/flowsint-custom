@@ -33,7 +33,12 @@ except ImportError:  # package __init__ not yet wired for Image
     from flowsint_types.image import Image
 
 from flowsint_enrichers.registry import flowsint_enricher
-from flowsint_enrichers.osint_common import host_api_post, provenance, stamp
+from flowsint_enrichers.osint_common import (
+    host_api_post,
+    provenance,
+    stamp,
+    variant_name_forms_for,
+)
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.report_builder import (
     collect_anchor_emails,
@@ -475,6 +480,17 @@ class IndividualToPhotosEnricher(Enricher):
                 birth_date=individual.birth_date,
                 age=individual.age,
             )
+            if not anchor:
+                # Track J: the graph node may carry a married/
+                # maiden surname form as its label.
+                for form in variant_name_forms_for(individual):
+                    anchor = find_anchor(
+                        nodes, form,
+                        birth_date=individual.birth_date,
+                        age=individual.age,
+                    )
+                    if anchor:
+                        break
             if anchor:
                 candidates = collect_photo_candidates(anchor["id"], nodes, edges)
             own_photo = getattr(individual, "photo_url", None)

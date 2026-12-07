@@ -49,7 +49,13 @@ AUTH_INDIVIDUAL = (
 HOST_API = "host OSINT API (tps_project on the Kali box) reachable"
 SETTLED = (
     "the run ledger shows this enricher already settled on this "
-    "target with no new identifiers since that run"
+    "target (executed pairs never re-run on identical inputs; "
+    "a new surname variant re-eligibles name-searching tools)"
+)
+VARIANTS = (
+    "surname variants on the node (alternate_surnames / "
+    "name_variants) are searched too — records under a "
+    "maiden/married/former surname are pooled and gated"
 )
 GATE_LEADS = (
     "identity_verification evidence on the record; unverified or "
@@ -501,9 +507,9 @@ GUIDANCE.update({
     # --- People search (verification-gated) ---
     "individual_to_tps": _g(
         "Search TruePeopleSearch for a person's phones, emails, address history, relatives, and associates.",
-        (NAME_SEED, LOCATION_HELPS, "seed anchors (known addresses, prior cities, employment, birth data) when available — the verification gate checks candidates against them"),
+        (NAME_SEED, LOCATION_HELPS, VARIANTS, "seed anchors (known addresses, prior cities, employment, birth data) when available — the verification gate checks candidates against them"),
         ("verified Individual record: phones, emails, dated address history, relatives/associates (restricted until promoted)", GATE_LEADS),
-        ("the subject has little or no contact/family/address data", "the first broad identity sweep on a primary subject", "masked identifiers from other sources need completion"),
+        ("the subject has little or no contact/family/address data", "the first broad identity sweep on a primary subject", "masked identifiers from other sources need completion", "a new surname variant was seeded or derived — the rerun searches the new surname"),
         ("the target is restricted or not yet promoted", SETTLED, "the seed is a bare common name with no location or anchors — seed anchors first to avoid wrong-person leads"),
         (AUTH_INDIVIDUAL, HOST_API),
     ),
@@ -558,9 +564,9 @@ GUIDANCE.update({
     # --- Court / vital / property records ---
     "individual_to_mycase": _g(
         "Search Indiana court records (MyCase) for a person's cases, parties, marriages/divorces, and dated addresses.",
-        (NAME_SEED, "an Indiana tie (residence, prior residence, or known Indiana court geography)"),
-        ("CourtCase nodes (case_number, court, filing_date, case_type, parties, charges, url) with INVOLVED_IN edges", "marriage/dissolution party links (MARRIED_TO, RELATED_TO) and children signals from dissolutions", "legal_name from court party entries"),
-        ("the person has any Indiana tie — MyCase is a top early tool for Indiana subjects", "dated addresses, marriages, divorces, or court parties would deepen the timeline", "the investigator asks about court records in Indiana"),
+        (NAME_SEED, VARIANTS, "an Indiana tie (residence, prior residence, or known Indiana court geography)"),
+        ("CourtCase nodes (case_number, court, filing_date, case_type, parties, charges, url) with INVOLVED_IN edges", "marriage/dissolution party links (MARRIED_TO, RELATED_TO) and children signals from dissolutions", "legal_name from court party entries", "surname variants derived from dissolution/marriage party entries (re-eligibles people searches)"),
+        ("the person has any Indiana tie — MyCase is a top early tool for Indiana subjects", "dated addresses, marriages, divorces, or court parties would deepen the timeline", "the investigator asks about court records in Indiana", "a married/maiden surname is suspected but unconfirmed — a dissolution names the subject under it"),
         ("the person has no Indiana connection — MyCase covers Indiana courts only", "the target is restricted", SETTLED),
         (AUTH_INDIVIDUAL, HOST_API),
     ),
@@ -574,9 +580,9 @@ GUIDANCE.update({
     ),
     "individual_to_imll": _g(
         "Search Indiana marriage licenses for a person (applicants, license dates, officiant).",
-        (NAME_SEED, "an Indiana tie"),
-        ("License nodes (license_number, issued_date, applicant_1, applicant_2, officiant) with HOLDS_LICENSE/MARRIED_TO edges", "legal_name evidence from license applicants"),
-        ("marriage history or a spouse's identity is needed for an Indiana subject", "maiden/married name resolution"),
+        (NAME_SEED, VARIANTS, "an Indiana tie"),
+        ("License nodes (license_number, issued_date, applicant_1, applicant_2, officiant) with HOLDS_LICENSE/MARRIED_TO edges", "legal_name evidence from license applicants", "surname variants: the subject's applicant surname (direct) and the spouse surname as inferred married name — both re-eligible people searches"),
+        ("marriage history or a spouse's identity is needed for an Indiana subject", "maiden/married name resolution — the license adds the alternate surname as a variant and people searches then test it"),
         ("no Indiana tie — licenses are Indiana-issued only", "divorce detail is needed — dissolutions live in MyCase", SETTLED),
         (AUTH_INDIVIDUAL, HOST_API),
     ),

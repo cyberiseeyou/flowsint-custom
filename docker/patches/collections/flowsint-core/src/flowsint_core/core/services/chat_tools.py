@@ -217,6 +217,119 @@ def _clean_descriptors(value: Any) -> Dict[str, Any]:
     }
 
 
+def _clean_name_variants(
+    value: Any, primary_surname: str = ""
+) -> List[Dict[str, Any]]:
+    """Validate alternate-surname seed entries (Track J).
+
+    Accepts a list of surname strings or objects with
+    ``surname`` (required), ``full_name``, and ``source_note``
+    (the investigator's stated basis, e.g. "divorced, kept the
+    married name"). Returns normalized variant dicts stamped
+    investigator_seed with collected_at; a variant equal to the
+    primary surname is dropped (it is the primary name).
+
+    Raises:
+        ValueError: The argument is not a list, or an entry has
+            no usable surname.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("alternate_surnames must be a list")
+    primary_key = ""
+    if primary_surname:
+        tokens = re.findall(r"[a-z]+", str(primary_surname).lower())
+        primary_key = tokens[-1] if tokens else ""
+    variants: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in value[:10]:
+        if isinstance(item, str):
+            item = {"surname": item}
+        if not isinstance(item, dict):
+            raise ValueError(
+                "alternate_surnames entries must be surnames or objects"
+            )
+        surname_raw = str(
+            item.get("surname") or item.get("last_name") or ""
+        ).strip()
+        full_name = str(item.get("full_name") or "").strip()
+        if not surname_raw and full_name:
+            tokens = re.findall(r"[a-z]+", full_name.lower())
+            surname_raw = tokens[-1].title() if tokens else ""
+        tokens = re.findall(r"[a-z]+", surname_raw.lower())
+        if not tokens:
+            raise ValueError(
+                "alternate_surnames entries need a surname"
+            )
+        key = tokens[-1]
+        if key in seen or (primary_key and key == primary_key):
+            continue
+        seen.add(key)
+        surname = " ".join(
+            t.title() if len(t) > 1 else t.upper() for t in tokens
+        )
+        variants.append({
+            "surname": surname,
+            "surname_key": key,
+            "full_name": _truncate(full_name, 200),
+            "source": "investigator_seed",
+            "source_url": "",
+            "collected_at": _now_iso(),
+            "inferred": False,
+            "citation": _truncate(
+                str(item.get("source_note") or item.get("citation") or ""),
+                300,
+            ),
+        })
+    return variants
+
+
+def _merge_seed_variants(
+    existing_props: Dict[str, Any],
+    new_variants: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Union existing node variants with newly seeded ones.
+
+    Existing variants are read from the ``name_variants`` prop
+    and the stored ``seed_anchors`` JSON. New entries win on
+    provenance richness; nothing seeded is ever dropped.
+    """
+    by_key: Dict[str, Dict[str, Any]] = {}
+
+    def _absorb(raw: Any) -> None:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = []
+        entries = raw if isinstance(raw, list) else []
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("surname_key") or "")
+            if not key:
+                tokens = re.findall(
+                    r"[a-z]+", str(item.get("surname") or "").lower()
+                )
+                key = tokens[-1] if tokens else ""
+            if key:
+                by_key[key] = item
+
+    _absorb(existing_props.get("name_variants"))
+    stored = existing_props.get("seed_anchors")
+    if isinstance(stored, str):
+        try:
+            stored = json.loads(stored)
+        except ValueError:
+            stored = {}
+    if isinstance(stored, dict):
+        _absorb(stored.get("name_variants"))
+    for variant in new_variants:
+        by_key[variant["surname_key"]] = variant
+    return [by_key[key] for key in sorted(by_key)]
+
+
 def _build_seed_anchors(
     *,
     middle_names: List[str],
@@ -226,6 +339,7 @@ def _build_seed_anchors(
     descriptors: Dict[str, Any],
     birth_date: Optional[str] = None,
     age: Optional[int] = None,
+    name_variants: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Assemble the structured seed-anchors dict for a subject.
 
@@ -243,6 +357,10 @@ def _build_seed_anchors(
         "prior_cities": prior_cities,
         "employment": employment,
         "descriptors": descriptors,
+        "name_variants": list(name_variants or []),
+        "alternate_surnames": [
+            v["surname"] for v in (name_variants or [])
+        ],
     }
     if birth_date:
         anchors["birth_date"] = birth_date
@@ -268,6 +386,14 @@ def _anchor_props(anchors: Dict[str, Any]) -> Dict[str, Any]:
     middles = anchors.get("middle_names") or []
     if middles:
         props["middle_name"] = " ".join(middles)
+    if anchors.get("name_variants"):
+        props["name_variants"] = _truncate(
+            json.dumps(anchors["name_variants"], default=str),
+            _MAX_STRING_VALUE,
+        )
+        props["alternate_surnames"] = list(
+            anchors.get("alternate_surnames") or []
+        )
     addresses = anchors.get("addresses") or []
     if addresses:
         props["known_addresses"] = _truncate(
@@ -1034,7 +1160,11 @@ def annotate_advisory_steps(
 
     - launch steps whose (enricher, target) pair is settled in
       the run ledger move to the settled list — settled pairs
-      are absolute and never actionable;
+      are absolute and never actionable. Track J3 exception:
+      a pair the ledger marks re-eligible ("new surname
+      variant: X") stays actionable, carrying ``rerun_reason``
+      so the assistant runs it knowing it searches the new
+      surname;
     - surviving launch steps carry their enricher's guidance
       purpose + first when_to_use scenario so fit can be judged
       against the investigator's goal and the node's gaps
@@ -1058,6 +1188,13 @@ def annotate_advisory_steps(
         (str(row.get("enricher") or ""), str(row.get("target_uuid") or ""))
         for row in executed or []
     }
+    reeligible_reasons = {
+        (str(row.get("enricher") or ""), str(row.get("target_uuid") or "")): str(
+            row.get("reeligible_reason") or ""
+        )
+        for row in executed or []
+        if row.get("reeligible_reason")
+    }
     actionable: List[Dict[str, Any]] = []
     settled: List[Dict[str, Any]] = []
     for step in steps or []:
@@ -1065,7 +1202,8 @@ def annotate_advisory_steps(
         entry["advisory"] = True
         enricher = str(step.get("enricher") or "")
         target_uuid = str(step.get("node_uuid") or "")
-        if enricher and (enricher, target_uuid) in settled_pairs:
+        pair = (enricher, target_uuid)
+        if enricher and pair in settled_pairs and pair not in reeligible_reasons:
             entry["settled"] = True
             entry["settled_reason"] = (
                 "pair already executed (run ledger); settled pairs "
@@ -1074,6 +1212,15 @@ def annotate_advisory_steps(
             settled.append(entry)
             continue
         entry["settled"] = False
+        if pair in reeligible_reasons:
+            entry["rerun_reason"] = reeligible_reasons[pair]
+            entry["selection_hint"] = (
+                "re-eligible rerun: "
+                + reeligible_reasons[pair]
+                + " — the prior run searched the earlier surname "
+                "set only; run it when the new surname could "
+                "hold records the goal needs"
+            )
         if enricher:
             guidance = guidance_by_name.get(enricher) or {}
             if guidance.get("purpose"):
@@ -1247,10 +1394,17 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "Extract EVERY identifying fact the user stated into "
                 "the structured anchor arguments (middle_name, "
                 "known_addresses, prior_cities, employment, "
-                "descriptors, birth_date/age, phone, email): the "
+                "descriptors, alternate_surnames, birth_date/age, "
+                "phone, email): the "
                 "verification gate checks candidates against these "
                 "anchors, and facts left only in notes cannot "
                 "prevent a wrong-person match. "
+                "Alternate surnames (maiden/married/former names — "
+                "'records under X', 'maiden name Y', 'formerly Z', "
+                "'divorced, kept the name') go in "
+                "alternate_surnames: people searches test every "
+                "surname variant, so a subject whose records sit "
+                "under a married name is found. "
                 "Returns the new node_id and candidate enrichers to "
                 "evaluate against the seed anchors and goal via "
                 "get_enricher_guidance before running any of them. "
@@ -1348,6 +1502,31 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                             "height": {"type": "string"},
                             "weight": {"type": "string"},
                             "ethnicity": {"type": "string"},
+                        },
+                    },
+                    "alternate_surnames": {
+                        "type": "array",
+                        "description": (
+                            "Alternate surnames the subject's records "
+                            "may sit under: maiden name, married "
+                            "name, former names. Extract from "
+                            "statements like 'records under "
+                            "Strickland', 'maiden name Kimberling', "
+                            "'formerly X', 'divorced, kept the "
+                            "name'. People searches test every "
+                            "surname variant."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "surname": {"type": "string"},
+                                "full_name": {"type": "string"},
+                                "source_note": {
+                                    "type": "string",
+                                    "description": "The stated basis, e.g. 'divorced, kept married name'",
+                                },
+                            },
+                            "required": ["surname"],
                         },
                     },
                 },
@@ -1662,6 +1841,27 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "derive_name_variants",
+            "description": (
+                "Sketch-wide: derive surname variants (maiden/"
+                "married/former names) from marriage-license and "
+                "dissolution/divorce evidence already in the "
+                "graph, adding each supported variant to the "
+                "subject node with its citation. New variants "
+                "re-eligible name-searching enrichers (TPS, "
+                "ThatsThem, MyCase, ...) for those subjects — "
+                "they appear as next steps labeled 'new surname "
+                "variant: X'. Returns scanned/updated counts "
+                "and per-person derivations. Run this when a "
+                "subject's records may sit under another surname "
+                "and marriage/divorce evidence is in the graph."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "capture_imagery_all",
             "description": (
                 "Sketch-wide: capture map imagery (satellite "
@@ -1778,7 +1978,10 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "tool that already executed on a node (any status) "
                 "returns already_executed and can never run again "
                 "from chat; check get_next_steps' executed list "
-                "before calling."
+                "before calling. One exception: when the executed "
+                "list or a next step marks the pair re-eligible "
+                "('new surname variant: X'), the rerun is "
+                "permitted and searches the new surname."
             ),
             "parameters": {
                 "type": "object",
@@ -3093,6 +3296,7 @@ class ChatToolExecutor:
         prior_cities: Optional[List[Dict[str, Any]]] = None,
         employment: Optional[List[Dict[str, Any]]] = None,
         descriptors: Optional[Dict[str, Any]] = None,
+        alternate_surnames: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         """Seed the investigation subject and designate primary_subject.
 
@@ -3172,6 +3376,10 @@ class ChatToolExecutor:
         descriptors_v = _clean_descriptors(descriptors)
 
         tokens = name.split(" ")
+        variants_v = _clean_name_variants(
+            alternate_surnames,
+            primary_surname=tokens[-1] if len(tokens) > 1 else "",
+        )
         middle_names: List[str] = []
         if middle_name:
             middle_names = [
@@ -3187,6 +3395,7 @@ class ChatToolExecutor:
             descriptors=descriptors_v,
             birth_date=birth_v,
             age=age_v,
+            name_variants=variants_v,
         )
         if addresses_v:
             first_addr = addresses_v[0]
@@ -3236,6 +3445,24 @@ class ChatToolExecutor:
             # node (investigator facts from this request carry the
             # same trust as creation; source marks them seed).
             existing_props = existing.get("nodeProperties") or {}
+            if variants_v:
+                # Surname variants union: seeded variants are
+                # never dropped by a later seed call.
+                merged_variants = _merge_seed_variants(
+                    existing_props, variants_v
+                )
+                props["name_variants"] = _truncate(
+                    json.dumps(merged_variants, default=str),
+                    _MAX_STRING_VALUE,
+                )
+                props["alternate_surnames"] = [
+                    v["surname"] for v in merged_variants
+                ]
+                anchors["name_variants"] = merged_variants
+                anchors["alternate_surnames"] = props["alternate_surnames"]
+                props["seed_anchors"] = _truncate(
+                    json.dumps(anchors, default=str), _MAX_STRING_VALUE
+                )
             anchor_update = {
                 key: value
                 for key, value in props.items()
@@ -3370,6 +3597,16 @@ class ChatToolExecutor:
                 node_middles = (
                     label_tokens[1:-1] if len(label_tokens) >= 3 else []
                 )
+            label_tokens_all = label_v.split(" ")
+            node_variants = _clean_name_variants(
+                props_in.get("alternate_surnames")
+                or props_in.get("name_variants"),
+                primary_surname=(
+                    label_tokens_all[-1]
+                    if len(label_tokens_all) > 1
+                    else ""
+                ),
+            )
             node_anchors = _build_seed_anchors(
                 middle_names=node_middles,
                 known_addresses=_clean_anchor_entries(
@@ -3395,6 +3632,7 @@ class ChatToolExecutor:
                     if isinstance(props_in.get("age"), int)
                     else None
                 ),
+                name_variants=node_variants,
             )
             has_anchor_facts = bool(
                 node_anchors["addresses"]
@@ -3402,6 +3640,7 @@ class ChatToolExecutor:
                 or node_anchors["employment"]
                 or node_anchors["descriptors"]
                 or node_anchors["middle_names"]
+                or node_anchors["name_variants"]
             )
             if has_anchor_facts:
                 cleaned.update(_anchor_props(node_anchors))
@@ -3854,6 +4093,17 @@ class ChatToolExecutor:
             UUID(sketch_id), self._user_id
         )
 
+    def derive_name_variants(self) -> Dict[str, Any]:
+        """Derive surname variants from marriage/divorce evidence.
+
+        Returns:
+            The command summary (scanned/updated/derivations).
+        """
+        sketch_id = self._require_sketch()
+        return self._commands_service().derive_name_variants(
+            UUID(sketch_id), self._user_id
+        )
+
     def capture_imagery_all(self) -> Dict[str, Any]:
         """Capture map imagery for every street address.
 
@@ -4086,7 +4336,9 @@ class ChatToolExecutor:
         incomplete, cancelled, running, or queued. There is no
         force override and no chat retry: a failed job can be
         retried only by the investigator in the UI. Refusals
-        are recorded in Activity.
+        are recorded in Activity. Track J3 exception: a
+        name-searching pair re-eligible through a new surname
+        variant proceeds (the job outcome records the reason).
         """
         try:
             from flowsint_core.core.services.run_ledger import (
@@ -4104,7 +4356,7 @@ class ChatToolExecutor:
             }
 
         try:
-            ledger, aliases, _nodes = self._run_ledger()
+            ledger, aliases, nodes = self._run_ledger()
         except Exception as exc:  # noqa: BLE001 - fail closed (H1)
             return {
                 "status": "ledger_unavailable",
@@ -4133,6 +4385,18 @@ class ChatToolExecutor:
         ))
         if entry is None:
             return None
+        # Track J3: a new surname variant re-eligibles
+        # name-searching pairs — the rerun searches the new
+        # surname and its job outcome records the reason.
+        try:
+            from flowsint_core.core.services.run_ledger import (
+                variant_reeligibility,
+            )
+
+            if variant_reeligibility(entry, nodes) is not None:
+                return None
+        except Exception:  # noqa: BLE001 - refusal stands (fail closed)
+            pass
         label = props.get("full_name") or node.get("nodeLabel") or node_uuid
         payload = entry.refusal_payload()
         payload["node_id"] = node.get("id")
@@ -4235,6 +4499,11 @@ class ChatToolExecutor:
             f"{enricher_name} finished: {outcome_status or 'completed'}",
             f"{nodes_added} node(s) and {edges_added} edge(s) added",
         ]
+        rerun_reason = outcome.get("rerun_reason")
+        if rerun_reason:
+            summary_parts.append(
+                f"surname-variant rerun ({rerun_reason})"
+            )
         if created_labels:
             shown = ", ".join(created_labels[:8])
             if len(created_labels) > 8:
@@ -4258,6 +4527,7 @@ class ChatToolExecutor:
             "job_status": job_status,
             "outcome_status": outcome_status,
             "outcome_reason": outcome_reason,
+            "rerun_reason": rerun_reason,
             "leads_count": leads_count,
             "nodes_before": before_counts[0],
             "nodes_after": after_counts[0],
@@ -4668,6 +4938,7 @@ class ChatToolExecutor:
                 "node_uuid": step.get("node_uuid"),
                 "label": step.get("label"),
                 "action": step.get("action"),
+                "rerun_reason": step.get("rerun_reason"),
             })
         # The ledger tells the model what NOT to repeat: every
         # executed pair is settled forever ("already ran — do
@@ -4725,6 +4996,11 @@ class ChatToolExecutor:
                 "Settled pairs (settled_steps, executed) "
                 "already ran and must never be called again "
                 "(no-rerun rule) — there is no force override. "
+                "The one exception: steps carrying "
+                "rerun_reason ('new surname variant: X') are "
+                "re-eligible reruns that search the new "
+                "surname; run them in your normal gap-driven "
+                "flow. "
                 "retry_job steps are investigator-only actions; "
                 "never attempt them from chat."
             ),
@@ -4793,6 +5069,7 @@ class ChatToolExecutor:
             "style_nodes", "create_collection", "create_analysis", "build_dossier",
             "delete_nodes", "delete_relationships",
             "review_contradictions", "resolve_contradiction",
+            "derive_name_variants",
         }
         if name not in graph_changing or result.get("error"):
             return
@@ -5638,6 +5915,11 @@ class ChatToolExecutor:
                         if isinstance(args.get("descriptors"), dict)
                         else None
                     ),
+                    alternate_surnames=(
+                        list(args["alternate_surnames"])
+                        if isinstance(args.get("alternate_surnames"), list)
+                        else None
+                    ),
                 )
             elif name == "create_node":
                 result = self.create_node(
@@ -5683,6 +5965,8 @@ class ChatToolExecutor:
                 result = self.decide_merge_candidate(
                     str(args["candidate_id"]), bool(args.get("approve"))
                 )
+            elif name == "derive_name_variants":
+                result = self.derive_name_variants()
             elif name == "geocode_all_addresses":
                 result = self.geocode_all_addresses()
             elif name == "capture_imagery_all":

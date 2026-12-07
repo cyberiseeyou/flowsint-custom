@@ -257,32 +257,39 @@ const LaunchEnricherOrFlowPanel = memo(
                     ) : filteredEnrichers.length > 0 ? (
                       filteredEnrichers.map((enricher: Enricher) => {
                         const executedRow = executedByEnricher.get(enricher.name)
+                        // Track J3: a re-eligible pair (new surname
+                        // variant) is launchable again — the rerun
+                        // searches the new surname.
+                        const reeligible = !!executedRow?.reeligible_reason
+                        const settledRow = reeligible ? undefined : executedRow
                         const executedDate = executedRow?.last_run_at
                           ? new Date(executedRow.last_run_at).toLocaleDateString()
                           : null
                         return (
                         <Card
                           key={enricher.name}
-                          className={`border py-1 transition-all ${executedRow
+                          className={`border py-1 transition-all ${settledRow
                             ? 'opacity-60 cursor-not-allowed'
                             : 'cursor-pointer'
                             } ${selectedEnricher &&
                             'name' in selectedEnricher &&
                             selectedEnricher.name === enricher.name
                             ? 'border-primary bg-primary/5'
-                            : executedRow
+                            : settledRow
                               ? ''
                               : 'hover:border-primary/50'
                             }`}
                           title={
-                            executedRow
-                              ? executedRow.retryable
-                                ? 'Already executed and failed — retry from Review/Activity. Executed pairs never re-run.'
-                                : 'Already executed — executed pairs never re-run (no-rerun rule).'
-                              : undefined
+                            reeligible
+                              ? `Available again — ${executedRow?.reeligible_reason}. The prior run searched the earlier surname set only.`
+                              : settledRow
+                                ? settledRow.retryable
+                                  ? 'Already executed and failed — retry from Review/Activity. Executed pairs never re-run.'
+                                  : 'Already executed — executed pairs never re-run (no-rerun rule).'
+                                : undefined
                           }
                           onClick={() => {
-                            if (!executedRow) handleSelectEnricher(enricher)
+                            if (!settledRow) handleSelectEnricher(enricher)
                           }}
                         >
                           <CardHeader className="p-4">
@@ -291,10 +298,17 @@ const LaunchEnricherOrFlowPanel = memo(
                                 <RadioGroupItem
                                   value={enricher.name}
                                   id={enricher.name}
-                                  disabled={!!executedRow}
+                                  disabled={!!settledRow}
                                 />
                                 <CardTitle className="text-base">{enricher.name}</CardTitle>
-                                {executedRow && (
+                                {reeligible ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-primary/50 text-primary"
+                                  >
+                                    {`Available — ${executedRow?.reeligible_reason}`}
+                                  </Badge>
+                                ) : executedRow && (
                                   <Badge
                                     variant="outline"
                                     className={
@@ -519,7 +533,9 @@ const LaunchEnricherOrFlowPanel = memo(
                   !selectedEnricher ||
                   (activeTab === 'enrichers' &&
                     'name' in selectedEnricher &&
-                    executedByEnricher.has(selectedEnricher.name))
+                    executedByEnricher.has(selectedEnricher.name) &&
+                    !executedByEnricher.get(selectedEnricher.name)
+                      ?.reeligible_reason)
                 }
                 className="bg-gradient-to-r from-primary to-primary/80 hover:from-primary/90 hover:to-primary"
               >

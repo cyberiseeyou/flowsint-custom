@@ -314,6 +314,11 @@ class GraphService:
                     except Exception:
                         pass
 
+            # Surname-variant union (Track J): enrichers may ADD
+            # variants with provenance, but a seeded variant is
+            # never dropped by a write that omits it.
+            self._union_seed_variants(existing, neo4j_dict, entity)
+
             if not conflicts:
                 return
             prior_conflicts: List[Dict[str, Any]] = []
@@ -357,6 +362,84 @@ class GraphService:
             # Seed protection is best-effort provenance safety; it
             # must never fail the graph write itself.
             return
+
+    @staticmethod
+    def _union_seed_variants(
+        existing: Dict[str, Any],
+        neo4j_dict: Dict[str, Any],
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Union surname-variant props on a seeded node write.
+
+        Existing variants come from the stored ``name_variants``
+        prop and ``seed_anchors`` JSON; incoming variants (added
+        by an enricher with provenance) merge in, winning per
+        surname. ``alternate_surnames`` is rebuilt from the
+        union. No-op when neither side carries variants.
+        """
+        import json as _json
+        import re as _re
+
+        def _entries(raw: Any) -> List[Dict[str, Any]]:
+            if isinstance(raw, str):
+                try:
+                    raw = _json.loads(raw)
+                except ValueError:
+                    return []
+            if not isinstance(raw, list):
+                return []
+            return [e for e in raw if isinstance(e, dict)]
+
+        def _key(entry: Dict[str, Any]) -> str:
+            key = str(entry.get("surname_key") or "")
+            if key:
+                return key
+            tokens = _re.findall(
+                r"[a-z]+", str(entry.get("surname") or "").lower()
+            )
+            return tokens[-1] if tokens else ""
+
+        existing_entries = _entries(
+            existing.get("nodeProperties.name_variants")
+        )
+        stored = existing.get("nodeProperties.seed_anchors")
+        if isinstance(stored, str):
+            try:
+                stored = _json.loads(stored)
+            except ValueError:
+                stored = {}
+        if isinstance(stored, dict):
+            existing_entries.extend(_entries(stored.get("name_variants")))
+        incoming_entries = _entries(
+            neo4j_dict.get("nodeProperties.name_variants")
+        )
+        if not existing_entries and not incoming_entries:
+            return
+        by_key: Dict[str, Dict[str, Any]] = {}
+        for entry in existing_entries:
+            key = _key(entry)
+            if key:
+                by_key[key] = entry
+        for entry in incoming_entries:
+            key = _key(entry)
+            if key:
+                by_key[key] = entry
+        union = [by_key[key] for key in sorted(by_key)]
+        neo4j_dict["nodeProperties.name_variants"] = _json.dumps(union)
+        surnames = [
+            str(e.get("surname") or "") for e in union if e.get("surname")
+        ]
+        neo4j_dict["nodeProperties.alternate_surnames"] = surnames
+        if entity is not None:
+            for attr, value in (
+                ("name_variants", _json.dumps(union)),
+                ("alternate_surnames", surnames),
+            ):
+                if hasattr(entity, attr):
+                    try:
+                        setattr(entity, attr, value)
+                    except Exception:
+                        pass
 
     _SOURCE_URL_FLAT_KEYS = (
         "source_url", "source_urls", "source_url_by_enricher",

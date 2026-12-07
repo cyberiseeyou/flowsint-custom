@@ -457,10 +457,13 @@ def _verification_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
         "partial_phones": [],
         "partial_emails": [],
         "relatives": [str(r) for r in cand.get("relatives") or [] if r],
+        "searched_surname": str(cand.get("searched_surname") or ""),
     }
 
 
-def _verification_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+def _verification_profile(
+    profile: Dict[str, Any], searched_surname: str = ""
+) -> Dict[str, Any]:
     """Adapt an FTN detail profile to verifier fields."""
     cities: List[str] = []
     states: List[str] = []
@@ -510,6 +513,7 @@ def _verification_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
         "partial_phones": [],
         "partial_emails": [],
         "relatives": relatives,
+        "searched_surname": str(searched_surname or ""),
     }
 
 
@@ -530,6 +534,80 @@ def _score_candidate(
     return int(round(verdict["score"] * 100))
 
 
+def _plan_surname_key(surname: Any) -> str:
+    """Comparison key for plan dedupe (last surname token)."""
+    text = str(surname or "").strip().lower()
+    if not text:
+        return ""
+    return text.replace("-", " ").split()[-1]
+
+
+def _search_plan(
+    first: str,
+    last: str,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Ordered surname searches to run (Track J variant pooling).
+
+    The caller's primary name first (preserving the historical
+    single-surname search exactly, including the nickname
+    retry's formal first name), then one entry per distinct
+    surname form from ``pv.search_name_forms``. Every entry
+    searches with the caller's first name under that surname.
+    """
+    plan: List[Dict[str, Any]] = [{
+        "first": first,
+        "last": last,
+        "surname": last,
+        "full_name": f"{first} {last}".strip(),
+        "source": "primary",
+        "is_primary": True,
+    }]
+    seen = {_plan_surname_key(last)}
+    for form in pv.search_name_forms(first, last, subject_facts):
+        key = _plan_surname_key(form.get("surname"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        surname = str(form.get("surname") or "")
+        plan.append({
+            "first": first,
+            "last": surname,
+            "surname": surname,
+            "full_name": f"{first} {surname}".strip(),
+            "source": str(form.get("source") or ""),
+            "is_primary": False,
+        })
+    return plan
+
+
+def _searched_names(
+    attempted: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Result-level searched_names entries for attempted forms."""
+    return [
+        {
+            "surname": entry["surname"],
+            "full_name": entry["full_name"],
+            "source": entry["source"],
+        }
+        for entry in attempted
+    ]
+
+
+def _annotate_candidate(
+    candidate: Dict[str, Any], entry: Optional[Dict[str, Any]]
+) -> None:
+    """Stamp Track J provenance on one candidate dict."""
+    candidate["searched_surname"] = (
+        str(entry["surname"]) if entry else ""
+    )
+    candidate["variant_source"] = (
+        str(entry["source"]) if entry else ""
+    )
+    candidate["also_found_via"] = []
+
+
 def _direct_fetch_with(browser: Any, direct_url: str, first: str,
                        last: str, citystatezip: str = "",
                        age: Optional[int] = None,
@@ -548,7 +626,7 @@ def _direct_fetch_with(browser: Any, direct_url: str, first: str,
             "error": f"profile HTTP {prof['status']}",
             "search_url": direct_url,
             "direct_fetch": True, "direct_url": direct_url,
-            "candidates": [],
+            "candidates": [], "searched_names": [],
         }
     profile = parse_profile_html(prof["html"] or "")
     profile["detail_url"] = direct_url
@@ -556,7 +634,9 @@ def _direct_fetch_with(browser: Any, direct_url: str, first: str,
     facts = _facts_from_args(
         first, last, citystatezip, age, subject_facts=subject_facts
     )
-    detail_verdict = pv.verify_candidate(facts, _verification_profile(profile))
+    detail_verdict = pv.verify_candidate(
+        facts, _verification_profile(profile, "")
+    )
     selected = {
         "name": profile.get("name") or "",
         "detail_url": direct_url,
@@ -564,17 +644,19 @@ def _direct_fetch_with(browser: Any, direct_url: str, first: str,
         "score": detail_verdict["score"],
         "verification": detail_verdict,
     }
+    _annotate_candidate(selected, None)
     if not detail_verdict["verified"]:
         return {
             "status": "no_verified_match",
             "search_url": direct_url,
             "direct_fetch": True, "direct_url": direct_url,
-            "candidates": [selected],
+            "candidates": [selected], "searched_names": [],
             "verification": {
                 "verified": False, "ambiguous": False,
                 "chosen_verdict": None,
                 "candidate_verdicts": [detail_verdict],
                 "detail_verdict": detail_verdict,
+                "searched_names": [],
             },
         }
     profile["verification"] = detail_verdict
@@ -585,11 +667,12 @@ def _direct_fetch_with(browser: Any, direct_url: str, first: str,
         "record_url": direct_url,
         "candidates": [selected],
         "selected": selected,
-        "person": profile,
+        "person": profile, "searched_names": [],
         "verification": {
             "verified": True, "ambiguous": False,
             "chosen_verdict": detail_verdict,
             "candidate_verdicts": [detail_verdict],
+            "searched_names": [],
         },
     }
 
@@ -606,36 +689,83 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
     "no_verified_match" (candidates existed but none verified, or
     the profile contradicted the card), "no_results", "error",
     "profile_error".
+
+    Track J: every known surname variant is searched with the
+    same city/state, candidates are annotated with the surname
+    that produced them, pooled and deduped, and the gate runs
+    once over the pool. A failed variant search never discards
+    candidates pooled from other surnames; only failure on
+    every form errors (a lone form's fetch exception still
+    propagates, as before).
     """
     if direct_url:
         return _direct_fetch_with(
             browser, direct_url, first, last, citystatezip, age,
             subject_facts=subject_facts,
         )
-    search_url = (
-        f"{BASE}/search/genealogy/results"
-        f"?first={quote_plus(first)}&last={quote_plus(last)}"
-        f"&citystatezip={quote_plus(citystatezip)}"
-    )
+
+    def _form_url(entry: Dict[str, Any]) -> str:
+        return (
+            f"{BASE}/search/genealogy/results"
+            f"?first={quote_plus(entry['first'])}"
+            f"&last={quote_plus(entry['last'])}"
+            f"&citystatezip={quote_plus(citystatezip)}"
+        )
+
+    plan = _search_plan(first, last, subject_facts)
+    search_url = _form_url(plan[0])
     # Warm up on the homepage (establishes session/cookies like a human).
     _fetch_any(browser, f"{BASE}/")
     time.sleep(2)
-    page = _fetch_any(browser, search_url)
-    if page["status"] != 200:
+    attempted: List[Dict[str, Any]] = []
+    pooled: List[Dict[str, Any]] = []
+    failures: List[Any] = []
+    any_success = False
+    for entry in plan:
+        attempted.append(entry)
+        try:
+            page = _fetch_any(browser, _form_url(entry))
+            if page["status"] != 200:
+                failures.append(("http", page["status"]))
+                continue
+            any_success = True
+            html = page["html"] or ""
+            low = html.lower()
+            if "no results" in low or "did not find" in low:
+                continue
+            form_candidates = parse_search_html(html)
+        except Exception as exc:  # noqa: BLE001 - isolate per-form failure
+            failures.append(("exc", exc))
+            continue
+        for cand in form_candidates:
+            cand["record_url"] = cand.get("detail_url") or None
+            _annotate_candidate(cand, entry)
+            pooled.append(cand)
+    searched_names = _searched_names(attempted)
+    if not any_success:
+        if len(plan) == 1 and failures and failures[0][0] == "exc":
+            raise failures[0][1]
+        if failures and failures[0][0] == "http":
+            return {
+                "status": "error",
+                "error": f"search HTTP {failures[0][1]}",
+                "search_url": search_url,
+                "searched_names": searched_names,
+            }
         return {
             "status": "error",
-            "error": f"search HTTP {page['status']}",
+            "error": str(failures[0][1]) if failures else "search failed",
             "search_url": search_url,
+            "searched_names": searched_names,
         }
-    html = page["html"] or ""
-    low = html.lower()
-    if "no results" in low or "did not find" in low:
-        return {"status": "no_results", "search_url": search_url, "candidates": []}
-    candidates = parse_search_html(html)
-    if not candidates:
-        return {"status": "no_results", "search_url": search_url, "candidates": []}
+    if not pooled:
+        return {
+            "status": "no_results", "search_url": search_url,
+            "candidates": [], "searched_names": searched_names,
+        }
+    candidates = pv.dedupe_pooled_candidates(pooled)
     for cand in candidates:
-        cand["record_url"] = cand.get("detail_url") or None
+        cand.setdefault("also_found_via", [])
     facts = _facts_from_args(
         first, last, citystatezip, age, subject_facts=subject_facts
     )
@@ -645,12 +775,14 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
         cand["score"] = verdict["score"]
         cand["verification"] = verdict
     verification = pv.verification_block(selection)
+    verification["searched_names"] = searched_names
     if selection["chosen"] is None:
         return {
             "status": "no_verified_match",
             "search_url": search_url,
             "candidates": candidates,
             "verification": verification,
+            "searched_names": searched_names,
         }
     best = candidates[selection["chosen_index"]]
     # Pause before opening the profile (DataDome watches click timing).
@@ -663,13 +795,19 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
             "candidates": candidates,
             "selected": best,
             "verification": verification,
+            "searched_names": searched_names,
         }
     profile = parse_profile_html(prof["html"] or "")
     profile["detail_url"] = best["detail_url"]
     profile["perma_link"] = best.get("perma_link", "")
     # The profile can contradict the card (different age, unrelated
     # relatives/addresses). Re-verify before trusting it.
-    detail_verdict = pv.verify_candidate(facts, _verification_profile(profile))
+    detail_verdict = pv.verify_candidate(
+        facts,
+        _verification_profile(
+            profile, str(best.get("searched_surname") or "")
+        ),
+    )
     if not detail_verdict["verified"]:
         verification = {
             "verified": False,
@@ -677,12 +815,14 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
             "chosen_verdict": None,
             "candidate_verdicts": selection["verdicts"],
             "detail_verdict": detail_verdict,
+            "searched_names": searched_names,
         }
         return {
             "status": "no_verified_match",
             "search_url": search_url,
             "candidates": candidates,
             "verification": verification,
+            "searched_names": searched_names,
         }
     verification["chosen_verdict"] = detail_verdict
     profile["verification"] = detail_verdict
@@ -696,6 +836,7 @@ def _search_person_with(browser: Any, first: str, middle: str = "", last: str = 
         "selected": best,
         "person": profile,
         "verification": verification,
+        "searched_names": searched_names,
     }
 
 
@@ -712,8 +853,9 @@ def search_person(
 
     Returns a dict with status + candidates + the verified
     person's structured profile (or an error). Rate-limit
-    friendly: one search + one profile fetch per call, with a
-    pause between them.
+    friendly: one search per surname variant + one profile
+    fetch per call, with pauses between them. Surname-variant
+    searches pool into one verification pass (Track J).
 
     Opens a Chrome session (connects to Mat's running Chrome, or launches
     one and closes it when done) and runs the lookup inside it.

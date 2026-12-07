@@ -103,6 +103,21 @@ def repair_names(
         _handle_errors(e)
 
 
+@router.post("/{sketch_id}/commands/derive-name-variants")
+def derive_name_variants(
+    sketch_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Derive surname variants from marriage/divorce evidence (Track J3)."""
+    try:
+        return create_sketch_commands_service(db).derive_name_variants(
+            sketch_id, current_user.id
+        )
+    except Exception as e:
+        _handle_errors(e)
+
+
 @router.post("/{sketch_id}/commands/dedup-partials")
 def dedup_partials(
     sketch_id: UUID,

@@ -1356,5 +1356,65 @@ class LedgerRegressionTests(unittest.TestCase):
         self.assertEqual(review[0]["phase"], 0)
 
 
+class SurnameVariantJ3Tests(unittest.TestCase):
+    """Track J3: a new surname variant re-eligibles name searches."""
+
+    def _person_with_variant(self) -> SimpleNamespace:
+        return make_node(
+            "Individual", "Racheal Kimberling",
+            {
+                "full_name": "Racheal Kimberling",
+                "first_name": "Racheal",
+                "last_name": "Kimberling",
+                "name_variants": json.dumps([{
+                    "surname": "Strickland",
+                    "surname_key": "strickland",
+                    "source": "investigator_seed",
+                }]),
+                "alternate_surnames": ["Strickland"],
+            },
+        )
+
+    def test_new_variant_reoffers_executed_tps_step(self) -> None:
+        person = self._person_with_variant()
+        jobs = [make_job("individual_to_tps", [person.uuid])]
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        tps_steps = by_enricher(steps, "individual_to_tps")
+        self.assertEqual(len(tps_steps), 1)
+        step = tps_steps[0]
+        self.assertEqual(
+            step.get("rerun_reason"), "new surname variant: Strickland"
+        )
+        self.assertIn("new surname variant: Strickland", step["detail"])
+        self.assertEqual(
+            (step.get("action") or {}).get("type"), "launch_enricher"
+        )
+
+    def test_searched_variant_set_stays_settled(self) -> None:
+        person = self._person_with_variant()
+        outcome = {
+            "input_summaries": {
+                person.uuid: {"surname_variants": ["strickland"]}
+            }
+        }
+        jobs = [make_job(
+            "individual_to_tps", [person.uuid], outcome=outcome
+        )]
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        self.assertEqual(by_enricher(steps, "individual_to_tps"), [])
+
+    def test_non_name_searching_pair_never_reoffered(self) -> None:
+        person = self._person_with_variant()
+        jobs = [make_job("individual_to_photos", [person.uuid])]
+        steps = steps_for(build_service(
+            [person], [], [make_subject(person)], jobs=jobs
+        ))
+        self.assertEqual(by_enricher(steps, "individual_to_photos"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

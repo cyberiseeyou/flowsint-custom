@@ -841,6 +841,7 @@ class SketchCommandsService(SketchScopedService):
                 _kept, executed_entries = partition_targets(
                     ledger, aliases, enricher_name,
                     [str(n.uuid) for n in targets if n.uuid],
+                    phasing_nodes,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed (H1)
                 raise ValidationError(
@@ -1147,6 +1148,152 @@ class SketchCommandsService(SketchScopedService):
                 f"{len(errors)} error(s)."
             ),
             meta={"command": "repair_names", **summary},
+            status="failed" if errors and not stopped else "done",
+        )
+        return summary
+
+    def derive_name_variants(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Dict[str, Any]:
+        """Backfill surname variants from marriage/divorce evidence.
+
+        Track J3: scans in-graph marriage-license and
+        dissolution/marriage case evidence and adds the
+        surname variants it supports (subject applicant under
+        another surname, spouse surname as inferred variant,
+        subject party entry under another surname), each with
+        its citation. New variants re-eligible name-searching
+        enrichers for those subjects. Idempotent: variants
+        already on a node are never re-added, and seeded
+        variants are never removed. Nothing is invented —
+        no matching record entry, no variant.
+
+        Args:
+            sketch_id: Sketch to scan.
+            user_id: Requesting user (update permission required).
+
+        Returns:
+            Summary with scanned/updated counts and the
+            per-person derivations (surname, source, citation).
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        graph = self._get_graph(sketch_id)
+        from .name_variant_backfill import derive_variants
+        from .run_ledger import surname_variants_of
+
+        node_by_id = {n.id: n for n in graph.nodes if n.id}
+        phasing_nodes: Dict[str, Dict[str, Any]] = {
+            n.uuid: {
+                "label": n.nodeLabel or "",
+                "type": _canonical_type(n.nodeType),
+                "props": _props(n),
+            }
+            for n in graph.nodes if n.uuid
+        }
+        phasing_edges: List[Dict[str, Any]] = []
+        for edge in graph.edges:
+            src = node_by_id.get(edge.source)
+            tgt = node_by_id.get(edge.target)
+            if src is None or tgt is None or not src.uuid or not tgt.uuid:
+                continue
+            phasing_edges.append({
+                "source": src.uuid,
+                "target": tgt.uuid,
+                "label": (edge.label or "").upper(),
+                "props": {},
+            })
+        derived = derive_variants(phasing_nodes, phasing_edges)
+        graph_service = self._writable_graph_service(sketch_id)
+        updated_people: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        stopped = False
+        node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
+        for uuid_, variants in sorted(derived.items()):
+            node = node_by_uuid.get(uuid_)
+            if node is None:
+                continue
+            if self._stop_requested(sketch_id):
+                stopped = True
+                break
+            props = _props(node)
+            existing_raw = props.get("name_variants")
+            if isinstance(existing_raw, str):
+                try:
+                    existing = json.loads(existing_raw)
+                except ValueError:
+                    existing = []
+            else:
+                existing = existing_raw or []
+            existing = [e for e in existing if isinstance(e, dict)]
+            by_key = {
+                str(e.get("surname_key") or ""): e for e in existing
+            }
+            for variant in variants:
+                by_key.setdefault(variant["surname_key"], variant)
+            union = [by_key[key] for key in sorted(by_key) if key]
+            updates = {
+                "name_variants": json.dumps(union),
+                "alternate_surnames": [
+                    str(e.get("surname") or "")
+                    for e in union if e.get("surname")
+                ],
+            }
+            try:
+                graph_service.update_node(
+                    element_id=node.id,
+                    updates={"nodeProperties": updates},
+                )
+                updated_people.append({
+                    "node_id": node.id,
+                    "node_uuid": uuid_,
+                    "label": _label(node),
+                    "variants_added": variants,
+                })
+                self._record(
+                    sketch_id,
+                    f"Surname variant(s) derived: {_label(node)}",
+                    detail="; ".join(
+                        f"{v['surname']} ({v['source']}"
+                        f"{', inferred' if v.get('inferred') else ''})"
+                        for v in variants
+                    ),
+                    meta={
+                        "command": "derive_name_variants",
+                        "node_id": node.id,
+                        "node_uuid": uuid_,
+                        "variants_added": variants,
+                    },
+                    status="done",
+                )
+            except Exception as exc:  # noqa: BLE001 - per-node failure
+                errors.append({
+                    "node_id": node.id,
+                    "label": _label(node),
+                    "error": str(exc),
+                })
+        scanned = sum(
+            1 for n in phasing_nodes.values()
+            if n["type"] == "individual"
+        )
+        summary = {
+            "scanned": scanned,
+            "updated": len(updated_people),
+            "updated_people": updated_people,
+            "errors": errors,
+            "stopped": stopped,
+        }
+        self._record(
+            sketch_id,
+            "Derive surname variants — "
+            + ("stopped" if stopped else "finished"),
+            detail=(
+                f"Scanned {scanned} people; derived variants for "
+                f"{len(updated_people)}; {len(errors)} error(s). "
+                "Name-searching enrichers are re-eligible for "
+                "updated subjects."
+            ),
+            meta={"command": "derive_name_variants", **summary},
             status="failed" if errors and not stopped else "done",
         )
         return summary

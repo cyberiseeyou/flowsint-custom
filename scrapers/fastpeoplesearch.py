@@ -623,6 +623,7 @@ def _verification_candidate(
         "employment": [
             {"employer": str((detail or {}).get("employment", {}).get("employer"))}
         ] if (detail or {}).get("employment", {}).get("employer") else [],
+        "searched_surname": str(cand.get("searched_surname") or ""),
     }
 
 
@@ -697,6 +698,79 @@ def _city_search_url(first: str, last: str, city: str, state: str) -> str:
     )
 
 
+def _plan_surname_key(surname: Any) -> str:
+    """Comparison key for plan dedupe (last surname token)."""
+    text = str(surname or "").strip().lower()
+    if not text:
+        return ""
+    return text.replace("-", " ").split()[-1]
+
+
+def _search_plan(
+    first: str,
+    last: str,
+    subject_facts: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Ordered surname searches to run (Track J variant pooling).
+
+    The caller's primary name first (preserving the historical
+    single-surname search exactly), then one entry per distinct
+    surname form from ``pv.search_name_forms``. Every entry
+    searches with the caller's first name under that surname.
+    """
+    plan: List[Dict[str, Any]] = [{
+        "first": first,
+        "last": last,
+        "surname": last,
+        "full_name": f"{first} {last}".strip(),
+        "source": "primary",
+        "is_primary": True,
+    }]
+    seen = {_plan_surname_key(last)}
+    for form in pv.search_name_forms(first, last, subject_facts):
+        key = _plan_surname_key(form.get("surname"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        surname = str(form.get("surname") or "")
+        plan.append({
+            "first": first,
+            "last": surname,
+            "surname": surname,
+            "full_name": f"{first} {surname}".strip(),
+            "source": str(form.get("source") or ""),
+            "is_primary": False,
+        })
+    return plan
+
+
+def _searched_names(
+    attempted: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Result-level searched_names entries for attempted forms."""
+    return [
+        {
+            "surname": entry["surname"],
+            "full_name": entry["full_name"],
+            "source": entry["source"],
+        }
+        for entry in attempted
+    ]
+
+
+def _annotate_candidate(
+    candidate: Dict[str, Any], entry: Optional[Dict[str, Any]]
+) -> None:
+    """Stamp Track J provenance on one candidate dict."""
+    candidate["searched_surname"] = (
+        str(entry["surname"]) if entry else ""
+    )
+    candidate["variant_source"] = (
+        str(entry["source"]) if entry else ""
+    )
+    candidate["also_found_via"] = []
+
+
 def _direct_fetch_person(
     direct_url: str,
     facts: pv.SubjectFacts,
@@ -746,6 +820,7 @@ def _direct_fetch_person(
         "detail_url": direct_url,
         "record_url": direct_url,
     }
+    _annotate_candidate(stub, None)
     verdict = pv.verify_candidate(facts, _verification_candidate(stub, detail))
     stub["verification"] = verdict
     stub["score"] = verdict["score"]
@@ -755,6 +830,7 @@ def _direct_fetch_person(
         facts,
     )
     result["candidates"] = [stub]
+    searched_names = result.get("searched_names") or []
     if verdict["verified"]:
         stub["detail"] = detail
         stub["detail_verification"] = verdict
@@ -764,6 +840,7 @@ def _direct_fetch_person(
             "verified": True, "ambiguous": False,
             "chosen_verdict": verdict,
             "candidate_verdicts": [verdict],
+            "searched_names": searched_names,
         }
     else:
         result["verification"] = {
@@ -771,6 +848,7 @@ def _direct_fetch_person(
             "chosen_verdict": None,
             "candidate_verdicts": [verdict],
             "detail_verdict": verdict,
+            "searched_names": searched_names,
         }
     return result
 
@@ -800,6 +878,14 @@ def search_person(
     records the national list truncates); the national search
     merges in only when the city search verifies nobody.
 
+    Track J: the city-first chain runs per surname variant
+    (primary + alternates from ``subject_facts``). City
+    candidates from every surname pool and verify together;
+    national candidates merge into the same pool only when
+    the city pool verifies nobody, then the gate runs once
+    over the full pool. A failed variant fetch never discards
+    candidates pooled from other surnames.
+
     Returns:
         Dict with candidates (each scored + carrying its verdict
         and record_url), chosen (verified card + detail merged,
@@ -823,10 +909,11 @@ def search_person(
         "candidates": [], "chosen": None, "search_url": url,
         "record_url": None, "direct_fetch": False,
         "direct_url": None, "error": None,
-        "name_parts": parts,
+        "name_parts": parts, "searched_names": [],
         "verification": {
             "verified": False, "ambiguous": False,
             "chosen_verdict": None, "candidate_verdicts": [],
+            "searched_names": [],
         },
     }
     if not (first and last):
@@ -852,35 +939,73 @@ def search_person(
             return None
         return parse_search_html(page_html)
 
+    plan = _search_plan(first, last, subject_facts)
+    attempted_idx: set = set()
+
+    def _attempted_names() -> List[Dict[str, Any]]:
+        return _searched_names(
+            [plan[i] for i in range(len(plan)) if i in attempted_idx]
+        )
+
     candidates: List[Dict[str, Any]] = []
     selection: Optional[Dict[str, Any]] = None
+    city_pool: List[Dict[str, Any]] = []
     if city and state:
-        city_url = _city_search_url(first, last, city, state)
-        city_candidates = _fetch_candidates(city_url)
-        if city_candidates:
-            candidates = city_candidates
-            result["search_url"] = city_url
+        for idx, entry in enumerate(plan):
+            attempted_idx.add(idx)
+            city_candidates = _fetch_candidates(
+                _city_search_url(entry["first"], entry["last"], city, state)
+            )
+            if city_candidates is None:
+                continue
+            for cand in city_candidates:
+                _annotate_candidate(cand, entry)
+                city_pool.append(cand)
+        if city_pool:
+            candidates = pv.dedupe_pooled_candidates(city_pool)
+            for cand in candidates:
+                cand.setdefault("also_found_via", [])
+            result["search_url"] = _city_search_url(first, last, city, state)
             selection = pv.select_verified(
                 facts, [_verification_candidate(c) for c in candidates]
             )
     if selection is None or selection["chosen"] is None:
-        national = _fetch_candidates(url)
-        if national is None and not candidates:
+        national_pool: List[Dict[str, Any]] = []
+        national_any_success = False
+        for idx, entry in enumerate(plan):
+            attempted_idx.add(idx)
+            national = _fetch_candidates(
+                _search_url(entry["first"], entry["last"])
+            )
+            if national is None:
+                continue
+            national_any_success = True
+            for cand in national:
+                _annotate_candidate(cand, entry)
+                national_pool.append(cand)
+        if not national_any_success and not candidates:
+            result["searched_names"] = _attempted_names()
+            result["verification"]["searched_names"] = (
+                result["searched_names"]
+            )
             result["error"] = (
                 "FastPeopleSearch Cloudflare check did not clear in the "
                 "real browser within the wait window"
             )
             return result
-        if national:
-            known_ids = {c.get("profile_id") for c in candidates}
-            for cand in national:
-                if cand.get("profile_id") not in known_ids:
-                    candidates.append(cand)
-            if not candidates or result["search_url"] == url:
+        if national_pool:
+            candidates = pv.dedupe_pooled_candidates(
+                candidates + national_pool
+            )
+            for cand in candidates:
+                cand.setdefault("also_found_via", [])
+            if not city_pool:
                 result["search_url"] = url
             selection = pv.select_verified(
                 facts, [_verification_candidate(c) for c in candidates]
             )
+    searched_names = _attempted_names()
+    result["searched_names"] = searched_names
     if selection is None:
         selection = pv.select_verified(facts, [])
     for cand, verdict in zip(candidates, selection["verdicts"]):
@@ -899,6 +1024,7 @@ def search_person(
     candidates.sort(key=lambda c: c["score"], reverse=True)
     result["candidates"] = candidates
     result["verification"] = pv.verification_block(selection)
+    result["verification"]["searched_names"] = searched_names
     if chosen_ref is None:
         return result
     chosen = dict(chosen_ref)
@@ -919,6 +1045,7 @@ def search_person(
                         "chosen_verdict": None,
                         "candidate_verdicts": selection["verdicts"],
                         "detail_verdict": detail_verdict,
+                        "searched_names": searched_names,
                     }
                     logger.info(
                         "fps detail re-verification failed for %s %s: %s",
