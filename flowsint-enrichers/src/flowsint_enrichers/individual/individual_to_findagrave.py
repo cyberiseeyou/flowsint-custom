@@ -25,14 +25,21 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     fan_out_family,
     fan_out_obituary,
+    graph_subject_facts,
     host_api_post,
     location_from_place_text,
     mark_subject,
     name_parts_for,
+    note_direct_fetch,
     provenance,
+    record_url_from_result,
+    reject_suspect_url,
     residence_city_state,
+    search_city_state,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -130,7 +137,9 @@ class IndividualToFindAGraveEnricher(Enricher):
         if self.params:
             location = str(self.params.get("location") or "")
         if not location:
-            _street, city, state = residence_city_state(individual)
+            city, state = search_city_state(
+                individual, graph_subject_facts(self, individual)
+            )
             location = ", ".join(p for p in (city, state) if p)
         payload = {
             "first": first,
@@ -141,12 +150,18 @@ class IndividualToFindAGraveEnricher(Enricher):
             "death_year": _year_of(getattr(individual, "death_date", None)),
             "location": location or None,
         }
+        stored_url = direct_url_for(
+            individual, enricher="individual_to_findagrave", source=SOURCE
+        )
+        if stored_url:
+            payload["direct_url"] = stored_url
         Logger.info(
             self.sketch_id,
             {"message": f"[Find a Grave] Searching memorial for {first} {last}..."},
         )
         status, data = host_api_post(API_PATH, payload, timeout=300)
         if status == 200:
+            note_direct_fetch(self, data, source=SOURCE)
             if data.get("error"):
                 Logger.error(
                     self.sketch_id,
@@ -166,6 +181,17 @@ class IndividualToFindAGraveEnricher(Enricher):
         self._extracted_data = []
         for individual in data:
             outcome = self._run_on_host(individual)
+            if outcome and outcome.get("direct_fetch") and not outcome.get("chosen"):
+                # The stored memorial no longer corroborates:
+                # flag the URL suspect instead of a plain
+                # no-match check.
+                self._job_outcome = reject_suspect_url(
+                    self, individual,
+                    str(outcome.get("direct_url") or ""),
+                    SOURCE, "Find a Grave", None,
+                )
+                enriched.append(individual)
+                continue
             if not outcome or not outcome.get("chosen"):
                 Logger.info(
                     self.sketch_id,
@@ -185,6 +211,12 @@ class IndividualToFindAGraveEnricher(Enricher):
                 continue
             memorial = outcome["chosen"]
             mark_subject(individual)
+            record_url = record_url_from_result(outcome) or memorial.get("url")
+            if record_url:
+                attach_record_url(
+                    individual, record_url,
+                    enricher="individual_to_findagrave", source=SOURCE,
+                )
             # Repair stored name shape from the verified memorial:
             # a surname carrying a middle initial ("A Labaume")
             # becomes the real surname + middle name.
@@ -234,6 +266,7 @@ class IndividualToFindAGraveEnricher(Enricher):
                 "memorial": memorial,
                 "candidates": outcome.get("candidates") or [],
                 "obituary": outcome.get("obituary") or {},
+                "record_url": record_url,
             })
             enriched.append(individual)
         return enriched
@@ -278,6 +311,10 @@ class IndividualToFindAGraveEnricher(Enricher):
                     address=cemetery["name"], city="", state="", zip="",
                     country="US",
                 )
+                attach_record_url(
+                    loc, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 loc_key = f"cemetery:{cemetery.get('cemetery_id') or cemetery['name']}"
                 if not tracker.node_seen(loc_key):
                     tracker.mark_node(loc_key)
@@ -293,7 +330,10 @@ class IndividualToFindAGraveEnricher(Enricher):
                     entry = dict(member)
                     entry["relationship"] = group
                     people.append(entry)
-            fan_out_family(self, individual, people, SOURCE, tracker)
+            fan_out_family(
+                self, individual, people, SOURCE, tracker,
+                record_url=extraction.get("record_url"),
+            )
 
             obituary = extraction.get("obituary") or {}
             if obituary.get("survivors") or obituary.get("predeceased"):
@@ -301,6 +341,8 @@ class IndividualToFindAGraveEnricher(Enricher):
                     self, obituary, SOURCE, tracker,
                     poi=individual,
                     poi_relationships=obituary.get("poi_relationships"),
+                    record_url=extraction.get("record_url"),
+                    enricher_name="individual_to_findagrave",
                 )
 
             doc = Document(
@@ -319,7 +361,7 @@ class IndividualToFindAGraveEnricher(Enricher):
                 doc_type="Memorial",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="findagrave",
-                source_url=memorial.get("url"),
+                source_url=extraction.get("record_url") or memorial.get("url"),
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(

@@ -59,7 +59,10 @@ _LIST_FIELDS = {
     "aliases", "alias", "phone_numbers", "phones", "emails",
     "addresses", "sources",
 }
-_JSON_LIST_FIELDS = {"partial_phones", "partial_emails", "completed_partials"}
+_JSON_LIST_FIELDS = {
+    "partial_phones", "partial_emails", "completed_partials",
+    "partial_addresses", "address_evidence", "identifier_evidence",
+}
 
 # Subject-role strength for merge transfer (higher wins).
 _ROLE_RANK = {
@@ -161,11 +164,31 @@ def merge_node_properties(
     dup_ts = _parse_ts(duplicate.get("collected_at"))
     canon_seeded = _is_investigator_seeded(canonical)
     dup_seeded = _is_investigator_seeded(duplicate)
+    # Source-record URLs union losslessly (Track I1): the merged
+    # node keeps every record URL either side carried, so a
+    # later direct-fetch can still reach each source's record.
+    try:
+        from ..source_url import union_source_url_props
+
+        url_props = union_source_url_props(canonical, duplicate)
+        for key, value in url_props.items():
+            if str(merged.get(key)) != str(value):
+                merged[key] = value
+                if key not in changed:
+                    changed.append(key)
+    except Exception:  # noqa: BLE001 - merge must not fail on URLs
+        pass
     for key, dup_val in duplicate.items():
         if key in _IDENTITY_FIELDS or key in _BOOKKEEPING_FIELDS:
             continue
         if key in ("merged_from", "merge_sources"):
             continue
+        if key in (
+            "source_url", "source_urls", "source_url_by_enricher",
+            "source_url_suspect", "source_url_suspect_url",
+            "source_url_suspect_reason", "source_url_suspect_at",
+        ):
+            continue  # unioned above
         if key in _LIST_FIELDS:
             union = _union_values(merged.get(key), dup_val)
             if union != _as_list(merged.get(key)):
@@ -194,12 +217,60 @@ def merge_node_properties(
             if dup_ts > canon_ts:
                 merged[key] = dup_val
                 changed.append(key)
+    # Formal-name preference (host parity): a nickname display
+    # name yields to the formal form of the same name when
+    # neither side is investigator-seeded.
+    _nicknames = {
+        "jim": "james", "jimmy": "james", "bob": "robert",
+        "rob": "robert", "bill": "william", "will": "william",
+        "tom": "thomas", "rick": "richard", "dick": "richard",
+        "mike": "michael", "dave": "david", "joe": "joseph",
+        "dan": "daniel", "chris": "christopher", "matt": "matthew",
+        "mat": "mathew", "nick": "nicholas", "sam": "samuel",
+        "ben": "benjamin", "alex": "alexander", "andy": "andrew",
+        "ken": "kenneth", "kenny": "kenneth", "ed": "edward",
+        "ted": "edward", "fred": "frederick", "greg": "gregory",
+        "jeff": "jeffrey", "tim": "timothy", "jon": "jonathan",
+        "jack": "john", "charlie": "charles", "chuck": "charles",
+        "liz": "elizabeth", "beth": "elizabeth", "kate": "katherine",
+        "katie": "katherine", "sue": "susan", "peggy": "margaret",
+        "jen": "jennifer", "jenny": "jennifer", "jess": "jessica",
+        "becky": "rebecca", "deb": "deborah", "kim": "kimberly",
+        "cindy": "cynthia", "sandy": "sandra", "pam": "pamela",
+        "barb": "barbara", "mandy": "amanda", "missy": "melissa",
+        "angie": "angela", "racheal": "rachel", "shelly": "michelle",
+        "tiff": "tiffany",
+    }
+    if canon_seeded == dup_seeded:
+        canon_first = str(merged.get("full_name") or "").split()
+        dup_first = str(duplicate.get("full_name") or "").split()
+        canon_nick = canon_first[0].lower() if canon_first else ""
+        dup_nick = dup_first[0].lower() if dup_first else ""
+        if (
+            canon_nick in _nicknames
+            and dup_nick == _nicknames[canon_nick]
+            and str(merged.get("full_name")) != str(duplicate.get("full_name"))
+        ):
+            merged["full_name"] = duplicate.get("full_name")
+            if "full_name" not in changed:
+                changed.append("full_name")
     aliases = _union_values(merged.get("aliases"), duplicate.get("aliases"))
     for name_val in (canonical.get("full_name"), duplicate.get("full_name")):
         if name_val and str(name_val) not in [str(a) for a in aliases]:
             aliases.append(str(name_val))
     if aliases:
         merged["aliases"] = aliases
+    # Never carry the initial+surname defect through a merge.
+    try:
+        from . import name_normalization as _nn
+
+        merged, _repairs = _nn.normalize_person_name_fields(merged)
+        for field in ("last_name", "middle_name", "middle_initial", "full_name"):
+            if str(merged.get(field)) != str(canonical.get(field)) \
+                    and field not in changed:
+                changed.append(field)
+    except Exception:  # noqa: BLE001 - additive, never fatal
+        pass
     return merged, changed
 
 
@@ -221,6 +292,64 @@ def _merge_edge_properties(
             ):
                 merged[key] = value
     return merged
+
+
+def _identifying_score(props: Dict[str, Any]) -> int:
+    """Identifying-data richness for canonical selection."""
+    score = sum(
+        1
+        for k in (
+            "birth_date", "birth_year", "phone", "email",
+            "place_of_residence", "current_address", "age",
+            "legal_name", "photo_url",
+        )
+        if props.get(k)
+    )
+    for key in ("phones", "emails", "addresses"):
+        score += min(len(_as_list(props.get(key))), 3)
+    return score
+
+
+def _is_merge_authorized(props: Dict[str, Any]) -> bool:
+    """Authorized merge anchor: role + not explicitly disallowed."""
+    role = str(props.get("investigation_role") or "").strip().lower()
+    allowed = props.get("enrichment_allowed")
+    explicitly_disallowed = (
+        allowed is False
+        or (isinstance(allowed, str)
+            and allowed.strip().lower() in {"false", "0", "no"})
+        or (allowed == 0 and not isinstance(allowed, bool))
+    )
+    return role in {"primary_subject", "family_member"} and not explicitly_disallowed
+
+
+def pick_canonical_node(node_a: Any, node_b: Any) -> Tuple[Any, Any]:
+    """Choose (canonical, duplicate) for a merge pair.
+
+    An authorized node survives over a restricted duplicate;
+    a plain Individual over an Individual-derived custom
+    type; otherwise the side with more identifying data
+    (ties keep the first). Mirrors the host engine.
+    """
+    props_a = node_props_dict(node_a)
+    props_b = node_props_dict(node_b)
+    auth_a = _is_merge_authorized(props_a)
+    auth_b = _is_merge_authorized(props_b)
+    if auth_a != auth_b:
+        return (node_a, node_b) if auth_a else (node_b, node_a)
+    derived_a = (
+        str(props_a.get("custom_base_type") or "").strip().lower() == "individual"
+        and str(getattr(node_a, "nodeType", "") or "").lower() != "individual"
+    )
+    derived_b = (
+        str(props_b.get("custom_base_type") or "").strip().lower() == "individual"
+        and str(getattr(node_b, "nodeType", "") or "").lower() != "individual"
+    )
+    if derived_a != derived_b:
+        return (node_b, node_a) if derived_a else (node_a, node_b)
+    if _identifying_score(props_b) > _identifying_score(props_a):
+        return node_b, node_a
+    return node_a, node_b
 
 
 class MergeExecutionService(BaseService):
@@ -547,6 +676,47 @@ class MergeExecutionService(BaseService):
         except Exception as exc:  # noqa: BLE001
             warnings.append({"operation": "verify", "error": str(exc)})
 
+        # 6. Track I4: reconcile partials + resync properties.
+        # The merge unioned both people's identifiers; partials
+        # one side carried may now be satisfied by fulls from
+        # the other, duplicate address forms may now collide,
+        # and the canonical person's derived props (current/
+        # past addresses, phones, emails) must reflect the
+        # merged graph. Fail-soft: the merge stands even if
+        # reconciliation warns. Identifier/address merges made
+        # here are independently correct (same value, fuller
+        # form) and are not part of the person-merge undo
+        # payload; lesser nodes are soft-deleted with evidence
+        # retained, so they stay recoverable.
+        if report.get("duplicate_removed"):
+            try:
+                from .partial_reconciliation import reconcile_sketch
+
+                reconciliation = reconcile_sketch(
+                    graph_service,
+                    person_uuids=[canonical_uuid],
+                    session=self._db,
+                    sketch_id=sketch_id,
+                    actor="merge_execution",
+                )
+                sync_info = reconciliation.get("property_sync") or {}
+                report["reconciliation"] = {
+                    "actions_applied": reconciliation.get("actions_applied", 0),
+                    "ambiguous_count": len(reconciliation.get("ambiguous") or []),
+                    "people_resynced": sync_info.get("people_changed", 0),
+                    "seed_conflicts": sync_info.get("seed_conflicts", 0),
+                    "warnings": (reconciliation.get("warnings") or [])[:10],
+                }
+                for warning in reconciliation.get("warnings") or []:
+                    warnings.append({
+                        "operation": "reconciliation",
+                        "error": str(warning.get("error") or warning)[:300],
+                    })
+            except Exception as exc:  # noqa: BLE001
+                warnings.append({
+                    "operation": "reconciliation", "error": str(exc)[:300],
+                })
+
         report["status"] = "partial_failure" if warnings else "success"
         # Resolve created-edge element ids for undo (uuids were
         # captured during the move; element ids are what delete
@@ -585,11 +755,67 @@ class MergeExecutionService(BaseService):
                     "edges_moved": report["edges_moved"],
                     "edges_merged": report["edges_merged"],
                     "observations_moved": report["observations_moved"],
+                    "reconciliation": report.get("reconciliation"),
                     "warnings": warnings,
                     "snapshot": snapshot,
                 },
             )
         return report
+
+    # -- Candidate execution -----------------------------------------
+
+    def execute_candidate_merge(
+        self,
+        sketch_id: UUID,
+        node_a_uuid: str,
+        node_b_uuid: str,
+        user_id: UUID,
+        actor_type: AuditActorType = AuditActorType.INVESTIGATOR,
+    ) -> Dict[str, Any]:
+        """Execute an approved candidate pair core-side.
+
+        Picks the canonical node (authorized role survives over
+        a restricted duplicate; a plain Individual over a
+        derived custom type; otherwise more identifying data
+        wins — the host engine's rules, mirrored) and runs
+        ``execute_merge``. Core-side execution removes the host
+        round-trip (service-token access, stale host code)
+        from the approval path; the host endpoint remains as a
+        compatible fallback for host-initiated flows.
+
+        Returns:
+            The ``execute_merge`` report (status success /
+            partial_failure / failed, canonical/duplicate uuids).
+        """
+        sketch = self._sketch_repo.get_by_id(sketch_id)
+        if sketch is None:
+            raise NotFoundError("Sketch not found")
+        self._check_permission(user_id, sketch.investigation_id, ["update"])
+        graph_service = create_graph_service(
+            sketch_id=str(sketch_id), enable_batching=False
+        )
+        graph = graph_service.get_sketch_graph()
+        node_by_uuid = {n.uuid: n for n in graph.nodes if n.uuid}
+        node_a = node_by_uuid.get(node_a_uuid)
+        node_b = node_by_uuid.get(node_b_uuid)
+        if node_a is None or node_b is None:
+            return {
+                "status": "failed",
+                "warnings": [{
+                    "operation": "execute_candidate",
+                    "error": "candidate node no longer exists in sketch",
+                }],
+                "canonical_uuid": node_a_uuid,
+                "duplicate_uuid": node_b_uuid,
+            }
+        canonical, duplicate = pick_canonical_node(node_a, node_b)
+        return self.execute_merge(
+            sketch_id,
+            str(canonical.uuid),
+            str(duplicate.uuid),
+            user_id,
+            actor_type=actor_type,
+        )
 
     # -- PostgreSQL re-pointing -------------------------------------
 

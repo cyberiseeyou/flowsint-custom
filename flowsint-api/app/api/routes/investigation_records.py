@@ -347,7 +347,10 @@ def decide_merge_candidate(
         service = create_merge_candidate_service(db)
         candidate = service.decide(candidate_id, payload.approve, current_user.id)
         if payload.approve:
-            result = _execute_merge_via_host(candidate)
+            result = _execute_approved_candidate(
+                db, candidate, current_user.id,
+                requester_email=getattr(current_user, "email", None),
+            )
             candidate = service.record_execution(
                 candidate_id, result, actor_id=current_user.id
             )
@@ -374,7 +377,10 @@ def retry_merge_candidate(
         ):
             raise ConflictError("Only failed candidates can be retried")
         service.decide(candidate_id, True, current_user.id)
-        result = _execute_merge_via_host(candidate)
+        result = _execute_approved_candidate(
+            db, candidate, current_user.id,
+            requester_email=getattr(current_user, "email", None),
+        )
         return service.record_execution(
             candidate_id, result, actor_id=current_user.id
         )
@@ -406,7 +412,36 @@ def report_merge_execution(
         _handle_errors(e)
 
 
-def _execute_merge_via_host(candidate) -> dict:
+def _execute_approved_candidate(db, candidate, user_id, requester_email=None) -> dict:
+    """Execute an approved candidate core-side; return its report.
+
+    Core execution (canonical selection + lossless transfer +
+    soft delete + snapshot) is the primary path: it has no
+    host round-trip failure modes (service-token access,
+    stale host code). The host endpoint remains as a fallback
+    only when core execution raises unexpectedly, and its
+    report shape is compatible with record_execution.
+    """
+    try:
+        return create_merge_execution_service(db).execute_candidate_merge(
+            candidate.sketch_id,
+            candidate.node_a_uuid,
+            candidate.node_b_uuid,
+            user_id,
+        )
+    except Exception as core_exc:  # noqa: BLE001 - fall back to host
+        result = _execute_merge_via_host(candidate, requester_email)
+        warnings = list(result.get("warnings") or [])
+        warnings.append(
+            f"core execution failed ({core_exc}); host fallback used"
+        )
+        result["warnings"] = warnings
+        if result.get("status") == "success":
+            result["status"] = "partial_failure"
+        return result
+
+
+def _execute_merge_via_host(candidate, requester_email=None) -> dict:
     """Ask the host API to execute an approved merge; return its report."""
     token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
     headers = {"Content-Type": "application/json"}
@@ -420,6 +455,7 @@ def _execute_merge_via_host(candidate) -> dict:
                 "sketch_id": str(candidate.sketch_id),
                 "node_a_uuid": candidate.node_a_uuid,
                 "node_b_uuid": candidate.node_b_uuid,
+                "requester_email": requester_email or "",
             },
             headers=headers,
             timeout=600,

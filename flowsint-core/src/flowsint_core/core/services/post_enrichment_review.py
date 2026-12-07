@@ -13,12 +13,23 @@ Two things happen automatically after an enricher job finishes:
 2. **AI delta review.** The graph changes a job made (new nodes,
    changed properties, new relationships) are reviewed:
    deterministic merge resolution runs on new people so duplicates
-   surface as merge candidates immediately, and the local LLM
-   reads the delta against the existing graph to record
-   assumptions (family links, household, identity, relevance)
-   and recommend the next tools to run, with reasons. Results
-   persist as an Analysis document and on the job outcome, where
-   the Review tab's next steps pick up the recommendations.
+   surface as merge candidates immediately, the new data is
+   validated against the correct person, significant findings are
+   written as notes and allowlisted property updates on the
+   nodes, and the local LLM reads the delta against the existing
+   graph to record assumptions (family links, household,
+   identity, relevance) and recommend the next tools to run, with
+   reasons. Results persist on the job outcome (where the Review
+   tab's next steps pick up the recommendations), in Activity,
+   and on the nodes themselves.
+
+   No Analysis document is created per enricher run (Mat,
+   2026-12-07: "Creating an analysis for each enricher run is
+   not helpful"). Analysis documents remain available on
+   explicit request only — the Create Analysis command /
+   ``analysis_generation.generate_analysis`` and the dossier
+   builder — and Analyses created by earlier per-run reviews are
+   left untouched.
 
 Both are best-effort: a workflow or review failure is recorded
 and never fails the enrichment job itself. LLM output is
@@ -40,7 +51,6 @@ from ..enums import ActivityKind, ActivityStatus, AuditActorType
 from ..graph import create_graph_service
 from ..graph.types import node_props_dict
 from ..logger import Logger
-from .analysis_generation import bullet_list, doc, heading, paragraph
 from .audit_service import create_audit_service
 from .enrichment_job_service import create_enrichment_job_service
 
@@ -1336,98 +1346,8 @@ def _llm_review(facts: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _analysis_content(
-    job: Any,
-    delta: Dict[str, Any],
-    review: Dict[str, Any],
-    merge_checks: List[Dict[str, Any]],
-    node_labels: Dict[str, str],
-    validation: Optional[Dict[str, Any]] = None,
-    significance: Optional[List[Dict[str, Any]]] = None,
-    writes: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Build the Analysis document body for one AI delta review."""
-    blocks: List[Dict[str, Any]] = [
-        heading(2, f"AI review — {job.enricher_name}"),
-        paragraph(
-            "Automatic review of what this enrichment run added: "
-            f"{len(delta['new_nodes'])} new node(s), "
-            f"{len(delta['changed_nodes'])} changed node(s), "
-            f"{len(delta['new_edges'])} new relationship(s)."
-        ),
-    ]
-    if validation is not None:
-        blocks.append(heading(3, "Person validation"))
-        lines = [
-            f"Checked {validation['checked']} fact(s); "
-            f"{validation['corroborated']} corroborated against "
-            "seed anchors and prior facts."
-        ]
-        for flag_item in validation.get("flags") or []:
-            label = node_labels.get(
-                flag_item["node_uuid"], flag_item["node_uuid"]
-            )
-            lines.append(
-                f"{label}: {flag_item['status']} — {flag_item['detail']}"
-            )
-        blocks.append(bullet_list(lines))
-    if significance:
-        blocks.append(heading(3, "Significant findings (noted on nodes)"))
-        blocks.append(bullet_list([
-            f"{node_labels.get(i['target_uuid'], '')}: {i['text']}"
-            for i in significance[:15]
-        ]))
-    if writes and writes.get("property_updates"):
-        blocks.append(heading(3, "Property updates"))
-        blocks.append(bullet_list([
-            f"{node_labels.get(u['target_uuid'], '')}: "
-            f"{u['field']} = {u['value']}"
-            for u in writes["property_updates"]
-        ]))
-    if delta["new_nodes"]:
-        blocks.append(heading(3, "New nodes"))
-        blocks.append(bullet_list([
-            node_labels.get(u, u) for u in delta["new_nodes"][:25]
-        ]))
-    if merge_checks:
-        blocks.append(heading(3, "Duplicate checks"))
-        lines = []
-        for check in merge_checks:
-            label = node_labels.get(check["node_uuid"], check["node_uuid"])
-            if check.get("flagged"):
-                lines.append(
-                    f"{label}: possible duplicate flagged for merge review."
-                )
-            elif check.get("error"):
-                lines.append(f"{label}: duplicate check failed ({check['error']}).")
-            else:
-                lines.append(f"{label}: no duplicate found.")
-        blocks.append(bullet_list(lines))
-    if review["inferences"]:
-        blocks.append(heading(3, "Assumptions to consider"))
-        blocks.append(bullet_list([
-            f"{i['summary']} (confidence {i['confidence']:.0%})"
-            + (f" Evidence: {i['evidence']}" if i["evidence"] else "")
-            for i in review["inferences"]
-        ]))
-    if review["next_tools"]:
-        blocks.append(heading(3, "Recommended next tools"))
-        blocks.append(bullet_list([
-            f"{t.get('title') or t['enricher']} — {t['reason']}"
-            for t in review["next_tools"]
-        ]))
-    if review.get("dropped_next_tools"):
-        blocks.append(heading(3, "Recommendations held (phasing / already run)"))
-        blocks.append(bullet_list([
-            f"{t['enricher']} on {t['target']} — {t['reason']}"
-            for t in review["dropped_next_tools"]
-        ]))
-    if not review["inferences"] and not review["next_tools"]:
-        blocks.append(paragraph(
-            "No additional assumptions or tool recommendations from "
-            "this delta; the Review tab's gap-based next steps still apply."
-        ))
-    return doc(blocks)
+class _ReconciliationSkipped(Exception):
+    """Internal control flow: no person in delta, skip reconcile."""
 
 
 def review_enrichment_delta(
@@ -1440,11 +1360,14 @@ def review_enrichment_delta(
 ) -> Optional[Dict[str, Any]]:
     """Review one job's graph delta and persist the findings.
 
-    Runs deterministic merge checks on new people, asks the LLM
-    for assumptions + next-tool recommendations, stores an
-    Analysis document, and records the structured review on the
-    job outcome. Returns the review record, or None when the
-    delta is empty.
+    Runs deterministic merge checks on new people, validates the
+    new data against the correct person, writes significance
+    notes and allowlisted property updates on the nodes, asks the
+    LLM for assumptions + next-tool recommendations, and records
+    the structured review on the job outcome and in Activity.
+    No Analysis document is created (Mat, 2026-12-07); Analyses
+    are explicit-request only. Returns the review record, or
+    None when the delta is empty.
     """
     from flowsint_enrichers import ENRICHER_REGISTRY
 
@@ -1461,6 +1384,119 @@ def review_enrichment_delta(
     node_labels = {n.uuid: (n.nodeLabel or "") for n in graph.nodes if n.uuid}
     node_types = {n.uuid: (n.nodeType or "") for n in graph.nodes if n.uuid}
     element_by_uuid = {n.uuid: n.id for n in graph.nodes if n.uuid}
+
+    # Track I4: partial-data reconciliation + property sync.
+    # Fuller values absorb lesser ones (a partial address
+    # matching a known full becomes evidence, never a second
+    # node), then affected people's props are recomputed from
+    # the reconciled graph — before validation/facts, so the
+    # review judges the graph as it now stands. Scoped to the
+    # people this job touched (delta people + their identifier/
+    # address neighbors). Fail-soft: a reconciliation failure
+    # is recorded and never fails the enrichment job.
+    reconciliation_summary: Dict[str, Any] = {
+        "actions_applied": 0, "ambiguous_count": 0,
+        "people_resynced": 0, "seed_conflicts": 0,
+    }
+    try:
+        touched = set(delta["new_nodes"]) | set(delta["changed_nodes"].keys())
+        uuid_by_element = {n.id: n.uuid for n in graph.nodes if n.uuid}
+        # Person detection includes Individual-derived custom
+        # types (custom_base_type), matching property_sync.
+        person_uuid_set = set()
+        for n in graph.nodes:
+            if not n.uuid:
+                continue
+            if (n.nodeType or "").lower() == "individual":
+                person_uuid_set.add(n.uuid)
+                continue
+            props = node_props_dict(n)
+            if str(props.get("custom_base_type") or "").lower() == "individual":
+                person_uuid_set.add(n.uuid)
+        scoped_people: set = {u for u in touched if u in person_uuid_set}
+        for edge in graph.edges:
+            src_uuid = uuid_by_element.get(edge.source)
+            tgt_uuid = uuid_by_element.get(edge.target)
+            for mine, other in ((src_uuid, tgt_uuid), (tgt_uuid, src_uuid)):
+                if mine in touched and other in person_uuid_set:
+                    scoped_people.add(other)
+        if not scoped_people:
+            # No person touched: post-job reconciliation is
+            # person-scoped by design; sketch-wide dedup is the
+            # investigator's dedup_partials command, never a
+            # side effect of an unrelated job.
+            reconciliation_summary["skipped"] = "no person in job delta"
+            raise _ReconciliationSkipped()
+        from .partial_reconciliation import reconcile_sketch
+
+        reconciliation = reconcile_sketch(
+            graph_service,
+            person_uuids=sorted(scoped_people),
+            session=session,
+            sketch_id=job.sketch_id,
+            actor="post_enrichment_review",
+        )
+        sync_info = reconciliation.get("property_sync") or {}
+        reconciliation_summary = {
+            "actions_applied": reconciliation.get("actions_applied", 0),
+            "actions_by_kind": _count_by_kind(reconciliation.get("applied") or []),
+            "ambiguous_count": len(reconciliation.get("ambiguous") or []),
+            "people_resynced": sync_info.get("people_changed", 0),
+            "seed_conflicts": sync_info.get("seed_conflicts", 0),
+            "warnings": (reconciliation.get("warnings") or [])[:10],
+        }
+        if reconciliation.get("actions_applied") or sync_info.get("people_changed"):
+            # Reload so validation, significance, and LLM facts
+            # see the reconciled graph, not the duplicates.
+            graph = graph_service.get_sketch_graph()
+            node_labels = {n.uuid: (n.nodeLabel or "") for n in graph.nodes if n.uuid}
+            node_types = {n.uuid: (n.nodeType or "") for n in graph.nodes if n.uuid}
+            element_by_uuid = {n.uuid: n.id for n in graph.nodes if n.uuid}
+            after = {
+                n.uuid: node_props_dict(n) for n in graph.nodes if n.uuid
+            }
+            uuid_by_element = {n.id: n.uuid for n in graph.nodes if n.uuid}
+            edges_after = {
+                e.id: (
+                    uuid_by_element.get(e.source, e.source),
+                    uuid_by_element.get(e.target, e.target),
+                    e.label or "",
+                )
+                for e in graph.edges
+            }
+            delta = compute_delta(before, after, edges_before, edges_after)
+            if not delta["new_nodes"] and not delta["changed_nodes"] \
+                    and not delta["new_edges"]:
+                # The job's whole delta was duplicate lesser
+                # forms, now reconciled away. Still record the
+                # reconciliation on the job outcome.
+                create_enrichment_job_service(session).merge_outcome(
+                    job.id, {"reconciliation": reconciliation_summary}
+                )
+                record_activity(
+                    job.sketch_id,
+                    ActivityKind.AI_REVIEW,
+                    "ai_assistant",
+                    f"Reconciliation after {job.enricher_name}",
+                    detail=(
+                        "The run's new data duplicated fuller values "
+                        "already in the graph; lesser forms were "
+                        "folded in as evidence and properties "
+                        "resynced. No new facts remained to review."
+                    ),
+                    meta={"reconciliation": reconciliation_summary},
+                    job_id=job.id,
+                    status=ActivityStatus.DONE,
+                )
+                return {"reconciliation": reconciliation_summary}
+    except _ReconciliationSkipped:
+        pass
+    except Exception as exc:  # noqa: BLE001 - never fail the job
+        reconciliation_summary["error"] = str(exc)[:300]
+        Logger.error(
+            sketch_id,
+            {"message": f"Partial reconciliation failed: {exc}"},
+        )
 
     # Deterministic duplicate checks on new people.
     merge_checks: List[Dict[str, Any]] = []
@@ -1661,6 +1697,7 @@ def review_enrichment_delta(
         },
         "merge_checks": merge_checks,
         "merge_check_errors": merge_check_errors,
+        "reconciliation": reconciliation_summary,
         "validation": {
             "checked": validation["checked"],
             "corroborated": validation["corroborated"],
@@ -1673,35 +1710,13 @@ def review_enrichment_delta(
         "inferences": review["inferences"],
         "next_tools": review["next_tools"],
         "dropped_next_tools": review.get("dropped_next_tools") or [],
+        # Explicit markers for consumers written against the old
+        # per-run Analysis: no document is created here. Analyses
+        # are explicit-request only (Create Analysis command /
+        # dossier builder); earlier per-run Analyses are untouched.
+        "analysis_created": False,
+        "analysis_id": None,
     }
-
-    # Persist as an Analysis document on the investigation.
-    try:
-        from .analysis_service import create_analysis_service
-
-        sketch = job.sketch_id
-        from ..repositories import SketchRepository
-
-        sketch_row = SketchRepository(session).get_by_id(sketch)
-        if sketch_row is not None and job.created_by:
-            analysis = create_analysis_service(session).create(
-                title=f"AI review — {job.enricher_name} ({_now_iso()[:10]})",
-                description=(
-                    "Automatic post-enrichment review: assumptions "
-                    "and recommended next tools from the latest "
-                    f"{job.enricher_name} run."
-                ),
-                content=_analysis_content(
-                    job, delta, review, merge_checks, node_labels,
-                    validation=validation, significance=significance,
-                    writes=writes,
-                ),
-                investigation_id=sketch_row.investigation_id,
-                owner_id=job.created_by,
-            )
-            record["analysis_id"] = str(analysis.id)
-    except Exception as exc:  # noqa: BLE001
-        record["analysis_error"] = str(exc)[:300]
 
     create_enrichment_job_service(session).merge_outcome(
         job.id, {"ai_review": record}
@@ -1720,11 +1735,12 @@ def review_enrichment_delta(
                 f"{t['enricher']}@{t['target']}" for t in review["next_tools"]
             ],
             "merge_checks": len(merge_checks),
+            "reconciliation": reconciliation_summary,
             "validation_checked": validation["checked"],
             "validation_flags": len(validation["flags"]),
             "notes_written": writes.get("notes_written", 0),
             "property_updates": writes.get("property_updates") or [],
-            "analysis_id": record.get("analysis_id"),
+            "analysis_created": False,
         },
     )
     top_tools = [
@@ -1752,6 +1768,15 @@ def review_enrichment_delta(
             f"assumption(s), {len(review['next_tools'])} next "
             "step(s)"
             + (f", {flagged} possible duplicate(s) flagged" if flagged else "")
+            + (
+                f", reconciled {reconciliation_summary.get('actions_applied', 0)} "
+                "partial/duplicate form(s) into fuller values and "
+                f"resynced {reconciliation_summary.get('people_resynced', 0)} "
+                "person propertie(s)"
+                if reconciliation_summary.get("actions_applied")
+                or reconciliation_summary.get("people_resynced")
+                else ""
+            )
             + merge_error_note
             + (". Next: " + " | ".join(top_tools) if top_tools else ".")
         ),
@@ -1769,7 +1794,7 @@ def review_enrichment_delta(
             "validation": record["validation"],
             "notes_written": writes.get("notes_written", 0),
             "property_updates": writes.get("property_updates") or [],
-            "analysis_id": record.get("analysis_id"),
+            "analysis_created": False,
             "delta": record["delta"],
         },
         job_id=job.id,

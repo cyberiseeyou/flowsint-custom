@@ -175,6 +175,8 @@ class MergeCandidateService(BaseService):
         candidate.execution_result = result
         self._commit()
         self._refresh(candidate)
+        if candidate.status == MergeCandidateStatus.EXECUTED:
+            self._supersede_siblings(candidate, result)
         if self._audit:
             self._audit.record(
                 action=f"merge.{candidate.status.value}",
@@ -208,6 +210,47 @@ class MergeCandidateService(BaseService):
             ),
         )
         return candidate
+
+    def _supersede_siblings(
+        self, executed: MergeCandidate, result: Dict[str, Any]
+    ) -> None:
+        """Close open candidates touching the merged-away node.
+
+        After a merge executes, any other PROPOSED candidate
+        naming the duplicate node can never execute (its node
+        is gone). Leaving it open strands a dead decision in
+        the review queue (settled-pair carryover); superseding
+        records why it closed. Candidates touching only the
+        canonical node stay open — they remain decidable.
+        """
+        duplicate_uuid = str(result.get("duplicate_uuid") or "")
+        if not duplicate_uuid:
+            # Host reports carry element ids; fall back to the
+            # candidate side that is not the canonical uuid.
+            canonical_uuid = str(result.get("canonical_uuid") or "")
+            if canonical_uuid == executed.node_a_uuid:
+                duplicate_uuid = executed.node_b_uuid
+            elif canonical_uuid == executed.node_b_uuid:
+                duplicate_uuid = executed.node_a_uuid
+        if not duplicate_uuid:
+            return
+        siblings = self._candidate_repo.find_open_touching(
+            executed.sketch_id, duplicate_uuid
+        )
+        closed = 0
+        for sibling in siblings:
+            if sibling.id == executed.id:
+                continue
+            sibling.status = MergeCandidateStatus.SUPERSEDED
+            sibling.execution_result = {
+                "status": "superseded",
+                "superseded_by_candidate_id": str(executed.id),
+                "merge_operation_id": executed.merge_operation_id,
+                "duplicate_uuid": duplicate_uuid,
+            }
+            closed += 1
+        if closed:
+            self._commit()
 
 
 def create_merge_candidate_service(db: Session) -> MergeCandidateService:

@@ -69,6 +69,8 @@ def create_record(
             source_type=data.source_type,
             source_url=data.source_url,
             description=data.description,
+            source_urls=data.source_urls,
+            payload_ref=data.payload_ref,
         )
     except (NotFoundError, PermissionDeniedError, ValidationError, DatabaseError) as e:
         _handle_errors(e)

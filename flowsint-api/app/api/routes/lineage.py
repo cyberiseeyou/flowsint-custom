@@ -6,7 +6,7 @@ over the graph + enrichment job history.
 """
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.models import Profile
@@ -34,19 +34,24 @@ def _handle_errors(e: Exception):
         raise HTTPException(status_code=400, detail=str(e))
     if isinstance(e, DatabaseError):
         raise HTTPException(status_code=500, detail=str(e))
-    raise e
+    # Surface unexpected failures with detail so the UI can
+    # show what broke (and offer retry) instead of a bare 500.
+    raise HTTPException(
+        status_code=500, detail=f"Lineage computation failed: {e}"
+    )
 
 
 @router.get("/{sketch_id}/lineage")
 def get_lineage(
     sketch_id: UUID,
+    limit: int = Query(10000, ge=1, le=50000),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
 ):
     """Parent map + depths for the top-down flow layout."""
     try:
         return create_lineage_service(db).get_lineage(
-            sketch_id, current_user.id
+            sketch_id, current_user.id, limit=limit
         )
     except Exception as e:
         _handle_errors(e)
@@ -70,13 +75,18 @@ def get_timeline(
 @router.get("/{sketch_id}/enricher-tree")
 def get_enricher_tree(
     sketch_id: UUID,
+    limit: int = Query(10000, ge=1, le=50000),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
 ):
-    """Enricher -> run/target -> created nodes tree."""
+    """Enricher -> run/target -> created nodes tree.
+
+    ``limit`` caps the job history considered; the response
+    carries ``truncated: true`` when older jobs were cut.
+    """
     try:
         return create_lineage_service(db).get_enricher_tree(
-            sketch_id, current_user.id
+            sketch_id, current_user.id, limit=limit
         )
     except Exception as e:
         _handle_errors(e)

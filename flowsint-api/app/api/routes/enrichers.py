@@ -63,6 +63,21 @@ def get_enricher_registry(
     return catalog_service.build_catalog(current_user.id, ENRICHER_REGISTRY)
 
 
+@router.get("/registry/metadata")
+def get_enricher_registry_metadata(
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """Catalog coverage metadata: registry vs catalog counts.
+
+    Documents launch-list exclusions (e.g. ``n8n_connector``,
+    present in the catalog with guidance but launched via
+    workflow configuration) so registry/catalog counts agree.
+    """
+    catalog_service = create_enricher_catalog_service(db)
+    return catalog_service.catalog_metadata(ENRICHER_REGISTRY)
+
+
 @router.get("/{enricher_name}/detail")
 def get_enricher_detail(
     enricher_name: str,

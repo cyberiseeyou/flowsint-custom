@@ -411,3 +411,203 @@ def test_system_prompt_teaches_guidance_based_selection():
     assert "Settled pairs" in prompt and "absolute" in prompt
     assert "individual_to_mycase" in prompt
     assert "Never pick a tool from its" in prompt
+
+
+# ------------------------------------------------------------------
+# I6: guidance thoroughness, posture/catalog fixes, selection flow
+# ------------------------------------------------------------------
+
+_PLACEHOLDER_PHRASES = (
+    "todo", "tbd", "placeholder", "lorem", "coming soon",
+    "run the registered enricher", "not yet curated",
+)
+
+
+def test_every_guidance_entry_is_thorough(metas_by_name):
+    """Non-trivial scenarios + limitations for every entry (I6)."""
+    for name, meta in metas_by_name.items():
+        guidance = guidance_for(name, meta)
+        use = guidance["when_to_use"]
+        limitations = [
+            item for item in guidance["when_not_to_use"]
+            if "run ledger" not in item
+        ]
+        assert len(use) >= 2, (name, use)
+        assert len(" ".join(use)) >= 80, name
+        assert len(limitations) >= 2, (name, limitations)
+        assert len(" ".join(limitations)) >= 80, name
+        assert len(guidance["purpose"]) >= 40, name
+        blob = " ".join(
+            [guidance["purpose"]] + use + limitations
+        ).lower()
+        for phrase in _PLACEHOLDER_PHRASES:
+            assert phrase not in blob, (name, phrase)
+
+
+def test_phone_to_infos_posture_is_active_with_platform_rationale(
+    metas_by_name,
+):
+    guidance = guidance_for("phone_to_infos", metas_by_name["phone_to_infos"])
+    assert guidance["posture"] == "active"
+    assert "Amazon" in guidance["posture_rationale"]
+    assert "+33" in guidance["posture_rationale"]
+
+
+def test_dorks_posture_is_standard_with_chrome_rationale(metas_by_name):
+    guidance = guidance_for(
+        "individual_to_dorks", metas_by_name["individual_to_dorks"]
+    )
+    assert guidance["posture"] == "standard"
+    assert "Chrome" in guidance["posture_rationale"]
+    assert "sends no queries" not in guidance["posture_rationale"]
+
+
+def test_phone_variants_posture_is_standard(metas_by_name):
+    guidance = guidance_for(
+        "phone_to_variants", metas_by_name["phone_to_variants"]
+    )
+    assert guidance["posture"] == "standard"
+    assert "Chrome" in guidance["posture_rationale"]
+
+
+def test_catalog_includes_n8n_with_launch_metadata(db_session, metas_by_name):
+    """Catalog count == registry count (116); n8n documented (I6)."""
+    from flowsint_core.core.services.enricher_catalog_service import (
+        LAUNCH_EXCLUDED_ENRICHERS,
+    )
+
+    registry = _FakeRegistry(list(metas_by_name.values()))
+    service = EnricherCatalogService(
+        db=db_session, key_service=_FakeKeyService()
+    )
+    user = Profile(email="catalog@test.local", hashed_password="x")
+    db_session.add(user)
+    db_session.commit()
+
+    catalog = service.build_catalog(user.id, registry)
+    names = {entry["name"] for entry in catalog}
+    assert names == set(metas_by_name)
+    assert len(catalog) == len(metas_by_name) == 116
+    n8n = next(e for e in catalog if e["name"] == "n8n_connector")
+    assert n8n["catalog_included"] is True
+    assert n8n["launchable"] is False
+    assert "webhook" in n8n["launch_exclusion_reason"]
+    assert n8n["guidance"]["reviewed"] is True
+    others = [e for e in catalog if e["name"] != "n8n_connector"]
+    assert all(e["launchable"] is True for e in others)
+
+    detail = service.get_detail("n8n_connector", user.id, registry)
+    assert detail["name"] == "n8n_connector"
+
+    metadata = service.catalog_metadata(registry)
+    assert metadata["registry_total"] == 116
+    assert metadata["catalog_total"] == 116
+    assert metadata["guidance_total"] == 116
+    assert metadata["launch_excluded"] == LAUNCH_EXCLUDED_ENRICHERS
+
+
+def test_prompt_selects_from_current_data_not_next_steps():
+    """I6: gap-first selection; next-steps advisory; no mechanical runs."""
+    prompt = TOOL_SYSTEM_PROMPT_ADDENDUM
+    # (a) reads current graph, (b) gaps vs goal, (c) guidance fit,
+    # (d) advisory departure with stated reason.
+    assert "Select tools from current data" in prompt
+    assert "name the gaps" in prompt
+    assert "depart from" in prompt and "stated reason" in prompt
+    assert "selection rationale" in prompt
+    assert "graph gap" in prompt
+    # Mechanical defaults removed.
+    assert "then follow get_next_steps" not in prompt
+    assert "run the suggested people-search enrichers" not in prompt
+    assert "run those steps instead of only listing them" not in prompt
+    # Settled-pair absoluteness retained.
+    assert "Settled pairs are absolute" in prompt
+
+
+def test_annotate_advisory_steps_filters_settled_and_annotates():
+    """Deterministic filtering: settled pairs out, guidance attached."""
+    from flowsint_core.core.services.chat_tools import (
+        annotate_advisory_steps,
+    )
+
+    steps = [
+        {"id": "s1", "kind": "launch_enricher", "enricher": "individual_to_tps",
+         "node_uuid": "u1", "node_id": "n1", "title": "TPS"},
+        {"id": "s2", "kind": "launch_enricher", "enricher": "individual_to_mycase",
+         "node_uuid": "u1", "node_id": "n1", "title": "MyCase"},
+        {"id": "s3", "kind": "review_merge_candidates", "enricher": None,
+         "node_uuid": None, "title": "Merges"},
+    ]
+    executed = [{"enricher": "individual_to_tps", "target_uuid": "u1"}]
+    guidance = {
+        "individual_to_mycase": {
+            "purpose": "Search Indiana court records.",
+            "when_to_use": ["the person has any Indiana tie"],
+        },
+        "individual_to_tps": {"purpose": "People search.", "when_to_use": ["x"]},
+    }
+    actionable, settled = annotate_advisory_steps(steps, executed, guidance)
+    assert [s["id"] for s in settled] == ["s1"]
+    assert settled[0]["settled"] is True
+    assert [s["id"] for s in actionable] == ["s2", "s3"]
+    mycase = actionable[0]
+    assert mycase["advisory"] is True
+    assert mycase["guidance_purpose"] == "Search Indiana court records."
+    assert "Indiana" in mycase["guidance_when_to_use"]
+    assert "depart with a stated reason" in mycase["selection_hint"]
+    assert actionable[1]["advisory"] is True
+
+
+def test_get_next_steps_is_advisory_with_settled_filter(executor, monkeypatch):
+    """get_next_steps returns advisory steps; settled never actionable."""
+    steps = [
+        {"id": "s1", "kind": "launch_enricher", "title": "Run TPS",
+         "detail": "d", "priority": 1, "enricher": "individual_to_tps",
+         "node_id": "n1", "node_uuid": "u1", "label": "Jon", "action": {}},
+        {"id": "s2", "kind": "launch_enricher", "title": "Run MyCase",
+         "detail": "d", "priority": 2, "enricher": "individual_to_mycase",
+         "node_id": "n1", "node_uuid": "u1", "label": "Jon", "action": {}},
+    ]
+
+    class _Review:
+        def suggest_next_steps(self, sketch_id, user_id):
+            return steps
+
+    monkeypatch.setattr(executor, "_require_sketch", lambda: str(uuid4()))
+    monkeypatch.setattr(executor, "_review_service", lambda: _Review())
+    monkeypatch.setattr(
+        executor, "_run_ledger",
+        lambda: ({("individual_to_tps", "u1"): SimpleNamespace(
+            last_status="succeeded", last_run_at="2026-12-01",
+            last_job_id="j1", run_count=1, retryable=False)}, {}, {"u1": {"label": "Jon"}}),
+    )
+    result = executor.get_next_steps()
+    assert result["advisory"] is True
+    assert "not an order" in result["note"]
+    assert [s["id"] for s in result["next_steps"]] == ["s2"]
+    assert [s["id"] for s in result["settled_steps"]] == ["s1"]
+    assert "Indiana" in result["next_steps"][0]["guidance_purpose"]
+
+
+def test_create_primary_subject_candidates_not_run_list(executor, monkeypatch):
+    """Seed result frames enrichers as candidates to evaluate (I6)."""
+    monkeypatch.setattr(
+        executor, "_find_node_by_type_label", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        executor, "_add_graph_node",
+        lambda *a, **k: {"node_id": "n1", "uuid": "u1"},
+    )
+    monkeypatch.setattr(
+        executor, "set_investigation_role",
+        lambda *a, **k: {"investigation_role": "primary_subject",
+                         "enrichment_allowed": True},
+    )
+    result = executor.create_primary_subject(
+        "Jon Doe", place_of_residence="Terre Haute, IN"
+    )
+    assert result["candidate_enrichers"] == result["suggested_enrichers"]
+    assert "individual_to_tps" in result["candidate_enrichers"]
+    assert "follow them" not in result["next_action"]
+    assert "guidance" in result["next_action"]
+    assert "advisory" in result["next_action"]

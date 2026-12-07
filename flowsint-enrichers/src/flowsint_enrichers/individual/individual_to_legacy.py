@@ -24,12 +24,19 @@ from flowsint_types import Document, Individual
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     fan_out_obituary,
+    graph_subject_facts,
     host_api_post,
     mark_subject,
     name_parts_for,
+    note_direct_fetch,
     provenance,
+    record_url_from_result,
+    reject_suspect_url,
     residence_city_state,
+    search_city_state,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -125,7 +132,9 @@ class IndividualToLegacyEnricher(Enricher):
             if not (first and last):
                 enriched.append(individual)
                 continue
-            _street, city, state = residence_city_state(individual)
+            city, state = search_city_state(
+                individual, graph_subject_facts(self, individual)
+            )
             birth_year = None
             if individual.birth_date:
                 digits = "".join(
@@ -140,6 +149,11 @@ class IndividualToLegacyEnricher(Enricher):
                 "death_year": death_year or None,
                 "poi_name": individual.full_name or f"{first} {last}",
             }
+            stored_url = direct_url_for(
+                individual, enricher="individual_to_legacy", source=SOURCE
+            )
+            if stored_url:
+                payload["direct_url"] = stored_url
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
                 Logger.error(
@@ -148,7 +162,18 @@ class IndividualToLegacyEnricher(Enricher):
                 )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             chosen = result.get("chosen")
+            if result.get("direct_fetch") and not chosen:
+                # The stored obituary no longer corroborates:
+                # flag the URL suspect, graph nothing.
+                self._job_outcome = reject_suspect_url(
+                    self, individual,
+                    str(result.get("direct_url") or ""),
+                    SOURCE, "Legacy", None,
+                )
+                enriched.append(individual)
+                continue
             if not chosen:
                 Logger.info(
                     self.sketch_id,
@@ -164,6 +189,12 @@ class IndividualToLegacyEnricher(Enricher):
                 enriched.append(individual)
                 continue
             mark_subject(individual)
+            record_url = record_url_from_result(result) or chosen.get("url")
+            if record_url:
+                attach_record_url(
+                    individual, record_url,
+                    enricher="individual_to_legacy", source=SOURCE,
+                )
             # Fill vital facts the obituary states and the graph
             # does not yet hold (never overwrite known values).
             detail = chosen.get("detail") or {}
@@ -203,6 +234,7 @@ class IndividualToLegacyEnricher(Enricher):
             self._extracted_data.append({
                 "individual": individual,
                 "result": result,
+                "record_url": record_url,
             })
             enriched.append(individual)
         return enriched
@@ -251,7 +283,7 @@ class IndividualToLegacyEnricher(Enricher):
                 doc_type="Obituary",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="legacy",
-                source_url=chosen.get("url"),
+                source_url=extraction.get("record_url") or chosen.get("url"),
             )
             try:
                 doc.truncated = bool(detail.get("truncated"))
@@ -271,6 +303,8 @@ class IndividualToLegacyEnricher(Enricher):
                     self, parsed, SOURCE, tracker,
                     poi=individual,
                     poi_relationships=result.get("poi_relationships"),
+                    record_url=extraction.get("record_url"),
+                    enricher_name="individual_to_legacy",
                 )
                 deceased = outcome.get("deceased")
                 if deceased is not None:

@@ -91,13 +91,11 @@ POSTURES: Dict[str, Tuple[str, str]] = {
     "location_to_tps": (POSTURE_PASSIVE, "People-search aggregator query (TruePeopleSearch)."),
     "phone_to_cnam": (POSTURE_PASSIVE, "Caller-ID name dataset lookup (FreeCNAM)."),
     "phone_to_carrier": (POSTURE_PASSIVE, "Carrier dataset lookup (Veriphone)."),
-    "phone_to_infos": (POSTURE_PASSIVE, "Numbering-plan and carrier reference data."),
     "phone_to_oldphonebook": (POSTURE_PASSIVE, "Digitized historical phone directories (Library of Congress)."),
     "phone_to_phoneinfoga": (POSTURE_PASSIVE, "Local number parsing plus carrier reference data."),
     "phone_to_prior_holder": (POSTURE_PASSIVE, "Aggregator number-history data."),
     "phone_to_tps": (POSTURE_PASSIVE, "People-search aggregator query (TruePeopleSearch)."),
     "phone_to_validator": (POSTURE_PASSIVE, "Numbering-plan validation data."),
-    "phone_to_variants": (POSTURE_PASSIVE, "Local generation of number-format variants."),
     # --- Email/username reference lookups (passive) ---
     "email_to_domain": (POSTURE_PASSIVE, "Local parsing of the address."),
     "email_to_domains": (POSTURE_PASSIVE, "Reverse-WHOIS dataset (Whoxy)."),
@@ -119,7 +117,6 @@ POSTURES: Dict[str, Tuple[str, str]] = {
     "document_to_exif": (POSTURE_PASSIVE, "Local metadata extraction from a supplied document."),
     "document_to_obituary": (POSTURE_PASSIVE, "Parses a supplied obituary document."),
     "domain_to_dummy": (POSTURE_PASSIVE, "Test fixture; generates synthetic data locally."),
-    "individual_to_dorks": (POSTURE_PASSIVE, "Builds search-engine dork URLs locally; sends no queries."),
     "individual_to_dossier": (POSTURE_PASSIVE, "Synthesizes a dossier from graph data already collected."),
     "individual_to_email_permutations": (POSTURE_PASSIVE, "Local generation of likely address permutations."),
     "individual_to_family_graph": (POSTURE_PASSIVE, "Graph synthesis from relationships already collected."),
@@ -132,6 +129,8 @@ POSTURES: Dict[str, Tuple[str, str]] = {
     "website_to_domain": (POSTURE_PASSIVE, "Local parsing of the URL."),
     "n8n_connector": (POSTURE_STANDARD, "Forwards the query to an investigator-configured n8n webhook; posture depends on that workflow."),
     # --- Third-party disclosure beyond a plain lookup (standard) ---
+    "individual_to_dorks": (POSTURE_STANDARD, "Runs templated dork queries across DuckDuckGo/Bing/Google/Yandex from the investigator's real Chrome, disclosing subject identifiers to search engines; the target is not contacted directly."),
+    "phone_to_variants": (POSTURE_STANDARD, "Searches quoted number-format variants from the investigator's real Chrome, disclosing the number to search engines; the target is not contacted directly."),
     "document_to_reverse_image": (POSTURE_STANDARD, "Uploads the image to a reverse-image search engine (Yandex); target not contacted, image disclosed."),
     "email_to_behindtheemail": (POSTURE_STANDARD, "Third-party address-intelligence service; may probe mail infrastructure."),
     "image_to_yandex": (POSTURE_STANDARD, "Uploads the image to Yandex reverse-image search; target not contacted, image disclosed."),
@@ -139,6 +138,7 @@ POSTURES: Dict[str, Tuple[str, str]] = {
     # --- Direct target contact (active) ---
     "domain_to_tls": (POSTURE_ACTIVE, "TLS handshake with the target host; visible in target logs."),
     "domain_to_website": (POSTURE_ACTIVE, "Fetches the target website to read its metadata."),
+    "phone_to_infos": (POSTURE_ACTIVE, "Probes Amazon/Snapchat/Instagram registration for the number (Ignorant modules, hardcoded +33 country code); platforms observe the checks."),
     "email_to_blackbird": (POSTURE_ACTIVE, "Probes platforms for accounts tied to the target email."),
     "email_to_holehe": (POSTURE_ACTIVE, "Registration/reset endpoint checks; can trigger site-side actions and mail."),
     "email_to_socialscan": (POSTURE_ACTIVE, "Probes platforms for accounts tied to the target email."),

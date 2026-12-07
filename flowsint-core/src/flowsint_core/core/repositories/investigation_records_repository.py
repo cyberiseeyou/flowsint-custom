@@ -189,6 +189,46 @@ class MergeCandidateRepository(BaseRepository[MergeCandidate]):
             .first()
         )
 
+    def find_pair(
+        self, sketch_id: UUID, a_uuid: str, b_uuid: str
+    ) -> Optional[MergeCandidate]:
+        """Any candidate for the unordered pair, any status.
+
+        Candidate generators use this to avoid re-proposing a
+        pair an investigator already rejected or executed.
+        """
+        return (
+            self._db.query(MergeCandidate)
+            .filter(
+                MergeCandidate.sketch_id == sketch_id,
+                (
+                    (MergeCandidate.node_a_uuid == a_uuid)
+                    & (MergeCandidate.node_b_uuid == b_uuid)
+                )
+                | (
+                    (MergeCandidate.node_a_uuid == b_uuid)
+                    & (MergeCandidate.node_b_uuid == a_uuid)
+                ),
+            )
+            .order_by(MergeCandidate.created_at.desc())
+            .first()
+        )
+
+    def find_open_touching(
+        self, sketch_id: UUID, node_uuid: str
+    ) -> List[MergeCandidate]:
+        """Open (PROPOSED) candidates touching one node."""
+        return (
+            self._db.query(MergeCandidate)
+            .filter(
+                MergeCandidate.sketch_id == sketch_id,
+                MergeCandidate.status == MergeCandidateStatus.PROPOSED,
+                (MergeCandidate.node_a_uuid == node_uuid)
+                | (MergeCandidate.node_b_uuid == node_uuid),
+            )
+            .all()
+        )
+
 
 class ContradictionReviewRepository(BaseRepository[ContradictionReview]):
     """Persisted AI reviews/resolutions keyed by contradiction key."""

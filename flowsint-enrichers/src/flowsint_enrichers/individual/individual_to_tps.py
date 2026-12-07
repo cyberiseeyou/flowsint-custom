@@ -27,6 +27,7 @@ from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     _set_prop,
     age_from_yyyy_mm,
+    attach_record_url,
     born_to_yyyy_mm,
     extract_tps_url,
     fan_out_tps_person,
@@ -35,12 +36,19 @@ from flowsint_enrichers.osint_common import (
     mark_subject,
     names_match,
     normalize_tps_url,
+    note_direct_fetch,
+    note_host_failure,
+    record_url_from_result,
+    reject_suspect_url,
+    search_city_state,
     stamp,
     unverified_message,
     unverified_outcome,
     verification_ok,
     verification_summary,
     write_leads_document,
+    individual_from_name_string,
+    name_parts_for,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -113,13 +121,9 @@ class IndividualToTpsEnricher(Enricher):
             if isinstance(item, str):
                 parts = item.strip().split()
                 if len(parts) >= 2:
-                    cleaned.append(
-                        Individual(
-                            first_name=parts[0],
-                            last_name=" ".join(parts[1:]),
-                            full_name=item,
-                        )
-                    )
+                    # Shared parser: "Farrah L Johnson" must not
+                    # become last_name="L Johnson".
+                    cleaned.append(individual_from_name_string(item))
             elif isinstance(item, dict) and item.get("first_name") and item.get("last_name"):
                 cleaned.append(Individual(**item))
             elif isinstance(item, Individual):
@@ -152,23 +156,31 @@ class IndividualToTpsEnricher(Enricher):
                 city = parts[0]
                 state = parts[1]
 
+        facts = graph_subject_facts(self, individual)
+        if not city and not state:
+            # Anchor-aware fallback: seed anchors / graph places
+            # beat a name-only search (wrong-person pool).
+            found_city, found_state = search_city_state(individual, facts)
+            city = found_city or ""
+            state = found_state or ""
         payload: Dict[str, Any] = {
             "first": individual.first_name or "",
             "last": individual.last_name or "",
             "city": city,
             "state": state,
             "age": age,
-            "subject_facts": graph_subject_facts(self, individual),
+            "subject_facts": facts,
         }
         direct_url = extract_tps_url(individual)
         if direct_url:
             payload["detail_url"] = direct_url
+            payload["direct_url"] = direct_url
         if not payload["first"] or not payload["last"]:
-            if individual.full_name:
-                parts = individual.full_name.split(maxsplit=1)
-                payload["first"] = parts[0]
-                if len(parts) > 1:
-                    payload["last"] = parts[1]
+            # Repaired name parts: a glued middle initial must
+            # never reach the host search as the surname.
+            parts = name_parts_for(individual)
+            payload["first"] = payload["first"] or parts["first"]
+            payload["last"] = payload["last"] or parts["last"]
 
         if direct_url:
             Logger.info(
@@ -183,19 +195,20 @@ class IndividualToTpsEnricher(Enricher):
         # TPS lookups run headful Chrome and can take over 2 minutes.
         status, data = host_api_post("/trigger-tps", payload, timeout=300)
         if status == 200:
+            note_direct_fetch(self, data, source=SOURCE)
             # A verification block means the lookup ran and the
             # gate decided (possibly no_match with an explanatory
             # error string); return it so scan() can log the
             # rejection reasons instead of a bare failure.
             if data.get("error") and not data.get("verification"):
                 Logger.error(self.sketch_id, {"message": f"[TPS] API returned error: {data['error']}"})
-                return None
+                return {"host_error": data.get("error"), "host_status": status}
             return data
         Logger.error(
             self.sketch_id,
             {"message": f"[TPS] API request failed with status {status}: {data.get('error', '')}"},
         )
-        return None
+        return {"host_error": data.get("error"), "host_status": status}
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         """Enrich individuals using TruePeopleSearch."""
@@ -217,6 +230,15 @@ class IndividualToTpsEnricher(Enricher):
             outcome = self.__run_tps_on_host(
                 individual, location_param, age=getattr(individual, "age", None)
             )
+            if outcome and "host_status" in outcome:
+                # Host lookup failed: source unchecked, job ends
+                # incomplete — never a silent "no match".
+                note_host_failure(
+                    self, "TPS", individual.full_name or "",
+                    outcome.get("host_status"), outcome.get("host_error"),
+                )
+                enriched_individuals.append(individual)
+                continue
             # Defense in depth: fan out only a verified selection.
             # match_found alone is not enough — the host must
             # report match_status "selected" with a verified
@@ -228,7 +250,22 @@ class IndividualToTpsEnricher(Enricher):
                 and verification_ok(outcome)
             )
             if not verified:
-                if outcome and outcome.get("verification"):
+                if outcome and outcome.get("direct_fetch") and outcome.get("verification"):
+                    # The stored record no longer verifies as this
+                    # person: flag the URL suspect, persist the
+                    # flag, and fan out nothing.
+                    suspect_outcome = reject_suspect_url(
+                        self, individual,
+                        str(outcome.get("direct_url") or ""),
+                        SOURCE, "TPS", outcome.get("verification"),
+                    )
+                    self._unverified_data.append({
+                        "individual": individual,
+                        "verification": outcome.get("verification"),
+                        "job_outcome": suspect_outcome,
+                        "leads_written": True,
+                    })
+                elif outcome and outcome.get("verification"):
                     Logger.info(
                         self.sketch_id,
                         {"message": unverified_message("TPS", individual.full_name or "", outcome)},
@@ -245,6 +282,12 @@ class IndividualToTpsEnricher(Enricher):
                         self.sketch_id,
                         {"message": f"[TPS] No match found for {individual.full_name}"},
                     )
+                    # No verification block: fail closed — the run
+                    # ends incomplete, never a silent success.
+                    self._unverified_data.append({
+                        "individual": individual,
+                        "verification": (outcome or {}).get("verification"),
+                    })
                 enriched_individuals.append(individual)
                 continue
 
@@ -254,12 +297,18 @@ class IndividualToTpsEnricher(Enricher):
                 continue
 
             resolved_url = normalize_tps_url(
-                outcome.get("detail_url") or person_data.get("detail_url")
+                record_url_from_result(outcome)
+                or outcome.get("detail_url")
+                or person_data.get("detail_url")
             )
             if resolved_url:
                 person_data.setdefault("detail_url", resolved_url)
+                person_data.setdefault("record_url", resolved_url)
                 _set_prop(individual, "tps_url", resolved_url)
-                _set_prop(individual, "source_url", resolved_url)
+                attach_record_url(
+                    individual, resolved_url,
+                    enricher="individual_to_tps", source=SOURCE,
+                )
 
             # The investigator ran enrichment on this person: they are a
             # primary subject of the investigation.
@@ -391,9 +440,11 @@ class IndividualToTpsEnricher(Enricher):
         for entry in getattr(self, "_unverified_data", []):
             individual = entry["individual"]
             verification = entry.get("verification")
-            write_leads_document(self, individual, "TPS", SOURCE, verification)
+            if not entry.get("leads_written"):
+                write_leads_document(self, individual, "TPS", SOURCE, verification)
             unverified_outcomes.append(
-                unverified_outcome("TPS", individual.full_name or "", verification)
+                entry.get("job_outcome")
+                or unverified_outcome("TPS", individual.full_name or "", verification)
             )
         if unverified_outcomes:
             if len(unverified_outcomes) == 1 and not self._extracted_data:

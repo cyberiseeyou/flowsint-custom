@@ -26,21 +26,34 @@ from typing import Any, Dict, List, Optional, Union
 
 from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
-from flowsint_types import Document, Individual, Location, Phone
+from flowsint_types import Document, Individual, Phone
 
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     fan_out_family,
     graph_subject_facts,
     host_api_post,
+    individual_from_name_string,
     known_identifiers,
+    name_parts_for,
     mark_related,
     mark_subject,
     merge_partial_identifiers,
+    normalize_individual_names,
+    note_direct_fetch,
+    note_host_failure,
+    note_unverified,
     provenance,
+    record_url_from_result,
     reconcile_partials,
+    reconcile_partials_with_graph,
+    reject_suspect_url,
+    search_city_state,
     stamp,
+    write_address_reconciled,
     unverified_message,
     verification_ok,
     verification_summary,
@@ -116,11 +129,11 @@ class IndividualToThatsThemEnricher(Enricher):
                 Logger.error(self.sketch_id, {"message": str(exc)})
                 continue
             if isinstance(item, Individual):
-                cleaned.append(item)
+                cleaned.append(normalize_individual_names(item))
             elif isinstance(item, dict) and item.get("full_name"):
-                cleaned.append(Individual(**item))
+                cleaned.append(normalize_individual_names(Individual(**item)))
             elif isinstance(item, str) and len(item.strip().split()) >= 2:
-                cleaned.append(Individual.from_string(item.strip()))
+                cleaned.append(individual_from_name_string(item.strip()))
         return cleaned
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
@@ -128,21 +141,19 @@ class IndividualToThatsThemEnricher(Enricher):
         enriched: List[OutputType] = []
         self._extracted_data = []
         for individual in data:
-            first = individual.first_name or ""
-            last = individual.last_name or ""
-            if not (first and last) and individual.full_name:
-                parts = individual.full_name.split()
-                if len(parts) >= 2:
-                    first, last = parts[0], parts[-1]
+            # Normalized name parts: a surname carrying a middle
+            # initial ("A Labaume") searches under the real
+            # surname, the initial kept as a middle token.
+            _parts = name_parts_for(individual)
+            first, last = _parts["first"], _parts["last"]
             if not (first and last):
                 enriched.append(individual)
                 continue
-            city = state = None
-            residence = individual.place_of_residence or ""
-            if "," in residence:
-                bits = [b.strip() for b in residence.split(",")]
-                city = bits[0] or None
-                state = bits[1][:2] if len(bits) > 1 else None
+            # City AND state from seed anchors / known addresses:
+            # a name-only search is how same-name strangers enter
+            # the candidate pool (Mat's directive, Track I1).
+            facts = graph_subject_facts(self, individual)
+            city, state = search_city_state(individual, facts)
             payload = {
                 "first": first,
                 "last": last,
@@ -155,28 +166,55 @@ class IndividualToThatsThemEnricher(Enricher):
                 **known_identifiers(individual),
                 # Full subject facts (graph locations, relatives,
                 # identifiers) drive the person-verification gate.
-                "subject_facts": graph_subject_facts(self, individual),
+                "subject_facts": facts,
             }
+            stored_url = direct_url_for(
+                individual, enricher="individual_to_thatsthem", source=SOURCE
+            )
+            if stored_url:
+                payload["direct_url"] = stored_url
             status, result = host_api_post(API_PATH, payload, timeout=300)
             if status != 200:
                 Logger.error(
                     self.sketch_id,
                     {"message": f"[That's Them] failed for {first} {last}: {result.get('error', status)}"},
                 )
+                note_host_failure(
+                    self, "That's Them", f"{first} {last}",
+                    status, result.get("error"),
+                )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             chosen = result.get("chosen")
             # Defense in depth: never trust a chosen candidate the
             # verification gate did not confirm — no subject stamp,
             # no field writes, nothing for postprocess to fan out.
             if not chosen or not verification_ok(result):
+                if result.get("direct_fetch") and result.get("verification"):
+                    self._job_outcome = reject_suspect_url(
+                        self, individual,
+                        str(result.get("direct_url") or ""),
+                        SOURCE, "That's Them", result.get("verification"),
+                    )
                 Logger.info(
                     self.sketch_id,
                     {"message": unverified_message("That's Them", f"{first} {last}", result)},
                 )
+                if not (result.get("direct_fetch") and result.get("verification")):
+                    note_unverified(
+                        self, individual, "That's Them", SOURCE,
+                        result.get("verification"),
+                    )
                 enriched.append(individual)
                 continue
             mark_subject(individual)
+            record_url = record_url_from_result(result)
+            if record_url:
+                attach_record_url(
+                    individual, record_url,
+                    enricher="individual_to_thatsthem", source=SOURCE,
+                )
             if chosen.get("birth_year") and not individual.birth_date:
                 month = chosen.get("birth_month") or 1
                 individual.birth_date = f"{chosen['birth_year']}-{int(month):02d}"
@@ -197,6 +235,7 @@ class IndividualToThatsThemEnricher(Enricher):
                 "chosen": chosen,
                 "candidates": result.get("candidates") or [],
                 "search_url": result.get("search_url"),
+                "record_url": record_url,
                 "verification": result.get("verification"),
             })
             enriched.append(individual)
@@ -240,6 +279,9 @@ class IndividualToThatsThemEnricher(Enricher):
                 known["known_emails"],
                 SOURCE,
             )
+            completions = completions + reconcile_partials_with_graph(
+                self, individual, SOURCE
+            )
             if completions:
                 Logger.info(
                     self.sketch_id,
@@ -254,6 +296,10 @@ class IndividualToThatsThemEnricher(Enricher):
             for num in full_phones:
                 key = f"phone:{num}"
                 phone_obj = Phone(number=num)
+                attach_record_url(
+                    phone_obj, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
                     self.create_node(stamp(phone_obj, source=SOURCE))
@@ -269,38 +315,32 @@ class IndividualToThatsThemEnricher(Enricher):
             for addr in chosen.get("previous_addresses") or []:
                 addresses.append((addr, "LIVED_AT"))
             for addr, rel in addresses:
-                loc = Location(
-                    address=addr.get("street") or "",
-                    city=addr.get("city") or "",
-                    state=addr.get("state") or "",
-                    zip=addr.get("zip") or "",
-                    country=addr.get("country") or "US",
+                # Track I4: That's Them masks house numbers, so
+                # these are partials. A partial matching a full
+                # address already known for the subject becomes
+                # evidence on it — never a second Location node.
+                _outcome, loc = write_address_reconciled(
+                    self, individual, addr, rel, SOURCE, tracker,
+                    force_partial=True,
+                    record_url=extraction.get("record_url"),
                 )
-                try:
-                    loc.address_partial = True
-                except Exception:
-                    pass
-                loc_key = (
-                    f"address:{(addr.get('street') or '').lower()}_"
-                    f"{(addr.get('city') or '').lower()}_{addr.get('zip') or ''}"
-                )
-                if not tracker.node_seen(loc_key):
-                    tracker.mark_node(loc_key)
-                    self.create_node(stamp(loc, source=SOURCE))
-                if tracker.should_create_relationship(src_key, loc_key, rel):
-                    props = provenance(SOURCE)
-                    props["address_partial"] = "true"
-                    self.create_relationship(individual, loc, rel, properties=props)
 
             people = [
                 {"name": name, "relationship": "family", "basis": "stated"}
                 for name in chosen.get("family") or []
             ]
-            fan_out_family(self, individual, people, SOURCE, tracker)
+            fan_out_family(
+                self, individual, people, SOURCE, tracker,
+                record_url=extraction.get("record_url"),
+            )
 
             for name in chosen.get("associates") or []:
                 assoc = Individual.from_string(name)
                 mark_related(assoc, ROLE_ASSOCIATE)
+                attach_record_url(
+                    assoc, extraction.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
                 key = f"person:{name.lower()}:"
                 if not tracker.node_seen(key):
                     tracker.mark_node(key)
@@ -337,7 +377,7 @@ class IndividualToThatsThemEnricher(Enricher):
                 doc_type="People Search Record",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="thatsthem",
-                source_url=extraction.get("search_url"),
+                source_url=extraction.get("record_url") or extraction.get("search_url"),
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(

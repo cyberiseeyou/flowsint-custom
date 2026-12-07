@@ -29,6 +29,7 @@ in a final bottom layer by the flow layout.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,31 @@ from ..repositories import (
     SketchRepository,
 )
 from .collection_base import SketchScopedService
+
+try:
+    from .run_ledger import canonical_uuid_map, resolve_canonical
+except Exception:  # noqa: BLE001 - standalone test loaders
+
+    def canonical_uuid_map(nodes: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+        """Map merged-away uuids to survivors via ``merged_from``."""
+        aliases: Dict[str, str] = {}
+        for uuid_, node in nodes.items():
+            merged_from = (node.get("props") or {}).get("merged_from") or []
+            if isinstance(merged_from, dict):
+                merged_from = [merged_from]
+            for entry in merged_from:
+                if isinstance(entry, dict) and entry.get("uuid"):
+                    aliases[str(entry["uuid"])] = uuid_
+        return aliases
+
+    def resolve_canonical(uuid_: str, aliases: Dict[str, str]) -> str:
+        """Follow the merge alias chain to the surviving uuid."""
+        seen: Set[str] = set()
+        current = str(uuid_ or "")
+        while current in aliases and current not in seen:
+            seen.add(current)
+            current = aliases[current]
+        return current
 
 # Grace added after a job's completion when matching node
 # collected_at timestamps to the job window (graph writes and
@@ -193,6 +219,37 @@ def normalize_graph(graph: GraphData) -> Tuple[List[Dict[str, Any]], List[Dict[s
     return nodes, edges
 
 
+def _normalize_sources_checked(value: Any) -> List[str]:
+    """Normalize outcome sources_checked into source-name strings."""
+    names: List[str] = []
+    for entry in value or []:
+        if isinstance(entry, dict):
+            name = str(entry.get("source") or entry.get("name") or "").strip()
+        else:
+            name = str(entry or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _normalize_sources_unchecked(value: Any) -> List[Dict[str, Any]]:
+    """Normalize outcome sources_unchecked into {source, reason}."""
+    normalized: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for entry in value or []:
+        if isinstance(entry, dict):
+            source = str(entry.get("source") or entry.get("name") or "").strip()
+            reason = entry.get("reason")
+            reason = str(reason).strip() if reason else None
+        else:
+            source = str(entry or "").strip()
+            reason = None
+        if source and source not in seen:
+            seen.add(source)
+            normalized.append({"source": source, "reason": reason})
+    return normalized
+
+
 def normalize_job(job: Any) -> Dict[str, Any]:
     """Normalize an EnrichmentJob row into a plain dict."""
     outcome = dict(getattr(job, "outcome", None) or {})
@@ -203,11 +260,15 @@ def normalize_job(job: Any) -> Dict[str, Any]:
     created_edge_ids = [
         str(e) for e in (delta.get("created_edge_ids") or []) if e
     ]
+    changed_node_ids = [
+        str(u) for u in (delta.get("changed_node_ids") or []) if u
+    ]
     started = _parse_dt(getattr(job, "started_at", None)) or _parse_dt(
         getattr(job, "created_at", None)
     )
     completed = _parse_dt(getattr(job, "completed_at", None))
     status = str(getattr(getattr(job, "status", None), "value", getattr(job, "status", "")) or "")
+    error = getattr(job, "error", None) or outcome.get("error")
     return {
         "id": str(job.id),
         "enricher": str(getattr(job, "enricher_name", "") or ""),
@@ -219,11 +280,69 @@ def normalize_job(job: Any) -> Dict[str, Any]:
         "created_at": _parse_dt(getattr(job, "created_at", None)),
         "nodes_before": getattr(job, "nodes_before", None),
         "nodes_after": getattr(job, "nodes_after", None),
+        "records_returned": getattr(job, "records_returned", None),
+        "error": str(error) if error else None,
         "outcome": outcome,
+        "outcome_reason": (
+            str(outcome["reason"]) if outcome.get("reason") else None
+        ),
+        "sources_checked": _normalize_sources_checked(
+            outcome.get("sources_checked")
+        ),
+        "sources_unchecked": _normalize_sources_unchecked(
+            outcome.get("sources_unchecked")
+        ),
+        "suggested_prerequisites": list(
+            outcome.get("suggested_prerequisites") or []
+        ),
         "recorded": "graph_delta" in outcome,
         "created_node_ids": created_node_ids,
         "created_edge_ids": created_edge_ids,
+        "changed_node_ids": changed_node_ids,
+        # Filled by LineageService from the evidence table.
+        "evidence_id": None,
     }
+
+
+def canonicalize_jobs(
+    jobs: List[Dict[str, Any]], nodes: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Canonicalize job targets/deltas through merge history.
+
+    A run recorded against a since-merged duplicate belongs to
+    the surviving node: targets, created ids, and changed ids
+    resolve through ``merged_from`` aliases so settled state
+    and attribution never orphan on the merged-away uuid.
+    Idempotent — canonicalizing canonical jobs is a no-op.
+    """
+    nodes_by_uuid = {
+        n["uuid"]: {
+            "label": n.get("label") or "",
+            "type": n.get("type") or "",
+            "props": n.get("props") or {},
+        }
+        for n in nodes
+    }
+    aliases = canonical_uuid_map(nodes_by_uuid)
+    if not aliases:
+        return jobs
+
+    def canon(values: List[str]) -> List[str]:
+        resolved: List[str] = []
+        for value in values or []:
+            target = resolve_canonical(str(value), aliases)
+            if target and target not in resolved:
+                resolved.append(target)
+        return resolved
+
+    canonical_jobs: List[Dict[str, Any]] = []
+    for job in jobs:
+        updated = dict(job)
+        updated["targets"] = canon(job.get("targets") or [])
+        updated["created_node_ids"] = canon(job.get("created_node_ids") or [])
+        updated["changed_node_ids"] = canon(job.get("changed_node_ids") or [])
+        canonical_jobs.append(updated)
+    return canonical_jobs
 
 
 def _job_window(job: Dict[str, Any]) -> Tuple[Optional[datetime], Optional[datetime]]:
@@ -303,12 +422,26 @@ def _bfs_assign(
     }
 
 
+def _edge_belongs_to_job(
+    edge: Dict[str, Any],
+    recorded_ids: Set[str],
+    tags: Set[str],
+) -> bool:
+    """True when an edge is one this job plausibly created."""
+    if recorded_ids:
+        return (
+            edge["id"] in recorded_ids
+            or edge.get("element_id") in recorded_ids
+        )
+    return edge.get("source_tag") in tags
+
+
 def _reparent_under_records(
     parents: Dict[str, Tuple[str, int]],
     targets: List[str],
     job: Dict[str, Any],
-    edges: List[Dict[str, Any]],
     node_by_uuid: Dict[str, Dict[str, Any]],
+    incident_edges: Dict[str, List[Dict[str, Any]]],
 ) -> Dict[str, Tuple[str, int]]:
     """Hang record-discovered nodes below the record that named them.
 
@@ -319,37 +452,33 @@ def _reparent_under_records(
     parent is a run target but it also connects (through this
     job's edges) to a same-job record node (license/courtcase)
     via a record edge (HOLDS_LICENSE / INVOLVED_IN), the record
-    becomes the parent.
+    becomes the parent. Uses the precomputed incident-edge
+    index, so the cost is proportional to each child's degree,
+    not the square of the created set.
     """
     record_types = {"license", "courtcase"}
     record_labels = {"HOLDS_LICENSE", "INVOLVED_IN"}
     recorded_ids = set(job.get("created_edge_ids") or [])
     tags = enricher_source_tags(job.get("enricher") or "")
-    pair_labels: Dict[Tuple[str, str], Set[str]] = {}
-    for edge in edges:
-        if recorded_ids:
-            if edge["id"] not in recorded_ids and edge.get("element_id") not in recorded_ids:
-                continue
-        elif edge.get("source_tag") not in tags:
-            continue
-        key = tuple(sorted((edge["source"], edge["target"])))
-        pair_labels.setdefault(key, set()).add((edge.get("label") or "").upper())
     target_set = set(targets)
     created = set(parents)
     adjusted = dict(parents)
     for child, (parent, distance) in parents.items():
         if parent not in target_set:
             continue
-        for other in created:
-            if other == child:
+        for edge in incident_edges.get(child, []):
+            if (edge.get("label") or "").upper() not in record_labels:
+                continue
+            if not _edge_belongs_to_job(edge, recorded_ids, tags):
+                continue
+            other = edge["target"] if edge["source"] == child else edge["source"]
+            if other == child or other not in created:
                 continue
             node = node_by_uuid.get(other) or {}
             if str(node.get("type") or "").lower() not in record_types:
                 continue
-            labels = pair_labels.get(tuple(sorted((child, other))), set())
-            if labels & record_labels:
-                adjusted[child] = (other, distance + 1)
-                break
+            adjusted[child] = (other, distance + 1)
+            break
     return adjusted
 
 
@@ -357,31 +486,123 @@ def _job_adjacency(
     job: Dict[str, Any],
     edges: List[Dict[str, Any]],
     full_adjacency: Dict[str, List[str]],
+    edge_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    edge_by_element: Optional[Dict[str, Dict[str, Any]]] = None,
+    tag_adjacency_cache: Optional[Dict[frozenset, Dict[str, List[str]]]] = None,
 ) -> Dict[str, List[str]]:
     """Adjacency restricted to edges this job plausibly created.
 
-    Recorded jobs use their recorded created_edge_ids; other jobs
-    use edges carrying the enricher's provenance source tag. This
-    keeps a node discovered through a case hanging below that
-    case even when a different job later linked it directly to
-    the target (e.g. a spouse found via a dissolution case, then
-    linked MARRIED_TO by the marriage-license job). Falls back to
-    full adjacency when the restriction yields no edges.
+    Recorded jobs use their recorded created_edge_ids (resolved
+    through the edge indexes, not a full edge scan); other jobs
+    use edges carrying the enricher's provenance source tag
+    (cached per tag set across jobs). This keeps a node
+    discovered through a case hanging below that case even when
+    a different job later linked it directly to the target
+    (e.g. a spouse found via a dissolution case, then linked
+    MARRIED_TO by the marriage-license job). Falls back to full
+    adjacency when the restriction yields no edges.
     """
     recorded_ids = set(job.get("created_edge_ids") or [])
-    tags = enricher_source_tags(job.get("enricher") or "")
     adjacency: Dict[str, List[str]] = {}
+    if recorded_ids and edge_by_id is not None:
+        matched = False
+        for edge_id in recorded_ids:
+            edge = edge_by_id.get(edge_id) or (edge_by_element or {}).get(edge_id)
+            if edge is None:
+                continue
+            matched = True
+            adjacency.setdefault(edge["source"], []).append(edge["target"])
+            adjacency.setdefault(edge["target"], []).append(edge["source"])
+        return adjacency if matched else full_adjacency
+    tags = enricher_source_tags(job.get("enricher") or "")
+    cache_key = frozenset(tags)
+    if tag_adjacency_cache is not None and cache_key in tag_adjacency_cache:
+        cached = tag_adjacency_cache[cache_key]
+        return cached if cached else full_adjacency
     matched = False
     for edge in edges:
-        if recorded_ids:
-            if edge["id"] not in recorded_ids and edge.get("element_id") not in recorded_ids:
-                continue
-        elif edge.get("source_tag") not in tags:
+        if edge.get("source_tag") not in tags:
             continue
         matched = True
         adjacency.setdefault(edge["source"], []).append(edge["target"])
         adjacency.setdefault(edge["target"], []).append(edge["source"])
+    if tag_adjacency_cache is not None:
+        tag_adjacency_cache[cache_key] = adjacency if matched else {}
     return adjacency if matched else full_adjacency
+
+
+def _compute_depths(
+    lineage: Dict[str, Dict[str, Any]], orphans: List[str]
+) -> Dict[str, int]:
+    """Iterative parent-chain depths (cycle-safe, memoized).
+
+    Orphans form the bottom layer: anchored nodes keep their
+    chain depth, orphans sit one below the deepest anchored
+    node, and nodes whose chain reaches an orphan hang below
+    it by their distance to that orphan. Iterative walks with
+    memoization keep deep chains (thousands of levels) off the
+    Python call stack.
+    """
+    orphan_set = set(orphans)
+    # memo[uuid] = ("depth", anchored_depth) | ("orphan", distance)
+    # where distance counts parent steps to the orphan ancestor.
+    memo: Dict[str, Tuple[str, int]] = {}
+
+    def resolve_clean(start: str) -> Tuple[str, int]:
+        """Memoized iterative walk to the chain's anchor.
+
+        Terminals: an orphan ancestor (distance base 0), a
+        memoized node (its value), or a parentless/cyclic node
+        (depth base -1, so the anchor itself unwinds to 0).
+        """
+        if start in memo:
+            return memo[start]
+        path: List[str] = []
+        seen: Set[str] = set()
+        current: Optional[str] = start
+        result: Tuple[str, int]
+        while True:
+            if current is None:
+                result = ("depth", -1)
+                break
+            if current in orphan_set:
+                result = ("orphan", 0)
+                break
+            if current in memo:
+                result = memo[current]
+                break
+            if current in seen:
+                result = ("depth", -1)
+                break
+            seen.add(current)
+            path.append(current)
+            parent = (lineage.get(current) or {}).get("parent_uuid")
+            if not parent or parent not in lineage:
+                result = ("depth", -1)
+                break
+            current = parent
+        kind, base = result
+        for offset, uuid_value in enumerate(reversed(path)):
+            memo[uuid_value] = (kind, base + offset + 1)
+        return memo[start]
+
+    for uuid_value in lineage:
+        if uuid_value not in orphan_set:
+            resolve_clean(uuid_value)
+    anchored_depths = [
+        value for kind, value in memo.values() if kind == "depth"
+    ]
+    orphan_base = (max(anchored_depths) + 1) if anchored_depths else 0
+    depths: Dict[str, int] = {}
+    for uuid_value in lineage:
+        if uuid_value in orphan_set:
+            depths[uuid_value] = orphan_base
+            continue
+        kind, value = memo.get(uuid_value, ("depth", 0))
+        depths[uuid_value] = (
+            orphan_base + value if kind == "orphan" else value
+        )
+    return depths
 
 
 def compute_lineage(
@@ -403,15 +624,51 @@ def compute_lineage(
         ``orphans``, and ``stats``.
     """
     node_by_uuid = {n["uuid"]: n for n in nodes}
-    primary_set = {str(u) for u in primary_uuids if u}
+    # Canonicalize through merge history first: runs recorded
+    # against merged-away duplicates attribute to the survivor.
+    jobs = canonicalize_jobs(jobs, nodes)
+    aliases = canonical_uuid_map(
+        {
+            n["uuid"]: {
+                "label": n.get("label") or "",
+                "type": n.get("type") or "",
+                "props": n.get("props") or {},
+            }
+            for n in nodes
+        }
+    )
+    primary_set = {
+        resolve_canonical(str(u), aliases) for u in primary_uuids if u
+    }
     adjacency: Dict[str, List[str]] = {n["uuid"]: [] for n in nodes}
     incident_edges: Dict[str, List[Dict[str, Any]]] = {n["uuid"]: [] for n in nodes}
+    edge_by_id = {e["id"]: e for e in edges}
+    edge_by_element = {
+        e.get("element_id"): e for e in edges if e.get("element_id")
+    }
+    tag_adjacency_cache: Dict[frozenset, Dict[str, List[str]]] = {}
     for edge in edges:
         if edge["source"] in adjacency and edge["target"] in adjacency:
             adjacency[edge["source"]].append(edge["target"])
             adjacency[edge["target"]].append(edge["source"])
             incident_edges[edge["source"]].append(edge)
             incident_edges[edge["target"]].append(edge)
+    # Nodes sorted by collected_at for window-sliced candidate
+    # scans (reconstruction never scans the whole graph per job).
+    timed_nodes = sorted(
+        (n for n in nodes if n.get("collected_at") is not None),
+        key=lambda n: n["collected_at"].timestamp(),
+    )
+    timed_stamps = [n["collected_at"].timestamp() for n in timed_nodes]
+
+    def window_nodes(window) -> List[Dict[str, Any]]:
+        """Nodes collected inside a job window (bisect slice)."""
+        start, end = window
+        if start is None or end is None:
+            return []
+        lo = bisect.bisect_left(timed_stamps, start.timestamp())
+        hi = bisect.bisect_right(timed_stamps, end.timestamp())
+        return timed_nodes[lo:hi]
 
     roots = [n["uuid"] for n in nodes if _is_seed_root(n, primary_set)]
     if not roots and nodes:
@@ -456,28 +713,50 @@ def compute_lineage(
         ),
     )
 
-    # 1. Recorded deltas.
+    # 1. Recorded deltas. Every recorded job proposes parents
+    # for its created nodes; each node goes to the best
+    # proposal (BFS distance, then earliest job start) instead
+    # of first-wins assignment order.
+    recorded_proposals: Dict[
+        str, List[Tuple[Tuple[int, float, str], str, Dict[str, Any]]]
+    ] = {}
     for job in ordered_jobs:
         if not job.get("recorded"):
             continue
         created = [
             u for u in job.get("created_node_ids") or []
-            if u in node_by_uuid and u not in root_set and u not in job.get("targets", [])
+            if u in node_by_uuid and u not in root_set
+            and u not in (job.get("targets") or [])
         ]
         if not created:
             continue
-        targets = [t for t in job.get("targets", []) if t in node_by_uuid]
+        targets = [t for t in (job.get("targets") or []) if t in node_by_uuid]
         found = _bfs_assign_with_distance(
-            targets, set(created), _job_adjacency(job, edges, adjacency), node_by_uuid
+            targets,
+            set(created),
+            _job_adjacency(
+                job, edges, adjacency,
+                edge_by_id, edge_by_element, tag_adjacency_cache,
+            ),
+            node_by_uuid,
         )
-        found = _reparent_under_records(found, targets, job, edges, node_by_uuid)
-        parents = {child: parent for child, (parent, _d) in found.items()}
+        found = _reparent_under_records(
+            found, targets, job, node_by_uuid, incident_edges
+        )
+        job_start = job.get("started_at") or job.get("created_at")
+        job_start_ts = job_start.timestamp() if job_start else float("inf")
         for child in created:
-            parent = parents.get(child)
-            if parent is None and targets:
-                parent = targets[0]
-            if parent is not None:
-                assign(child, parent, job, "recorded")
+            if child in found:
+                parent, distance = found[child]
+            elif targets:
+                parent, distance = targets[0], 10**6
+            else:
+                continue
+            score = (distance, job_start_ts, job.get("id") or "")
+            recorded_proposals.setdefault(child, []).append((score, parent, job))
+    for child, options in recorded_proposals.items():
+        _score, parent, job = min(options, key=lambda o: o[0])
+        assign(child, parent, job, "recorded")
 
     # 2. Reconstruction (tier 1: source tag; tier 2: time+adjacency).
     # Per tier, every eligible job proposes parents for its
@@ -487,24 +766,39 @@ def compute_lineage(
     # job start. This keeps back-to-back runs of one enricher
     # from stealing each other's nodes through the grace window.
     for tier in (1, 2):
-        proposals: Dict[str, List[Tuple[Tuple[int, int, float, str], str, Dict[str, Any]]]] = {}
+        proposals: Dict[str, List[Tuple[Tuple[int, int, int, int, float, str], str, Dict[str, Any]]]] = {}
         for job in ordered_jobs:
             if job.get("recorded"):
                 continue
-            targets = [t for t in job.get("targets", []) if t in node_by_uuid]
+            targets = [t for t in (job.get("targets") or []) if t in node_by_uuid]
             if not targets:
                 continue
             window = _job_window(job)
             tags = enricher_source_tags(job.get("enricher") or "")
+            target_set = set(targets)
+            # Tier-2 growth evidence: a job whose node count did
+            # not grow may still have created nodes (merges or
+            # deletions offset them), so non-growth demotes its
+            # proposals instead of disqualifying the job outright
+            # (update-only runs surface via changed_node_ids in
+            # the tree either way).
+            before_count = job.get("nodes_before")
+            after_count = job.get("nodes_after")
+            growth_penalty = (
+                1
+                if tier == 2
+                and before_count is not None
+                and after_count is not None
+                and after_count <= before_count
+                else 0
+            )
             candidates: Set[str] = set()
             node_tag_match: Set[str] = set()
-            for node in nodes:
+            for node in window_nodes(window):
                 uuid_value = node["uuid"]
                 if uuid_value in lineage or uuid_value in root_set:
                     continue
-                if uuid_value in targets:
-                    continue
-                if not _in_window(node.get("collected_at"), window):
+                if uuid_value in target_set:
                     continue
                 own_tag = bool((node.get("sources") or set()) & tags)
                 tag_match = own_tag or any(
@@ -512,27 +806,26 @@ def compute_lineage(
                 )
                 if tier == 1 and not tag_match:
                     continue
-                if tier == 2:
-                    if tag_match:
-                        continue  # tier 1 already had its chance
-                    before = job.get("nodes_before")
-                    after = job.get("nodes_after")
-                    if before is not None and after is not None and after <= before:
-                        continue
+                if tier == 2 and tag_match:
+                    continue  # tier 1 already had its chance
                 candidates.add(uuid_value)
                 if own_tag:
                     node_tag_match.add(uuid_value)
             if not candidates:
                 continue
             job_adjacency = (
-                _job_adjacency(job, edges, adjacency) if tier == 1 else adjacency
+                _job_adjacency(
+                    job, edges, adjacency,
+                    edge_by_id, edge_by_element, tag_adjacency_cache,
+                )
+                if tier == 1 else adjacency
             )
             found = _bfs_assign_with_distance(
                 targets, candidates, job_adjacency, node_by_uuid
             )
             if tier == 1:
                 found = _reparent_under_records(
-                    found, targets, job, edges, node_by_uuid
+                    found, targets, job, node_by_uuid, incident_edges
                 )
             job_start = job.get("started_at") or job.get("created_at")
             job_start_ts = job_start.timestamp() if job_start else float("inf")
@@ -550,6 +843,7 @@ def compute_lineage(
                 score = (
                     0 if child in node_tag_match else 1,
                     0 if strict else 1,
+                    growth_penalty,
                     distance,
                     job_start_ts,
                     job.get("id") or "",
@@ -559,15 +853,78 @@ def compute_lineage(
             _score, parent, job = min(options, key=lambda o: o[0])
             assign(child, parent, job, "reconstructed")
 
-    # 3. BFS fallback from roots over all edges.
+    # 3. BFS fallback from roots over all edges. BFS nodes keep
+    # basis "bfs" for layout, but still attribute to a job when
+    # the evidence supports it (parent's job, or a job targeting
+    # the parent, corroborated by source tag or time window) so
+    # they appear in the enricher tree instead of dropping out.
+    jobs_by_id = {job.get("id"): job for job in ordered_jobs}
+    jobs_by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for job in ordered_jobs:
+        for target in job.get("targets") or []:
+            if target in node_by_uuid:
+                jobs_by_target.setdefault(target, []).append(job)
+
+    def attribute_bfs(child: str, parent: str) -> Optional[Dict[str, Any]]:
+        """Best job attribution for a BFS-placed node, or None."""
+        candidates: List[Dict[str, Any]] = []
+        parent_job_id = (lineage.get(parent) or {}).get("via_job_id")
+        if parent_job_id and parent_job_id in jobs_by_id:
+            candidates.append(jobs_by_id[parent_job_id])
+        for job in jobs_by_target.get(parent, []):
+            if job not in candidates:
+                candidates.append(job)
+        if not candidates:
+            return None
+        node = node_by_uuid[child]
+        scored: List[Tuple[Tuple[int, int, float, str], Dict[str, Any]]] = []
+        for job in candidates:
+            tags = enricher_source_tags(job.get("enricher") or "")
+            tag_match = bool((node.get("sources") or set()) & tags) or any(
+                e.get("source_tag") in tags
+                for e in incident_edges.get(child, [])
+            )
+            in_window = _in_window(node.get("collected_at"), _job_window(job))
+            if not tag_match and not in_window:
+                continue
+            job_start = job.get("started_at") or job.get("created_at")
+            scored.append((
+                (
+                    0 if tag_match else 1,
+                    0 if in_window else 1,
+                    job_start.timestamp() if job_start else float("inf"),
+                    job.get("id") or "",
+                ),
+                job,
+            ))
+        if not scored:
+            return None
+        return min(scored, key=lambda item: item[0])[1]
+
     remaining = {n["uuid"] for n in nodes if n["uuid"] not in lineage}
     if remaining:
-        parents = _bfs_assign(roots, remaining, adjacency, node_by_uuid)
-        for child, parent in parents.items():
+        # Traverse through already-assigned nodes too: a chain
+        # root -> assigned -> unassigned must still place the
+        # unassigned node below its assigned parent instead of
+        # orphaning it. Only remaining nodes get new entries.
+        found = _bfs_assign_with_distance(
+            roots, set(node_by_uuid) - root_set, adjacency, node_by_uuid
+        )
+        # Parents before children so attribution can inherit the
+        # parent's job.
+        for child, (parent, _distance) in sorted(
+            (
+                (child, value)
+                for child, value in found.items()
+                if child in remaining
+            ),
+            key=lambda item: item[1][1],
+        ):
+            job = attribute_bfs(child, parent)
             lineage[child] = {
                 "parent_uuid": parent,
-                "via_enricher": None,
-                "via_job_id": None,
+                "via_enricher": job.get("enricher") if job else None,
+                "via_job_id": job.get("id") if job else None,
                 "basis": "bfs",
             }
 
@@ -580,65 +937,9 @@ def compute_lineage(
             "basis": "bfs",
         }
 
-    # Depths via parent chains (cycle-safe). Orphans form the
-    # bottom layer; nodes derived from an orphan (e.g. created
-    # by a job whose target is disconnected from the roots) hang
-    # below it, so orphan-subtree depths build on the orphan base.
-    depths: Dict[str, int] = {}
-
-    def chain_depth(uuid_value: str, seen: Set[str]) -> int:
-        if uuid_value in depths:
-            return depths[uuid_value]
-        if uuid_value in seen:
-            return 0
-        entry = lineage.get(uuid_value) or {}
-        parent = entry.get("parent_uuid")
-        if not parent or parent not in lineage:
-            depths[uuid_value] = 0
-            return 0
-        seen.add(uuid_value)
-        value = chain_depth(parent, seen) + 1
-        depths[uuid_value] = value
-        return value
-
-    orphan_set = set(orphans)
-    for uuid_value in list(lineage):
-        if uuid_value not in orphan_set:
-            chain_depth(uuid_value, set())
-    # Nodes whose chain reaches an orphan got a placeholder depth
-    # (orphan counted as 0); recompute them on the orphan base.
-    def reaches_orphan(uuid_value: str) -> bool:
-        seen: Set[str] = set()
-        current: Optional[str] = uuid_value
-        while current and current not in seen:
-            if current in orphan_set:
-                return True
-            seen.add(current)
-            current = (lineage.get(current) or {}).get("parent_uuid")
-        return False
-
-    anchored = {
-        u: d for u, d in depths.items() if not reaches_orphan(u)
-    }
-    max_depth = max(anchored.values(), default=0)
-    orphan_base = max_depth + 1
-    for uuid_value in orphans:
-        depths[uuid_value] = orphan_base
-    for uuid_value in list(lineage):
-        if uuid_value in orphan_set or not reaches_orphan(uuid_value):
-            continue
-        # Distance from the orphan ancestor, on the orphan base.
-        distance = 0
-        current = uuid_value
-        seen = set()
-        while current not in orphan_set and current not in seen:
-            seen.add(current)
-            parent = (lineage.get(current) or {}).get("parent_uuid")
-            if not parent:
-                break
-            distance += 1
-            current = parent
-        depths[uuid_value] = orphan_base + distance
+    # Depths via iterative parent chains (see _compute_depths):
+    # deep derivation chains must not hit the recursion limit.
+    depths = _compute_depths(lineage, orphans)
 
     children: Dict[str, List[str]] = {u: [] for u in lineage}
     for uuid_value, entry in lineage.items():
@@ -685,6 +986,9 @@ def _node_summary(node: Dict[str, Any], basis: Optional[str] = None) -> Dict[str
     """Compact node summary for tree payloads."""
     summary = {
         "uuid": node["uuid"],
+        # Graph element id: the frontend focus fallback when the
+        # durable uuid does not resolve in the graph store.
+        "element_id": node.get("element_id"),
         "label": node.get("label") or node["uuid"],
         "type": node.get("type") or "",
         "is_record_document": is_record_document(node),
@@ -699,24 +1003,66 @@ def build_enricher_tree(
     lineage: Dict[str, Any],
     nodes: List[Dict[str, Any]],
     edges: List[Dict[str, Any]],
+    evidence_by_job: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Aggregate jobs into enricher -> run/target -> created nodes.
 
     Multi-target jobs expand into one run entry per target;
-    created nodes partition by the target reached through their
-    lineage parent chain. Record documents (search records,
-    leads) are listed but excluded from ``created_count``.
+    created and updated nodes partition by the target reached
+    through their lineage parent chain. Record documents
+    (search records, leads) are listed but excluded from
+    ``created_count``.
+
+    Every run carries its Track H1 settled state: ``state`` is
+    always ``executed`` (a job row exists), ``last_status`` is
+    the job's terminal status, ``retryable`` is true only for
+    failed jobs, and ``run_count`` counts jobs for the
+    (enricher, canonical target) pair. ``runs_count`` counts
+    the expanded run entries; ``jobs_count`` counts distinct
+    jobs. Update-only runs surface their ``updated_nodes``
+    from the recorded graph delta.
     """
+    jobs = canonicalize_jobs(jobs, nodes)
+    evidence_by_job = evidence_by_job or {}
     node_by_uuid = {n["uuid"]: n for n in nodes}
     lineage_nodes = lineage.get("nodes") or {}
     edge_by_id = {e["id"]: e for e in edges}
     edge_by_element = {e.get("element_id"): e for e in edges if e.get("element_id")}
+    incident_edge_ids: Dict[str, List[str]] = {}
+    for edge in edges:
+        incident_edge_ids.setdefault(edge["source"], []).append(edge["id"])
+        incident_edge_ids.setdefault(edge["target"], []).append(edge["id"])
 
     created_by_job: Dict[str, List[str]] = {}
     for uuid_value, entry in lineage_nodes.items():
         job_id = entry.get("via_job_id")
         if job_id:
             created_by_job.setdefault(str(job_id), []).append(uuid_value)
+
+    # Settled-pair stats: (enricher, canonical target) -> jobs.
+    pair_jobs: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for job in jobs:
+        enricher = job.get("enricher") or "unknown"
+        pair_targets = [
+            t for t in (job.get("targets") or []) if t in node_by_uuid
+        ] or [""]
+        for target in pair_targets:
+            pair_jobs.setdefault((enricher, target), []).append(job)
+    pair_latest: Dict[Tuple[str, str], str] = {}
+    for pair, pair_job_list in pair_jobs.items():
+        latest = max(
+            pair_job_list,
+            key=lambda j: (
+                (
+                    j.get("completed_at")
+                    or j.get("started_at")
+                    or j.get("created_at")
+                    or datetime.min.replace(tzinfo=timezone.utc)
+                ),
+                j.get("id") or "",
+            ),
+        )
+        pair_latest[pair] = latest.get("id") or ""
 
     def target_for(child: str, targets: List[str]) -> Optional[str]:
         if not targets:
@@ -740,20 +1086,29 @@ def build_enricher_tree(
             return sorted(set(found))
         created_set = set(created)
         targets = set(job.get("targets") or [])
-        found = []
-        for edge in edges:
-            src, tgt = edge["source"], edge["target"]
-            if src not in created_set and tgt not in created_set:
-                continue
-            other = tgt if src in created_set else src
-            if other in created_set or other in targets:
-                found.append(edge["id"])
-                continue
-            child = src if src in created_set else tgt
-            parent = (lineage_nodes.get(child) or {}).get("parent_uuid")
-            if parent == other:
-                found.append(edge["id"])
-        return sorted(set(found))
+        found: Set[str] = set()
+        for child in created:
+            for edge_id in incident_edge_ids.get(child, []):
+                edge = edge_by_id[edge_id]
+                other = (
+                    edge["target"] if edge["source"] == child else edge["source"]
+                )
+                if other in created_set or other in targets:
+                    found.add(edge_id)
+                    continue
+                parent = (lineage_nodes.get(child) or {}).get("parent_uuid")
+                if parent == other:
+                    found.add(edge_id)
+        return sorted(found)
+
+    def node_sort_key(uuid_value: str) -> Tuple[float, str, str]:
+        node = node_by_uuid[uuid_value]
+        return (
+            node["collected_at"].timestamp()
+            if node.get("collected_at") else float("inf"),
+            str(node.get("label") or ""),
+            uuid_value,
+        )
 
     by_enricher: Dict[str, Dict[str, Any]] = {}
     for job in jobs:
@@ -761,11 +1116,14 @@ def build_enricher_tree(
         group = by_enricher.setdefault(enricher, {
             "enricher": enricher,
             "runs_count": 0,
+            "jobs_count": 0,
             "total_created": 0,
+            "total_updated": 0,
             "total_record_documents": 0,
+            "settled_pairs": 0,
+            "retryable_pairs": 0,
             "runs": [],
         })
-        group["runs_count"] += 1
         created = [
             u for u in created_by_job.get(job["id"], [])
             if u in node_by_uuid
@@ -778,34 +1136,43 @@ def build_enricher_tree(
             for uuid_value in recorded_created:
                 if uuid_value not in created:
                     created.append(uuid_value)
+        created_set = set(created)
+        updated = [
+            u for u in (job.get("changed_node_ids") or [])
+            if u in node_by_uuid and u not in created_set
+        ]
         targets = [t for t in job.get("targets") or [] if t in node_by_uuid]
         labels = job.get("target_labels") or []
         run_targets: List[Optional[str]] = list(targets) if targets else [None]
         edge_ids = created_edge_ids(job, created)
         basis = "recorded" if job.get("recorded") else "reconstructed"
+        status = job.get("status") or ""
+        evidence_id = job.get("evidence_id") or evidence_by_job.get(job["id"])
 
-        for index, target_uuid in enumerate(run_targets):
+        for target_uuid in run_targets:
             if len(run_targets) == 1:
                 run_created = list(created)
+                run_updated = list(updated)
             else:
                 run_created = [
                     u for u in created if target_for(u, targets) == target_uuid
                 ]
-            run_created_sorted = sorted(
-                run_created,
-                key=lambda u: (
-                    node_by_uuid[u]["collected_at"].timestamp()
-                    if node_by_uuid[u].get("collected_at") else float("inf"),
-                    str(node_by_uuid[u].get("label") or ""),
-                    u,
-                ),
-            )
+                run_updated = [
+                    u for u in updated if target_for(u, targets) == target_uuid
+                ]
             created_summaries = [
                 _node_summary(
                     node_by_uuid[u],
                     basis=(lineage_nodes.get(u) or {}).get("basis") or basis,
                 )
-                for u in run_created_sorted
+                for u in sorted(run_created, key=node_sort_key)
+            ]
+            updated_summaries = [
+                _node_summary(
+                    node_by_uuid[u],
+                    basis=(lineage_nodes.get(u) or {}).get("basis") or basis,
+                )
+                for u in sorted(run_updated, key=node_sort_key)
             ]
             entity_count = sum(
                 1 for s in created_summaries if not s["is_record_document"]
@@ -826,25 +1193,46 @@ def build_enricher_tree(
             elif labels:
                 target_summary = {
                     "uuid": None,
+                    "element_id": None,
                     "label": labels[0],
                     "type": "",
                     "is_record_document": False,
                 }
+            pair = (enricher, target_uuid or "")
             group["runs"].append({
                 "job_id": job["id"],
                 "target": target_summary,
-                "status": job.get("status") or "",
+                "canonical_target_uuid": target_uuid,
+                "status": status,
+                # Track H1 settled state for this pair.
+                "state": "executed",
+                "last_status": status,
+                "retryable": status == "failed",
+                "run_count": len(pair_jobs.get(pair, [])) or 1,
+                "is_latest": pair_latest.get(pair) == job["id"],
+                "evidence_id": evidence_id,
+                "records_returned": job.get("records_returned"),
+                "outcome_reason": job.get("outcome_reason"),
+                "error": job.get("error"),
+                "sources_checked": job.get("sources_checked") or [],
+                "sources_unchecked": job.get("sources_unchecked") or [],
+                "suggested_prerequisites": (
+                    job.get("suggested_prerequisites") or []
+                ),
                 "started_at": _iso(job.get("started_at") or job.get("created_at")),
                 "finished_at": _iso(job.get("completed_at")),
                 "created_nodes": created_summaries,
                 "created_count": entity_count,
                 "created_total": len(created_summaries),
                 "record_documents": record_count,
+                "updated_nodes": updated_summaries,
+                "updated_count": len(updated_summaries),
                 "created_edges": len(run_edges),
                 "created_edge_ids": run_edges,
                 "basis": basis,
             })
             group["total_created"] += entity_count
+            group["total_updated"] += len(updated_summaries)
             group["total_record_documents"] += record_count
 
     result = sorted(by_enricher.values(), key=lambda g: g["enricher"])
@@ -852,6 +1240,25 @@ def build_enricher_tree(
         group["runs"].sort(
             key=lambda r: (r.get("started_at") or "", r.get("job_id") or ""),
             reverse=True,
+        )
+        # runs_count counts expanded run entries (what the UI
+        # lists); jobs_count counts distinct jobs behind them.
+        group["runs_count"] = len(group["runs"])
+        group["jobs_count"] = len({r["job_id"] for r in group["runs"]})
+        enricher_pairs = {
+            pair: pair_job_list
+            for pair, pair_job_list in pair_jobs.items()
+            if pair[0] == group["enricher"]
+        }
+        group["settled_pairs"] = len(enricher_pairs)
+        group["retryable_pairs"] = sum(
+            1
+            for pair in enricher_pairs
+            if any(
+                (j.get("status") or "") == "failed"
+                and j.get("id") == pair_latest.get(pair)
+                for j in enricher_pairs[pair]
+            )
         )
     return result
 
@@ -876,37 +1283,80 @@ class LineageService(SketchScopedService):
         self._job_repo = job_repo
         self._subject_repo = subject_repo
 
-    def _load(self, sketch_id: UUID, user_id: UUID):
-        """Permission-check and load graph/jobs/subjects."""
+    def _load(self, sketch_id: UUID, user_id: UUID, limit: int = 10000):
+        """Permission-check and load graph/jobs/subjects.
+
+        Fetches ``limit + 1`` jobs so truncation at the limit is
+        detected and reported instead of silently dropping the
+        oldest runs from lineage and the tree.
+        """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         graph = self._get_graph(sketch_id)
         nodes, edges = normalize_graph(graph)
-        jobs = [
-            normalize_job(job)
-            for job in self._job_repo.get_by_sketch(sketch_id, limit=10000)
-        ]
+        job_rows = self._job_repo.get_by_sketch(sketch_id, limit=limit + 1)
+        truncated = len(job_rows) > limit
+        jobs = [normalize_job(job) for job in job_rows[:limit]]
         primary_uuids = {
             str(subject.node_uuid)
             for subject in self._subject_repo.get_by_sketch(sketch_id)
             if str(getattr(subject.role, "value", subject.role)) == "primary_subject"
         }
-        return nodes, edges, jobs, primary_uuids
+        return nodes, edges, jobs, primary_uuids, truncated
 
-    def get_lineage(self, sketch_id: UUID, user_id: UUID) -> Dict[str, Any]:
+    def _evidence_by_job(self, jobs: List[Dict[str, Any]]) -> Dict[str, str]:
+        """Run-evidence ids by job id (fail-soft to empty)."""
+        try:
+            from ..repositories import EvidenceRepository
+
+            job_ids = []
+            for job in jobs:
+                try:
+                    job_ids.append(UUID(str(job["id"])))
+                except (ValueError, TypeError):
+                    continue
+            return EvidenceRepository(self._db).get_ids_by_job_ids(job_ids)
+        except Exception:
+            return {}
+
+    def get_lineage(
+        self, sketch_id: UUID, user_id: UUID, limit: int = 10000
+    ) -> Dict[str, Any]:
         """Parent map + depths for the flow layout."""
-        nodes, edges, jobs, primary_uuids = self._load(sketch_id, user_id)
+        nodes, edges, jobs, primary_uuids, truncated = self._load(
+            sketch_id, user_id, limit=limit
+        )
         lineage = compute_lineage(nodes, edges, jobs, primary_uuids)
-        return {"sketch_id": str(sketch_id), **lineage}
+        lineage["stats"]["truncated"] = truncated
+        lineage["stats"]["job_limit"] = limit
+        return {
+            "sketch_id": str(sketch_id),
+            "truncated": truncated,
+            "job_limit": limit,
+            **lineage,
+        }
 
-    def get_enricher_tree(self, sketch_id: UUID, user_id: UUID) -> Dict[str, Any]:
+    def get_enricher_tree(
+        self, sketch_id: UUID, user_id: UUID, limit: int = 10000
+    ) -> Dict[str, Any]:
         """Enricher -> run/target -> created nodes tree."""
-        nodes, edges, jobs, primary_uuids = self._load(sketch_id, user_id)
+        nodes, edges, jobs, primary_uuids, truncated = self._load(
+            sketch_id, user_id, limit=limit
+        )
         lineage = compute_lineage(nodes, edges, jobs, primary_uuids)
-        tree = build_enricher_tree(jobs, lineage, nodes, edges)
+        evidence_by_job = self._evidence_by_job(jobs)
+        tree = build_enricher_tree(
+            jobs, lineage, nodes, edges, evidence_by_job=evidence_by_job
+        )
+        stats = dict(lineage["stats"])
+        stats["truncated"] = truncated
+        stats["job_limit"] = limit
+        stats["jobs_returned"] = len(jobs)
         return {
             "sketch_id": str(sketch_id),
             "enrichers": tree,
-            "stats": lineage["stats"],
+            "stats": stats,
+            "truncated": truncated,
+            "job_limit": limit,
         }
 
 

@@ -36,12 +36,18 @@ from flowsint_types import CourtCase, Document, Individual
 from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
+    attach_record_url,
+    direct_url_for,
     graph_subject_facts,
     host_api_post,
     mark_related,
     name_parts_for,
+    note_direct_fetch,
     provenance,
+    record_url_from_result,
+    reject_suspect_url,
     residence_city_state,
+    search_city_state,
     stamp,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
@@ -213,14 +219,21 @@ class IndividualToJudyRecordsEnricher(Enricher):
             if not (first and last):
                 enriched.append(individual)
                 continue
-            _street, city, state = residence_city_state(individual)
+            facts = graph_subject_facts(self, individual)
+            city, state = search_city_state(individual, facts)
             payload = {
                 "first": first,
                 "last": last,
                 "city": city,
                 "state": state,
-                "subject_facts": graph_subject_facts(self, individual),
+                "subject_facts": facts,
             }
+            stored_url = direct_url_for(
+                individual,
+                enricher="individual_to_judyrecords", source=SOURCE,
+            )
+            if stored_url:
+                payload["direct_url"] = stored_url
             status, result = host_api_post(API_PATH, payload, timeout=420)
             if status != 200:
                 Logger.error(
@@ -229,6 +242,7 @@ class IndividualToJudyRecordsEnricher(Enricher):
                 )
                 enriched.append(individual)
                 continue
+            note_direct_fetch(self, result, source=SOURCE)
             facts = payload["subject_facts"]
             subject_names = [individual.full_name or parts["full"]]
             subject_names.extend(facts.get("aliases") or [])
@@ -252,6 +266,21 @@ class IndividualToJudyRecordsEnricher(Enricher):
                 case["corroborated"] = ok
                 case["corroboration_reasons"] = reasons
                 (corroborated if ok else possible).append(case)
+            if result.get("direct_fetch") and not corroborated:
+                # The stored case no longer corroborates as the
+                # subject's: flag the URL suspect, graph nothing.
+                self._job_outcome = reject_suspect_url(
+                    self, individual,
+                    str(result.get("direct_url") or ""),
+                    SOURCE, "JudyRecords", None,
+                )
+                enriched.append(individual)
+                continue
+            for case in corroborated:
+                attach_record_url(
+                    individual, case.get("record_url"),
+                    source=SOURCE, own_record=False,
+                )
             Logger.info(
                 self.sketch_id,
                 {"message": (
@@ -269,6 +298,7 @@ class IndividualToJudyRecordsEnricher(Enricher):
                 "pages": result.get("pages"),
                 "query_used": result.get("query_used"),
                 "search_url": result.get("search_url"),
+                "record_url": record_url_from_result(result),
             })
             enriched.append(individual)
         return enriched
@@ -303,6 +333,14 @@ class IndividualToJudyRecordsEnricher(Enricher):
                     parties=party_names,
                     charges=list(case.get("charges") or []),
                     url=case.get("record_url"),
+                )
+                attach_record_url(
+                    case_obj, case.get("record_url"),
+                    enricher="individual_to_judyrecords", source=SOURCE,
+                )
+                attach_record_url(
+                    individual, case.get("record_url"),
+                    source=SOURCE, own_record=False,
                 )
                 evidence_bits = [case.get("caption") or ""]
                 if case.get("snippet"):
@@ -350,6 +388,10 @@ class IndividualToJudyRecordsEnricher(Enricher):
                         continue
                     person = Individual.from_string(name)
                     mark_related(person, ROLE_CASE_PARTY)
+                    attach_record_url(
+                        person, case.get("record_url"),
+                        source=SOURCE, own_record=False,
+                    )
                     p_key = f"person:{name.lower()}:"
                     if not tracker.node_seen(p_key):
                         tracker.mark_node(p_key)
@@ -415,7 +457,12 @@ class IndividualToJudyRecordsEnricher(Enricher):
                 doc_type="Court Records Search",
                 created_date=datetime.now(timezone.utc).isoformat(),
                 author="judyrecords",
-                source_url=extraction.get("search_url"),
+                source_url=(
+                    (extraction["corroborated"][0].get("record_url")
+                     if extraction["corroborated"] else None)
+                    or extraction.get("record_url")
+                    or extraction.get("search_url")
+                ),
             )
             self.create_node(stamp(doc, source=SOURCE))
             self.create_relationship(

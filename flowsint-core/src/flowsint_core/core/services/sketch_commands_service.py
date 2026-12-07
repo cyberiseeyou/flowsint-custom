@@ -479,7 +479,8 @@ class SketchCommandsService(SketchScopedService):
             return True
 
     def _call_host_merge(
-        self, sketch_id: str, node_id: str
+        self, sketch_id: str, node_id: str,
+        requester_email: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run host merge resolution for one anchor (propose-only)."""
         if self._host_merge_caller is not None:
@@ -504,6 +505,7 @@ class SketchCommandsService(SketchScopedService):
                     "node_id": node_id,
                     "use_llm": True,
                     "propose_only": True,
+                    "requester_email": requester_email or "",
                 }
             ).encode(),
             headers={
@@ -625,6 +627,17 @@ class SketchCommandsService(SketchScopedService):
             status="running",
         )
 
+        requester_email: Optional[str] = None
+        try:
+            from ..models import Profile
+
+            profile = self._db.query(Profile).filter(
+                Profile.id == user_id
+            ).first()
+            requester_email = getattr(profile, "email", None)
+        except Exception:  # noqa: BLE001 - retry aid only
+            requester_email = None
+
         created = 0
         existing = 0
         reviewed = 0
@@ -637,7 +650,10 @@ class SketchCommandsService(SketchScopedService):
                 stopped = True
                 break
             checked += 1
-            outcome = self._call_host_merge(str(sketch_id), str(node.id))
+            outcome = self._call_host_merge(
+                str(sketch_id), str(node.id),
+                requester_email=requester_email,
+            )
             if not isinstance(outcome, dict) or outcome.get("status") == "error":
                 error_text = (
                     str(outcome.get("error") or "host merge error")
@@ -678,13 +694,32 @@ class SketchCommandsService(SketchScopedService):
                 if not b_uuid and flagged.get("b_id") in nodes_by_id:
                     b_uuid = str(nodes_by_id[flagged["b_id"]].uuid or "")
                 key = _pair_key(a_uuid, b_uuid) if a_uuid and b_uuid else None
-                is_new = key is not None and key not in open_pairs
+                # A flagged pair counts as created only when the
+                # host actually persisted a candidate; a missing
+                # candidate_id is an error, not a silent success.
+                persisted = bool(flagged.get("candidate_id"))
+                is_new = (
+                    persisted and key is not None and key not in open_pairs
+                )
                 if key is not None:
                     open_pairs.add(key)
                 if is_new:
                     created += 1
-                else:
+                elif persisted:
                     existing += 1
+                else:
+                    errors.append(
+                        {
+                            "node_id": node.id,
+                            "label": _label(node),
+                            "error": (
+                                "host flagged a duplicate pair but no "
+                                "merge candidate was persisted "
+                                f"({flagged.get('a_label')} / "
+                                f"{flagged.get('b_label')})"
+                            ),
+                        }
+                    )
                 a_label = flagged.get("a_label") or _label(node)
                 b_label = flagged.get("b_label") or ""
                 confidence = flagged.get("confidence")
@@ -784,7 +819,6 @@ class SketchCommandsService(SketchScopedService):
             if graph is None:
                 graph = self._get_graph(sketch_id)
             try:
-                from ..repositories import EnrichmentJobRepository
                 from .execution_guard import partition_targets
                 from .run_ledger import build_ledger, canonical_uuid_map
 
@@ -796,9 +830,11 @@ class SketchCommandsService(SketchScopedService):
                     }
                     for n in graph.nodes if n.uuid
                 }
-                job_repo = self._job_repo or EnrichmentJobRepository(
-                    self._db
-                )
+                job_repo = self._job_repo
+                if job_repo is None:
+                    from ..repositories import EnrichmentJobRepository
+
+                    job_repo = EnrichmentJobRepository(self._db)
                 jobs = job_repo.get_by_sketch(sketch_id, limit=1000)
                 ledger = build_ledger(jobs, phasing_nodes, [])
                 aliases = canonical_uuid_map(phasing_nodes)
@@ -1010,6 +1046,319 @@ class SketchCommandsService(SketchScopedService):
         )
         summary["skipped_no_address"] = skipped_no_address
         summary["skipped"] = int(summary["skipped"]) + skipped_no_address
+        return summary
+
+    def repair_names(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> Dict[str, Any]:
+        """Backfill-repair defective person name fields sketch-wide.
+
+        Scans every person node for the initial+surname defect
+        (``last_name="L Johnson"``), splits the glued middle
+        initial into ``middle_initial``/``middle_name``, rebuilds
+        the full name, and preserves the original form as an
+        alias with a ``name_repair`` provenance note. Idempotent:
+        a second run repairs nothing. Label follows the repair
+        when it equaled the defective full name.
+
+        Args:
+            sketch_id: Sketch to repair.
+            user_id: Requesting user (update permission required).
+
+        Returns:
+            Summary with scanned/repaired counts and per-node
+            repair descriptions.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        graph = self._get_graph(sketch_id)
+        from . import name_normalization as _nn
+        from ..graph import create_graph_service
+
+        graph_service = create_graph_service(
+            sketch_id=str(sketch_id), enable_batching=False
+        )
+        scanned = 0
+        repaired_nodes: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        stopped = False
+        for node in graph.nodes:
+            if not _is_person_node(node):
+                continue
+            if self._stop_requested(sketch_id):
+                stopped = True
+                break
+            scanned += 1
+            props = _props(node)
+            repaired, repairs = _nn.normalize_person_name_fields(props)
+            if not repairs:
+                continue
+            updates = {
+                key: repaired[key]
+                for key in (
+                    "full_name", "first_name", "middle_name",
+                    "middle_initial", "last_name", "aliases",
+                    "name_repair",
+                )
+                if key in repaired
+            }
+            try:
+                graph_service.update_node(
+                    element_id=node.id,
+                    updates={"nodeProperties": updates},
+                )
+                repaired_nodes.append({
+                    "node_id": node.id,
+                    "node_uuid": node.uuid,
+                    "label": _label(node),
+                    "repairs": repairs,
+                })
+                self._record(
+                    sketch_id,
+                    f"Name repaired: {_label(node)}",
+                    detail="; ".join(repairs),
+                    meta={
+                        "command": "repair_names",
+                        "node_id": node.id,
+                        "node_uuid": node.uuid,
+                    },
+                    status="done",
+                )
+            except Exception as exc:  # noqa: BLE001 - per-node failure
+                errors.append({
+                    "node_id": node.id,
+                    "label": _label(node),
+                    "error": str(exc),
+                })
+        summary = {
+            "scanned": scanned,
+            "repaired": len(repaired_nodes),
+            "repaired_nodes": repaired_nodes,
+            "errors": errors,
+            "stopped": stopped,
+        }
+        self._record(
+            sketch_id,
+            "Repair person names — "
+            + ("stopped" if stopped else "finished"),
+            detail=(
+                f"Scanned {scanned} people; repaired "
+                f"{len(repaired_nodes)} name(s); "
+                f"{len(errors)} error(s)."
+            ),
+            meta={"command": "repair_names", **summary},
+            status="failed" if errors and not stopped else "done",
+        )
+        return summary
+
+    def _writable_graph_service(self, sketch_id: UUID) -> Any:
+        """Graph service for command writes (factory seam for tests)."""
+        if self._graph_service_factory is not None:
+            try:
+                return self._graph_service_factory(
+                    sketch_id=str(sketch_id), enable_batching=False
+                )
+            except TypeError:
+                return self._graph_service_factory(sketch_id=str(sketch_id))
+        from ..graph import create_graph_service
+
+        return create_graph_service(
+            sketch_id=str(sketch_id), enable_batching=False
+        )
+
+    def dedup_partials(
+        self, sketch_id: UUID, user_id: UUID, dry_run: bool = True
+    ) -> Dict[str, Any]:
+        """Reconcile partial data sketch-wide (Track I4).
+
+        Fuller values absorb lesser ones: partial addresses /
+        phones / emails matching known fulls become evidence on
+        the full node (never a second node), equivalent full
+        forms merge, partials completable from known data are
+        completed in place, and affected people's properties
+        are resynced from the reconciled graph. Ambiguous
+        partials (consistent with two different fulls) are
+        reported, never merged by guessing. Person merges are
+        untouched — this pass only merges representations of
+        the same identifier or address, soft-deleting lesser
+        nodes with their evidence retained on the fuller node.
+
+        Args:
+            sketch_id: Sketch to reconcile.
+            user_id: Requesting user (update permission required).
+            dry_run: Plan only; write nothing. Defaults True so
+                the investigator sees the plan before applying.
+
+        Returns:
+            Summary with per-kind action counts, applied action
+            records (capped), ambiguous partials, property-sync
+            totals, and warnings.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        self._record(
+            sketch_id,
+            "Deduplicate partial data — "
+            + ("dry run started" if dry_run else "started"),
+            detail=(
+                "Fuller addresses/phones/emails absorb masked or "
+                "duplicate lesser forms as evidence; ambiguous "
+                "partials are reported, never guessed."
+            ),
+            meta={"command": "dedup_partials", "dry_run": dry_run},
+            status="running",
+        )
+        from .partial_reconciliation import reconcile_sketch
+
+        result = reconcile_sketch(
+            self._writable_graph_service(sketch_id),
+            dry_run=dry_run,
+            session=self._db,
+            sketch_id=sketch_id,
+            actor="sketch_command",
+        )
+        by_kind: Dict[str, int] = {}
+        for action in result.get("applied") or []:
+            if action.get("applied") or (dry_run and action.get("simulated")):
+                by_kind[action.get("kind")] = by_kind.get(action.get("kind"), 0) + 1
+        summary = {
+            "dry_run": dry_run,
+            "actions_planned": result.get("actions_planned", 0),
+            "actions_applied": result.get("actions_applied", 0),
+            "actions_by_kind": by_kind,
+            "ambiguous": (result.get("ambiguous") or [])[:50],
+            "ambiguous_count": len(result.get("ambiguous") or []),
+            "actions": [
+                {
+                    k: v for k, v in action.items()
+                    if k not in ("lesser_snapshot", "record")
+                }
+                for action in (result.get("applied") or [])[:100]
+            ],
+            "property_sync": {
+                k: v for k, v in (result.get("property_sync") or {}).items()
+                if k != "results"
+            },
+            "warnings": result.get("warnings") or [],
+        }
+        if not dry_run:
+            try:
+                from ..enums import AuditActorType
+                from .audit_service import create_audit_service
+
+                create_audit_service(self._db).record(
+                    action="partial_dedup",
+                    actor_type=AuditActorType.INVESTIGATOR,
+                    actor_id=user_id,
+                    sketch_id=sketch_id,
+                    target_type="sketch",
+                    target_id=str(sketch_id),
+                    details={
+                        "actions_applied": summary["actions_applied"],
+                        "actions_by_kind": by_kind,
+                        "ambiguous_count": summary["ambiguous_count"],
+                        "property_sync": summary["property_sync"],
+                        "actions": summary["actions"],
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001 - audit must not sink the command
+                logger.warning("partial_dedup audit failed: %s", exc)
+        self._record(
+            sketch_id,
+            "Deduplicate partial data — "
+            + ("dry run finished" if dry_run else "finished"),
+            detail=(
+                f"{summary['actions_applied']} action(s) "
+                + ("planned" if dry_run else "applied")
+                + f", {summary['ambiguous_count']} ambiguous partial(s) "
+                "left for review, "
+                f"{summary['property_sync'].get('people_changed', 0)} "
+                "person propertie(s) resynced."
+            ),
+            meta={"command": "dedup_partials", **{
+                k: summary[k]
+                for k in ("dry_run", "actions_planned", "actions_applied",
+                          "actions_by_kind", "ambiguous_count")
+            }},
+            status="done",
+        )
+        return summary
+
+    def resync_properties(
+        self, sketch_id: UUID, user_id: UUID, dry_run: bool = False
+    ) -> Dict[str, Any]:
+        """Recompute every person's derived props from the graph.
+
+        Refreshes current/past addresses (by residence period),
+        phones, emails, usernames, and name variants from
+        linked nodes and observations. Investigator-seeded
+        identity values are never overwritten; disagreements
+        surface as seed_conflicts with the derived value in
+        ``derived_*`` props. No nodes are merged or deleted —
+        use dedup_partials for that.
+
+        Args:
+            sketch_id: Sketch to resync.
+            user_id: Requesting user (update permission required).
+            dry_run: Compute changes without writing.
+
+        Returns:
+            Summary with people checked/changed, seed-conflict
+            count, per-person changed fields, and errors.
+        """
+        self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        self._clear_stop(sketch_id)
+        self._record(
+            sketch_id,
+            "Resync person properties — started",
+            detail=(
+                "Recomputing current/past addresses, phones, "
+                "emails, usernames, and name variants from the "
+                "graph. Seeded identity values are protected."
+            ),
+            meta={"command": "resync_properties", "dry_run": dry_run},
+            status="running",
+        )
+        from .property_sync import sync_sketch_properties
+
+        result = sync_sketch_properties(
+            self._writable_graph_service(sketch_id),
+            actor="sketch_command",
+            dry_run=dry_run,
+        )
+        summary = {
+            "dry_run": dry_run,
+            "people_checked": result.get("people_checked", 0),
+            "people_changed": result.get("people_changed", 0),
+            "seed_conflicts": result.get("seed_conflicts", 0),
+            "changes": [
+                {
+                    "person_uuid": r.get("person_uuid"),
+                    "person_label": r.get("person_label"),
+                    "changed_fields": r.get("changed_fields"),
+                    "seed_conflicts": len(r.get("seed_conflicts") or []),
+                }
+                for r in (result.get("results") or [])
+                if r.get("changed_fields")
+            ][:100],
+            "errors": result.get("errors") or [],
+        }
+        self._record(
+            sketch_id,
+            "Resync person properties — finished",
+            detail=(
+                f"Checked {summary['people_checked']} people: "
+                f"{summary['people_changed']} updated, "
+                f"{summary['seed_conflicts']} seed conflict(s) "
+                "surfaced for review."
+            ),
+            meta={"command": "resync_properties", **{
+                k: summary[k]
+                for k in ("dry_run", "people_checked", "people_changed",
+                          "seed_conflicts")
+            }},
+            status="done",
+        )
         return summary
 
     def build_export(
