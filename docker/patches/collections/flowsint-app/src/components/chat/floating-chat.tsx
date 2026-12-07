@@ -7,6 +7,8 @@ import { ResizableChat } from './resizable-chat'
 import { ChatPanelContent } from './chat-panel-content'
 import { toggleChatPanel } from '@/components/sketches/workspace/workspace-actions'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { isMac } from '@/lib/utils'
+import { SHORTCUTS, shortcutLabel } from '@/lib/keyboard-shortcuts'
 
 /**
  * Floating chat host for non-graph routes. On the sketch workspace
@@ -29,14 +31,16 @@ const FloatingChat = () => {
 
   const handleClose = () => {
     if (dockActive) {
-      toggleChatPanel()
+      // Close-only: Escape must never open the panel (toggleChatPanel
+      // toggles, and isOpenChat mirrors the dock chat panel's state).
+      if (isOpenChat) toggleChatPanel()
     } else {
       closeChat()
     }
   }
 
-  useKeyboardShortcut({ key: 'e', ctrlOrCmd: true, callback: handleToggle })
-  useKeyboardShortcut({ key: 'escape', callback: handleClose })
+  useKeyboardShortcut({ ...SHORTCUTS.chatToggle.spec, callback: handleToggle })
+  useKeyboardShortcut({ ...SHORTCUTS.chatClose.spec, callback: handleClose })
 
   return (
     <>
@@ -54,7 +58,7 @@ const FloatingChat = () => {
           onClick={handleToggle}
           className="h-12 w-12 rounded-full shadow-lg"
           size="icon"
-          title="Assistant (Ctrl+E)"
+          title={`Assistant (${shortcutLabel('chatToggle', isMac)})`}
         >
           {isOpenChat ? <X className="h-6 w-6" /> : <Bot className="h-6 w-6" />}
         </Button>

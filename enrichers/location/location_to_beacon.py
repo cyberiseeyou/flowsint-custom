@@ -19,7 +19,7 @@ from flowsint_core.core.enricher_base import Enricher
 from flowsint_core.core.logger import Logger
 from flowsint_types import Individual, Location
 
-from flowsint_enrichers.individual.to_beacon import (
+from flowsint_enrichers.individual.individual_to_beacon import (
     parcel_media_documents,
     parcel_to_location,
     parse_beacon_owner,

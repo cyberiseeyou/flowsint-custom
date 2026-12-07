@@ -23,6 +23,8 @@ import { TemplateEditorHeader } from './template-editor-header'
 import { TemplateIOBar } from './template-io-bar'
 import { TemplateTestPanel, type TestResult } from './template-test-panel'
 import { templateService } from '@/api/template-service'
+import { isMac } from '@/lib/utils'
+import { SHORTCUTS, matchesShortcut } from '@/lib/keyboard-shortcuts'
 
 interface TemplateEditorProps {
   templateId?: string
@@ -296,7 +298,7 @@ export function TemplateEditor({ templateId, initialContent, importedYaml }: Tem
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+      if (matchesShortcut(e, SHORTCUTS.save.spec, isMac)) {
         e.preventDefault()
         handleSave()
       }

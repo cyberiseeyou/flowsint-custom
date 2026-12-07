@@ -3,6 +3,8 @@ import { useGraphStore } from '@/stores/graph-store'
 import { useDeclutterStore } from '@/stores/graph-declutter-store'
 // import { useCreateOnPaste } from './use-create-on-paste'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { isMac } from '@/lib/utils'
+import { SHORTCUTS, matchesShortcut } from '@/lib/keyboard-shortcuts'
 
 const isTypingTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof HTMLElement)) return false
@@ -19,9 +21,11 @@ export const useKeyboardEvents = (sketchId: string | undefined) => {
   }, [filteredNodes, setSelectedNodes])
 
   // useCreateOnPaste(sketchId)
+  // Ctrl+A selects graph nodes, but text fields keep native
+  // select-all (ignoreWhenTyping).
   useKeyboardShortcut({
-    key: 'a',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.selectAllNodes.spec,
+    ignoreWhenTyping: true,
     callback: handleCheckAll
   })
 
@@ -32,18 +36,17 @@ export const useKeyboardEvents = (sketchId: string | undefined) => {
     if (!sketchId) return
     const handleKeyDown = (event: KeyboardEvent) => {
       if (isTypingTarget(event.target)) return
-      if (event.ctrlKey || event.metaKey || event.altKey) return
       const declutter = useDeclutterStore.getState()
       const sketchDeclutter = declutter.getSketch(sketchId)
 
-      if (event.key === 'Escape') {
+      if (matchesShortcut(event, SHORTCUTS.exitFocus.spec, isMac)) {
         if (!sketchDeclutter.focus) return
         if (document.querySelector('[role="dialog"][data-state="open"]')) return
         declutter.setFocus(sketchId, null)
         return
       }
 
-      if (event.key.toLowerCase() === 'f') {
+      if (matchesShortcut(event, SHORTCUTS.focusNode.spec, isMac)) {
         const graphState = useGraphStore.getState()
         const targetId =
           graphState.currentNodeId ?? graphState.selectedNodes[0]?.id ?? null

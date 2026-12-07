@@ -46,6 +46,8 @@ import {
   CommandSeparator
 } from '@/components/ui/command'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { isMac } from '@/lib/utils'
+import { SHORTCUTS, shortcutLabel } from '@/lib/keyboard-shortcuts'
 import { Button } from './ui/button'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -174,8 +176,7 @@ export function Command() {
   const { stack: undoStack, doUndo, doRedo } = useUndoActions(sketchCtx?.sketchId)
 
   useKeyboardShortcut({
-    key: 'j',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.commandPalette.spec,
     callback: () => {
       setOpen((prev) => !prev)
     }
@@ -633,7 +634,7 @@ export function Command() {
           <Search /> Search Flowsint{' '}
         </span>
         <kbd className="pointer-events-none inline-flex h-5 select-none items-center gap-1 rounded bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground opacity-100">
-          <span className="text-xs">⌘</span>J
+          {shortcutLabel('commandPalette', isMac)}
         </kbd>
       </Button>
       <CommandDialog open={open} onOpenChange={setOpen}>
@@ -690,7 +691,7 @@ export function Command() {
               >
                 <div className="flex items-center gap-2">
                   <Search className="h-4 w-4" />
-                  <span>Search all investigations… (Ctrl+P)</span>
+                  <span>Search all investigations… ({shortcutLabel('globalSearch', isMac)})</span>
                 </div>
               </CommandItem>
             </CommandGroup>
@@ -1003,7 +1004,7 @@ export function Command() {
             >
               <div className="flex items-center gap-2">
                 <Search className="h-4 w-4" />
-                <span>Search entities… (Ctrl+P)</span>
+                <span>Search entities… ({shortcutLabel('globalSearch', isMac)})</span>
               </div>
             </CommandItem>
             <CommandItem

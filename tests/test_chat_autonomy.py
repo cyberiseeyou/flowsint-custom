@@ -1177,7 +1177,11 @@ def test_create_relationship_guards() -> None:
 def test_create_sketch_switches_active_sketch() -> None:
     executor = make_executor({"nds": [], "rls": []})
     previous = executor.resolve_sketch()
-    result = executor.create_sketch("Kenny Ingram investigation")
+    # Switching sketches requires the investigator's explicit ask
+    # (2026-12-07 gate); without it create_sketch is refused.
+    result = executor.create_sketch(
+        "Kenny Ingram investigation", investigator_requested_new=True
+    )
     assert result["status"] == "created"
     assert result["previous_sketch_id"] == previous
     assert executor.resolve_sketch() == result["sketch_id"]
@@ -1505,3 +1509,110 @@ def test_create_primary_subject_candidates_not_run_list(monkeypatch) -> None:
     assert "follow them" not in result["next_action"]
     assert "guidance" in result["next_action"]
     assert "advisory" in result["next_action"]
+
+
+# -- create_sketch gate (2026-12-07 defect) ----------------------------------
+
+
+def test_create_sketch_refused_when_sketch_exists() -> None:
+    """Existing sketch + no explicit request -> corrective refusal."""
+    executor = make_executor({"nds": [], "rls": []})
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError) as excinfo:
+        executor.create_sketch("Racheal investigation")
+    message = str(excinfo.value)
+    assert "already exists" in message
+    assert "create_primary_subject" in message
+    assert "investigator_requested_new" in message
+    assert executor.fake_service.created_sketches == []
+
+
+def test_create_sketch_allowed_when_investigator_asked() -> None:
+    """Explicit investigator request for a new sketch passes."""
+    executor = make_executor({"nds": [], "rls": []})
+    result = executor.create_sketch(
+        "Fresh sketch", investigator_requested_new=True
+    )
+    assert result["status"] == "created"
+    assert len(executor.fake_service.created_sketches) == 1
+
+
+def test_create_sketch_allowed_when_no_sketch_resolves() -> None:
+    """No existing sketch -> creation proceeds without the flag."""
+    executor = make_executor({"nds": [], "rls": []})
+    executor._explicit_sketch_id = None
+    executor._sketch_id = None
+    executor._sketch_resolved = True  # resolved to None (no sketches)
+    result = executor.create_sketch("First sketch")
+    assert result["status"] == "created"
+
+
+# -- completed-run outcome surfacing (2026-12-07 defect) ----------------------
+
+
+class _FakeJobService:
+    """Job-service stub returning a fixed outcome."""
+
+    def __init__(self, status: str, outcome: Dict[str, Any]) -> None:
+        import types as _types
+
+        self._job = _types.SimpleNamespace(status=status, outcome=outcome)
+
+    def get_job(self, job_id: Any) -> Any:
+        return self._job
+
+
+def test_completed_run_result_surfaces_incomplete_reason() -> None:
+    """Zero-write incomplete runs carry status + reason + leads."""
+    executor = make_executor({"nds": [], "rls": []})
+    result = executor._completed_run_result(
+        enricher_name="individual_to_tps",
+        task_id="t1",
+        job_id="j1",
+        job_service=_FakeJobService(
+            "incomplete",
+            {
+                "status": "incomplete",
+                "reason": "no name-agreeing candidate; 7 lead(s) recorded",
+                "leads": [{"name": "A"}, {"name": "B"}],
+            },
+        ),
+        before={"nds": [{"id": "n1"}], "rls": []},
+        current={"nds": [{"id": "n1"}], "rls": []},
+        before_counts=(1, 0),
+        after_counts=(1, 0),
+    )
+    assert result["outcome_status"] == "incomplete"
+    assert "no name-agreeing candidate" in result["outcome_reason"]
+    assert result["leads_count"] == 2
+    assert "no graph writes" in result["outcome_summary"]
+    assert "outcome_summary" in result["report_to_investigator"]
+
+
+def test_completed_run_result_lists_created_labels() -> None:
+    """Created nodes are named in the outcome payload."""
+    executor = make_executor({"nds": [], "rls": []})
+    result = executor._completed_run_result(
+        enricher_name="individual_to_mycase",
+        task_id="t2",
+        job_id="j2",
+        job_service=_FakeJobService("succeeded", {"status": "succeeded"}),
+        before={"nds": [{"id": "n1"}], "rls": []},
+        current={
+            "nds": [
+                {"id": "n1"},
+                {
+                    "id": "n2",
+                    "nodeLabel": "Case 84D01",
+                    "nodeProperties": {"full_name": "84D01-2209-DN-005902"},
+                },
+            ],
+            "rls": [{"id": "e1"}],
+        },
+        before_counts=(1, 0),
+        after_counts=(2, 1),
+    )
+    assert result["nodes_added"] == 1
+    assert result["created_node_labels"] == ["84D01-2209-DN-005902"]
+    assert "succeeded" in result["outcome_summary"]

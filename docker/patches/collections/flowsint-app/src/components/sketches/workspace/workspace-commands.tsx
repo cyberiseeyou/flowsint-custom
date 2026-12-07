@@ -3,32 +3,49 @@ import {
   ExternalLink,
   LayoutDashboard,
   PanelBottom,
+  PanelLeft,
+  PanelRight,
   PictureInPicture2,
   Presentation,
   RotateCcw,
   Save,
-  Undo2
+  Undo2,
+  type LucideIcon
 } from 'lucide-react'
 import { CommandGroup, CommandItem, CommandSeparator } from '@/components/ui/command'
 import { PANEL_DEFS, PANEL_MENU_ORDER, PRESET_NAMES } from './panel-defs'
+import {
+  DOCK_REGION_IDS,
+  REGION_LABELS,
+  type DockRegionId
+} from './group-state'
 import {
   applyPreset,
   dockPanelBack,
   floatPanel,
   getPanelLocation,
+  getRegionState,
   isPanelOpen,
+  isRegionHidden,
   openPanel,
   popOutPanel,
   resetLayout,
   saveAsDefaultLayout,
-  togglePanel
+  togglePanel,
+  toggleRegion
 } from './workspace-actions'
+
+const REGION_ICONS: Record<DockRegionId, LucideIcon> = {
+  left: PanelLeft,
+  right: PanelRight,
+  bottom: PanelBottom
+}
 import { useCoordinationStore } from '@/stores/coordination-store'
 import { useDeclutterStore } from '@/stores/graph-declutter-store'
 import { useParams } from '@tanstack/react-router'
 
 /**
- * Command-palette (Ctrl+J) workspace actions: preset switching,
+ * Command-palette (Ctrl+K) workspace actions: preset switching,
  * panel show/hide toggles, float/pop-out/dock-back window
  * controls, and layout persistence. Rendered inside the palette's
  * sketch context; `onDone` closes the palette. Mirrors the
@@ -97,6 +114,27 @@ export const WorkspaceCommands = ({ onDone }: { onDone: () => void }) => {
             </div>
           </CommandItem>
         ))}
+        {DOCK_REGION_IDS.filter((region) => getRegionState(region) !== 'empty').map(
+          (region) => {
+            const Icon = REGION_ICONS[region]
+            const label = REGION_LABELS[region].toLowerCase()
+            return (
+              <CommandItem
+                key={`group-${region}`}
+                value={`toggle ${region} panel group`}
+                keywords={['panel', 'group', 'hide', 'show', 'collapse', region]}
+                onSelect={run(() => toggleRegion(region))}
+              >
+                <div className="flex items-center gap-2">
+                  <Icon className="h-4 w-4" />
+                  <span>
+                    {isRegionHidden(region) ? 'Show' : 'Hide'} {label} panel group
+                  </span>
+                </div>
+              </CommandItem>
+            )
+          }
+        )}
         {PANEL_MENU_ORDER.map((id) => (
           <CommandItem
             key={id}

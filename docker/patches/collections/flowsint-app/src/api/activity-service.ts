@@ -46,6 +46,8 @@ export interface ActivityResponse {
   events: ActivityEvent[]
   running_jobs: RunningJob[]
   ai_working: boolean
+  /** Latest AI activity label while working (tool/reasoning title). */
+  ai_activity?: string | null
   stop_requested: boolean
 }
 

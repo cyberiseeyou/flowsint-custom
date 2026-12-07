@@ -8,8 +8,8 @@ import InfoDialog from './info'
 import { memo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { isMac, cn } from '@/lib/utils'
+import { shortcutLabel } from '@/lib/keyboard-shortcuts'
 import { SETTINGS_ROUTES } from '@/lib/settings-routes'
-import { sketchService } from '@/api/sketch-service'
 import { activityService } from '@/api/activity-service'
 import { queryKeys } from '@/api/query-keys'
 import { PRESET_NAMES } from '@/components/sketches/workspace/panel-defs'
@@ -24,34 +24,40 @@ const SketchStatus = memo(({ sketchId }: { sketchId: string }) => {
   const activePreset = useWorkspaceStore((s) => s.activePreset[sketchId])
   const dockActive = useWorkspaceStore((s) => s.dockActive)
 
-  const { data: sketch } = useQuery({
-    queryKey: queryKeys.sketches.detail(sketchId),
-    queryFn: () => sketchService.getById(sketchId),
-    staleTime: 60_000
-  })
   const { data: activity } = useQuery({
     queryKey: queryKeys.activity.bySketch(sketchId),
     queryFn: () => activityService.list(sketchId),
-    refetchInterval: 5000
+    // Poll fast while work is live so the status flips promptly;
+    // slow when idle.
+    refetchInterval: (query) =>
+      query.state.data?.ai_working ? 2000 : 5000
   })
 
-  const running = activity?.running_jobs?.length ?? 0
-  const title: string | undefined = sketch?.title
+  const runningJobs = activity?.running_jobs ?? []
+  const running = runningJobs.length
+  const aiWorking = Boolean(activity?.ai_working)
+  const workingLabel =
+    running > 0
+      ? `${running} running · ${runningJobs
+          .map((j) => j.enricher_name)
+          .slice(0, 2)
+          .join(', ')}${running > 2 ? ` +${running - 2}` : ''}`
+      : aiWorking
+        ? `AI working${activity?.ai_activity ? ` · ${activity.ai_activity}` : ''}`
+        : 'Idle'
 
   return (
     <div className="flex items-center gap-3 min-w-0">
-      {title && (
-        <span className="truncate max-w-[220px] text-foreground/80" title={title}>
-          {title}
-        </span>
-      )}
       <span
-        className={cn('flex items-center gap-1', running > 0 && 'text-primary')}
-        title={running > 0 ? `${running} enricher run(s) active` : 'No active runs'}
+        className={cn('flex items-center gap-1', aiWorking && 'text-primary')}
+        title={
+          aiWorking
+            ? 'AI/enricher work in progress'
+            : 'No active runs'
+        }
       >
-        <Activity className={cn('h-3 w-3', running > 0 && 'animate-pulse')} />
-        {running > 0 ? `${running} running` : 'Idle'}
-        {activity?.ai_working ? ' · AI working' : ''}
+        <Activity className={cn('h-3 w-3', aiWorking && 'animate-pulse')} />
+        {workingLabel}
       </span>
       {dockActive && (
         <div className="flex items-center gap-0.5" title="Workspace preset">
@@ -94,7 +100,9 @@ export const StatusBar = memo(() => {
               <Terminal strokeWidth={1.4} className="h-3 w-3" />
               <span>
                 Console {isOpenConsole ? '(Open)' : ''}{' '}
-                <span className="text-[.7rem] opacity-60">({isMac ? '⌘' : 'ctrl'}D)</span>
+                <span className="text-[.7rem] opacity-60">
+                  ({shortcutLabel('consolePanel', isMac)})
+                </span>
               </span>
             </Button>
           </>

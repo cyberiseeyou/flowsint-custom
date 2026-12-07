@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useKeyboardShortcut } from '@/hooks/use-keyboard-shortcut'
+import { SHORTCUTS } from '@/lib/keyboard-shortcuts'
 import { useConfirm } from '../use-confirm-dialog'
 import { Editor } from '@tiptap/core'
 import { Link, useParams } from '@tanstack/react-router'
@@ -395,8 +396,7 @@ export const AnalysisEditor = ({
   }, [analysis?.id, analysis?.title, editor])
 
   useKeyboardShortcut({
-    key: 's',
-    ctrlOrCmd: true,
+    ...SHORTCUTS.save.spec,
     callback: () => {
       handleManualSave()
     }
