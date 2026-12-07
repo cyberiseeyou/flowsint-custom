@@ -12,14 +12,204 @@ import {
 } from '@/components/ui/select'
 import { toast } from 'sonner'
 import { useCollectionStore, type EvidenceTargetType } from '@/stores/collection-store'
+import type { EvidenceRecord } from '@/api/collection-service'
 import { usePermissions } from '@/hooks/use-can'
-import { FileText, Link2, Plus, Unlink } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileText, Link2, Plus, Unlink } from 'lucide-react'
 
 const SOURCE_TYPES = ['document', 'webpage', 'note', 'image', 'other'] as const
 
 const formatDate = (iso: string): string => {
   const d = new Date(iso)
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString()
+}
+
+const STATUS_VARIANT: Record<string, 'default' | 'secondary' | 'destructive' | 'outline'> = {
+  succeeded: 'default',
+  incomplete: 'secondary',
+  failed: 'destructive',
+  cancelled: 'outline'
+}
+
+/** One evidence record card, with automatic run-evidence detail. */
+function EvidenceRecordCard({
+  record,
+  canEdit,
+  onUnlink
+}: {
+  record: EvidenceRecord
+  canEdit: boolean
+  onUnlink: (evidenceId: string, evidenceTitle: string) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const outcome = record.outcome
+  const isAuto = Boolean(record.enrichment_job_id)
+  const sourceUrls =
+    record.source_urls && record.source_urls.length > 0
+      ? record.source_urls
+      : record.source_url
+        ? [record.source_url]
+        : []
+  const gateEntries = outcome?.gate
+    ? Object.entries(outcome.gate).filter(
+        ([, value]) => value !== null && value !== undefined && value !== ''
+      )
+    : []
+  const hasDetail = Boolean(
+    record.description ||
+      sourceUrls.length > 1 ||
+      outcome ||
+      record.payload_ref
+  )
+  return (
+    <div className="group flex items-start gap-2 rounded-md border bg-muted/30 px-2.5 py-2">
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-medium truncate">{record.title}</p>
+        <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+          {isAuto ? (
+            <Badge
+              variant={STATUS_VARIANT[outcome?.status ?? ''] ?? 'outline'}
+              className="text-[9px] px-1 py-0"
+              title="Automatic evidence written by the enrichment run"
+            >
+              auto · {outcome?.enricher ?? 'enricher'} · {outcome?.status ?? 'recorded'}
+            </Badge>
+          ) : (
+            record.source_type && (
+              <Badge variant="outline" className="text-[9px] px-1 py-0">
+                {record.source_type}
+              </Badge>
+            )
+          )}
+          <span className="text-[10px] text-muted-foreground">
+            {formatDate(record.collected_at)}
+          </span>
+          {outcome && (
+            <span className="text-[10px] text-muted-foreground tabular-nums">
+              +{outcome.created_count} created · ~{outcome.changed_count} updated
+            </span>
+          )}
+        </div>
+        {sourceUrls.slice(0, expanded ? undefined : 1).map((url) => (
+          <a
+            key={url}
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[11px] text-primary hover:underline truncate block"
+          >
+            <Link2 className="h-3 w-3 inline mr-0.5" />
+            {url}
+          </a>
+        ))}
+        {record.description && (
+          <p
+            className={`text-[11px] text-muted-foreground mt-0.5 ${
+              expanded ? '' : 'line-clamp-2'
+            }`}
+          >
+            {record.description}
+          </p>
+        )}
+        {expanded && outcome && (
+          <div className="mt-1.5 space-y-1 text-[11px] text-muted-foreground">
+            {outcome.reason && <p>Reason: {outcome.reason}</p>}
+            {outcome.error && (
+              <p className="text-destructive">Error: {outcome.error}</p>
+            )}
+            {outcome.sources_checked.length > 0 && (
+              <p>Sources checked: {outcome.sources_checked.join(', ')}</p>
+            )}
+            {outcome.sources_unchecked.length > 0 && (
+              <p>
+                Sources unchecked:{' '}
+                {outcome.sources_unchecked
+                  .map(
+                    (entry) =>
+                      entry.source + (entry.reason ? ` (${entry.reason})` : '')
+                  )
+                  .join('; ')}
+              </p>
+            )}
+            {outcome.suggested_prerequisites.length > 0 && (
+              <p>
+                Suggested prerequisites: {outcome.suggested_prerequisites.join(', ')}
+              </p>
+            )}
+            {gateEntries.length > 0 && (
+              <div>
+                <p className="font-medium text-foreground/80">Gate scorecard</p>
+                <dl className="mt-0.5 space-y-0.5">
+                  {gateEntries.map(([key, value]) => (
+                    <div key={key} className="flex gap-1.5">
+                      <dt className="shrink-0 opacity-70">{key}:</dt>
+                      <dd className="min-w-0 break-words">
+                        {typeof value === 'object'
+                          ? JSON.stringify(value)
+                          : String(value)}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+            {outcome.record_document_uuids.length > 0 && (
+              <p>
+                Record documents: {outcome.record_document_uuids.length} (linked
+                as created nodes)
+              </p>
+            )}
+          </div>
+        )}
+        {expanded && (record.payload_ref || record.enrichment_job_id) && (
+          <p className="mt-1 text-[10px] text-muted-foreground break-all">
+            {record.enrichment_job_id && (
+              <>job {record.enrichment_job_id.slice(0, 8)}…</>
+            )}
+            {record.payload_ref && (
+              <>
+                {' · payload '}
+                {record.payload_ref.startsWith('http') ? (
+                  <a
+                    href={record.payload_ref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-primary hover:underline"
+                  >
+                    {record.payload_ref}
+                  </a>
+                ) : (
+                  record.payload_ref
+                )}
+              </>
+            )}
+          </p>
+        )}
+        {hasDetail && (
+          <button
+            type="button"
+            onClick={() => setExpanded((value) => !value)}
+            className="mt-1 inline-flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+          >
+            {expanded ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronRight className="h-3 w-3" />
+            )}
+            {expanded ? 'Show less' : 'Show run detail'}
+          </button>
+        )}
+      </div>
+      {canEdit && (
+        <button
+          className="h-5 w-5 shrink-0 flex items-center justify-center rounded hover:bg-muted text-muted-foreground opacity-0 group-hover:opacity-100"
+          title="Unlink (the record itself is kept)"
+          onClick={() => onUnlink(record.id, record.title)}
+        >
+          <Unlink className="h-3 w-3" />
+        </button>
+      )}
+    </div>
+  )
 }
 
 /**
@@ -139,49 +329,12 @@ export const EvidencePanel = memo(function EvidencePanel({
       ) : (
         <div className="space-y-1.5">
           {records.map((record) => (
-            <div
+            <EvidenceRecordCard
               key={record.id}
-              className="group flex items-start gap-2 rounded-md border bg-muted/30 px-2.5 py-2"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium truncate">{record.title}</p>
-                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                  {record.source_type && (
-                    <Badge variant="outline" className="text-[9px] px-1 py-0">
-                      {record.source_type}
-                    </Badge>
-                  )}
-                  <span className="text-[10px] text-muted-foreground">
-                    {formatDate(record.collected_at)}
-                  </span>
-                </div>
-                {record.source_url && (
-                  <a
-                    href={record.source_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[11px] text-primary hover:underline truncate block"
-                  >
-                    <Link2 className="h-3 w-3 inline mr-0.5" />
-                    {record.source_url}
-                  </a>
-                )}
-                {record.description && (
-                  <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-2">
-                    {record.description}
-                  </p>
-                )}
-              </div>
-              {canEdit && (
-                <button
-                  className="h-5 w-5 shrink-0 flex items-center justify-center rounded hover:bg-muted text-muted-foreground opacity-0 group-hover:opacity-100"
-                  title="Unlink (the record itself is kept)"
-                  onClick={() => handleUnlink(record.id, record.title)}
-                >
-                  <Unlink className="h-3 w-3" />
-                </button>
-              )}
-            </div>
+              record={record}
+              canEdit={canEdit}
+              onUnlink={handleUnlink}
+            />
           ))}
         </div>
       )}

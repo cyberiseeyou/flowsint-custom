@@ -12,20 +12,27 @@ import {
   FolderPlus,
   GitMerge,
   GitBranch,
+  Home,
+  Keyboard,
   LayoutGrid,
   ListChecks,
+  Lock,
   MapPin,
   Maximize2,
+  Monitor,
   Palette,
   Play,
+  Puzzle,
   RotateCcw,
   Scale,
   Search,
+  Settings,
+  Shapes,
   Sparkles,
   Redo2,
   Undo2,
+  User,
   Users,
-  Workflow,
   Waypoints
 } from 'lucide-react'
 
@@ -59,6 +66,8 @@ import { type Investigation } from '@/types/investigation'
 import { type Analysis } from '@/types'
 import { useGraphControls } from '@/stores/graph-controls-store'
 import { useLayoutStore } from '@/stores/layout-store'
+import { ENRICHERS_ROUTE, SETTINGS_ROUTES } from '@/lib/settings-routes'
+import { openPanel as openWorkspacePanel } from '@/components/sketches/workspace/workspace-actions'
 import { useNodesDisplaySettings, type ItemType } from '@/stores/node-display-settings'
 import {
   computeLayout,
@@ -129,7 +138,6 @@ export function Command() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const refetchGraph = useGraphControls((s) => s.refetchGraph)
-  const openPanel = useLayoutStore((s) => s.openPanel)
   const setActiveTab = useLayoutStore((s) => s.setActiveTab)
   const setColor = useNodesDisplaySettings((s) => s.setColor)
 
@@ -450,7 +458,7 @@ export function Command() {
       const result = await investigationRecordsService.reviewAllContradictions(
         sketchCtx.sketchId
       )
-      openPanel()
+      openWorkspacePanel('review')
       setActiveTab('review')
       toast.success(
         `AI reviewed ${result.reviewed.length} of ${result.total} contradictions` +
@@ -481,12 +489,12 @@ export function Command() {
 
   const openReview = () => {
     setOpen(false)
-    openPanel()
+    openWorkspacePanel('review')
     setActiveTab('review')
   }
 
   const openActivity = () => {
-    openPanel()
+    openWorkspacePanel('activity')
     setActiveTab('activity')
   }
 
@@ -943,6 +951,141 @@ export function Command() {
               <CommandSeparator />
             </>
           )}
+          {/* Navigation: every destination the removed left menu
+              bar reached, always available (Track I5). */}
+          <CommandGroup heading="Navigation">
+            <CommandItem
+              value="dashboard all investigations home"
+              keywords={['dashboard', 'investigations', 'home', 'all']}
+              onSelect={() => {
+                navigate({ to: '/dashboard' })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Home className="h-4 w-4" />
+                <span>Dashboard — All investigations</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="flows recipes executions"
+              keywords={['flows', 'recipes', 'executions', 'runs']}
+              onSelect={() => {
+                navigate({ to: '/dashboard/flows' })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <GitBranch className="h-4 w-4" />
+                <span>Flows</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="enrichers browse registry catalog"
+              keywords={['enrichers', 'registry', 'catalog', 'tools', 'posture', 'keys']}
+              onSelect={() => {
+                navigate({ to: ENRICHERS_ROUTE })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Puzzle className="h-4 w-4" />
+                <span>Enrichers: Browse registry</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="search entities quick open"
+              keywords={['search', 'find', 'entity', 'global', 'quick open']}
+              onSelect={() => {
+                setOpen(false)
+                openGlobalSearch()
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Search className="h-4 w-4" />
+                <span>Search entities… (Ctrl+P)</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="settings vault api keys"
+              keywords={['settings', 'vault', 'keys', 'api']}
+              onSelect={() => {
+                navigate({ to: SETTINGS_ROUTES.vault })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4" />
+                <span>Settings: Vault</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="settings profile account"
+              keywords={['settings', 'profile', 'account', 'user']}
+              onSelect={() => {
+                navigate({ to: SETTINGS_ROUTES.profile })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <User className="h-4 w-4" />
+                <span>Settings: Profile</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="settings display theme appearance"
+              keywords={['settings', 'display', 'theme', 'appearance', 'graph']}
+              onSelect={() => {
+                navigate({ to: SETTINGS_ROUTES.display })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Monitor className="h-4 w-4" />
+                <span>Settings: Display</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="settings custom types"
+              keywords={['settings', 'custom types', 'node types']}
+              onSelect={() => {
+                navigate({ to: SETTINGS_ROUTES.customTypes })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Shapes className="h-4 w-4" />
+                <span>Settings: Custom Types</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="settings enricher templates"
+              keywords={['settings', 'templates', 'enricher', 'yaml']}
+              onSelect={() => {
+                navigate({ to: SETTINGS_ROUTES.templates })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Settings className="h-4 w-4" />
+                <span>Settings: Enricher Templates</span>
+              </div>
+            </CommandItem>
+            <CommandItem
+              value="settings keyboard shortcuts"
+              keywords={['settings', 'keyboard', 'shortcuts', 'keys']}
+              onSelect={() => {
+                navigate({ to: SETTINGS_ROUTES.shortcuts })
+                setOpen(false)
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Keyboard className="h-4 w-4" />
+                <span>Settings: Keyboard Shortcuts</span>
+              </div>
+            </CommandItem>
+          </CommandGroup>
+          <CommandSeparator />
           {isLoading ? (
             <CommandSkeleton />
           ) : (
@@ -1020,46 +1163,6 @@ export function Command() {
                     </CommandGroup>
                   )}
 
-                  <CommandSeparator />
-                  <CommandGroup heading="Quick Actions">
-                    <CommandItem
-                      onSelect={() => {
-                        navigate({ to: '/dashboard' })
-                        setOpen(false)
-                      }}
-                    >
-                      <div className="flex items-center gap-2">
-                        <Fingerprint className="h-4 w-4" />
-                        <span>All Investigations</span>
-                      </div>
-                    </CommandItem>
-                    <CommandItem
-                      value="enrichers browse registry catalog"
-                      keywords={['enrichers', 'registry', 'catalog', 'tools', 'posture', 'keys']}
-                      onSelect={() => {
-                        navigate({ to: '/dashboard/enrichers' })
-                        setOpen(false)
-                      }}
-                    >
-                      <div className="flex items-center gap-2">
-                        <Workflow className="h-4 w-4" />
-                        <span>Enrichers: Browse registry</span>
-                      </div>
-                    </CommandItem>
-                    <CommandItem
-                      value="flows recipes executions"
-                      keywords={['flows', 'recipes', 'executions', 'runs']}
-                      onSelect={() => {
-                        navigate({ to: '/dashboard/flows' })
-                        setOpen(false)
-                      }}
-                    >
-                      <div className="flex items-center gap-2">
-                        <GitBranch className="h-4 w-4" />
-                        <span>Flows</span>
-                      </div>
-                    </CommandItem>
-                  </CommandGroup>
                 </>
               )}
             </>
