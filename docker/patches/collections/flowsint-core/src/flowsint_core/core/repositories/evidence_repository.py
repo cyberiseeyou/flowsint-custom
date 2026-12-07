@@ -47,6 +47,47 @@ class EvidenceRepository(BaseRepository[EvidenceRecord]):
         self._db.add(link)
         return link
 
+    def get_by_enrichment_job_id(
+        self, enrichment_job_id: UUID
+    ) -> Optional[EvidenceRecord]:
+        """The auto-created run-evidence record for one job, if any.
+
+        Run evidence is one record per enrichment job; when a
+        legacy duplicate exists the earliest record wins (the
+        service updates it in place rather than adding another).
+        """
+        return (
+            self._db.query(EvidenceRecord)
+            .filter(EvidenceRecord.enrichment_job_id == enrichment_job_id)
+            .order_by(EvidenceRecord.collected_at.asc())
+            .first()
+        )
+
+    def get_ids_by_job_ids(
+        self, enrichment_job_ids: List[UUID]
+    ) -> dict:
+        """Map enrichment job id (str) -> run-evidence record id (str).
+
+        Used by the enricher tree to link each run to its
+        automatic evidence record without an N+1 query per run.
+        """
+        if not enrichment_job_ids:
+            return {}
+        rows = (
+            self._db.query(
+                EvidenceRecord.enrichment_job_id, EvidenceRecord.id
+            )
+            .filter(
+                EvidenceRecord.enrichment_job_id.in_(enrichment_job_ids)
+            )
+            .order_by(EvidenceRecord.collected_at.asc())
+            .all()
+        )
+        mapping = {}
+        for job_id, evidence_id in rows:
+            mapping.setdefault(str(job_id), str(evidence_id))
+        return mapping
+
     def get_by_id_and_sketch(self, evidence_id: UUID, sketch_id: UUID) -> Optional[EvidenceRecord]:
         return (
             self._db.query(EvidenceRecord)

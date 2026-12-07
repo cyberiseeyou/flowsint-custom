@@ -314,6 +314,7 @@ def test_render_markdown_format_and_labeling(factset):
     assert "discovered_via" in markdown
     for heading in (
         "## Summary",
+        "### Theories",
         "## Identity / Identifiers",
         "## Addresses",
         "## Phones",
@@ -321,25 +322,44 @@ def test_render_markdown_format_and_labeling(factset):
         "## Emails",
         "## Family & Relationships",
         "## Associates",
-        "## Occupation",
+        "## Occupation / Employment",
+        "## Court Records",
+        "## Public Records",
+        "## Owned Assets",
         "## Social Media",
-        "## Court / Criminal",
+        "## Known Accounts",
         "## Visual Identification",
         "## Timeline",
-        "## Investigation Path",
-        "## Confidence Assessment",
-        "## Sources",
-        "## Graph Intelligence",
-        "## Validation",
+        "## Verification / Validation",
+        "## Notes",
+        "### Identity corroboration",
+        "### Gaps (prioritized)",
+        "### Strong corroborations",
+        "### Stale-data / reassignment risk",
+        "### Operational flags",
+        "### Ethical / scope notes",
         "## Excluded Hypotheses",
         "## Pending OSINT",
-        "## Appendix: Fact Index (citation key)",
+        "## Investigation Path",
+        "## Sources",
+        "## Graph Intelligence",
+        "## Confidence Assessment",
+        "## Fact Index",
+        "## Update 2026-12-07 12:00",
     ):
         assert heading in markdown, f"missing section {heading}"
     assert "Hypothesis (not a recorded relationship)" in markdown
     assert "confidence:" in markdown
     assert "facts-only" in markdown  # fallback note
-    assert "No data in sketch." in markdown  # occupation lane
+    assert "None recorded in graph." in markdown  # explicit-empty sections
+    assert "First dossier generation for Jon Doe" in markdown
+    # Notes subsections render in example order.
+    notes_block = markdown.split("## Notes")[1].split("## Excluded Hypotheses")[0]
+    subsection_positions = [
+        notes_block.index(f"### {label}")
+        for _key, label in dg.NOTES_SUBSECTIONS
+    ]
+    assert subsection_positions == sorted(subsection_positions)
     assert "8125550100" in markdown  # excluded phone kept with reason
     assert "wrong person" in markdown  # exclusion reason intact
     assert "[F001]" in markdown
@@ -526,3 +546,335 @@ def test_generate_llm_dossier_fallback_when_llm_down(monkeypatch):
     assert "facts-only" in text
     assert "Hypothesis (not a recorded relationship)" in text
     assert recorders.audit["details"]["llm_status"] == "fallback_unavailable"
+
+
+# --- I6 format parity: golden section order + gap closures --------------------
+
+
+def test_golden_format_canonical_section_order(factset):
+    """All canonical PERSON-note sections render, in order."""
+    fallback = dg.fallback_llm_output(factset)
+    meta = {"run_id": "golden1", "llm_status": "fallback_unavailable", "dropped_count": 0}
+    markdown = dg.render_markdown(factset, fallback, meta)
+    positions = []
+    for heading in dg.CANONICAL_DOSSIER_SECTIONS:
+        marker = f"## {heading}\n"
+        assert marker in markdown, f"missing canonical section {heading}"
+        positions.append(markdown.index(marker))
+    assert positions == sorted(positions), "canonical sections out of order"
+    # Theories subsection with confidence labeling under Summary.
+    summary_block = markdown.split("## Identity / Identifiers")[0]
+    assert "### Theories" in summary_block
+    # Frontmatter parity keys (Obsidian vault conventions).
+    frontmatter = markdown.split("---")[1]
+    for key in ("entity_type:", "name:", "uid:", "tags:", "investigations:",
+                "provenance:", "aliases:", "dob:", "status:", "created:",
+                "last_updated:", "relatives:", "parents:", "linked_addresses:",
+                "phone_numbers:", "linked_phones:", "emails:",
+                "validation:", "confidence:"):
+        assert key in frontmatter, f"frontmatter missing {key}"
+    # Provenance maps fields (not fact kinds) to sources.
+    assert "phone_numbers:" in frontmatter.split("provenance:")[1]
+    # Fields with no data are omitted (no middle name / spouse on file).
+    assert "middle_name:" not in frontmatter
+    assert "ex_spouse:" not in frontmatter
+    assert "marital_status:" not in frontmatter
+    # Jane Doe is the subject's parent (PARENT_OF incoming).
+    assert "[[PERSON - Jane Doe]]" in frontmatter.split("parents:")[1].split("relatives:")[0]
+    # Prior-holder phone is removed, not a live phone_number.
+    assert "[[PHONE - 8125550100]]" in frontmatter.split("removed_phones:")[1]
+    assert "8125550100" not in frontmatter.split("phone_numbers:")[1].split("linked_phones:")[0]
+    assert "[[PERSON - Jane Doe]]" in frontmatter
+    # Body wikilinks for addresses/phones/emails/family.
+    assert "[[ADDR - " in markdown
+    assert "[[PHONE - 8122516879]]" in markdown
+    assert "[[EMAIL - jon@example.com]]" in markdown
+    # Addresses chronological note + per-address confidence.
+    addresses_block = markdown.split("## Addresses")[1].split("## Phones")[0]
+    assert "Chronological" in addresses_block
+    assert "confidence" in addresses_block
+    # Verification section names identity-verification status.
+    validation_block = markdown.split("## Verification / Validation")[1]
+    assert "Identity verification" in validation_block
+    # Deterministic pending lanes render without an LLM.
+    pending_block = markdown.split("## Pending OSINT")[1].split("## Sources")[0]
+    assert "Suggested next lanes" in pending_block
+    # Excluded not-theirs indexed in Excluded Hypotheses.
+    excluded_block = markdown.split("## Excluded Hypotheses")[1].split("## Pending OSINT")[0]
+    assert "8125550100" in excluded_block
+    assert "wrong person" in excluded_block
+
+
+def test_excluded_email_prior_holder():
+    """Prior-holder emails render as excluded, symmetric to phones."""
+    nodes, edges = fake_graph()
+    nodes.append(_node("n11", "email", "old@example.com", {
+        "email": "old@example.com", "source": "thatsthem",
+    }))
+    edges.append(_edge("e12", "n1", "n11", "HAS_EMAIL",
+                       {"holder_kind": "prior_holder", "source": "thatsthem"}))
+    fs = dg.extract_facts(nodes, edges, generated_at="2026-12-07T12:00:00+00:00")
+    excluded = _fact(fs, "excluded_email", "old@example.com")
+    assert excluded["confidence"] == "excluded"
+    fallback = dg.fallback_llm_output(fs)
+    markdown = dg.render_markdown(
+        fs, fallback, {"run_id": "r2", "llm_status": "fallback_unavailable", "dropped_count": 0}
+    )
+    emails_block = markdown.split("## Emails")[1].split("## Family")[0]
+    assert "### Removed / not theirs" in emails_block
+    assert "old@example.com" in emails_block
+    excluded_block = markdown.split("## Excluded Hypotheses")[1].split("## Pending OSINT")[0]
+    assert "Excluded email" in excluded_block
+
+
+def test_addresses_render_chronologically():
+    """Address facts sort by recorded period, undated last."""
+    nodes, edges = fake_graph()
+    nodes.append(_node("n12", "location", "10 Old St", {
+        "address": "10 Old St", "city": "Terre Haute", "state": "IN",
+        "zip": "47801", "source": "anywho",
+    }))
+    nodes.append(_node("n13", "location", "99 Undated Rd", {
+        "address": "99 Undated Rd", "city": "Terre Haute", "state": "IN",
+        "zip": "47802", "source": "anywho",
+    }))
+    edges.append(_edge("e13", "n1", "n12", "LIVED_AT",
+                       {"valid_from": "2001", "valid_until": "2005"}))
+    edges.append(_edge("e14", "n1", "n13", "LIVED_AT", {}))
+    fs = dg.extract_facts(nodes, edges, generated_at="2026-12-07T12:00:00+00:00")
+    address_texts = [f["text"] for f in fs["facts"] if f["kind"] == "address"]
+    old_idx = next(i for i, t in enumerate(address_texts) if "10 Old St" in t)
+    rose_idx = next(i for i, t in enumerate(address_texts) if "3312 E Rose Hill" in t)
+    undated_idx = next(i for i, t in enumerate(address_texts) if "99 Undated" in t)
+    assert old_idx < rose_idx < undated_idx
+
+
+# --- Example-format gap closures: kinship, records, assets, updates ---------
+
+
+def _family_graph(*, divorced=False):
+    """Subject + parent + spouse + child + sibling + records/assets."""
+    nodes, edges = fake_graph()
+    nodes[0]["nodeProperties"]["middle_name"] = "Quincy"
+    nodes.extend([
+        _node("n20", "individual", "Wanda Doe", {
+            "full_name": "Wanda Doe", "investigation_role": "family_member",
+            "source": "mycase",
+        }),
+        _node("n21", "individual", "Kid Doe", {
+            "full_name": "Kid Doe", "investigation_role": "family_member",
+            "source": "obituary",
+        }),
+        _node("n22", "individual", "Sib Doe", {
+            "full_name": "Sib Doe", "investigation_role": "family_member",
+            "source": "truepeoplesearch",
+        }),
+        _node("n23", "vehicle", "2012 GMC Acadia", {
+            "make": "GMC", "model": "Acadia", "plate": "ABC123",
+            "source": "records",
+        }),
+        _node("n24", "document", "Marriage license Jon Doe Wanda Doe", {
+            "title": "Marriage license Jon Doe Wanda Doe",
+            "doc_type": "marriage_license", "source": "imll",
+        }),
+        _node("n25", "location", "9 Owned Ln", {
+            "address": "9 Owned Ln", "city": "Terre Haute", "state": "IN",
+            "zip": "47805", "owner": "Jon Doe", "parcel_id": "84-01-001",
+            "source": "beacon",
+        }),
+    ])
+    edges.extend([
+        _edge("e20", "n1", "n20", "MARRIED_TO", {"source": "imll"}),
+        _edge("e21", "n1", "n21", "PARENT_OF", {"source": "obituary"}),
+        _edge("e22", "n1", "n22", "SIBLING_OF", {"source": "truepeoplesearch"}),
+        _edge("e23", "n1", "n23", "OWNS", {"source": "records"}),
+        _edge("e24", "n1", "n24", "HAS_DOCUMENT", {"source": "imll"}),
+        _edge("e25", "n1", "n25", "OWNS", {"valid_from": "2015"}),
+    ])
+    if divorced:
+        nodes.append(_node("n26", "courtcase", "84D02-2101-DR-000001", {
+            "case_number": "84D02-2101-DR-000001", "case_type": "DR",
+            "status": "decided", "filing_date": "2021-01-05",
+            "court": "Vigo Superior 2",
+            "parties": "Jon Doe v Wanda Doe",
+            "summary": "Dissolution of marriage granted",
+            "source": "mycase",
+        }))
+        edges.append(_edge("e26", "n1", "n26", "PARTY_TO", {"source": "mycase"}))
+        edges.append(_edge("e27", "n20", "n26", "PARTY_TO", {"source": "mycase"}))
+    return nodes, edges
+
+
+def test_frontmatter_kinship_and_marital_status():
+    nodes, edges = _family_graph()
+    fs = dg.extract_facts(nodes, edges, generated_at="2026-12-07T12:00:00+00:00")
+    markdown = dg.render_markdown(
+        fs, dg.fallback_llm_output(fs),
+        {"run_id": "kin1", "llm_status": "fallback_unavailable", "dropped_count": 0},
+    )
+    frontmatter = markdown.split("---")[1]
+    assert "middle_name:" in frontmatter
+    assert "Quincy" in frontmatter
+    assert "marital_status:" in frontmatter
+    assert "married to Wanda Doe" in frontmatter
+    assert "[[PERSON - Kid Doe]]" in frontmatter.split("children:")[1]
+    assert "[[PERSON - Jane Doe]]" in frontmatter.split("parents:")[1]
+    assert "[[PERSON - Sib Doe]]" in frontmatter.split("siblings:")[1]
+    assert "ex_spouse:" not in frontmatter
+
+
+def test_frontmatter_ex_spouse_from_dissolution():
+    nodes, edges = _family_graph(divorced=True)
+    fs = dg.extract_facts(nodes, edges, generated_at="2026-12-07T12:00:00+00:00")
+    markdown = dg.render_markdown(
+        fs, dg.fallback_llm_output(fs),
+        {"run_id": "kin2", "llm_status": "fallback_unavailable", "dropped_count": 0},
+    )
+    frontmatter = markdown.split("---")[1]
+    assert "ex_spouse:" in frontmatter
+    assert "[[PERSON - Wanda Doe]]" in frontmatter.split("ex_spouse:")[1]
+    assert "divorced from Wanda Doe (84D02-2101-DR-000001)" in frontmatter
+
+
+def test_public_records_owned_assets_known_accounts():
+    nodes, edges = _family_graph()
+    fs = dg.extract_facts(nodes, edges, generated_at="2026-12-07T12:00:00+00:00")
+    kinds = {fact["kind"] for fact in fs["facts"]}
+    assert "public_record" in kinds
+    assert "asset" in kinds
+    assert "investigation" in kinds
+    _fact(fs, "public_record", "Marriage license")
+    _fact(fs, "public_record", "Property record for 9 Owned Ln")
+    _fact(fs, "asset", "Vehicle: 2012 GMC Acadia")
+    _fact(fs, "asset", "Owned property: 9 Owned Ln")
+    markdown = dg.render_markdown(
+        fs, dg.fallback_llm_output(fs),
+        {"run_id": "rec1", "llm_status": "fallback_unavailable", "dropped_count": 0},
+    )
+    public_block = markdown.split("## Public Records")[1].split("## Owned Assets")[0]
+    assert "Marriage license" in public_block
+    assert "parcel_id" in public_block
+    assets_block = markdown.split("## Owned Assets")[1].split("## Social Media")[0]
+    assert "2012 GMC Acadia" in assets_block
+    accounts_block = markdown.split("## Known Accounts")[1].split("## Visual Identification")[0]
+    assert "GitHub account: jondoe" in accounts_block
+    assert "Email account:" in accounts_block
+    assert "[[EMAIL - jon@example.com]]" in accounts_block
+    path_block = markdown.split("## Investigation Path")[1].split("## Sources")[0]
+    assert "truepeoplesearch" in path_block
+    # Notes gaps no longer flag public records / owned assets.
+    notes_block = markdown.split("## Notes")[1].split("## Excluded Hypotheses")[0]
+    assert "No public records (marriage license" not in notes_block
+
+
+def test_llm_notes_citation_validated(factset):
+    identity = _fact(factset, "identity", "Subject is Jon Doe")
+    payload = {
+        "summary_claims": [{"text": "Jon Doe is the subject.", "fact_ids": [identity["id"]]}],
+        "theories": [],
+        "connection_hypotheses": [],
+        "excluded_hypotheses": [],
+        "graph_intelligence_claims": [],
+        "pending_osint": [],
+        "notes": [
+            {"subsection": "identity_corroboration",
+             "text": "Subject identity is recorded on the sketch node.",
+             "fact_ids": [identity["id"]]},
+            {"subsection": "gaps", "text": "Uncited gap claim.", "fact_ids": ["F999"]},
+            {"subsection": "bogus", "text": "Bad subsection.", "fact_ids": [identity["id"]]},
+        ],
+    }
+    validated = dg.validate_llm_output(json.dumps(payload), factset)
+    assert len(validated["notes"]) == 1
+    assert validated["notes"][0]["subsection"] == "identity_corroboration"
+    assert len(validated["dropped"]) == 2
+    markdown = dg.render_markdown(
+        factset, validated,
+        {"run_id": "notes1", "llm_status": "llm", "dropped_count": 2},
+    )
+    notes_block = markdown.split("## Notes")[1].split("## Excluded Hypotheses")[0]
+    assert "Subject identity is recorded on the sketch node." in notes_block
+    assert "Uncited gap claim." not in notes_block
+
+
+def test_update_sections_preserved_across_generations():
+    nodes, edges = fake_graph()
+    fs1 = dg.extract_facts(nodes, edges, generated_at="2026-12-07T12:00:00+00:00")
+    md1 = dg.render_markdown(
+        fs1, dg.fallback_llm_output(fs1),
+        {"run_id": "gen1", "llm_status": "fallback_unavailable", "dropped_count": 0},
+    )
+    prior_updates = dg.extract_update_sections(md1)
+    assert len(prior_updates) == 1
+    assert prior_updates[0][0] == "Update 2026-12-07 12:00"
+    assert "First dossier generation" in prior_updates[0][1]
+
+    # Second generation: add a vehicle so Owned Assets populates.
+    nodes2, edges2 = _family_graph()
+    fs2 = dg.extract_facts(nodes2, edges2, generated_at="2026-12-08T09:30:00+00:00")
+    md2 = dg.render_markdown(
+        fs2, dg.fallback_llm_output(fs2),
+        {
+            "run_id": "gen2",
+            "llm_status": "fallback_unavailable",
+            "dropped_count": 0,
+            "prior_updates": prior_updates,
+            "prior_populated_sections": dg._populated_from_markdown(md1),
+            "prior_dossier_title": "LLM Dossier — Jon Doe — 2026-12-07 12:00",
+        },
+    )
+    updates2 = dg.extract_update_sections(md2)
+    assert [heading for heading, _body in updates2] == [
+        "Update 2026-12-07 12:00",
+        "Update 2026-12-08 09:30",
+    ]
+    # Prior update body preserved verbatim.
+    assert prior_updates[0][1] in md2
+    new_body = updates2[1][1]
+    assert "Cited facts:" in new_body
+    assert "Owned Assets" in new_body  # newly populated
+    assert "Newly populated since previous dossier:" in new_body
+    assert "Prior Update sections preserved: 1" in new_body
+    # Update sections render after Fact Index.
+    assert md2.index("## Fact Index") < md2.index("## Update 2026-12-07 12:00")
+
+
+def test_generate_preserves_updates_end_to_end(monkeypatch):
+    recorders = _install_fake_services(monkeypatch)
+    first = dg.generate_llm_dossier(
+        db=object(), investigation_id=uuid4(), sketch_id=uuid4(),
+        user_id=uuid4(), llm_complete=lambda system, user: None,
+    )
+    assert first._dossier_meta["prior_update_sections_preserved"] == 0
+    first_content = recorders.created["content"]
+    first_markdown = dg.tiptap_to_markdown(first_content)
+    first_updates = dg.extract_update_sections(first_markdown)
+    assert len(first_updates) == 1
+
+    import flowsint_core.core.repositories as repositories_pkg
+
+    class FakeAnalysisRepository:
+        def __init__(self, db):
+            pass
+
+        def get_by_investigation(self, investigation_id):
+            return [
+                SimpleNamespace(
+                    title=first.title,
+                    description="User-initiated LLM dossier for Jon Doe",
+                    content=first_content,
+                    created_at="2026-12-07T12:00:00+00:00",
+                )
+            ]
+
+    monkeypatch.setattr(repositories_pkg, "AnalysisRepository", FakeAnalysisRepository)
+    second = dg.generate_llm_dossier(
+        db=object(), investigation_id=uuid4(), sketch_id=uuid4(),
+        user_id=uuid4(), llm_complete=lambda system, user: None,
+    )
+    assert second._dossier_meta["prior_update_sections_preserved"] == 1
+    second_markdown = dg.tiptap_to_markdown(recorders.created["content"])
+    second_updates = dg.extract_update_sections(second_markdown)
+    assert len(second_updates) == 2
+    assert second_updates[0][0] == first_updates[0][0]
+    assert "Prior Update sections preserved: 1" in second_updates[1][1]

@@ -150,11 +150,22 @@ def _collect_source_urls(props: Dict[str, Any]) -> Dict[str, str]:
     urls: Dict[str, str] = {}
     if props.get("tps_url"):
         urls["TruePeopleSearch"] = str(props["tps_url"])
+    # source_url_by_enricher (JSON map, Track I1) labels each
+    # record URL with the enricher that owns its direct fetch.
+    by_enricher = _safe_json(props.get("source_url_by_enricher"))
+    if isinstance(by_enricher, dict):
+        for k, v in by_enricher.items():
+            if v and str(v) not in urls.values():
+                urls[str(k)] = str(v)
     raw_map = _safe_json(props.get("source_urls"))
     if isinstance(raw_map, dict):
         for k, v in raw_map.items():
-            if v:
+            if v and str(v) not in urls.values():
                 urls[str(k)] = str(v)
+    elif isinstance(raw_map, list):
+        for v in raw_map:
+            if v and str(v) not in urls.values():
+                urls[f"Source {len(urls) + 1}"] = str(v)
     if props.get("source_url") and str(props["source_url"]) not in urls.values():
         urls["Source"] = str(props["source_url"])
     return urls
@@ -305,7 +316,13 @@ def assemble_poi_dossier(
         "birth_date": anchor_props.get("birth_date"),
         "age": anchor_props.get("age"),
         "birth_summary": _birth_text(anchor_props),
+        "dob_range": (
+            anchor_props.get("dob_range")
+            or anchor_props.get("dob_year_range")
+            or anchor_props.get("birth_year_range")
+        ),
         "gender": anchor_props.get("gender"),
+        "marital_status": anchor_props.get("marital_status"),
         "is_deceased": bool(anchor_props.get("is_deceased")),
         "death_date": anchor_props.get("death_date"),
         "death_place": anchor_props.get("death_place"),
@@ -552,6 +569,16 @@ def assemble_poi_dossier(
             "uuid": str(neighbor.get("uuid") or np.get("uuid") or ""),
             "name": _label(neighbor),
             "relationship": ep.get("relationship") or rel_label,
+            "edge_label": rel_label,
+            # Direction matters for kinship derivation: PARENT_OF
+            # incoming (other -> subject) means the other person is
+            # the subject's parent; outgoing means the subject is
+            # the parent.
+            "direction": (
+                "outgoing"
+                if str(edge.get("source") or "") == anchor_id
+                else "incoming"
+            ),
             "basis": ep.get("relationship_basis") or ep.get("basis"),
             "age": np.get("age"),
             "birth_date": np.get("birth_date"),
@@ -893,7 +920,7 @@ def render_dossier_markdown(
 ) -> str:
     """Render a structured POI dossier dict as a clean Markdown document."""
     sub = dossier["subject"]
-    lines: List[str] = [f"# POI Dossier: {sub['name']}", ""]
+    lines: List[str] = [f"# PERSON - {sub['name']}", "", "## Summary", "", f"Deterministic dossier for {sub['name']} from sketch data only; every line traces to recorded sources.", ""]
     meta_bits = []
     if investigation_name:
         meta_bits.append(f"Investigation: {investigation_name}")
@@ -904,7 +931,7 @@ def render_dossier_markdown(
     if meta_bits:
         lines.extend([" · ".join(meta_bits), ""])
 
-    lines.append("## Identity & Background")
+    lines.append("## Identity / Identifiers")
     id_bits = [f"Role: {sub['role']}"]
     if sub.get("birth_summary") and sub["birth_summary"] != "not recorded":
         id_bits.append(f"Birth/Age: {sub['birth_summary']}")
@@ -932,38 +959,8 @@ def render_dossier_markdown(
         lines.append(f"- Notes: {sub['notes']}")
     lines.append("")
 
-    lines.append("## Phone Numbers")
-    if dossier["phones"]:
-        for p in dossier["phones"]:
-            extra = [x for x in (p.get("carrier"), p.get("line_type"), p.get("region")) if x]
-            if p.get("last_reported"):
-                extra.append(f"last reported {p['last_reported']}")
-            if p.get("possible_primary"):
-                extra.append("possible primary")
-            src = f" [{', '.join(p['sources'])}]" if p.get("sources") else ""
-            lines.append(
-                f"- {p['number']}" + (f" ({'; '.join(extra)})" if extra else "") + src
-            )
-    else:
-        lines.append("- None recorded")
-    if dossier.get("partial_phones"):
-        lines.append(f"- Partial phones: {', '.join(dossier['partial_phones'])}")
-    lines.append("")
-
-    lines.append("## Email Addresses")
-    if dossier["emails"]:
-        for e in dossier["emails"]:
-            src = f" [{', '.join(e['sources'])}]" if e.get("sources") else ""
-            lines.append(f"- {e['email']}{src}")
-    else:
-        lines.append("- None recorded")
-    if dossier.get("partial_emails"):
-        lines.append(f"- Partial emails: {', '.join(dossier['partial_emails'])}")
-    if dossier.get("completed_partials"):
-        lines.append(f"- Completed partials: {', '.join(dossier['completed_partials'])}")
-    lines.append("")
-
-    lines.append("## Where They Lived (Addresses & Residences)")
+    lines.append("## Addresses")
+    lines.append("Chronological by recorded period; sources in brackets.")
     if dossier["addresses"]:
         for a in dossier["addresses"]:
             tag = "CURRENT" if a["is_current"] else a["relation"]
@@ -982,7 +979,38 @@ def render_dossier_markdown(
         lines.append("- None recorded")
     lines.append("")
 
-    lines.append("## Family & Relatives")
+    lines.append("## Phones")
+    if dossier["phones"]:
+        for p in dossier["phones"]:
+            extra = [x for x in (p.get("carrier"), p.get("line_type"), p.get("region")) if x]
+            if p.get("last_reported"):
+                extra.append(f"last reported {p['last_reported']}")
+            if p.get("possible_primary"):
+                extra.append("possible primary")
+            src = f" [{', '.join(p['sources'])}]" if p.get("sources") else ""
+            lines.append(
+                f"- {p['number']}" + (f" ({'; '.join(extra)})" if extra else "") + src
+            )
+    else:
+        lines.append("- None recorded")
+    if dossier.get("partial_phones"):
+        lines.append(f"- Partial phones: {', '.join(dossier['partial_phones'])}")
+    lines.append("")
+
+    lines.append("## Emails")
+    if dossier["emails"]:
+        for e in dossier["emails"]:
+            src = f" [{', '.join(e['sources'])}]" if e.get("sources") else ""
+            lines.append(f"- {e['email']}{src}")
+    else:
+        lines.append("- None recorded")
+    if dossier.get("partial_emails"):
+        lines.append(f"- Partial emails: {', '.join(dossier['partial_emails'])}")
+    if dossier.get("completed_partials"):
+        lines.append(f"- Completed partials: {', '.join(dossier['completed_partials'])}")
+    lines.append("")
+
+    lines.append("## Family & Relationships")
     if dossier["family"]:
         for fam in dossier["family"]:
             bits = [f"{fam['name']} ({fam['relationship']})"]
@@ -999,7 +1027,7 @@ def render_dossier_markdown(
         lines.append("- None recorded")
     lines.append("")
 
-    lines.append("## Associates & Linked Persons")
+    lines.append("## Associates")
     if dossier["associates"]:
         for assoc in dossier["associates"]:
             bits = [f"{assoc['name']} ({assoc['relationship']})"]
@@ -1012,16 +1040,7 @@ def render_dossier_markdown(
         lines.append("- None recorded")
     lines.append("")
 
-    lines.append("## Online Accounts & Profiles")
-    if dossier["accounts"]:
-        for acct in dossier["accounts"]:
-            target = acct.get("url") or acct.get("username")
-            lines.append(f"- {acct['platform']}: {target} (via {acct['via']})")
-    else:
-        lines.append("- None recorded")
-    lines.append("")
-
-    lines.append("## Court Cases & Legal Records")
+    lines.append("## Court Records")
     if dossier["court_cases"]:
         for case in dossier["court_cases"]:
             bits = [case["case_number"]]
@@ -1031,6 +1050,15 @@ def render_dossier_markdown(
             if case.get("detail_url"):
                 bits.append(str(case["detail_url"]))
             lines.append("- " + " — ".join(bits))
+    else:
+        lines.append("- None recorded")
+    lines.append("")
+
+    lines.append("## Social Media")
+    if dossier["accounts"]:
+        for acct in dossier["accounts"]:
+            target = acct.get("url") or acct.get("username")
+            lines.append(f"- {acct['platform']}: {target} (via {acct['via']})")
     else:
         lines.append("- None recorded")
     lines.append("")
@@ -1050,13 +1078,45 @@ def render_dossier_markdown(
         lines.append("- None recorded")
     lines.append("")
 
-    lines.append("## Open Questions & Review Flags")
+    lines.append("## Pending OSINT")
     if dossier["open_questions"]:
         for q in dossier["open_questions"]:
             detail = f" — {q['detail']}" if q.get("detail") else ""
             lines.append(f"- {q['summary']}{detail}")
     else:
         lines.append("- None flagged")
+    lines.append("")
+
+    all_sources = sorted(
+        {
+            str(src)
+            for group in (
+                dossier.get("phones") or [],
+                dossier.get("emails") or [],
+                dossier.get("addresses") or [],
+                dossier.get("family") or [],
+                dossier.get("associates") or [],
+                dossier.get("court_cases") or [],
+            )
+            for item in group
+            for src in (item.get("sources") or [])
+        }
+    )
+    lines.append("## Sources")
+    if all_sources:
+        for src in all_sources:
+            lines.append(f"- source/{src.lower().replace(' ', '-')}")
+    else:
+        lines.append("- None recorded")
+    lines.append("")
+
+    lines.append("## Confidence Assessment")
+    lines.append(
+        "- Deterministic grades: high = 2+ sources, medium = "
+        "single source, low = unsourced/partial. Per-fact "
+        "sources are bracketed above; see the LLM dossier "
+        "(Build dossier) for per-area grades."
+    )
     lines.append("")
 
     return "\n".join(lines)

@@ -1,5 +1,7 @@
+import json
 import os
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_model
@@ -139,6 +141,14 @@ class Enricher(ABC):
         self.params_schema = params_schema or []
         self.ParamsModel = build_params_model(self.params_schema)
         self.params: Dict[str, Any] = params or {}
+        # Per-run evidence capture (Track I3): enrichers record
+        # sources/scorecards via record_evidence() during scan();
+        # execute() always finalizes _evidence_payload from the
+        # capture + result stamps so the task wrapper can write
+        # automatic run evidence for every terminal outcome.
+        self._job_outcome: Optional[Dict[str, Any]] = None
+        self._evidence_capture: Dict[str, Any] = {}
+        self._evidence_payload: Optional[Dict[str, Any]] = None
 
         # Initialize graph service (uses singleton connection by default)
         if graph_service:
@@ -463,6 +473,304 @@ class Enricher(ABC):
     ) -> List[Dict[str, Any]]:
         return results
 
+    # --- Run evidence capture (Track I3) -------------------------
+
+    def record_evidence(
+        self,
+        *,
+        source_url: Optional[str] = None,
+        source_urls: Any = None,
+        payload: Optional[Dict[str, Any]] = None,
+        payload_ref: Optional[str] = None,
+        scorecard: Optional[Dict[str, Any]] = None,
+        gate: Optional[Dict[str, Any]] = None,
+        sources_checked: Optional[List[Any]] = None,
+        sources_unchecked: Optional[List[Any]] = None,
+        collected_at: Optional[str] = None,
+        record_document_uuids: Optional[List[str]] = None,
+        **extra: Any,
+    ) -> None:
+        """Record evidence detail for this run's automatic evidence.
+
+        Enrichers call this during ``scan()`` when they know more
+        than the returned nodes stamp (sources actually consulted,
+        a gate scorecard, a payload reference). ``execute()``
+        merges the capture with stamps extracted from the results
+        into ``_evidence_payload``; the task wrapper turns that
+        into the run's EvidenceRecord. Safe to call repeatedly —
+        lists union, scalars overwrite.
+
+        Args:
+            source_url: Primary source URL consulted.
+            source_urls: Additional source URLs (list or
+                source-name -> URL mapping).
+            payload: Raw payload summary (bounded when stored).
+            payload_ref: Reference to the raw payload (scan id,
+                record Document uuid, external id).
+            scorecard: Person-verification gate scorecard.
+            gate: Alias of ``scorecard``.
+            sources_checked: Source names actually consulted.
+            sources_unchecked: Sources not consulted (names or
+                {source, reason} dicts).
+            collected_at: ISO collection timestamp override.
+            record_document_uuids: Graph record Documents written.
+            **extra: Additional outcome fields to carry through.
+        """
+        capture = self._evidence_capture
+        urls = self._capture_urls(capture)
+        for candidate in [source_url] + self._url_candidates(source_urls):
+            text = str(candidate or "").strip()
+            if text and text not in urls:
+                urls.append(text)
+        if urls:
+            capture["source_urls"] = urls
+            capture["source_url"] = urls[0]
+        if payload is not None:
+            capture["payload"] = payload
+            for candidate in (
+                payload.get("source_url") if isinstance(payload, dict) else None,
+            ):
+                text = str(candidate or "").strip()
+                if text and text not in urls:
+                    urls.insert(0, text)
+                    capture["source_urls"] = urls
+                    capture["source_url"] = urls[0]
+        if payload_ref:
+            capture["payload_ref"] = payload_ref
+        verdict = gate or scorecard
+        if verdict is not None:
+            capture["gate"] = verdict
+        if sources_checked:
+            checked = list(capture.get("sources_checked") or [])
+            for entry in sources_checked:
+                name = (
+                    str(entry.get("source") or "").strip()
+                    if isinstance(entry, dict)
+                    else str(entry or "").strip()
+                )
+                if name and name not in checked:
+                    checked.append(name)
+            capture["sources_checked"] = checked
+        if sources_unchecked:
+            unchecked = list(capture.get("sources_unchecked") or [])
+            known = {
+                str(e.get("source") or "") if isinstance(e, dict) else str(e)
+                for e in unchecked
+            }
+            for entry in sources_unchecked:
+                name = (
+                    str(entry.get("source") or "").strip()
+                    if isinstance(entry, dict)
+                    else str(entry or "").strip()
+                )
+                if name and name not in known:
+                    unchecked.append(entry)
+                    known.add(name)
+            capture["sources_unchecked"] = unchecked
+        if collected_at:
+            capture["collected_at"] = collected_at
+        if record_document_uuids:
+            docs = list(capture.get("record_document_uuids") or [])
+            for doc_uuid in record_document_uuids:
+                if doc_uuid and str(doc_uuid) not in docs:
+                    docs.append(str(doc_uuid))
+            capture["record_document_uuids"] = docs
+        for key, value in extra.items():
+            if value is not None:
+                capture[key] = value
+
+    @staticmethod
+    def _url_candidates(value: Any) -> List[Any]:
+        """Flatten a source_urls value into candidate URL values."""
+        if isinstance(value, dict):
+            return list(value.values())
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        if value:
+            return [value]
+        return []
+
+    @staticmethod
+    def _capture_urls(capture: Dict[str, Any]) -> List[str]:
+        """Current captured source URLs as a mutable list."""
+        urls = [
+            str(u).strip()
+            for u in Enricher._url_candidates(capture.get("source_urls"))
+            if str(u or "").strip()
+        ]
+        primary = str(capture.get("source_url") or "").strip()
+        if primary and primary not in urls:
+            urls.insert(0, primary)
+        return urls
+
+    def _extract_item_evidence(self, item: Any, sink: Dict[str, Any]) -> None:
+        """Fold one result item's provenance stamps into ``sink``.
+
+        Reads the I1 property names enrichers stamp on output
+        nodes: ``source_url`` / ``source_urls``, ``source``,
+        ``identity_verification``, ``collected_at``, and record
+        Document markers (``doc_type`` / title).
+        """
+        urls = sink.setdefault("source_urls", [])
+        for candidate in self._url_candidates(self._prop(item, "source_urls")):
+            text = str(candidate or "").strip()
+            if text and text not in urls:
+                urls.append(text)
+        primary = str(self._prop(item, "source_url") or "").strip()
+        if primary and primary not in urls:
+            urls.insert(0, primary)
+        source_tag = str(self._prop(item, "source") or "").strip()
+        if source_tag:
+            checked = sink.setdefault("sources_checked", [])
+            if source_tag not in checked:
+                checked.append(source_tag)
+        if sink.get("gate") is None:
+            raw_gate = self._prop(item, "identity_verification")
+            if isinstance(raw_gate, dict):
+                sink["gate"] = raw_gate
+            elif isinstance(raw_gate, str) and raw_gate.strip():
+                try:
+                    parsed = json.loads(raw_gate)
+                except ValueError:
+                    parsed = {"verdict": raw_gate.strip()}
+                sink["gate"] = (
+                    parsed if isinstance(parsed, dict) else {"verdict": parsed}
+                )
+        doc_type = str(self._prop(item, "doc_type") or "").lower()
+        title = str(self._prop(item, "title") or "").lower()
+        if any(
+            marker in doc_type
+            for marker in ("record", "leads", "search", "review", "coverage")
+        ) or any(marker in title for marker in ("leads", "record:", "search:")):
+            doc_uuid = self._prop(item, "uuid") or self._prop(item, "id")
+            if doc_uuid:
+                docs = sink.setdefault("record_document_uuids", [])
+                if str(doc_uuid) not in docs:
+                    docs.append(str(doc_uuid))
+        stamp = self._prop(item, "collected_at")
+        if isinstance(stamp, str) and stamp:
+            current = sink.get("collected_at")
+            if current is None or stamp > current:
+                sink["collected_at"] = stamp
+
+    def build_evidence_payload(
+        self,
+        results: Optional[List[Any]] = None,
+        *,
+        error: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Finalize this run's evidence payload for the task wrapper.
+
+        Merges the ``record_evidence`` capture, provenance stamps
+        extracted from ``results``, and any ``_job_outcome``
+        source lists. Always returns a payload — no-match,
+        gate-blocked, and failed runs carry attempt evidence too.
+
+        Args:
+            results: Postprocessed scan results, when available.
+            error: Failure text for crashed runs.
+            reason: Outcome reason (incomplete / blocked runs).
+
+        Returns:
+            Outcome dict for ``create_run_evidence``.
+        """
+        payload: Dict[str, Any] = {}
+        extracted: Dict[str, Any] = {}
+        for item in results or []:
+            try:
+                self._extract_item_evidence(item, extracted)
+            except Exception:  # noqa: BLE001 - extraction is additive
+                continue
+        outcome = self._job_outcome if isinstance(self._job_outcome, dict) else {}
+        # Result stamps first, explicit capture wins, job-outcome
+        # source lists union in.
+        for fragment in (extracted, self._evidence_capture):
+            for key, value in fragment.items():
+                if value is None:
+                    continue
+                if key in ("source_urls", "sources_checked",
+                           "record_document_uuids"):
+                    merged = list(payload.get(key) or [])
+                    for entry in value or []:
+                        if entry not in merged:
+                            merged.append(entry)
+                    payload[key] = merged
+                elif key == "sources_unchecked":
+                    merged_unchecked = list(payload.get(key) or [])
+                    known = {
+                        str(e.get("source") or "")
+                        if isinstance(e, dict) else str(e)
+                        for e in merged_unchecked
+                    }
+                    for entry in value or []:
+                        name = (
+                            str(entry.get("source") or "")
+                            if isinstance(entry, dict) else str(entry or "")
+                        )
+                        if name and name not in known:
+                            merged_unchecked.append(entry)
+                            known.add(name)
+                    payload[key] = merged_unchecked
+                elif value != "" and value != []:
+                    payload[key] = value
+        for key in ("sources_checked", "sources_unchecked"):
+            extra_entries = outcome.get(key) or []
+            if extra_entries:
+                if key == "sources_checked":
+                    merged = list(payload.get(key) or [])
+                    for entry in extra_entries:
+                        name = (
+                            str(entry.get("source") or "").strip()
+                            if isinstance(entry, dict)
+                            else str(entry or "").strip()
+                        )
+                        if name and name not in merged:
+                            merged.append(name)
+                    payload[key] = merged
+                else:
+                    merged_unchecked = list(payload.get(key) or [])
+                    known = {
+                        str(e.get("source") or "")
+                        if isinstance(e, dict) else str(e)
+                        for e in merged_unchecked
+                    }
+                    for entry in extra_entries:
+                        name = (
+                            str(entry.get("source") or "")
+                            if isinstance(entry, dict) else str(entry or "")
+                        )
+                        if name and name not in known:
+                            merged_unchecked.append(entry)
+                            known.add(name)
+                    payload[key] = merged_unchecked
+        if payload.get("source_urls"):
+            payload["source_url"] = payload["source_urls"][0]
+        if outcome.get("suggested_prerequisites"):
+            payload["suggested_prerequisites"] = list(
+                outcome["suggested_prerequisites"]
+            )
+        if reason:
+            payload["reason"] = reason
+        elif outcome.get("reason"):
+            payload["reason"] = str(outcome["reason"])
+        if error:
+            payload["error"] = error
+        elif outcome.get("error"):
+            payload["error"] = str(outcome["error"])
+        if not payload.get("payload_ref"):
+            docs = payload.get("record_document_uuids") or []
+            if docs:
+                payload["payload_ref"] = str(docs[0])
+            elif self.scan_id and self.scan_id != "default":
+                payload["payload_ref"] = f"scan:{self.scan_id}"
+        if not payload.get("collected_at"):
+            payload["collected_at"] = datetime.now(timezone.utc).isoformat()
+        payload.setdefault("sources_checked", [])
+        payload.setdefault("sources_unchecked", [])
+        self._evidence_payload = payload
+        return payload
+
     @staticmethod
     def _prop(item: Any, key: str) -> Any:
         """Read a property from a type object or a node dict."""
@@ -777,12 +1085,59 @@ class Enricher(ABC):
                     "sources_unchecked": [],
                     "suggested_prerequisites": [],
                 }
+                # Attempt evidence: a gate-blocked / empty-input
+                # run still leaves a trace of what was tried.
+                self.build_evidence_payload([], reason=reason)
+                if self._evidence_payload is not None:
+                    self._evidence_payload["input_gate"] = {
+                        "dropped_empty": dropped_empty,
+                        "gate_blocked": gate_blocked,
+                        "inputs_provided": len(values or []),
+                    }
                 return []
             results = await self.scan(preprocessed)
             processed = self.postprocess(results, preprocessed)
 
+            # Direct-fetch audit: enrichers record each stored-URL
+            # fetch via record_direct_fetch(); fold it into the
+            # job outcome (when the enricher set one) and log it
+            # either way, so the run is auditable as
+            # direct_fetch=true + url.
+            direct_events = getattr(self, "_direct_fetch_events", None) or []
+            for event in direct_events:
+                Logger.info(
+                    self.sketch_id,
+                    {"message": (
+                        f"Enricher {self.name()} direct_fetch=true "
+                        f"url={event.get('url')} "
+                        f"verified={'true' if event.get('verified') else 'false'}"
+                    )},
+                )
+            if direct_events and isinstance(self._job_outcome, dict):
+                self._job_outcome.setdefault("direct_fetch", True)
+                self._job_outcome.setdefault(
+                    "direct_url", direct_events[-1].get("url")
+                )
+                self._job_outcome.setdefault(
+                    "direct_fetch_events", direct_events
+                )
+            elif direct_events:
+                # Succeeded close: still carry the audit keys so
+                # the job outcome records direct_fetch=true + url
+                # (finalize merges them onto the succeeded job).
+                self._job_outcome = {
+                    "status": "succeeded",
+                    "direct_fetch": True,
+                    "direct_url": direct_events[-1].get("url"),
+                    "direct_fetch_events": direct_events,
+                }
+
             # Flush any pending batch operations
             self._graph_service.flush()
+
+            # Always finalize an evidence payload: no-match runs
+            # (empty results) still record what was checked.
+            self.build_evidence_payload(processed)
 
             if self.name() != "enricher_orchestrator":
                 Logger.completed(
@@ -792,11 +1147,30 @@ class Enricher(ABC):
             return processed
 
         except Exception as e:
+            # A crash is a failed run, never a silent success:
+            # the task wrapper closes the job FAILED (retryable)
+            # and writes attempt evidence with the error and the
+            # sources tried before the failure.
+            error = f"{type(e).__name__}: {e}"
             if self.name() != "enricher_orchestrator":
                 Logger.error(
                     self.sketch_id,
                     {"message": f"Enricher {self.name()} errored: {str(e)}"},
                 )
+            captured_checked = list(
+                self._evidence_capture.get("sources_checked") or []
+            )
+            self._job_outcome = {
+                "status": "failed",
+                "error": error,
+                "reason": f"enricher {self.name()} failed: {e}",
+                "sources_checked": captured_checked,
+                "sources_unchecked": list(
+                    self._evidence_capture.get("sources_unchecked") or []
+                ),
+                "suggested_prerequisites": [],
+            }
+            self.build_evidence_payload([], error=error)
             return []
 
     def create_node(self, node_obj) -> None:
@@ -854,6 +1228,98 @@ class Enricher(ABC):
             message: Message to log
         """
         self._graph_service.log_graph_message(message)
+
+    # -- Source-record URL persistence (Track I1) -------------------
+    #
+    # Nodes created from a source record carry the record's URL
+    # (source_url / source_urls / source_url_by_enricher) so a
+    # later run direct-fetches the correct record instead of
+    # searching again. Logic lives in core.source_url; these
+    # methods adapt it to node objects/dicts.
+
+    @staticmethod
+    def _source_url_props(node_obj: Any) -> Dict[str, Any]:
+        """Mutable property dict view of a node object or dict."""
+        if isinstance(node_obj, dict):
+            props = node_obj.get("nodeProperties")
+            return props if isinstance(props, dict) else node_obj
+        return {
+            key: getattr(node_obj, key, None)
+            for key in (
+                "source_url", "source_urls", "source_url_by_enricher",
+                "source_url_suspect", "source_url_suspect_url",
+                "source_url_suspect_reason", "source_url_suspect_at",
+                "tps_url",
+            )
+        }
+
+    def attach_source_url(
+        self,
+        node_obj: Any,
+        url: Optional[str],
+        source: Optional[str] = None,
+        primary: bool = True,
+        own_record: bool = True,
+    ) -> bool:
+        """Store a source record's URL on a node being written.
+
+        Call for every node created from a record: the subject
+        (``own_record=True`` — later runs of this enricher may
+        direct-fetch the URL) and identifier/relative nodes
+        (``own_record=False`` unless the URL is that node's own
+        record page). Returns True when a stored value changed.
+        """
+        from .source_url import attach_source_url as _attach
+
+        props = self._source_url_props(node_obj)
+        changed = _attach(
+            props, url, enricher=self.name(), source=source,
+            primary=primary, own_record=own_record,
+        )
+        if changed and not isinstance(node_obj, dict):
+            for key, value in props.items():
+                if value is not None:
+                    setattr(node_obj, key, value)
+        return changed
+
+    def direct_url_for(
+        self, node_obj: Any, source: Optional[str] = None
+    ) -> Optional[str]:
+        """Stored record URL this enricher may direct-fetch, if any."""
+        from .source_url import direct_url_for as _direct_url_for
+
+        return _direct_url_for(
+            self._source_url_props(node_obj),
+            enricher=self.name(), source=source,
+        )
+
+    def mark_source_url_suspect(
+        self, node_obj: Any, url: Optional[str], reason: str
+    ) -> None:
+        """Flag a direct-fetched URL the verification gate rejected."""
+        from .source_url import mark_source_url_suspect as _mark
+
+        props = self._source_url_props(node_obj)
+        _mark(props, url, reason)
+        if not isinstance(node_obj, dict):
+            for key, value in props.items():
+                if value is not None:
+                    setattr(node_obj, key, value)
+
+    def record_direct_fetch(
+        self, url: str, source: Optional[str] = None, verified: bool = False
+    ) -> None:
+        """Record a stored-URL fetch for the job outcome audit."""
+        events = getattr(self, "_direct_fetch_events", None)
+        if events is None:
+            events = []
+            self._direct_fetch_events = events  # type: ignore[attr-defined]
+        events.append({
+            "direct_fetch": True,
+            "url": url,
+            "source": source,
+            "verified": bool(verified),
+        })
 
     @property
     def graph_service(self) -> GraphService:

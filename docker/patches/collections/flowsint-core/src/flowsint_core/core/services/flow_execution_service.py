@@ -200,6 +200,10 @@ def _iso(value: Optional[datetime]) -> Optional[str]:
 
 def serialize_step(step: FlowStepExecution) -> Dict[str, Any]:
     """Serialize one step execution for API responses."""
+    summary = step.condition_summary or {}
+    evidence_id = summary.get("original_evidence_id") if isinstance(
+        summary, dict
+    ) else None
     return {
         "id": str(step.id),
         "branch_id": step.branch_id,
@@ -209,6 +213,8 @@ def serialize_step(step: FlowStepExecution) -> Dict[str, Any]:
         "step_label": step.step_label,
         "enricher_name": step.enricher_name,
         "job_id": str(step.job_id) if step.job_id else None,
+        # For already_executed skips: the settled run's evidence.
+        "evidence_id": evidence_id,
         "step_index": step.step_index,
         "depth": step.depth,
         "status": step.status,
@@ -930,11 +936,44 @@ class FlowStepRecorder:
         incomplete = (
             isinstance(outcome, dict) and outcome.get("status") == "incomplete"
         )
+        failed = (
+            isinstance(outcome, dict) and outcome.get("status") == "failed"
+        )
+        enricher_payload = (
+            getattr(enricher, "_evidence_payload", None) if enricher else None
+        )
         output_summary = summarize_items(outputs)
         if cache_hit:
             return self._finish_cache_hit(step, open_state, output_summary)
+        if failed:
+            # execute() caught a crash inside the step: close it
+            # failed (retryable) with attempt evidence instead of
+            # reporting a succeeded step with no outputs.
+            error = str(
+                outcome.get("error")
+                or outcome.get("reason")
+                or f"enricher {step.enricher_name} failed"
+            )
+            created_nodes, created_edges, created_ids = (
+                self._finalize_failed_job(
+                    step, open_state, error,
+                    enricher_payload=enricher_payload,
+                )
+            )
+            step.status = FlowStepStatus.FAILED.value
+            step.error = error[:4000]
+            step.items_out = _count_items(outputs)
+            step.output_summary = output_summary
+            step.created_node_count = created_nodes
+            step.created_edge_count = created_edges
+            step.created_node_ids = created_ids
+            step.completed_at = datetime.now(timezone.utc)
+            step.duration_ms = self._duration_ms(open_state)
+            self._db.commit()
+            return created_nodes
         created_nodes, created_edges, created_ids = self._finalize_job(
-            step, open_state, outputs, outcome, incomplete
+            step, open_state, outputs, outcome, incomplete,
+            enricher_payload=enricher_payload,
         )
         step.status = (
             FlowStepStatus.INCOMPLETE.value
@@ -991,7 +1030,19 @@ class FlowStepRecorder:
         can tell designed recipe outcomes from failure gaps;
         ``items_in`` records how many inputs the conditions
         evaluated.
+
+        ``already_executed`` skips additionally carry the
+        original run's reference: the step links the settled
+        pair's latest job and each executed payload gains its
+        run-evidence id, so the execution view can jump from
+        the skip to the evidence of the run that settled it.
         """
+        job_id = None
+        summary = condition_summary
+        if isinstance(summary, dict) and str(
+            summary.get("skip_reason") or ""
+        ).startswith("already_executed"):
+            summary, job_id = self._attach_executed_references(summary)
         step = FlowStepExecution(
             execution_id=self._execution_id,
             branch_id=branch_id,
@@ -1000,13 +1051,13 @@ class FlowStepRecorder:
             flow_step_id=flow_step_id,
             step_label=step_label,
             enricher_name=enricher_name,
-            job_id=None,
+            job_id=job_id,
             step_index=self._step_counter,
             depth=depth,
             status=FlowStepStatus.SKIPPED.value,
             items_in=items_in,
             items_out=0,
-            condition_summary=condition_summary,
+            condition_summary=summary,
             error=reason,
             completed_at=datetime.now(timezone.utc),
             duration_ms=0,
@@ -1058,6 +1109,54 @@ class FlowStepRecorder:
         self._db.commit()
 
     # -- internals ----------------------------------------------
+
+    def _attach_executed_references(
+        self, summary: Dict[str, Any]
+    ):
+        """Attach original job/evidence refs to an executed skip.
+
+        The orchestrator's ``executed`` payloads already carry
+        each settled pair's latest ``job_id``; this resolves the
+        matching run-evidence ids and returns (summary, job_id)
+        where job_id is the first settled pair's job (the step
+        links it so lineage/evidence navigation works from the
+        skip). Fail-soft: lookup errors leave the summary as-is.
+        """
+        enriched = dict(summary)
+        executed = [
+            dict(entry) if isinstance(entry, dict) else entry
+            for entry in (enriched.get("executed") or [])
+        ]
+        job_ids: List[UUID] = []
+        for entry in executed:
+            if isinstance(entry, dict) and entry.get("job_id"):
+                try:
+                    job_ids.append(uuid.UUID(str(entry["job_id"])))
+                except (ValueError, TypeError):
+                    continue
+        evidence_by_job: Dict[str, str] = {}
+        if job_ids:
+            try:
+                from ..repositories import EvidenceRepository
+
+                evidence_by_job = EvidenceRepository(
+                    self._db
+                ).get_ids_by_job_ids(job_ids)
+            except Exception:
+                evidence_by_job = {}
+        for entry in executed:
+            if isinstance(entry, dict) and entry.get("job_id"):
+                evidence_id = evidence_by_job.get(str(entry["job_id"]))
+                if evidence_id:
+                    entry["evidence_id"] = evidence_id
+        enriched["executed"] = executed
+        first_job_id = job_ids[0] if job_ids else None
+        if first_job_id is not None:
+            enriched["original_job_id"] = str(first_job_id)
+            original_evidence = evidence_by_job.get(str(first_job_id))
+            if original_evidence:
+                enriched["original_evidence_id"] = original_evidence
+        return enriched, first_job_id
 
     def _get_step(self, step_id: UUID) -> Optional[FlowStepExecution]:
         return (
@@ -1232,15 +1331,16 @@ class FlowStepRecorder:
         outputs: Any,
         outcome: Optional[Dict[str, Any]],
         incomplete: bool,
+        enricher_payload: Optional[Dict[str, Any]] = None,
     ):
         """Job bookkeeping for an executed step (delta/evidence/review).
 
         Mirrors the manual-launch finalize path: terminal job
-        status, exact graph delta, retrieval evidence when the
-        graph changed, observations, and the post-enrichment AI
-        review. Prerequisite-workflow launching is skipped (the
-        flow is the chain), as is the review when AI work was
-        stopped on the sketch.
+        status, exact graph delta, automatic run evidence for
+        every outcome (including no-change steps), observations,
+        and the post-enrichment AI review. Prerequisite-workflow
+        launching is skipped (the flow is the chain), as is the
+        review when AI work was stopped on the sketch.
 
         Returns:
             (created_node_count, created_edge_count, created_node_ids)
@@ -1278,6 +1378,17 @@ class FlowStepRecorder:
                 edges_after=edges_after,
                 activity=False,
             )
+            # Direct-fetch audit (Track I1): merge the audit
+            # keys onto the succeeded job outcome.
+            if job is not None and isinstance(outcome, dict) and outcome.get("direct_fetch"):
+                try:
+                    job_service.merge_outcome(job.id, {
+                        "direct_fetch": True,
+                        "direct_url": outcome.get("direct_url"),
+                        "direct_fetch_events": outcome.get("direct_fetch_events") or [],
+                    })
+                except Exception:
+                    pass
         if job is None:
             return len(created_ids), len(created_edge_ids), created_ids
         self._merge_cap_outcome(job_service, job.id, open_state)
@@ -1300,24 +1411,37 @@ class FlowStepRecorder:
         except Exception:
             pass
         sketch_uuid = uuid.UUID(self._sketch_id)
+        changed_ids = sorted(
+            u for u in after if u in before and after[u] != before[u]
+        )
         evidence = None
-        if after != before:
-            try:
-                evidence = create_evidence_service(
-                    self._db
-                ).create_retrieval_record(
-                    sketch_uuid,
-                    job.id,
-                    step.enricher_name,
-                    list(job.target_labels or []),
-                    list(job.target_node_uuids or []),
-                    records_returned=records_returned,
-                    created_by=(
-                        uuid.UUID(self._owner_id) if self._owner_id else None
-                    ),
-                )
-            except Exception:
-                evidence = None
+        try:
+            from ...tasks.enricher import _evidence_outcome
+
+            evidence_outcome = _evidence_outcome(
+                outcome, enricher_payload, after, created_ids, changed_ids
+            )
+            evidence = create_evidence_service(
+                self._db
+            ).create_run_evidence(
+                sketch_uuid,
+                job.id,
+                step.enricher_name,
+                list(job.target_labels or []),
+                list(job.target_node_uuids or []),
+                created_node_uuids=created_ids,
+                changed_node_uuids=changed_ids,
+                records_returned=records_returned,
+                status=(
+                    "incomplete" if incomplete else "succeeded"
+                ),
+                outcome=evidence_outcome,
+                created_by=(
+                    uuid.UUID(self._owner_id) if self._owner_id else None
+                ),
+            )
+        except Exception:
+            evidence = None
         try:
             create_observation_service(self._db).record_graph_diff(
                 sketch_uuid,
@@ -1346,9 +1470,19 @@ class FlowStepRecorder:
         step: FlowStepExecution,
         open_state: Dict[str, Any],
         error: str,
+        enricher_payload: Optional[Dict[str, Any]] = None,
     ):
-        """Job bookkeeping for a failed step (partial writes count)."""
-        from . import create_enrichment_job_service
+        """Job bookkeeping for a failed step (partial writes count).
+
+        Records the partial graph delta plus attempt evidence
+        (error + sources tried) and graph-diff observations, at
+        parity with the manual-launch failure path.
+        """
+        from . import (
+            create_enrichment_job_service,
+            create_evidence_service,
+            create_observation_service,
+        )
 
         job_id = open_state.get("job_id") or step.job_id
         before = open_state.get("before") or {}
@@ -1358,11 +1492,16 @@ class FlowStepRecorder:
         self._merge_cap_outcome(job_service, job_id, open_state)
         created_ids: List[str] = []
         created_edge_ids: List[str] = []
+        changed_ids: List[str] = []
+        after: Dict[str, Any] = {}
         try:
             after, _na, _ea, edge_map_after = self._snapshot()
             created_ids = sorted(set(after) - set(before))
             created_edge_ids = sorted(
                 set(edge_map_after) - set(edge_map_before)
+            )
+            changed_ids = sorted(
+                u for u in after if u in before and after[u] != before[u]
             )
             if job is not None:
                 job_service.merge_outcome(
@@ -1371,16 +1510,52 @@ class FlowStepRecorder:
                         "graph_delta": {
                             "created_node_ids": created_ids,
                             "created_edge_ids": created_edge_ids,
-                            "changed_node_ids": sorted(
-                                u
-                                for u in after
-                                if u in before and after[u] != before[u]
-                            ),
+                            "changed_node_ids": changed_ids,
                         }
                     },
                 )
         except Exception:
             pass
+        if job is not None:
+            evidence = None
+            try:
+                from ...tasks.enricher import _evidence_outcome
+
+                evidence_outcome = _evidence_outcome(
+                    {"status": "failed", "error": error},
+                    enricher_payload,
+                    after,
+                    created_ids,
+                    changed_ids,
+                )
+                evidence = create_evidence_service(
+                    self._db
+                ).create_run_evidence(
+                    uuid.UUID(self._sketch_id),
+                    job.id,
+                    step.enricher_name,
+                    list(job.target_labels or []),
+                    list(job.target_node_uuids or []),
+                    created_node_uuids=created_ids,
+                    changed_node_uuids=changed_ids,
+                    status="failed",
+                    outcome=evidence_outcome,
+                    created_by=(
+                        uuid.UUID(self._owner_id) if self._owner_id else None
+                    ),
+                )
+            except Exception:
+                evidence = None
+            try:
+                create_observation_service(self._db).record_graph_diff(
+                    uuid.UUID(self._sketch_id),
+                    before,
+                    after,
+                    enrichment_job_id=job.id,
+                    evidence_id=evidence.id if evidence else None,
+                )
+            except Exception:
+                pass
         return len(created_ids), len(created_edge_ids), created_ids
 
 

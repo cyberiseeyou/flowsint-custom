@@ -56,6 +56,11 @@ from .enrichment_phasing import (
     tool_order_index,
 )
 from .exceptions import NotFoundError, ValidationError
+from .marriage_linking import (
+    extract_marriage_links,
+    marriage_evidence_for_pair,
+    marriage_linked_pairs,
+)
 
 _IDENTIFIER_TYPES = {"phone", "email", "location", "username", "website"}
 
@@ -381,7 +386,20 @@ _REVIEW_SYSTEM_PROMPT = (
     "(namesakes, often parent and child), and ambiguous in "
     "between. Shared phones, emails, or addresses can be "
     "household sharing — they do not by themselves prove two "
-    "people are the same person."
+    "people are the same person. "
+    "MARRIAGE-LICENSE RULE: when the facts include "
+    "marriage_evidence, a license naming applicant X (maiden "
+    "surname) and spouse Y is STRONG identity evidence that "
+    "'First X-surname' and 'First Y-surname' are the SAME "
+    "person before and after marriage. A surname difference "
+    "explained by the license is expected after marriage and "
+    "is NOT evidence of two people; do not return "
+    "different_people for the surname change alone. Weigh the "
+    "license against any birth-date conflict (a license can "
+    "belong to a namesake): with corroborators aligning and "
+    "only a small birth gap, verdict is same_person; with a "
+    "large birth gap, verdict is ambiguous for the "
+    "investigator, not different_people."
 )
 
 
@@ -993,6 +1011,44 @@ def _deterministic_verdict(
         f"{s.get('type')} {s.get('label')}" for s in shared
     ) or "a shared identifier"
     gap = contradiction.get("birth_year_gap")
+    marriage_evidence = facts.get("marriage_evidence") or contradiction.get(
+        "marriage_evidence"
+    )
+    if marriage_evidence:
+        license_label = marriage_evidence.get("license_label") or "marriage license"
+        corroborators = marriage_evidence.get("corroborators") or []
+        if gap is None or gap < 10:
+            return {
+                "verdict": "same_person",
+                "recommended_value": None,
+                "confidence": 0.75,
+                "reasoning": (
+                    f"A marriage license ({license_label}) links the "
+                    "maiden and married name forms — the surname "
+                    "difference is a marriage name change, not two "
+                    "people. Corroborators: "
+                    + ("; ".join(corroborators) or "license + first-name agreement")
+                    + ". The birth gap is small enough to be a source error."
+                ),
+                "recommended_action": "propose_merge",
+                "suggested_enricher": None,
+                "note": _AI_UNAVAILABLE_NOTE,
+            }
+        return {
+            "verdict": "ambiguous",
+            "recommended_value": None,
+            "confidence": 0.45,
+            "reasoning": (
+                f"A marriage license ({license_label}) links the "
+                f"maiden and married name forms, but the birth years "
+                f"are {gap} years apart. The license could belong "
+                "to a namesake, so the investigator must weigh the "
+                "license against the birth data."
+            ),
+            "recommended_action": "investigator_decision",
+            "suggested_enricher": None,
+            "note": _AI_UNAVAILABLE_NOTE,
+        }
     if gap is not None and gap >= 10:
         return {
             "verdict": "different_people",
@@ -1508,6 +1564,48 @@ class ReviewService(SketchScopedService):
                     props_b.get("collected_at"),
                 ),
             })
+        # 3. Marriage-linked identity conflicts: a license links
+        # maiden/married name forms, so surname agreement fails
+        # by design and the shared-identifier path above never
+        # sees the pair. When their birth data also conflicts,
+        # the pair is an identity conflict the AI review must
+        # weigh WITH the license cited. (No birth conflict ->
+        # not a contradiction; review_queue proposes the merge
+        # candidate directly.)
+        seen_pairs = {
+            tuple(sorted((
+                str(c.get("node_a_uuid") or ""),
+                str(c.get("node_b_uuid") or ""),
+            )))
+            for c in contradictions
+            if c.get("kind") == "identity_conflict"
+        }
+        for node_a, node_b, evidence in marriage_linked_pairs(graph):
+            pair_key = tuple(sorted((str(node_a.uuid), str(node_b.uuid))))
+            if pair_key in seen_pairs:
+                continue
+            props_a, props_b = _node_props(node_a), _node_props(node_b)
+            if not _birth_values_conflict([
+                str(props_a.get("birth_date") or ""),
+                str(props_b.get("birth_date") or ""),
+            ]):
+                continue
+            contradictions.append({
+                "kind": "identity_conflict",
+                "node_a_uuid": str(node_a.uuid),
+                "node_b_uuid": str(node_b.uuid),
+                "node_a_label": node_a.nodeLabel,
+                "node_b_label": node_b.nodeLabel,
+                "shared_identifiers": [],
+                "birth_conflict": True,
+                "name_conflict": False,
+                "birth_year_gap": _birth_year_gap(props_a, props_b),
+                "marriage_evidence": evidence,
+                "first_seen_at": _earliest_iso(
+                    props_a.get("collected_at"),
+                    props_b.get("collected_at"),
+                ),
+            })
         for contradiction in contradictions:
             contradiction["key"] = contradiction_key(contradiction)
         self._annotate_contradictions(sketch_id, contradictions, graph)
@@ -1602,6 +1700,11 @@ class ReviewService(SketchScopedService):
             return
         verdict = (row.verdict or {}) if row else {}
         if verdict.get("verdict") != "different_people":
+            return
+        if contradiction.get("marriage_evidence"):
+            # A license-linked pair is never auto-marked distinct:
+            # documentary evidence deserves an investigator look
+            # even when birth years are far apart.
             return
         gap = contradiction.get("birth_year_gap")
         if gap is None or gap < self._DISTINCT_BIRTH_YEAR_GAP:
@@ -1889,6 +1992,14 @@ class ReviewService(SketchScopedService):
 
         person_a = _person_facts(str(contradiction.get("node_a_uuid") or ""))
         person_b = _person_facts(str(contradiction.get("node_b_uuid") or ""))
+        marriage_evidence = contradiction.get("marriage_evidence")
+        if marriage_evidence is None:
+            node_a = node_by_uuid.get(str(contradiction.get("node_a_uuid") or ""))
+            node_b = node_by_uuid.get(str(contradiction.get("node_b_uuid") or ""))
+            if node_a is not None and node_b is not None:
+                marriage_evidence = marriage_evidence_for_pair(
+                    node_a, node_b, graph
+                )
         return {
             "kind": "identity_conflict",
             "person_a": person_a,
@@ -1896,12 +2007,16 @@ class ReviewService(SketchScopedService):
             "shared_identifiers": contradiction.get("shared_identifiers") or [],
             "birth_conflict": bool(contradiction.get("birth_conflict")),
             "name_conflict": bool(contradiction.get("name_conflict")),
+            "marriage_evidence": marriage_evidence,
             "name_similarity": {
                 "same_last_name": _same_name_part(
                     person_a.get("full_name"), person_b.get("full_name"), -1
                 ),
                 "same_first_name": _same_name_part(
                     person_a.get("full_name"), person_b.get("full_name"), 0
+                ),
+                "surname_change_explained_by_marriage": bool(
+                    marriage_evidence
                 ),
             },
         }
@@ -2336,9 +2451,20 @@ class ReviewService(SketchScopedService):
         from . import create_merge_candidate_service
 
         shared = contradiction.get("shared_identifiers") or []
-        matching = [
+        matching: List[Any] = [
             f"{s.get('type')} {s.get('label')}" for s in shared
         ]
+        marriage_evidence = contradiction.get("marriage_evidence")
+        if marriage_evidence:
+            matching.append({
+                "field": "marriage_license",
+                "license": marriage_evidence.get("license_label"),
+                "license_id": marriage_evidence.get("license_id"),
+                "maiden_surname": marriage_evidence.get("maiden_surname"),
+                "married_surname": marriage_evidence.get("married_surname"),
+                "corroborators": marriage_evidence.get("corroborators") or [],
+                "strength": marriage_evidence.get("strength"),
+            })
         conflicting = []
         if contradiction.get("birth_conflict"):
             conflicting.append("birth_date")
@@ -4547,6 +4673,95 @@ class ReviewService(SketchScopedService):
 
     # --- Review queue -----------------------------------------------------
 
+    def generate_marriage_candidates(
+        self, sketch_id: UUID, user_id: UUID, graph: Any = None
+    ) -> List[Dict[str, Any]]:
+        """Propose merge candidates for marriage-linked pairs.
+
+        A license-linked maiden/married pair must reach the
+        investigator even when no host resolution run has
+        happened since the license arrived. Generation is
+        idempotent: pairs with any existing candidate (open,
+        rejected, executed, failed) are skipped — an
+        investigator rejection is never re-proposed. Requires
+        update permission; read-only callers get an empty list.
+
+        Returns:
+            Summaries of newly proposed candidates.
+        """
+        try:
+            self._get_sketch_with_permission(sketch_id, user_id, ["update"])
+        except Exception:  # noqa: BLE001 - read-only users skip generation
+            return []
+        if graph is None:
+            _, _, graph = self._graph_uuid_sets(sketch_id)
+        pairs = marriage_linked_pairs(graph)
+        if not pairs:
+            return []
+        from . import create_merge_candidate_service
+
+        service = create_merge_candidate_service(self._db)
+        created: List[Dict[str, Any]] = []
+        for node_a, node_b, evidence in pairs:
+            a_uuid, b_uuid = str(node_a.uuid), str(node_b.uuid)
+            if self._candidate_repo.find_pair(sketch_id, a_uuid, b_uuid):
+                continue
+            props_a, props_b = _node_props(node_a), _node_props(node_b)
+            conflicting: List[Any] = []
+            if _birth_values_conflict([
+                str(props_a.get("birth_date") or ""),
+                str(props_b.get("birth_date") or ""),
+            ]):
+                conflicting.append({
+                    "field": "birth_date",
+                    "a": str(props_a.get("birth_date") or ""),
+                    "b": str(props_b.get("birth_date") or ""),
+                })
+            strong = evidence.get("strength") == "strong"
+            reasons = [
+                f"Marriage license ({evidence.get('license_label')}) "
+                f"links maiden name {node_a.nodeLabel} to married "
+                f"name {node_b.nodeLabel} — same person pre/post "
+                "marriage."
+            ]
+            if evidence.get("corroborators"):
+                reasons.append(
+                    "Corroborated by: "
+                    + "; ".join(evidence["corroborators"])
+                )
+            else:
+                reasons.append(
+                    "No independent corroborator aligns yet; "
+                    "investigator review required."
+                )
+            candidate = service.propose(
+                sketch_id,
+                a_uuid,
+                b_uuid,
+                node_a_label=node_a.nodeLabel,
+                node_b_label=node_b.nodeLabel,
+                confidence=0.92 if strong else 0.7,
+                matching_identifiers=[{
+                    "field": "marriage_license",
+                    "license": evidence.get("license_label"),
+                    "license_id": evidence.get("license_id"),
+                    "maiden_surname": evidence.get("maiden_surname"),
+                    "married_surname": evidence.get("married_surname"),
+                    "corroborators": evidence.get("corroborators") or [],
+                    "strength": evidence.get("strength"),
+                }],
+                conflicting_identifiers=conflicting,
+                reasons=reasons,
+                decision_source="marriage_license",
+            )
+            created.append({
+                "id": str(candidate.id),
+                "node_a_label": node_a.nodeLabel,
+                "node_b_label": node_b.nodeLabel,
+                "confidence": candidate.confidence,
+            })
+        return created
+
     def review_queue(self, sketch_id: UUID, user_id: UUID) -> Dict[str, Any]:
         """Everything awaiting an investigator decision in one place.
 
@@ -4557,6 +4772,10 @@ class ReviewService(SketchScopedService):
         """
         self._get_sketch_with_permission(sketch_id, user_id, ["read"])
         _, _, graph = self._graph_uuid_sets(sketch_id)
+        # Marriage-linked pairs become candidates on sight, so a
+        # license that arrived after the last host resolution
+        # still reaches the investigator (idempotent).
+        self.generate_marriage_candidates(sketch_id, user_id, graph=graph)
         collected_by_uuid = {
             n.uuid: node_props_dict(n).get("collected_at")
             for n in graph.nodes
@@ -4568,9 +4787,22 @@ class ReviewService(SketchScopedService):
                 collected_by_uuid.get(u) for u in uuids if u
             ])
 
-        candidates = self._candidate_repo.get_by_sketch(
-            sketch_id, status=MergeCandidateStatus.PROPOSED
-        )
+        graph_uuids = {str(n.uuid) for n in graph.nodes if n.uuid}
+        candidates = [
+            c for c in self._candidate_repo.get_by_sketch(
+                sketch_id, status=MergeCandidateStatus.PROPOSED
+            )
+            # A candidate whose node merged away (or was deleted)
+            # can never execute; never present it as decidable.
+            if (
+                getattr(c, "node_a_uuid", None) is None
+                or str(c.node_a_uuid) in graph_uuids
+            )
+            and (
+                getattr(c, "node_b_uuid", None) is None
+                or str(c.node_b_uuid) in graph_uuids
+            )
+        ]
         suggestions = self._suggestion_repo.get_pending(sketch_id)
         flagged_nodes = [
             {

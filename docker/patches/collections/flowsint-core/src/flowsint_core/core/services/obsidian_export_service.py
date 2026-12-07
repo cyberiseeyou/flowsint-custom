@@ -30,6 +30,7 @@ stores and runs as a Celery job with activity-feed emission.
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import re
@@ -432,10 +433,168 @@ def render_note_text(
     generated_frontmatter: Dict[str, Any],
     generated_body: str,
 ) -> str:
-    """Compose a full note, preserving hand-written content."""
+    """Compose a full note, preserving hand-written content.
+
+    Append-only Update sections inside the previous generated
+    (marker) region are carried into the new generated body,
+    ahead of this export's own Update section. Update sections
+    written outside the markers are hand-written content and
+    survive through the normal marker preservation instead.
+    """
     frontmatter = merge_frontmatter(existing_text, generated_frontmatter)
+    if existing_text:
+        _, existing_body = split_frontmatter(existing_text)
+        begin = existing_body.find(BEGIN_MARKER)
+        end = existing_body.find(END_MARKER)
+        if begin != -1 and end != -1 and end > begin:
+            prior_updates = extract_update_sections(
+                existing_body[begin + len(BEGIN_MARKER):end]
+            )
+            if prior_updates:
+                preserved = "\n\n".join(
+                    f"## {heading}\n\n{body}" if body else f"## {heading}"
+                    for heading, body in prior_updates
+                )
+                update_at = generated_body.rfind("\n## Update")
+                if update_at != -1:
+                    generated_body = (
+                        generated_body[:update_at]
+                        + "\n\n"
+                        + preserved
+                        + generated_body[update_at:]
+                    )
+                else:
+                    generated_body = generated_body.rstrip() + "\n\n" + preserved + "\n"
     body = apply_generated_body(existing_text, generated_body)
     return frontmatter + "\n\n" + body.lstrip("\n")
+
+
+# Canonical PERSON-note section order, mirroring
+# ``dossier_generation.CANONICAL_DOSSIER_SECTIONS`` so an exported
+# PERSON note and a generated dossier read identically section by
+# section. Extra sections (Photos, Facts, Observations) interleave
+# without breaking this relative order.
+PERSON_DOSSIER_SECTIONS = (
+    "Summary",
+    "Identity / Identifiers",
+    "Addresses",
+    "Phones",
+    "Emails",
+    "Family & Relationships",
+    "Associates",
+    "Occupation / Employment",
+    "Court Records",
+    "Public Records",
+    "Owned Assets",
+    "Social Media",
+    "Known Accounts",
+    "Visual Identification",
+    "Timeline",
+    "Verification / Validation",
+    "Notes",
+    "Excluded Hypotheses",
+    "Pending OSINT",
+    "Investigation Path",
+    "Sources",
+    "Graph Intelligence",
+    "Confidence Assessment",
+    "Fact Index",
+)
+
+# Explicit-empty line for applicable sections with no facts.
+EMPTY_SECTION_LINE = "None recorded in graph."
+
+# Notes subsections in the example dossiers' order.
+NOTES_SUBSECTIONS = (
+    "Identity corroboration",
+    "Gaps (prioritized)",
+    "Strong corroborations",
+    "Stale-data / reassignment risk",
+    "Operational flags",
+    "Ethical / scope notes",
+)
+
+_UPDATE_HEADING_RE = re.compile(r"^## (Update\b[^\n]*)$", re.M)
+
+
+def extract_update_sections(body: str) -> List[Tuple[str, str]]:
+    """Extract append-only Update sections from a note body.
+
+    Args:
+        body: Note body text (frontmatter already split off).
+
+    Returns:
+        ``[(heading, body)]`` in document order; an Update
+        section runs to the next ``## Update`` heading or the
+        end of the text.
+    """
+    matches = list(_UPDATE_HEADING_RE.finditer(body or ""))
+    sections: List[Tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        sections.append((match.group(1).strip(), body[start:end].strip()))
+    return sections
+
+
+def _classify_kinship_edge(
+    edge_label: str, outgoing: bool, relationship_text: str
+) -> str:
+    """Classify an Individual edge's kinship to the note subject.
+
+    Deterministic from edge label, direction, and recorded
+    relationship text — never inferred from surnames.
+
+    Args:
+        edge_label: Graph edge label (e.g. ``PARENT_OF``).
+        outgoing: True when the edge runs subject -> other.
+        relationship_text: Recorded relationship/basis text.
+
+    Returns:
+        ``parent``, ``child``, ``sibling``, ``spouse``,
+        ``ex_spouse``, or ``relative``.
+    """
+    label = str(edge_label or "").upper()
+    text = str(relationship_text or "").lower()
+    ex_hint = any(
+        marker in text
+        for marker in ("ex-", "ex ", "ex_", "former spouse", "divorc", "dissolution")
+    ) or label.startswith("EX_")
+    spouseish = label in ("MARRIED_TO", "SPOUSE_OF", "WIFE_OF", "HUSBAND_OF") or any(
+        marker in text for marker in ("wife", "husband", "spouse", "married")
+    )
+    if ex_hint and (spouseish or "ex" in text):
+        return "ex_spouse"
+    if spouseish:
+        return "spouse"
+    if label in ("PARENT_OF", "MOTHER_OF", "FATHER_OF"):
+        return "child" if outgoing else "parent"
+    if label in ("CHILD_OF", "SON_OF", "DAUGHTER_OF"):
+        return "parent" if outgoing else "child"
+    if label in ("SIBLING_OF", "BROTHER_OF", "SISTER_OF"):
+        return "sibling"
+    if any(marker in text for marker in ("mother", "father", "parent")):
+        return "parent"
+    if any(marker in text for marker in ("son", "daughter", "child")):
+        return "child"
+    if any(marker in text for marker in ("brother", "sister", "sibling")):
+        return "sibling"
+    return "relative"
+
+_FAMILY_EDGE_LABELS = {
+    "RELATED_TO", "MARRIED_TO", "PARENT_OF", "CHILD_OF",
+    "SIBLING_OF", "SPOUSE_OF", "FAMILY", "RELATIVE",
+}
+_PRIOR_HOLDER_MARKERS = ("prior_holder", "prior holder", "former_holder", "previous_holder")
+
+
+def _is_prior_holder_edge(edge_props: Dict[str, Any]) -> bool:
+    """True when edge props mark a prior/former identifier holder."""
+    for key in ("holder_kind", "temporal_relevance", "holder_status"):
+        value = str(edge_props.get(key) or "").strip().lower()
+        if any(marker in value for marker in _PRIOR_HOLDER_MARKERS):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +770,13 @@ def build_note(
     # --- relationships ---
     rel_lines: List[str] = []
     linked: Dict[str, List[str]] = defaultdict(list)
+    # Structured buckets for the PERSON dossier sections.
+    person_sections: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    timeline_rows: List[Tuple[str, str]] = []
+    excluded_rows: List[str] = []
+    identifier_neighbors: Dict[str, List[str]] = defaultdict(list)
+    kinship_links: Dict[str, List[str]] = defaultdict(list)
+    divorce_case_labels: List[str] = []
     for edge in edges:
         source_id, target_id = str(edge.get("source")), str(edge.get("target"))
         if node_id not in (source_id, target_id):
@@ -643,7 +809,153 @@ def build_note(
         }.get(other_type)
         if bucket and other_link not in linked[bucket]:
             linked[bucket].append(other_link)
+        # PERSON dossier buckets (chronological sort key + line).
+        sort_key = _date_only(
+            edge_props.get("valid_from") or edge_props.get("first_reported") or ""
+        ) or "9999"
+        prior = _is_prior_holder_edge(edge_props)
+        if other_type in ("phone", "email", "location"):
+            identifier_neighbors[other_id].append(node_id)
+        if prior:
+            excluded_rows.append(
+                f"- {other_link} — recorded as a prior identifier "
+                f"holder via {edge_label}; not treated as the "
+                f"subject's current identifier{suffix}"
+            )
+        elif other_type == "location":
+            if classification and str(
+                classification.get("verification_status") or ""
+            ).lower() == "verified":
+                addr_conf = "high"
+            elif period:
+                addr_conf = "medium"
+            else:
+                addr_conf = "low"
+            person_sections["Addresses"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix} [confidence {addr_conf}]")
+            )
+            if edge_label.upper() == "OWNS":
+                person_sections["Owned Assets"].append(
+                    (sort_key, f"- Owned property: {other_link}{suffix}")
+                )
+            other_props = _props(other)
+            property_bits = [
+                f"{key}: {other_props[key]}"
+                for key in ("owner", "parcel_id", "assessed_value", "property_type")
+                if other_props.get(key)
+            ]
+            if property_bits:
+                person_sections["Public Records"].append(
+                    (
+                        sort_key,
+                        f"- Property record for {other_link}: "
+                        + ", ".join(property_bits)
+                        + suffix,
+                    )
+                )
+        elif other_type == "phone":
+            person_sections["Phones"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+        elif other_type == "email":
+            person_sections["Emails"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+            person_sections["Known Accounts"].append(
+                (sort_key, f"- Email account: {other_link}{suffix}")
+            )
+        elif other_type == "individual":
+            target = (
+                "Family & Relationships"
+                if edge_label.upper() in _FAMILY_EDGE_LABELS
+                else "Associates"
+            )
+            person_sections[target].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+            if target == "Family & Relationships":
+                relationship_text = " ".join(
+                    str(edge_props.get(key) or "")
+                    for key in ("relationship", "relationship_basis", "basis")
+                )
+                kinship = _classify_kinship_edge(
+                    edge_label, outgoing, relationship_text
+                )
+                if kinship != "relative" and other_link not in kinship_links[kinship]:
+                    kinship_links[kinship].append(other_link)
+        elif other_type == "courtcase":
+            person_sections["Court Records"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+            other_props = _props(other)
+            case_text = " ".join(
+                str(other_props.get(key) or "")
+                for key in ("case_type", "summary", "description", "parties")
+            ).lower()
+            if "marriage" in case_text and "license" in case_text:
+                person_sections["Public Records"].append(
+                    (sort_key, f"- Marriage license record: {other_link}{suffix}")
+                )
+            if "divorce" in case_text or "dissolution" in case_text:
+                divorce_case_labels.append(
+                    str(other_props.get("case_number") or node_label(other))
+                )
+        elif other_type in ("socialaccount", "username", "website"):
+            person_sections["Social Media"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+            person_sections["Known Accounts"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+        elif other_type == "document":
+            other_props = _props(other)
+            doc_text = (
+                f"{other_props.get('doc_type') or ''} "
+                f"{other_props.get('title') or node_label(other)}"
+            ).lower()
+            if any(
+                marker in doc_text
+                for marker in (
+                    "marriage", "voter", "beacon", "parcel", "deed",
+                    "assessor", "property", "birth certificate",
+                    "death certificate", "obituary", "license",
+                )
+            ):
+                person_sections["Public Records"].append(
+                    (sort_key, f"- {other_link} ({edge_label}){suffix}")
+                )
+            else:
+                person_sections["Documents & Evidence"].append(
+                    (sort_key, f"- {other_link} ({edge_label}){suffix}")
+                )
+        elif other_type in ("vehicle", "property"):
+            person_sections["Owned Assets"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+            if other_type == "property":
+                person_sections["Public Records"].append(
+                    (sort_key, f"- Property record: {other_link}{suffix}")
+                )
+        elif other_type == "license":
+            person_sections["Public Records"].append(
+                (sort_key, f"- License record: {other_link}{suffix}")
+            )
+        elif other_type == "organization":
+            person_sections["Occupation / Employment"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+        elif other_type in ("image", "photo", "media"):
+            person_sections["Visual Identification"].append(
+                (sort_key, f"- {other_link} ({edge_label}){suffix}")
+            )
+        if period:
+            timeline_rows.append(
+                (sort_key, f"- {period}: {edge_label} {other_link}")
+            )
     rel_lines.sort()
+    for rows in person_sections.values():
+        rows.sort(key=lambda r: (r[0], r[1]))
+    timeline_rows.sort(key=lambda r: (r[0], r[1]))
 
     # --- frontmatter (vault conventions) ---
     role_value = role or props.get("investigation_role")
@@ -699,6 +1011,53 @@ def build_note(
             frontmatter["age"] = props["age"]
         if props.get("gender"):
             frontmatter["gender"] = str(props["gender"])
+        if props.get("middle_name"):
+            frontmatter["middle_name"] = str(props["middle_name"])
+        dob_range = (
+            props.get("dob_range")
+            or props.get("dob_year_range")
+            or props.get("birth_year_range")
+        )
+        if not dob_range and props.get("age") is not None:
+            birth_date_text = str(props.get("birth_date") or "")
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", birth_date_text):
+                try:
+                    latest_birth_year = int(str(exported_at)[:4]) - int(
+                        str(props["age"]).strip()
+                    )
+                    dob_range = f"{latest_birth_year - 1}-{latest_birth_year}"
+                except (TypeError, ValueError):
+                    dob_range = None
+        if dob_range:
+            frontmatter["dob_range"] = str(dob_range)
+        # Kinship wikilinks from recorded family edges; a spouse
+        # named in a divorce/dissolution case becomes ex-spouse.
+        spouse_links = list(kinship_links.get("spouse", []))
+        ex_spouse_links = list(kinship_links.get("ex_spouse", []))
+        if divorce_case_labels and spouse_links:
+            ex_spouse_links.extend(
+                link for link in spouse_links if link not in ex_spouse_links
+            )
+            spouse_links = []
+        if ex_spouse_links:
+            frontmatter["ex_spouse"] = (
+                ex_spouse_links[0] if len(ex_spouse_links) == 1 else ex_spouse_links
+            )
+        if kinship_links.get("child"):
+            frontmatter["children"] = sorted(kinship_links["child"])
+        if kinship_links.get("parent"):
+            frontmatter["parents"] = sorted(kinship_links["parent"])
+        if kinship_links.get("sibling"):
+            frontmatter["siblings"] = sorted(kinship_links["sibling"])
+        marital_status = props.get("marital_status")
+        if not marital_status and ex_spouse_links:
+            marital_status = "divorced"
+            if divorce_case_labels:
+                marital_status += f" ({divorce_case_labels[0]})"
+        if not marital_status and spouse_links:
+            marital_status = "married"
+        if marital_status:
+            frontmatter["marital_status"] = str(marital_status)
         current = props.get("current_address")
         if current:
             frontmatter["current_address"] = _value_text(current)
@@ -745,7 +1104,11 @@ def build_note(
         f"{len(observations)} observations.",
         "",
     ]
-    # Photos.
+    if ntype == "individual":
+        lines += ["### Theories", "",
+                  "No theories in export data — theories live in the "
+                  "generated dossier (Build dossier); this note carries "
+                  "the cited fact substrate.", ""]
     photo_urls: List[str] = []
     if props.get("photo_url"):
         photo_urls.append(str(props["photo_url"]))
@@ -755,58 +1118,427 @@ def build_note(
     if ntype == "image" and props.get("url"):
         photo_urls.append(str(props["url"]))
     photo_urls = list(dict.fromkeys(photo_urls))
-    if photo_urls:
+    if photo_urls and ntype != "individual":
         lines += ["## Photos", ""]
         for url in photo_urls:
             lines.append(f"![{label}]({url})")
         lines.append("")
-    if fact_rows:
-        lines += ["## Facts", "",
-                  "| Field | Value | Source | Collected | Classification |",
-                  "|---|---|---|---|---|"]
-        for field, value, src, collected, classification in fact_rows:
-            safe_value = value.replace("|", "\\|").replace("\n", " ")
-            lines.append(f"| {field} | {safe_value} | {src} | {collected} | {classification} |")
+
+    def _section(title: str, rows: List[str], empty: str = EMPTY_SECTION_LINE) -> None:
+        lines.extend([f"## {title}", ""])
+        lines.extend(rows if rows else [empty])
         lines.append("")
-    if rel_lines:
-        lines += ["## Relationships", ""] + rel_lines + [""]
-    if observations:
-        lines += ["## Observations", "",
-                  "| Collected | Field | Value | Source | Reported |",
-                  "|---|---|---|---|---|"]
-        ordered = sorted(observations, key=lambda o: str(o.get("collected_at") or ""))
-        for obs in ordered:
-            value = obs.get("value_text") or _value_text(obs.get("value_json"))
-            safe = str(value or "").replace("|", "\\|").replace("\n", " ")
-            lines.append(
-                f"| {_date_only(obs.get('collected_at'))} | {obs.get('property_name') or ''} "
-                f"| {safe} | {_source_slug(obs.get('source'))} "
-                f"| {_date_only(obs.get('source_reported_at'))} |"
+
+    if ntype == "individual":
+        # --- Identity / Identifiers ---
+        identity_rows = [
+            f"- {field}: {value} [{src}]"
+            for field, value, src, _c, _cl in fact_rows
+            if field in ("full_name", "legal_name", "preferred_name",
+                         "birth_date", "age", "gender", "aliases",
+                         "maiden_name", "death_date", "middle_name")
+        ]
+        if props.get("identity_verification") or props.get("verification"):
+            identity_rows.append(
+                "- Identity verification recorded (person-verification gate passed)"
             )
-        lines.append("")
-    note_texts = [
-        str(props[k]) for k in ("notes", "note", "annotation", "summary", "description")
-        if props.get(k)
-    ]
-    if note_texts:
+        _section("Identity / Identifiers", identity_rows)
+        if fact_rows:
+            lines += ["## Facts", "",
+                      "| Field | Value | Source | Collected | Classification |",
+                      "|---|---|---|---|---|"]
+            for field, value, src, collected, classification in fact_rows:
+                safe_value = value.replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| {field} | {safe_value} | {src} | {collected} | {classification} |")
+            lines.append("")
+        # --- Canonical linked sections ---
+        address_rows = [line for _k, line in person_sections.get("Addresses", [])]
+        if address_rows:
+            address_rows = [
+                "Chronological by recorded period (undated last); "
+                "each address carries its confidence grade.",
+                "",
+            ] + address_rows
+        _section("Addresses", address_rows)
+        _section("Phones", [line for _k, line in person_sections.get("Phones", [])])
+        _section("Emails", [line for _k, line in person_sections.get("Emails", [])])
+        _section(
+            "Family & Relationships",
+            [line for _k, line in person_sections.get("Family & Relationships", [])],
+        )
+        _section(
+            "Associates",
+            [line for _k, line in person_sections.get("Associates", [])],
+        )
+        occupation_rows = [
+            f"- {field}: {value} [{src}]"
+            for field, value, src, _c, _cl in fact_rows
+            if field in ("occupation", "employer", "employment_history",
+                         "education_level", "schools_attended", "degrees")
+        ] + [line for _k, line in person_sections.get("Occupation / Employment", [])]
+        _section("Occupation / Employment", occupation_rows)
+        _section(
+            "Court Records",
+            [line for _k, line in person_sections.get("Court Records", [])],
+        )
+        _section(
+            "Public Records",
+            [line for _k, line in person_sections.get("Public Records", [])],
+        )
+        if person_sections.get("Documents & Evidence"):
+            _section(
+                "Documents & Evidence",
+                [line for _k, line in person_sections["Documents & Evidence"]],
+            )
+        _section(
+            "Owned Assets",
+            [line for _k, line in person_sections.get("Owned Assets", [])],
+        )
+        _section(
+            "Social Media",
+            [line for _k, line in person_sections.get("Social Media", [])],
+        )
+        _section(
+            "Known Accounts",
+            [line for _k, line in person_sections.get("Known Accounts", [])],
+        )
+        visual_rows = [line for _k, line in person_sections.get("Visual Identification", [])]
+        for url in photo_urls:
+            visual_rows.append(f"- Photo on file: {url}")
+            visual_rows.append(f"![{label}]({url})")
+        _section("Visual Identification", visual_rows)
+        # --- Timeline (+ observations substrate) ---
+        tl_rows = [line for _k, line in timeline_rows]
+        for obs in sorted(observations, key=lambda o: str(o.get("collected_at") or "")):
+            value = obs.get("value_text") or _value_text(obs.get("value_json"))
+            tl_rows.append(
+                f"- {_date_only(obs.get('collected_at'))}: "
+                f"{obs.get('property_name') or ''} = {value} "
+                f"[{_source_slug(obs.get('source'))}]"
+            )
+        _section("Timeline", tl_rows)
+        if observations:
+            lines += ["## Observations", "",
+                      "| Collected | Field | Value | Source | Reported |",
+                      "|---|---|---|---|---|"]
+            ordered = sorted(observations, key=lambda o: str(o.get("collected_at") or ""))
+            for obs in ordered:
+                value = obs.get("value_text") or _value_text(obs.get("value_json"))
+                safe = str(value or "").replace("|", "\\|").replace("\n", " ")
+                lines.append(
+                    f"| {_date_only(obs.get('collected_at'))} | {obs.get('property_name') or ''} "
+                    f"| {safe} | {_source_slug(obs.get('source'))} "
+                    f"| {_date_only(obs.get('source_reported_at'))} |"
+                )
+            lines.append("")
+        # --- Verification / Validation ---
+        identity_verification = (
+            "identity verification recorded (person-verification gate passed)"
+            if (props.get("identity_verification") or props.get("verification"))
+            else "no identity verification recorded in export data"
+        )
+        lines += [
+            "## Verification / Validation",
+            "",
+            "| Field | Value |",
+            "|---|---|",
+            f"| Discovered via | {frontmatter['validation']['discovered_via']} |",
+            f"| Identity verification | {identity_verification} |",
+            f"| Cross-corroborated by | {frontmatter['validation']['cross_corroborated_by'] or '—'} |",
+            f"| Confidence | {confidence} |",
+            f"| Date verified | {_date_only(exported_at)} |",
+            f"| Disconfirming | {frontmatter['validation']['disconfirming']} |",
+            "",
+        ]
+        # --- Notes (example subsections, deterministic) ---
         lines += ["## Notes", ""]
-        for text in note_texts:
-            lines.append(f"- {text}")
+        note_texts = [
+            str(props[k])
+            for k in ("notes", "note", "annotation", "summary", "description")
+            if props.get(k)
+        ]
+        corroboration_rows = [
+            f"- {field}: {value} [{src}]"
+            for field, value, src, _c, _cl in fact_rows
+            if field in ("full_name", "legal_name", "birth_date")
+            and "," in src
+        ]
+        if props.get("identity_verification") or props.get("verification"):
+            corroboration_rows.insert(
+                0, "- Identity verification recorded (person-verification gate passed)"
+            )
+        notes_gap_rows: List[str] = []
+        if not person_sections.get("Phones"):
+            notes_gap_rows.append("- No phone on file")
+        if not person_sections.get("Emails"):
+            notes_gap_rows.append("- No email on file")
+        if not photo_urls and not person_sections.get("Visual Identification"):
+            notes_gap_rows.append("- No photo or image on file")
+        if not person_sections.get("Addresses"):
+            notes_gap_rows.append("- No address on file")
+        if not person_sections.get("Public Records"):
+            notes_gap_rows.append("- No public records recorded")
+        if not props.get("birth_date"):
+            notes_gap_rows.append("- No birth date on file")
+        strong_rows = [
+            f"- {field}: {value} [{src}]"
+            for field, value, src, _c, _cl in fact_rows
+            if "," in src
+        ][:8]
+        stale_rows = list(excluded_rows)
+        for partial_key in ("partial_phones", "partial_emails"):
+            if props.get(partial_key):
+                stale_rows.append(
+                    f"- Partial identifiers on record ({partial_key}): "
+                    f"{_value_text(props[partial_key])}"
+                )
+        flag_rows: List[str] = []
+        if props.get("needs_review") in (True, "true"):
+            flag_rows.append(
+                "- Subject node flagged for investigator review"
+                + (f": {props['review_reason']}" if props.get("review_reason") else "")
+            )
+        flag_rows.extend(f"- Recorded note: {text}" for text in note_texts)
+        notes_blocks: Dict[str, List[str]] = {
+            "Identity corroboration": corroboration_rows,
+            "Gaps (prioritized)": [
+                f"- {index}. {row[2:]}"
+                for index, row in enumerate(notes_gap_rows, start=1)
+            ],
+            "Strong corroborations": strong_rows,
+            "Stale-data / reassignment risk": stale_rows,
+            "Operational flags": flag_rows,
+            "Ethical / scope notes": [
+                "- Exported from sketch graph data only; no new "
+                "collection was performed for this export.",
+                "- Prior identifier holders are kept with their "
+                "reasons and are not treated as the subject; "
+                "contradicted data is annotated, never deleted.",
+            ],
+        }
+        for subsection in NOTES_SUBSECTIONS:
+            lines += [f"### {subsection}", ""]
+            rows = notes_blocks.get(subsection) or []
+            lines.extend(rows if rows else [EMPTY_SECTION_LINE])
+            lines.append("")
+        # --- Excluded Hypotheses ---
+        _section(
+            "Excluded Hypotheses",
+            excluded_rows,
+        )
+        # --- Pending OSINT (deterministic gaps + lanes) ---
+        gap_rows: List[str] = []
+        if not person_sections.get("Phones"):
+            gap_rows.append("- Gap: no phone on file — lane: people-search sweep (individual_to_tps / individual_to_thatsthem / individual_to_anywho)")
+        if not person_sections.get("Emails"):
+            gap_rows.append("- Gap: no email on file — lane: people-search records + individual_to_email_permutations candidates")
+        if not person_sections.get("Addresses"):
+            gap_rows.append("- Gap: no address on file — lane: people-search address history")
+        if not photo_urls:
+            gap_rows.append("- Gap: no photo on file — lane: individual_to_photos after email/username prerequisites")
+        if not person_sections.get("Court Records"):
+            gap_rows.append("- Gap: no court records linked — lane: individual_to_mycase (Indiana) / individual_to_judyrecords")
+        if not person_sections.get("Social Media"):
+            gap_rows.append("- Gap: no social accounts recorded — lane: individual_to_idcrawl usernames + username sweeps")
+        if not props.get("birth_date"):
+            gap_rows.append("- Gap: no birth date on file — lane: people-search birth data; court/marriage legal names")
+        if not person_sections.get("Public Records"):
+            gap_rows.append("- Gap: no public records recorded — lane: Beacon parcel records (location_to_beacon), marriage-license lookup (individual_to_imll), voter/licensing sources")
+        if not person_sections.get("Owned Assets"):
+            gap_rows.append("- Gap: no owned assets recorded — lane: Beacon parcel ownership on known addresses")
+        _section(
+            "Pending OSINT",
+            gap_rows or ["No gaps flagged from sketch data."],
+        )
+        # --- Investigation Path ---
+        path_rows: List[str] = []
+        obs_by_source: Dict[str, List[str]] = defaultdict(list)
+        for obs in observations:
+            obs_by_source[_source_slug(obs.get("source"))].append(
+                _date_only(obs.get("collected_at"))
+            )
+        for source_tag in sorted(obs_by_source):
+            dates = sorted(d for d in obs_by_source[source_tag] if d)
+            span = ""
+            if dates:
+                span = f", collected {dates[0]}"
+                if dates[-1] != dates[0]:
+                    span += f" → {dates[-1]}"
+            path_rows.append(
+                f"- {source_tag}: {len(obs_by_source[source_tag])} observation(s){span}"
+            )
+        by_enricher = props.get("source_url_by_enricher")
+        if isinstance(by_enricher, str):
+            try:
+                by_enricher = json.loads(by_enricher)
+            except ValueError:
+                by_enricher = None
+        if isinstance(by_enricher, dict):
+            for enricher_name in sorted(by_enricher):
+                if by_enricher[enricher_name]:
+                    path_rows.append(
+                        f"- Record source {enricher_name}: {by_enricher[enricher_name]}"
+                    )
+        if props.get("tps_url"):
+            path_rows.append(f"- Record source TruePeopleSearch: {props['tps_url']}")
+        lines += [
+            "## Investigation Path",
+            "",
+            "Exported from sketch data only; no new collection was "
+            "performed. Tools below are evidenced by observation "
+            "provenance and stored per-enricher record URLs.",
+            "",
+        ]
+        lines.extend(path_rows if path_rows else [EMPTY_SECTION_LINE])
         lines.append("")
-    lines += [
-        "## Validation",
-        "",
-        "| Field | Value |",
-        "|---|---|",
-        f"| Discovered via | {frontmatter['validation']['discovered_via']} |",
-        f"| Cross-corroborated by | {frontmatter['validation']['cross_corroborated_by'] or '—'} |",
-        f"| Confidence | {confidence} |",
-        f"| Date verified | {_date_only(exported_at)} |",
-        "",
-        "## Pending OSINT",
-        "",
-        "<!-- Next-iteration tasks specific to this entity. -->",
-    ]
+        # --- Sources ---
+        _section(
+            "Sources",
+            [f"- {src}" for src in (sources or ["source/flowsint"])],
+        )
+        # --- Graph Intelligence (shared-identifier connections) ---
+        graph_rows: List[str] = []
+        shared: Dict[str, List[str]] = defaultdict(list)
+        for edge in edges:
+            src_id, tgt_id = str(edge.get("source")), str(edge.get("target"))
+            if src_id == node_id:
+                shared[tgt_id].append(node_id)
+            elif tgt_id == node_id:
+                shared[src_id].append(node_id)
+        for mid_id in shared:
+            others = [
+                str(e.get("source")) if str(e.get("target")) == mid_id else str(e.get("target"))
+                for e in edges
+                if mid_id in (str(e.get("source")), str(e.get("target")))
+            ]
+            other_people = [
+                oid for oid in dict.fromkeys(others)
+                if oid != node_id
+                and str((nodes_by_id.get(oid) or {}).get("nodeType") or "").lower() == "individual"
+            ]
+            mid = nodes_by_id.get(mid_id)
+            if other_people and mid is not None:
+                mid_link = wikilink(paths[mid_id]) if mid_id in paths else node_label(mid)
+                for oid in other_people:
+                    other = nodes_by_id.get(oid) or {}
+                    other_link = wikilink(paths[oid]) if oid in paths else node_label(other)
+                    graph_rows.append(
+                        f"- {other_link} shares {mid_link} with the subject "
+                        "(shared identifier; connection requires temporal-overlap review)"
+                    )
+        _section(
+            "Graph Intelligence",
+            sorted(set(graph_rows)),
+            "No deterministic connection links recorded around the subject.",
+        )
+        # --- Confidence Assessment ---
+        def _area_grade(rows: List[Tuple[str, str]]) -> str:
+            if not rows:
+                return "LOW — no facts in sketch"
+            return (
+                f"{'HIGH' if len(sources) >= 2 else 'MEDIUM'} — "
+                f"{len(rows)} linked record(s) from {len(sources)} source(s)"
+            )
+        _section(
+            "Confidence Assessment",
+            [
+                f"- Identity match: {confidence.upper()} — {len(fact_rows)} fact(s), {len(sources)} source(s)",
+                f"- Addresses: {_area_grade(person_sections.get('Addresses', []))}",
+                f"- Phones: {_area_grade(person_sections.get('Phones', []))}",
+                f"- Family & relationships: {_area_grade(person_sections.get('Family & Relationships', []) + person_sections.get('Associates', []))}",
+                f"- Court records: {_area_grade(person_sections.get('Court Records', []))}",
+                f"- Overall: {confidence.upper()} — exported from sketch graph data only",
+            ],
+        )
+        # --- Fact Index ---
+        _section(
+            "Fact Index",
+            [
+                f"- [F{idx:03d}] ({field}) {value} [{src}; {collected}; {classification}]"
+                for idx, (field, value, src, collected, classification) in enumerate(fact_rows, start=1)
+            ],
+        )
+        # --- Append-only Update (this export; prior Updates are
+        # carried forward by render_note_text on re-export) ---
+        populated = [
+            title
+            for title in PERSON_DOSSIER_SECTIONS
+            if person_sections.get(title)
+            or title in ("Summary", "Verification / Validation", "Notes", "Sources")
+            or (title == "Identity / Identifiers" and fact_rows)
+            or (title == "Occupation / Employment" and occupation_rows)
+            or (title == "Visual Identification" and visual_rows)
+            or (title == "Timeline" and tl_rows)
+            or (title == "Investigation Path" and path_rows)
+            or (title == "Fact Index" and fact_rows)
+        ]
+        update_stamp = str(exported_at)[:16].replace("T", " ")
+        lines += [
+            f"## Update {update_stamp}",
+            "",
+            f"Exported from Flowsint sketch \"{sketch_name}\" "
+            f"(investigation \"{investigation_name}\") on "
+            f"{_date_only(exported_at)}.",
+            "",
+            f"- Facts: {len(fact_rows)}",
+            f"- Relationships: {len(rel_lines)}",
+            f"- Observations: {len(observations)}",
+            "- Sections populated: " + (", ".join(populated) if populated else "none"),
+            "",
+        ]
+    else:
+        if fact_rows:
+            lines += ["## Facts", "",
+                      "| Field | Value | Source | Collected | Classification |",
+                      "|---|---|---|---|---|"]
+            for field, value, src, collected, classification in fact_rows:
+                safe_value = value.replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| {field} | {safe_value} | {src} | {collected} | {classification} |")
+            lines.append("")
+        if rel_lines:
+            lines += ["## Relationships", ""] + rel_lines + [""]
+        if observations:
+            lines += ["## Observations", "",
+                      "| Collected | Field | Value | Source | Reported |",
+                      "|---|---|---|---|---|"]
+            ordered = sorted(observations, key=lambda o: str(o.get("collected_at") or ""))
+            for obs in ordered:
+                value = obs.get("value_text") or _value_text(obs.get("value_json"))
+                safe = str(value or "").replace("|", "\\|").replace("\n", " ")
+                lines.append(
+                    f"| {_date_only(obs.get('collected_at'))} | {obs.get('property_name') or ''} "
+                    f"| {safe} | {_source_slug(obs.get('source'))} "
+                    f"| {_date_only(obs.get('source_reported_at'))} |"
+                )
+            lines.append("")
+    if ntype != "individual":
+        # Person notes carry recorded notes under Notes >
+        # Operational flags; other entity notes keep a plain
+        # trailing Notes section.
+        note_texts = [
+            str(props[k]) for k in ("notes", "note", "annotation", "summary", "description")
+            if props.get(k)
+        ]
+        if note_texts:
+            lines += ["## Notes", ""]
+            for text in note_texts:
+                lines.append(f"- {text}")
+            lines.append("")
+    if ntype != "individual":
+        lines += [
+            "## Validation",
+            "",
+            "| Field | Value |",
+            "|---|---|",
+            f"| Discovered via | {frontmatter['validation']['discovered_via']} |",
+            f"| Cross-corroborated by | {frontmatter['validation']['cross_corroborated_by'] or '—'} |",
+            f"| Confidence | {confidence} |",
+            f"| Date verified | {_date_only(exported_at)} |",
+            "",
+            "## Pending OSINT",
+            "",
+            "<!-- Next-iteration tasks specific to this entity. -->",
+        ]
     return frontmatter, "\n".join(lines)
 
 

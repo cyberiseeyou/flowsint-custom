@@ -805,6 +805,25 @@ class EvidenceRecord(Base):
     title: Mapped[str] = mapped_column(Text, nullable=False)
     source_type: Mapped[str] = mapped_column(String, nullable=True)
     source_url: Mapped[str] = mapped_column(Text, nullable=True)
+    # Every source URL the run consulted (source_url stays the
+    # primary one for back-compat). Auto-created run evidence
+    # fills this from the enricher's captured sources; manual
+    # records may leave it null.
+    source_urls: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
+    # Reference to the run payload behind this record: a scan id,
+    # an enrichment job id, or the uuid of the graph record
+    # Document the enricher wrote (leads/search records). Lets
+    # the investigator jump from evidence to the raw payload.
+    payload_ref: Mapped[str] = mapped_column(Text, nullable=True)
+    # Structured run outcome for auto-created evidence: terminal
+    # status, reason/error, records/created/changed counts,
+    # sources checked/unchecked, gate scorecard, prerequisites.
+    # Null for investigator-created evidence.
+    outcome: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
     description: Mapped[str] = mapped_column(Text, nullable=True)
     collected_at = mapped_column(DateTime(timezone=True), server_default=func.now())
     created_by: Mapped[uuid.UUID] = mapped_column(
@@ -828,6 +847,8 @@ class EvidenceRecord(Base):
     __table_args__ = (
         Index("idx_evidence_records_created_by", "created_by"),
         Index("idx_evidence_records_sketch_id", "sketch_id"),
+        # Run-evidence idempotency lookups (one record per job).
+        Index("idx_evidence_records_enrichment_job_id", "enrichment_job_id"),
     )
 
 

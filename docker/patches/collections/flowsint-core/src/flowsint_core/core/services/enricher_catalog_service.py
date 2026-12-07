@@ -48,6 +48,23 @@ from .exceptions import NotFoundError
 # -> True when the module delegates to the host OSINT API.
 _HOST_MODULE_CACHE: Dict[str, bool] = {}
 
+# Enrichers present in the catalog (discoverable, with guidance)
+# but excluded from per-node launch lists: ``n8n_connector`` takes
+# Any input and needs an investigator-configured webhook workflow,
+# so it is launched through workflow configuration, not the
+# per-node-type launch picker (enricher_service excludes it from
+# launch lists). The catalog documents the exclusion per entry
+# instead of silently dropping the enricher (the 115-vs-116 gap).
+LAUNCH_EXCLUDED_ENRICHERS: Dict[str, str] = {
+    "n8n_connector": (
+        "Any-input webhook connector: launched via an "
+        "investigator-configured n8n workflow (webhook_url param), "
+        "not from the per-node launch picker; excluded from "
+        "per-node launch lists, included in the catalog with "
+        "guidance."
+    ),
+}
+
 _TERMINAL_STATUSES = (
     EnrichmentJobStatus.SUCCEEDED,
     EnrichmentJobStatus.INCOMPLETE,
@@ -173,6 +190,14 @@ class EnricherCatalogService(BaseService):
     def build_catalog(self, user_id: UUID, enricher_registry) -> List[Dict[str, Any]]:
         """Build the full catalog for one user.
 
+        Every registered enricher appears — including
+        ``n8n_connector``, which per-node launch lists exclude
+        (see :data:`LAUNCH_EXCLUDED_ENRICHERS`). Catalog inclusion
+        is about discoverability and guidance; launchability is
+        carried per entry (``launchable`` /
+        ``launch_exclusion_reason``) so the registry count and
+        the catalog count always agree.
+
         Args:
             user_id: User whose vault keys and job visibility
                 scope the key-status and stats fields.
@@ -186,7 +211,7 @@ class EnricherCatalogService(BaseService):
         stats = self._run_stats(user_id)
         inherited = self._inherited_custom_types(user_id)
         entries: List[Dict[str, Any]] = []
-        for meta in enricher_registry.list(exclude=["n8n_connector"]):
+        for meta in enricher_registry.list():
             entries.append(
                 self._registry_entry(meta, vault_key_names, stats, inherited)
             )
@@ -194,6 +219,31 @@ class EnricherCatalogService(BaseService):
             entries.append(self._template_entry(template, stats))
         entries.sort(key=lambda e: e["name"])
         return entries
+
+    def catalog_metadata(self, enricher_registry) -> Dict[str, Any]:
+        """Catalog coverage metadata (registry vs catalog counts).
+
+        Args:
+            enricher_registry: The ENRICHER_REGISTRY singleton.
+
+        Returns:
+            Dict with ``registry_total`` (registered enrichers),
+            ``catalog_total`` (registry entries in the catalog —
+            always equal to ``registry_total``; templates are
+            per-user additions on top), ``guidance_total``
+            (curated guidance entries), and ``launch_excluded``
+            (name → reason for enrichers excluded from per-node
+            launch lists but present in the catalog).
+        """
+        from .enricher_guidance import GUIDANCE
+
+        registry_names = [m["name"] for m in enricher_registry.list()]
+        return {
+            "registry_total": len(registry_names),
+            "catalog_total": len(registry_names),
+            "guidance_total": len(GUIDANCE),
+            "launch_excluded": dict(LAUNCH_EXCLUDED_ENRICHERS),
+        }
 
     def get_detail(
         self, name: str, user_id: UUID, enricher_registry
@@ -265,6 +315,9 @@ class EnricherCatalogService(BaseService):
             "key_status": self._key_status(required_keys),
             "inherited_custom_types": inherited_types,
             "stats": stats.get(name, self._empty_stats()),
+            "catalog_included": True,
+            "launchable": name not in LAUNCH_EXCLUDED_ENRICHERS,
+            "launch_exclusion_reason": LAUNCH_EXCLUDED_ENRICHERS.get(name),
         }
 
     def _template_entry(
@@ -320,6 +373,9 @@ class EnricherCatalogService(BaseService):
             "required_keys": [],
             "key_status": "no_key_needed",
             "stats": stats.get(template.name, self._empty_stats()),
+            "catalog_included": True,
+            "launchable": True,
+            "launch_exclusion_reason": None,
         }
 
     def _required_keys(

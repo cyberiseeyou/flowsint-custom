@@ -159,30 +159,209 @@ def _stamp_input_fingerprint(session, job, sketch_id, before, edges_before):
     })
 
 
+def _evidence_outcome(outcome, enricher_payload, after,
+                      created_ids, changed_ids, scan_id=None):
+    """Merge job outcome + enricher capture + graph stamps.
+
+    The enricher's captured evidence (``_evidence_payload``)
+    wins scalar fields; graph stamps from created/changed nodes
+    (source_url, identity_verification, collected_at) fill what
+    the enricher did not record explicitly. Fail-soft: a merge
+    failure degrades to a plain dict update, never blocks
+    evidence creation.
+    """
+    try:
+        from ..core.services.evidence_service import (
+            combine_run_outcomes,
+            extract_graph_outcome,
+        )
+
+        graph_fragment = extract_graph_outcome(
+            after or {}, list(created_ids or []), list(changed_ids or [])
+        )
+        merged = combine_run_outcomes(
+            outcome if isinstance(outcome, dict) else {},
+            graph_fragment,
+            enricher_payload if isinstance(enricher_payload, dict) else {},
+        )
+    except Exception:
+        merged = {}
+        for fragment in (outcome, enricher_payload):
+            if isinstance(fragment, dict):
+                for key, value in fragment.items():
+                    if value not in (None, "", []):
+                        merged[key] = value
+    if scan_id:
+        merged.setdefault("scan_id", str(scan_id))
+    return merged
+
+
+def _create_run_evidence(session, sketch_id, owner_id, job,
+                         enricher_name, status, records_returned,
+                         created_ids, changed_ids, evidence_outcome):
+    """Write the run's automatic evidence record (fail-soft).
+
+    Returns the record, or None when evidence creation failed —
+    evidence bookkeeping must never fail the enrichment itself,
+    but the failure is logged loudly.
+    """
+    try:
+        return create_evidence_service(session).create_run_evidence(
+            uuid.UUID(sketch_id),
+            job.id,
+            enricher_name,
+            list(job.target_labels or []),
+            list(job.target_node_uuids or []),
+            created_node_uuids=list(created_ids or []),
+            changed_node_uuids=list(changed_ids or []),
+            records_returned=records_returned,
+            status=status,
+            outcome=evidence_outcome,
+            created_by=uuid.UUID(owner_id) if owner_id else None,
+        )
+    except Exception as exc:
+        Logger.error(
+            sketch_id, {"message": f"Run evidence creation failed: {exc}"}
+        )
+        return None
+
+
+def _record_failure_evidence(session, task_id, sketch_id, owner_id,
+                             enricher_name, error, before,
+                             edge_map_before, enricher_payload=None,
+                             scan_id=None):
+    """Close a crashed run: failed job + delta + attempt evidence.
+
+    Partial graph writes before the failure still count for
+    lineage, and the attempt evidence records the error plus
+    the sources tried (from the enricher capture and graph
+    stamps) so a crash is distinguishable from a no-findings
+    run. Best-effort throughout; returns the failed job.
+    """
+    try:
+        job_service = create_enrichment_job_service(session)
+        failed_job = job_service.mark_failed(task_id, error)
+        if failed_job is None or not sketch_id:
+            return failed_job
+        after, _na, _ea, edge_map_after = _graph_snapshot(sketch_id)
+        created_ids = sorted(set(after) - set(before or {}))
+        changed_ids = sorted(
+            u for u in after
+            if u in (before or {}) and after[u] != (before or {})[u]
+        )
+        try:
+            job_service.merge_outcome(failed_job.id, {
+                "graph_delta": {
+                    "created_node_ids": created_ids,
+                    "created_edge_ids": sorted(
+                        set(edge_map_after) - set(edge_map_before or {})
+                    ),
+                    "changed_node_ids": changed_ids,
+                },
+            })
+        except Exception:
+            pass
+        evidence_outcome = _evidence_outcome(
+            {"status": "failed", "error": error},
+            enricher_payload,
+            after,
+            created_ids,
+            changed_ids,
+            scan_id=scan_id,
+        )
+        evidence = _create_run_evidence(
+            session, sketch_id, owner_id, failed_job, enricher_name,
+            "failed", None, created_ids, changed_ids, evidence_outcome,
+        )
+        try:
+            create_observation_service(session).record_graph_diff(
+                uuid.UUID(sketch_id),
+                before or {},
+                after,
+                enrichment_job_id=failed_job.id,
+                evidence_id=evidence.id if evidence else None,
+            )
+        except Exception:
+            pass
+        return failed_job
+    except Exception:
+        return None
+
+
+def _record_cancelled_attempt(session, task_id, sketch_id, owner_id,
+                              enricher_name, scan_id=None):
+    """Record attempt evidence for a job cancelled before it ran."""
+    try:
+        from ..core.repositories import EnrichmentJobRepository
+
+        job = EnrichmentJobRepository(session).get_by_celery_task(task_id)
+        if job is None or not sketch_id:
+            return
+        _create_run_evidence(
+            session, sketch_id, owner_id, job, enricher_name,
+            "cancelled", 0, [], [],
+            {
+                "reason": "Cancelled by investigator before execution",
+                "sources_checked": [],
+                "sources_unchecked": [],
+                "scan_id": str(scan_id) if scan_id else None,
+            },
+        )
+    except Exception as exc:
+        Logger.error(
+            sketch_id,
+            {"message": f"Cancelled-attempt evidence failed: {exc}"},
+        )
+
+
 def _finalize_job(session, task_id: str, sketch_id, owner_id,
                   enricher_name: str, results, before, counts_before,
-                  outcome=None, edges_before=None):
-    """Record job outcome, observations, and retrieval evidence.
+                  outcome=None, edges_before=None,
+                  enricher_payload=None, scan_id=None):
+    """Record job outcome, observations, and run evidence.
 
     An enricher may set ``_job_outcome`` to a dict with
     ``status == "incomplete"`` when it ran cleanly but could not
     check every applicable source (prerequisite enrichers still
-    needed). Incomplete jobs close via ``mark_incomplete`` instead
-    of ``mark_succeeded``; graph-diff observations and retrieval
-    evidence are recorded identically either way, because partial
-    writes still count.
+    needed), or ``status == "failed"`` when ``execute()`` caught
+    a crash. Incomplete jobs close via ``mark_incomplete``,
+    failed jobs via ``mark_failed`` (investigator-retryable);
+    anything else closes via ``mark_succeeded``.
+
+    Run evidence is written for EVERY terminal outcome —
+    including no-match runs that changed nothing — linking the
+    targets, the nodes the run created, and the nodes it
+    updated, with the source URLs, gate scorecard, and sources
+    checked/unchecked the run captured.
 
     After recording, automatic follow-ups run (best-effort):
     under the no-rerun rule (Track H1) an incomplete job
     launches nothing — its suggested prerequisites surface as
     next steps and the pair stays settled — and the job's graph
     delta gets an AI review (duplicate checks on new people,
-    assumptions, recommended next tools).
+    assumptions, recommended next tools). Failed jobs launch
+    no follow-ups.
     """
     job_service = create_enrichment_job_service(session)
     after, nodes_after, edges_after, edge_map_after = _graph_snapshot(sketch_id)
     records_returned = len(results) if isinstance(results, list) else None
-    if isinstance(outcome, dict) and outcome.get("status") == "incomplete":
+    created_ids = sorted(set(after) - set(before or {}))
+    created_edge_ids = sorted(set(edge_map_after) - set(edges_before or {}))
+    changed_ids = sorted(
+        u for u in after
+        if u in (before or {}) and after[u] != (before or {})[u]
+    )
+    outcome_status = (
+        outcome.get("status") if isinstance(outcome, dict) else None
+    )
+    if outcome_status == "failed":
+        error_text = str(
+            outcome.get("error")
+            or outcome.get("reason")
+            or f"enricher {enricher_name} failed"
+        )
+        job = job_service.mark_failed(task_id, error_text)
+    elif outcome_status == "incomplete":
         job = job_service.mark_incomplete(
             task_id,
             outcome,
@@ -197,6 +376,21 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
             nodes_after=nodes_after,
             edges_after=edges_after,
         )
+        # Direct-fetch audit (Track I1): a succeeded outcome
+        # carrying direct_fetch keys merges them onto the job so
+        # the run records direct_fetch=true + url.
+        if job is not None and isinstance(outcome, dict) and outcome.get("direct_fetch"):
+            try:
+                job_service.merge_outcome(job.id, {
+                    "direct_fetch": True,
+                    "direct_url": outcome.get("direct_url"),
+                    "direct_fetch_events": outcome.get("direct_fetch_events") or [],
+                })
+            except Exception as exc:
+                Logger.error(
+                    sketch_id,
+                    {"message": f"Direct-fetch outcome merge failed: {exc}"},
+                )
     if job is None or not sketch_id:
         return
     # Record the exact graph delta (created node/edge ids) so
@@ -205,14 +399,9 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
     try:
         job_service.merge_outcome(job.id, {
             "graph_delta": {
-                "created_node_ids": sorted(set(after) - set(before or {})),
-                "created_edge_ids": sorted(
-                    set(edge_map_after) - set(edges_before or {})
-                ),
-                "changed_node_ids": sorted(
-                    u for u in after
-                    if u in (before or {}) and after[u] != (before or {})[u]
-                ),
+                "created_node_ids": created_ids,
+                "created_edge_ids": created_edge_ids,
+                "changed_node_ids": changed_ids,
             },
         })
     except Exception as exc:
@@ -231,18 +420,16 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
             sketch_id, {"message": f"Input fingerprint failed: {exc}"}
         )
     sketch_uuid = uuid.UUID(sketch_id)
-    evidence = None
-    graph_changed = after != before
-    if graph_changed:
-        evidence = create_evidence_service(session).create_retrieval_record(
-            sketch_uuid,
-            job.id,
-            enricher_name,
-            list(job.target_labels or []),
-            list(job.target_node_uuids or []),
-            records_returned=records_returned,
-            created_by=uuid.UUID(owner_id) if owner_id else None,
-        )
+    job_status = str(getattr(job.status, "value", job.status) or "")
+    evidence_outcome = _evidence_outcome(
+        outcome, enricher_payload, after, created_ids, changed_ids,
+        scan_id=scan_id,
+    )
+    evidence = _create_run_evidence(
+        session, sketch_id, owner_id, job, enricher_name,
+        job_status or "succeeded", records_returned,
+        created_ids, changed_ids, evidence_outcome,
+    )
     create_observation_service(session).record_graph_diff(
         sketch_uuid,
         before,
@@ -254,7 +441,11 @@ def _finalize_job(session, task_id: str, sketch_id, owner_id,
     # Investigator stop controls: a cancelled job (or a sketch-wide
     # stop) still records its provenance above — data already
     # collected counts — but launches no follow-up work.
-    job_status = str(getattr(job.status, "value", job.status) or "")
+    if job_status == EnrichmentJobStatus.FAILED.value:
+        # Attempt evidence + delta are recorded above; a crashed
+        # run launches no AI review or prerequisite work. The
+        # pair is settled and investigator-retryable.
+        return
     if job_status == EnrichmentJobStatus.CANCELLED.value:
         record_activity(
             sketch_id,
@@ -321,6 +512,10 @@ def run_enricher(
     owner_id: Optional[str] = None,
 ):
     session = SessionLocal()
+    before: dict = {}
+    edge_map_before: dict = {}
+    enricher = None
+    scan_id = None
 
     try:
         scan_id = uuid.UUID(self.request.id)
@@ -340,6 +535,10 @@ def run_enricher(
             scan.status = EventLevel.FAILED
             scan.error = "Cancelled by investigator before execution"
             session.commit()
+            _record_cancelled_attempt(
+                session, self.request.id, sketch_id, owner_id,
+                enricher_name, scan_id=scan_id,
+            )
             return {"result": "cancelled"}
         create_enrichment_job_service(session).mark_running(
             self.request.id, nodes_before=nodes_before, edges_before=edges_before
@@ -399,7 +598,15 @@ def run_enricher(
         # The preprocess method in Enricher will handle these already-parsed objects
         results = asyncio.run(enricher.execute(values=serialized_objects))
 
-        scan.status = EventLevel.COMPLETED
+        outcome = getattr(enricher, "_job_outcome", None)
+        if isinstance(outcome, dict) and outcome.get("status") == "failed":
+            # execute() caught a crash: the scan failed too, and
+            # _finalize_job closes the job FAILED with attempt
+            # evidence (never a silent succeeded close).
+            scan.status = EventLevel.FAILED
+            scan.error = str(outcome.get("error") or "Enricher failed")
+        else:
+            scan.status = EventLevel.COMPLETED
         scan.details = to_json_serializable(results)
         session.commit()
 
@@ -407,8 +614,10 @@ def run_enricher(
             _finalize_job(
                 session, self.request.id, sketch_id, owner_id,
                 enricher_name, results, before, (nodes_before, edges_before),
-                outcome=getattr(enricher, "_job_outcome", None),
+                outcome=outcome,
                 edges_before=edge_map_before,
+                enricher_payload=getattr(enricher, "_evidence_payload", None),
+                scan_id=scan_id,
             )
         except Exception as exc:
             Logger.error(
@@ -428,27 +637,17 @@ def run_enricher(
             scan.error = error_logs
             session.commit()
 
-        try:
-            job_service = create_enrichment_job_service(session)
-            failed_job = job_service.mark_failed(self.request.id, error_logs)
-            # Partial writes before the failure still count for
-            # lineage: record whatever delta the run produced.
-            if failed_job is not None and sketch_id:
-                after, _na, _ea, edge_map_after = _graph_snapshot(sketch_id)
-                job_service.merge_outcome(failed_job.id, {
-                    "graph_delta": {
-                        "created_node_ids": sorted(set(after) - set(before)),
-                        "created_edge_ids": sorted(
-                            set(edge_map_after) - set(edge_map_before)
-                        ),
-                        "changed_node_ids": sorted(
-                            u for u in after
-                            if u in before and after[u] != before[u]
-                        ),
-                    },
-                })
-        except Exception:
-            pass
+        # Failed job + partial delta + attempt evidence (error
+        # and sources tried), so the crash stays traceable.
+        _record_failure_evidence(
+            session, self.request.id, sketch_id, owner_id,
+            enricher_name, error_logs, before, edge_map_before,
+            enricher_payload=(
+                getattr(enricher, "_evidence_payload", None)
+                if enricher is not None else None
+            ),
+            scan_id=scan_id,
+        )
 
         self.update_state(state=states.FAILURE)
         raise ex
@@ -467,6 +666,10 @@ def run_template_enricher(
 ):
     """Run an enricher defined by a YAML template stored in the database."""
     session = SessionLocal()
+    before: dict = {}
+    edge_map_before: dict = {}
+    enricher = None
+    scan_id = None
 
     try:
         scan_id = uuid.UUID(self.request.id)
@@ -484,6 +687,10 @@ def run_template_enricher(
             scan.status = EventLevel.FAILED
             scan.error = "Cancelled by investigator before execution"
             session.commit()
+            _record_cancelled_attempt(
+                session, self.request.id, sketch_id, owner_id,
+                template_name, scan_id=scan_id,
+            )
             return {"result": "cancelled"}
         create_enrichment_job_service(session).mark_running(
             self.request.id, nodes_before=nodes_before, edges_before=edges_before
@@ -519,7 +726,12 @@ def run_template_enricher(
 
         results = asyncio.run(enricher.execute(values=serialized_objects))
 
-        scan.status = EventLevel.COMPLETED
+        outcome = getattr(enricher, "_job_outcome", None)
+        if isinstance(outcome, dict) and outcome.get("status") == "failed":
+            scan.status = EventLevel.FAILED
+            scan.error = str(outcome.get("error") or "Enricher failed")
+        else:
+            scan.status = EventLevel.COMPLETED
         scan.details = to_json_serializable(results)
         session.commit()
 
@@ -527,8 +739,10 @@ def run_template_enricher(
             _finalize_job(
                 session, self.request.id, sketch_id, owner_id,
                 template_name, results, before, (nodes_before, edges_before),
-                outcome=getattr(enricher, "_job_outcome", None),
+                outcome=outcome,
                 edges_before=edge_map_before,
+                enricher_payload=getattr(enricher, "_evidence_payload", None),
+                scan_id=scan_id,
             )
         except Exception as exc:
             Logger.error(
@@ -552,12 +766,17 @@ def run_template_enricher(
             scan.error = error_logs
             session.commit()
 
-        try:
-            create_enrichment_job_service(session).mark_failed(
-                self.request.id, error_logs
-            )
-        except Exception:
-            pass
+        # Same failure bookkeeping as registry enrichers: delta
+        # plus attempt evidence, not a bare failed flag.
+        _record_failure_evidence(
+            session, self.request.id, sketch_id, owner_id,
+            template_name, error_logs, before, edge_map_before,
+            enricher_payload=(
+                getattr(enricher, "_evidence_payload", None)
+                if enricher is not None else None
+            ),
+            scan_id=scan_id,
+        )
 
         self.update_state(state=states.FAILURE)
         raise ex

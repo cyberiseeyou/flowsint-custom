@@ -997,7 +997,13 @@ def build_graph_summary(
     if pending_bits:
         lines.append("Pending review: " + "; ".join(pending_bits) + ".")
     if steps:
-        lines.append("Top next steps (call get_next_steps for the full list):")
+        lines.append(
+            "Advisory next steps from the review engine (call "
+            "get_next_steps for the full list). These are input to "
+            "your own gap analysis, not an order: select tools by "
+            "guidance fit to the investigator's goal and the data "
+            "above, and depart from any step with a stated reason:"
+        )
         for index, step in enumerate(steps[:5], start=1):
             title = (
                 step.get("title")
@@ -1012,6 +1018,76 @@ def build_graph_summary(
     if len(summary) > GRAPH_SUMMARY_MAX_CHARS:
         summary = summary[:GRAPH_SUMMARY_MAX_CHARS] + "\n... (summary truncated)"
     return summary
+
+
+
+def annotate_advisory_steps(
+    steps: List[Dict[str, Any]],
+    executed: List[Dict[str, Any]],
+    guidance_by_name: Dict[str, Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Annotate advisory next steps for guidance-based selection.
+
+    Pure filtering/annotation over review-engine steps so the
+    assistant selects from current data instead of executing a
+    list mechanically:
+
+    - launch steps whose (enricher, target) pair is settled in
+      the run ledger move to the settled list — settled pairs
+      are absolute and never actionable;
+    - surviving launch steps carry their enricher's guidance
+      purpose + first when_to_use scenario so fit can be judged
+      against the investigator's goal and the node's gaps
+      without another round trip (full guidance stays available
+      via ``get_enricher_guidance``);
+    - non-launch steps (reviews, retries) pass through with
+      ``advisory: True``.
+
+    Args:
+        steps: Compact step dicts (enricher/node_uuid keys for
+            launch steps).
+        executed: ``executed_summary`` rows (enricher +
+            target_uuid).
+        guidance_by_name: Enricher name → guidance dict (or
+            compact index entry with purpose).
+
+    Returns:
+        ``(actionable, settled)`` step lists.
+    """
+    settled_pairs = {
+        (str(row.get("enricher") or ""), str(row.get("target_uuid") or ""))
+        for row in executed or []
+    }
+    actionable: List[Dict[str, Any]] = []
+    settled: List[Dict[str, Any]] = []
+    for step in steps or []:
+        entry = dict(step)
+        entry["advisory"] = True
+        enricher = str(step.get("enricher") or "")
+        target_uuid = str(step.get("node_uuid") or "")
+        if enricher and (enricher, target_uuid) in settled_pairs:
+            entry["settled"] = True
+            entry["settled_reason"] = (
+                "pair already executed (run ledger); settled pairs "
+                "are absolute — never re-run"
+            )
+            settled.append(entry)
+            continue
+        entry["settled"] = False
+        if enricher:
+            guidance = guidance_by_name.get(enricher) or {}
+            if guidance.get("purpose"):
+                entry["guidance_purpose"] = guidance["purpose"]
+            when = guidance.get("when_to_use") or []
+            if when:
+                entry["guidance_when_to_use"] = when[0]
+            entry["selection_hint"] = (
+                "weigh guidance_purpose/when_to_use against the "
+                "goal and the node's current gaps; run only if "
+                "it fits, otherwise depart with a stated reason"
+            )
+        actionable.append(entry)
+    return actionable, settled
 
 
 CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -1175,8 +1251,10 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "verification gate checks candidates against these "
                 "anchors, and facts left only in notes cannot "
                 "prevent a wrong-person match. "
-                "Returns the new node_id and suggested people-search "
-                "enrichers to run next with run_enrichers. If a person "
+                "Returns the new node_id and candidate enrichers to "
+                "evaluate against the seed anchors and goal via "
+                "get_enricher_guidance before running any of them. "
+                "If a person "
                 "with the same name already exists, that node is "
                 "returned instead of creating a duplicate."
             ),
@@ -1510,6 +1588,51 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "list_merge_candidates",
+            "description": (
+                "List pending merge candidates in the active sketch "
+                "with their evidence (matching/conflicting "
+                "identifiers, marriage-license links, confidence). "
+                "Use this before deciding a merge, and whenever the "
+                "user asks what duplicates await approval."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "decide_merge_candidate",
+            "description": (
+                "Approve or reject one pending merge candidate by "
+                "id (from list_merge_candidates). ONLY call this "
+                "when the investigator has explicitly approved or "
+                "rejected that specific merge in this conversation "
+                "— never decide on your own judgment. Approval "
+                "executes the merge immediately (properties, "
+                "relationships, and observations transfer; the "
+                "duplicate node is soft-deleted with a snapshot). "
+                "Returns the execution outcome."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "candidate_id": {
+                        "type": "string",
+                        "description": "Merge candidate id from list_merge_candidates",
+                    },
+                    "approve": {
+                        "type": "boolean",
+                        "description": "True to approve and execute, False to reject",
+                    },
+                },
+                "required": ["candidate_id", "approve"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "geocode_all_addresses",
             "description": (
                 "Sketch-wide: launch geocoding for every Location "
@@ -1536,6 +1659,58 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "missing coordinates are geocoded first. Returns "
                 "launched/skipped counts; jobs run in the "
                 "background."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "dedup_partials",
+            "description": (
+                "Sketch-wide partial-data reconciliation: fuller "
+                "addresses/phones/emails absorb masked or duplicate "
+                "lesser forms as evidence (a partial address like "
+                "'1501 xxx xxx' matching a known '1501 5th Ave' "
+                "becomes evidence on the full address, never a "
+                "second node), completable partials are completed, "
+                "and affected people's properties are resynced. "
+                "Ambiguous partials (consistent with two different "
+                "fulls) are reported, never guessed. Person merges "
+                "are NOT performed — use resolve_all_merges for "
+                "people. Defaults to a dry run that only reports "
+                "the plan; pass dry_run=false to apply (lesser "
+                "nodes are soft-deleted with evidence retained)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": (
+                            "True (default) reports the plan without "
+                            "writing; false applies it"
+                        ),
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resync_properties",
+            "description": (
+                "Recompute every person's derived properties from "
+                "the graph: current address (latest residence "
+                "period), past addresses, phones, emails, "
+                "usernames, and name variants from linked nodes "
+                "and observations. Investigator-seeded identity "
+                "values are never overwritten — disagreements "
+                "surface as seed conflicts. Use when node "
+                "properties look stale next to the graph. No "
+                "nodes are merged or deleted."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -1759,14 +1934,21 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "get_next_steps",
             "description": (
-                "Get evidence-backed, ACTIONABLE next steps for this "
-                "sketch: unenriched subjects, failed jobs, pending "
-                "merge candidates, contradictions, promotable leads, "
-                "and missing identifiers. Steps with an enricher and "
-                "node_id (launch_enricher actions) can be executed "
-                "directly with run_enricher or run_enrichers — do "
-                "that when the user's goal calls for it instead of "
-                "only reporting the step. Read-only itself."
+                "Get the review engine's advisory next steps for "
+                "this sketch: unenriched subjects, failed jobs, "
+                "pending merge candidates, contradictions, "
+                "promotable leads, and missing identifiers. "
+                "Advisory input, not an order: weigh each step "
+                "against the investigator's goal, the current "
+                "graph data, and the enricher's guidance "
+                "(get_enricher_guidance); run the steps that fit "
+                "your gap analysis with run_enricher/"
+                "run_enrichers, depart from the rest with a "
+                "stated reason, and never run a step merely "
+                "because it is listed. Steps carry guidance "
+                "purpose annotations and settled pairs are "
+                "filtered out (see settled_steps). Read-only "
+                "itself."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -1776,10 +1958,10 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "suggest_next_steps",
             "description": (
-                "Alias of get_next_steps: evidence-backed, actionable "
-                "next steps. Steps with an enricher and node_id can "
-                "be executed directly with run_enricher or "
-                "run_enrichers. Read-only itself."
+                "Alias of get_next_steps: advisory next steps to "
+                "weigh against the goal, current graph data, and "
+                "enricher guidance — not a run list. Read-only "
+                "itself."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -2295,9 +2477,13 @@ class ChatToolExecutor:
             base += (
                 " The sketch is EMPTY. To begin the investigation, call "
                 "create_primary_subject with the subject's name and any "
-                "residence the user stated, then run the suggested "
-                "people-search enrichers on the returned node_id and "
-                "follow get_next_steps. You CAN create nodes — never "
+                "residence the user stated, then select the first "
+                "enrichers from the seed data just recorded: read the "
+                "seed anchors, list enrichers for the subject's node "
+                "type, compare guidance against the goal and the "
+                "anchors, and run the best-fitting tools with a stated "
+                "rationale (advisory next steps may inform, never "
+                "dictate, that choice). You CAN create nodes — never "
                 "tell the user a node must exist before you can act."
             )
         if graph is None:
@@ -2863,7 +3049,13 @@ class ChatToolExecutor:
         return None
 
     def _suggested_people_search(self) -> List[str]:
-        """People-search enrichers present in the catalog (trio fallback)."""
+        """Candidate people-search enrichers present in the catalog.
+
+        Candidates to evaluate against the seed anchors and the
+        investigator's goal via guidance — not a run list. The
+        assistant selects from current data; this only names the
+        verification-gated people-search family when present.
+        """
         catalog = {e.get("name") for e in self._enricher_catalog}
         picked = [n for n in self._PEOPLE_SEARCH_ENRICHERS if n in catalog]
         return picked or list(self._PEOPLE_SEARCH_ENRICHERS)
@@ -3057,10 +3249,14 @@ class ChatToolExecutor:
                 "enrichment_allowed": role_result["enrichment_allowed"],
                 "anchors_set": sorted(anchor_update.keys()),
                 "suggested_enrichers": suggested,
+                "candidate_enrichers": suggested,
                 "note": (
                     "Existing person node reused and designated "
-                    "primary_subject; no duplicate created. Run the "
-                    "suggested enrichers on node_id next."
+                    "primary_subject; no duplicate created. "
+                    "candidate_enrichers names tools to evaluate "
+                    "against this node's current data and the "
+                    "goal via get_enricher_guidance — select by "
+                    "guidance fit, do not run the list wholesale."
                 ),
             }
         created = self._add_graph_node("individual", name, props)
@@ -3077,10 +3273,15 @@ class ChatToolExecutor:
             "enrichment_allowed": role_result["enrichment_allowed"],
             "properties_set": sorted(props.keys()),
             "suggested_enrichers": suggested,
+            "candidate_enrichers": suggested,
             "next_action": (
-                "Run the suggested people-search enrichers on node_id "
-                "with run_enrichers, then call get_next_steps and "
-                "follow them."
+                "Select the first enrichers from the seed data: "
+                "read the anchors just set, compare candidate "
+                "guidance (get_enricher_guidance) against the "
+                "goal and the gaps in the seed, run the "
+                "best-fitting tools, and state the rationale. "
+                "get_next_steps is advisory input to that "
+                "choice, not a run list."
             ),
         }
 
@@ -3446,7 +3647,10 @@ class ChatToolExecutor:
         sketch_id = self._require_sketch()
         if node_id and not self._find_node(node_id):
             raise ValueError(f"node {node_id} not found in the active sketch")
-        body = {"sketch_id": sketch_id, "use_llm": True}
+        # Review-first, explicitly: this tool proposes
+        # candidates; execution happens only through an
+        # investigator-approved decide_merge_candidate.
+        body = {"sketch_id": sketch_id, "use_llm": True, "propose_only": True}
         if node_id:
             body["node_id"] = node_id
         host_token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
@@ -3470,6 +3674,28 @@ class ChatToolExecutor:
             raise ValueError(f"merge service unreachable: {exc.reason}")
         if isinstance(result, dict) and result.get("status") == "error":
             raise ValueError(f"merge failed: {result.get('error')}")
+        if isinstance(result, dict):
+            flagged = result.get("flagged") or []
+            return {
+                "status": result.get("status"),
+                "reviewed": result.get("reviewed"),
+                "candidates": [
+                    {
+                        "candidate_id": f.get("candidate_id"),
+                        "a_label": f.get("a_label"),
+                        "b_label": f.get("b_label"),
+                        "confidence": f.get("confidence"),
+                        "reasons": f.get("reasons"),
+                    }
+                    for f in flagged
+                ],
+                "warnings": result.get("warnings") or [],
+                "note": (
+                    "Candidates await investigator approval "
+                    "(list_merge_candidates / decide_merge_candidate "
+                    "or the Review tab); no nodes were merged."
+                ),
+            }
         return result
 
     def _commands_service(self):
@@ -3496,6 +3722,90 @@ class ChatToolExecutor:
         )
         return summary
 
+    def list_merge_candidates(self) -> Dict[str, Any]:
+        """Pending merge candidates with evidence for this sketch."""
+        sketch_id = self._require_sketch()
+        from flowsint_core.core.enums import MergeCandidateStatus
+        from flowsint_core.core.services import (
+            create_merge_candidate_service,
+        )
+
+        candidates = create_merge_candidate_service(self._db).list_for_sketch(
+            UUID(sketch_id), self._user_id,
+            status=MergeCandidateStatus.PROPOSED,
+        )
+        return {
+            "count": len(candidates),
+            "candidates": [
+                {
+                    "candidate_id": str(c.id),
+                    "a_label": c.node_a_label,
+                    "b_label": c.node_b_label,
+                    "confidence": c.confidence,
+                    "matching_identifiers": c.matching_identifiers,
+                    "conflicting_identifiers": c.conflicting_identifiers,
+                    "reasons": c.reasons,
+                    "decision_source": c.decision_source,
+                }
+                for c in candidates
+            ],
+        }
+
+    def decide_merge_candidate(
+        self, candidate_id: str, approve: bool
+    ) -> Dict[str, Any]:
+        """Apply the investigator's merge decision; execute on approval.
+
+        The assistant calls this only on the investigator's
+        explicit instruction for that candidate. Approval runs
+        core merge execution and records the outcome (including
+        partial failures) on the candidate.
+        """
+        self._require_sketch()
+        from flowsint_core.core.enums import AuditActorType
+        from flowsint_core.core.services import (
+            create_merge_candidate_service,
+            create_merge_execution_service,
+        )
+
+        service = create_merge_candidate_service(self._db)
+        candidate = service.decide(
+            UUID(candidate_id), bool(approve), self._user_id,
+            actor_type=AuditActorType.AI_ASSISTANT,
+        )
+        if not approve:
+            return {
+                "status": "rejected",
+                "candidate_id": str(candidate.id),
+                "a_label": candidate.node_a_label,
+                "b_label": candidate.node_b_label,
+            }
+        result = create_merge_execution_service(
+            self._db
+        ).execute_candidate_merge(
+            candidate.sketch_id,
+            candidate.node_a_uuid,
+            candidate.node_b_uuid,
+            self._user_id,
+            actor_type=AuditActorType.AI_ASSISTANT,
+        )
+        candidate = service.record_execution(
+            candidate.id, result, actor_id=self._user_id
+        )
+        return {
+            "status": result.get("status"),
+            "candidate_id": str(candidate.id),
+            "candidate_status": str(
+                getattr(candidate.status, "value", candidate.status)
+            ),
+            "canonical_uuid": result.get("canonical_uuid"),
+            "duplicate_uuid": result.get("duplicate_uuid"),
+            "edges_moved": result.get("edges_moved"),
+            "edges_merged": result.get("edges_merged"),
+            "observations_moved": result.get("observations_moved"),
+            "warnings": result.get("warnings") or [],
+        }
+
     def geocode_all_addresses(self) -> Dict[str, Any]:
         """Geocode every address missing coordinates.
 
@@ -3515,6 +3825,41 @@ class ChatToolExecutor:
         """
         sketch_id = self._require_sketch()
         return self._commands_service().imagery_all(
+            UUID(sketch_id), self._user_id
+        )
+
+    def dedup_partials(self, dry_run: bool = True) -> Dict[str, Any]:
+        """Reconcile partial data sketch-wide (dry-run by default).
+
+        Args:
+            dry_run: True reports the plan only; False applies it.
+
+        Returns:
+            The command summary (actions by kind, ambiguous
+            partials, property-sync totals).
+        """
+        sketch_id = self._require_sketch()
+        summary = self._commands_service().dedup_partials(
+            UUID(sketch_id), self._user_id, dry_run=bool(dry_run)
+        )
+        if dry_run:
+            summary["note"] = (
+                "Dry run: nothing was written. Call again with "
+                "dry_run=false to apply; lesser nodes are "
+                "soft-deleted with their evidence retained on "
+                "the fuller node."
+            )
+        return summary
+
+    def resync_properties(self) -> Dict[str, Any]:
+        """Recompute person properties from the graph.
+
+        Returns:
+            The command summary (people checked/changed,
+            seed conflicts, per-person changed fields).
+        """
+        sketch_id = self._require_sketch()
+        return self._commands_service().resync_properties(
             UUID(sketch_id), self._user_id
         )
 
@@ -4159,14 +4504,17 @@ class ChatToolExecutor:
         }
 
     def get_next_steps(self) -> Dict[str, Any]:
-        """Actionable next steps from the review service.
+        """Advisory next steps from the review service.
 
-        Steps carry id/kind/title/detail/priority plus, for
-        launch_enricher actions, the enricher and node_id needed to
-        execute them with run_enricher/run_enrichers. The full step
-        list can exceed the tool-result size cap (40 steps), so this
-        returns the top 12 by priority in compact form — enough for
-        the model to act — with the total count.
+        Steps are input to the assistant's own selection from
+        current graph data, not a run list. Launch steps carry
+        id/kind/title/detail/priority plus the enricher and
+        node_id needed to execute them, annotated with guidance
+        purpose; settled (already-executed) pairs are filtered
+        into ``settled_steps`` and are never actionable. The
+        full step list can exceed the tool-result size cap (40
+        steps), so this returns the top 12 by priority in
+        compact form with the total count.
         """
         sketch_id = self._require_sketch()
         steps = self._review_service().suggest_next_steps(
@@ -4198,19 +4546,52 @@ class ChatToolExecutor:
             executed = executed_summary(ledger, ledger_nodes)
         except Exception:  # noqa: BLE001 - context is best-effort
             executed = []
+        # Advisory annotation: settled launch pairs are filtered
+        # out of the actionable list (absolute no-rerun), and
+        # surviving launch steps carry guidance purpose so the
+        # assistant judges fit against current graph gaps
+        # instead of executing the list mechanically.
+        guidance_by_name: Dict[str, Dict[str, Any]] = {}
+        try:
+            from flowsint_core.core.services.enricher_guidance import (
+                guidance_for,
+            )
+
+            metas = {
+                str(m.get("name")): m for m in self._enricher_catalog
+            }
+            for step in compact:
+                name = str(step.get("enricher") or "")
+                if name and name not in guidance_by_name:
+                    guidance_by_name[name] = guidance_for(
+                        name, metas.get(name)
+                    )
+        except Exception:  # noqa: BLE001 - annotation is best-effort
+            guidance_by_name = {}
+        actionable, settled_steps = annotate_advisory_steps(
+            compact, executed, guidance_by_name
+        )
         return {
-            "next_steps": compact,
+            "next_steps": actionable,
+            "settled_steps": settled_steps,
+            "advisory": True,
             "count": len(steps),
-            "shown": len(compact),
+            "shown": len(actionable),
             "executed": executed,
             "already_run": executed,
             "note": (
-                "Top steps by priority. Execute launch_enricher actions "
-                "with run_enricher or run_enrichers. Every pair in "
-                "executed already ran and must never be called "
-                "again (no-rerun rule) — there is no force "
-                "override. retry_job steps are investigator-only "
-                "actions; never attempt them from chat."
+                "Advisory input, not an order: select tools from "
+                "the current graph data and the investigator's "
+                "goal. Weigh each step's guidance_purpose/"
+                "when_to_use against the gaps on its target "
+                "node; run steps that fit, depart from the "
+                "rest with a stated reason, and add tools your "
+                "gap analysis selects even when unlisted. "
+                "Settled pairs (settled_steps, executed) "
+                "already ran and must never be called again "
+                "(no-rerun rule) — there is no force override. "
+                "retry_job steps are investigator-only actions; "
+                "never attempt them from chat."
             ),
         }
 
@@ -5161,10 +5542,22 @@ class ChatToolExecutor:
                 result = self.merge_nodes(str(node_id) if node_id else None)
             elif name == "resolve_all_merges":
                 result = self.resolve_all_merges()
+            elif name == "list_merge_candidates":
+                result = self.list_merge_candidates()
+            elif name == "decide_merge_candidate":
+                result = self.decide_merge_candidate(
+                    str(args["candidate_id"]), bool(args.get("approve"))
+                )
             elif name == "geocode_all_addresses":
                 result = self.geocode_all_addresses()
             elif name == "capture_imagery_all":
                 result = self.capture_imagery_all()
+            elif name == "dedup_partials":
+                result = self.dedup_partials(
+                    dry_run=bool(args.get("dry_run", True))
+                )
+            elif name == "resync_properties":
+                result = self.resync_properties()
             elif name == "export_sketch":
                 result = self.export_sketch(
                     str(args["format"]) if args.get("format") else None

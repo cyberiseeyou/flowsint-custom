@@ -100,6 +100,105 @@ class GraphService:
     )
     _SEED_IDENTITY_PREFIXES = ("current_address",)
 
+
+    def _normalize_person_names(
+        self,
+        neo4j_dict: Dict[str, Any],
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Repair defective person name fields before a graph write.
+
+        Entity-creation boundary (defense in depth): a surname
+        carrying a glued middle initial (``last_name="L
+        Johnson"``) is split into middle_initial + surname,
+        the full name rebuilt, and the original form preserved
+        as an alias with a ``name_repair`` note — no matter
+        which parser produced the fields. When the node label
+        equals the defective full name, the label follows the
+        repair (labels are the dedupe key; a defective label
+        forks duplicates). Best-effort: failures leave the
+        write unchanged.
+        """
+        try:
+            node_type = str(neo4j_dict.get("nodeType") or "").lower()
+            base_type = str(
+                neo4j_dict.get("nodeProperties.custom_base_type") or ""
+            ).lower()
+            if node_type != "individual" and base_type != "individual":
+                return
+            from flowsint_core.core.services import name_normalization as _nn
+
+            props = {
+                key: neo4j_dict.get(f"nodeProperties.{key}")
+                for key in (
+                    "full_name", "first_name", "middle_name",
+                    "middle_initial", "last_name", "aliases",
+                    "name_repair",
+                )
+            }
+            if not (props.get("last_name") or props.get("full_name")):
+                return
+            repaired, repairs = _nn.normalize_person_name_fields(props)
+            if not repairs:
+                return
+            for key in (
+                "full_name", "first_name", "middle_name",
+                "middle_initial", "last_name", "aliases",
+                "name_repair",
+            ):
+                if key in repaired:
+                    neo4j_dict[f"nodeProperties.{key}"] = repaired[key]
+                    if entity is not None and hasattr(entity, key):
+                        try:
+                            setattr(entity, key, repaired[key])
+                        except Exception:
+                            pass
+            old_full = str(props.get("full_name") or "")
+            new_full = str(repaired.get("full_name") or "")
+            if (
+                new_full
+                and old_full
+                and new_full != old_full
+                and str(neo4j_dict.get("nodeLabel") or "") == old_full
+            ):
+                neo4j_dict["nodeLabel"] = new_full
+        except Exception:
+            return
+
+    def _normalize_person_name_updates(
+        self, flatten_updates: Dict[str, Any]
+    ) -> None:
+        """Repair name fields inside a flattened node update.
+
+        Only updates touching person name fields are examined;
+        the repair runs on the update's own name props (a
+        partial update carrying only ``last_name="L Johnson"``
+        still splits correctly). Best-effort.
+        """
+        try:
+            name_keys = (
+                "full_name", "first_name", "middle_name",
+                "middle_initial", "last_name", "aliases",
+                "name_repair",
+            )
+            props = {
+                key: flatten_updates.get(f"nodeProperties.{key}")
+                for key in name_keys
+                if f"nodeProperties.{key}" in flatten_updates
+            }
+            if not (props.get("last_name") or props.get("full_name")):
+                return
+            from flowsint_core.core.services import name_normalization as _nn
+
+            repaired, repairs = _nn.normalize_person_name_fields(props)
+            if not repairs:
+                return
+            for key in name_keys:
+                if key in repaired:
+                    flatten_updates[f"nodeProperties.{key}"] = repaired[key]
+        except Exception:
+            return
+
     def _protect_seed_identity(
         self,
         neo4j_dict: Dict[str, Any],
@@ -259,6 +358,64 @@ class GraphService:
             # must never fail the graph write itself.
             return
 
+    _SOURCE_URL_FLAT_KEYS = (
+        "source_url", "source_urls", "source_url_by_enricher",
+        "source_url_suspect", "source_url_suspect_url",
+        "source_url_suspect_reason", "source_url_suspect_at",
+    )
+
+    def _union_source_urls(
+        self,
+        neo4j_dict: Dict[str, Any],
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Union source-record URLs with the stored node's, pre-write.
+
+        Node writes MERGE by (type, label) with ``SET n += $props``,
+        so an incoming ``source_urls`` list would replace the
+        stored one and drop record URLs earlier enrichers
+        attached. Union them here (lists merge, by-enricher maps
+        merge, suspect flags survive) so URL provenance only
+        ever grows. Best-effort: any failure leaves the write
+        unchanged.
+        """
+        try:
+            from flowsint_core.core.source_url import union_source_url_props
+
+            node_type = neo4j_dict.get("nodeType")
+            node_label = neo4j_dict.get("nodeLabel")
+            if not node_type or not node_label:
+                return
+            lookup = getattr(
+                self._repository, "get_node_by_type_label", None
+            )
+            if lookup is None:
+                return
+            existing = lookup(node_type, node_label, self._sketch_id)
+            if not existing:
+                return
+
+            def _props_of(flat: Dict[str, Any]) -> Dict[str, Any]:
+                return {
+                    key: flat.get(f"nodeProperties.{key}")
+                    for key in self._SOURCE_URL_FLAT_KEYS
+                }
+
+            merged = union_source_url_props(
+                _props_of(existing), _props_of(neo4j_dict)
+            )
+            for key, value in merged.items():
+                neo4j_dict[f"nodeProperties.{key}"] = value
+                if entity is not None and hasattr(entity, key):
+                    try:
+                        setattr(entity, key, value)
+                    except Exception:
+                        pass
+        except Exception:
+            # URL union is provenance safety; it must never fail
+            # the graph write itself.
+            return
+
     def _after_node_write(self, element_id: Optional[str]) -> None:
         """Best-effort provenance recording after a non-batched write.
 
@@ -379,7 +536,9 @@ class GraphService:
             )
 
         neo4j_node_dict: GraphDict = GraphSerializer.graph_node_to_neo4j_dict(node_obj)
+        self._normalize_person_names(neo4j_node_dict)
         self._protect_seed_identity(neo4j_node_dict)
+        self._union_source_urls(neo4j_node_dict)
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -414,7 +573,9 @@ class GraphService:
         neo4j_node_dict: GraphDict = GraphSerializer.flowsint_type_to_neo4j_dict(
             node_obj
         )
+        self._normalize_person_names(neo4j_node_dict, entity=node_obj)
         self._protect_seed_identity(neo4j_node_dict, entity=node_obj)
+        self._union_source_urls(neo4j_node_dict, entity=node_obj)
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -512,6 +673,7 @@ class GraphService:
 
     def update_node(self, element_id: str, updates: Dict[str, Any]) -> str | None:
         flatten_updates = GraphSerializer.flatten(updates)
+        self._normalize_person_name_updates(flatten_updates)
         """Update a node by its element ID."""
         result = self._repository.update_node(
             element_id=element_id,

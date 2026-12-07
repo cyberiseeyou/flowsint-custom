@@ -204,6 +204,9 @@ class MergeCandidateStatus(str, Enum):
     EXECUTED = "executed"
     FAILED = "failed"
     PARTIAL_FAILURE = "partial_failure"
+    # Closed because a sibling merge removed one of its nodes;
+    # the pair can never execute (settled-pair carryover).
+    SUPERSEDED = "superseded"
 
 
 class AuditActorType(str, Enum):

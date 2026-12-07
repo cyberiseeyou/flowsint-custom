@@ -64,6 +64,143 @@ from .analysis_generation import (
 from .dossier_service import assemble_poi_dossier
 
 LLM_MODEL_LABEL = "qwen3.5:9b via configured provider (temperature 0.1)"
+
+# Canonical PERSON-note section order (Obsidian dossier format,
+# matched to the investigator's example dossiers). Extra sections
+# (Documents & Evidence, Organizations & Other Linked Entities)
+# interleave without breaking this relative order; append-only
+# "Update ..." sections render after Fact Index. The
+# golden-format test asserts these headings render in exactly
+# this sequence.
+CANONICAL_DOSSIER_SECTIONS = (
+    "Summary",
+    "Identity / Identifiers",
+    "Addresses",
+    "Phones",
+    "Emails",
+    "Family & Relationships",
+    "Associates",
+    "Occupation / Employment",
+    "Court Records",
+    "Public Records",
+    "Owned Assets",
+    "Social Media",
+    "Known Accounts",
+    "Visual Identification",
+    "Timeline",
+    "Verification / Validation",
+    "Notes",
+    "Excluded Hypotheses",
+    "Pending OSINT",
+    "Investigation Path",
+    "Sources",
+    "Graph Intelligence",
+    "Confidence Assessment",
+    "Fact Index",
+)
+
+# Explicit-empty line for applicable sections with no facts:
+# sections are never omitted silently.
+EMPTY_SECTION_LINE = "None recorded in graph."
+
+# Notes subsections, in the example dossiers' order. Keys are the
+# stable identifiers the LLM notes layer cites; values render.
+NOTES_SUBSECTIONS = (
+    ("identity_corroboration", "Identity corroboration"),
+    ("gaps", "Gaps (prioritized)"),
+    ("strong_corroborations", "Strong corroborations"),
+    ("stale_data_risk", "Stale-data / reassignment risk"),
+    ("operational_flags", "Operational flags"),
+    ("ethical_scope", "Ethical / scope notes"),
+)
+
+# Gap-lane priority for the Notes "Gaps (prioritized)" subsection.
+_GAP_PRIORITY = {
+    "identity": 0,
+    "phones": 1,
+    "emails": 2,
+    "visual identification": 3,
+    "addresses": 4,
+    "public records": 5,
+    "court records": 6,
+    "social media": 7,
+    "occupation": 8,
+    "family": 9,
+    "owned assets": 10,
+    "contradictions": 11,
+    "review": 12,
+}
+
+# Deterministic pending-OSINT lanes per gap kind: candidate
+# enrichers whose guidance fits the gap. Rendered alongside any
+# LLM-suggested lanes so the section is useful facts-only too.
+_GAP_LANES = {
+    "visual identification": (
+        "Collect a photo via individual_to_photos (after its "
+        "email/username/account prerequisites), then "
+        "individual_to_reverse_image for provenance."
+    ),
+    "phones": (
+        "People-search sweep (individual_to_tps / "
+        "individual_to_thatsthem / individual_to_anywho) for "
+        "full numbers; partials complete when a full number "
+        "surfaces."
+    ),
+    "emails": (
+        "Email discovery: people-search records, "
+        "individual_to_email_permutations candidates, then "
+        "email enrichers (breach/Gravatar/registration) on "
+        "confirmed addresses."
+    ),
+    "addresses": (
+        "Address history via people-search aggregators; "
+        "location_to_tps / location_to_beacon on known "
+        "addresses; date undated addresses from reported "
+        "periods."
+    ),
+    "identity": (
+        "Birth/identity anchors: people-search birth data, "
+        "court/marriage legal names (individual_to_mycase, "
+        "individual_to_imll for Indiana subjects)."
+    ),
+    "court records": (
+        "Court sweep: individual_to_mycase (Indiana), "
+        "individual_to_judyrecords (multi-state discovery), "
+        "then courtcase summaries for filings."
+    ),
+    "social media": (
+        "Account discovery: individual_to_idcrawl usernames, "
+        "username sweeps (Sherlock/Maigret), then per-platform "
+        "profile enrichers."
+    ),
+    "occupation": (
+        "Employment anchors from people-search records and "
+        "court filings; individual_to_records routes official "
+        "licensing/registry sources."
+    ),
+    "family": (
+        "Family deepening: individual_to_family_graph, "
+        "obituary/memorial tools for deceased relatives, "
+        "promote + enrich the most-linked relative next."
+    ),
+    "contradictions": (
+        "Investigator review of unresolved contradictions "
+        "(Review tab) before relying on contradicted facts."
+    ),
+    "review": "Investigator review of the flagged item.",
+    "public records": (
+        "Public-record pass: county Beacon parcel/ownership "
+        "records (location_to_beacon), Indiana marriage-license "
+        "lookup (individual_to_imll), voter registration, and "
+        "official licensing/registry sources "
+        "(individual_to_records)."
+    ),
+    "owned assets": (
+        "Asset pass: Beacon parcel ownership on known addresses; "
+        "vehicle/property records only from authorized public "
+        "sources (individual_to_records routes official sources)."
+    ),
+}
 _MAX_PROMPT_FACT_CHARS = 30000
 _MAX_TIMELINE_FACTS = 60
 _CONFIDENCE_LEVELS = ("low", "medium", "medium-high", "high")
@@ -575,6 +712,12 @@ def _confidence_assessment(
             ("family", "associate"), "no relationship facts in sketch"
         ),
         "Court records": area_grade(("court",), "no court facts in sketch"),
+        "Public records": area_grade(
+            ("public_record",), "no public-record facts in sketch"
+        ),
+        "Known accounts": area_grade(
+            ("account", "email"), "no account facts in sketch"
+        ),
         "Overall": overall,
     }
 
@@ -702,6 +845,20 @@ def extract_facts(
         builder.add(
             "identity",
             f"Gender: {subject['gender']}",
+            sources=subject_sources,
+            refs={"node_id": anchor_id},
+        )
+    if subject.get("middle_name"):
+        builder.add(
+            "identity",
+            f"Middle name: {subject['middle_name']}",
+            sources=subject_sources,
+            refs={"node_id": anchor_id},
+        )
+    if subject.get("marital_status"):
+        builder.add(
+            "identity",
+            f"Marital status (recorded): {subject['marital_status']}",
             sources=subject_sources,
             refs={"node_id": anchor_id},
         )
@@ -883,8 +1040,30 @@ def extract_facts(
             refs={"node_id": anchor_id},
         )
 
-    # --- Emails ---
+    # --- Emails (with prior-holder exclusions from raw edges) ---
+    prior_holder_emails: Dict[str, str] = {}
+    for edge, neighbor in neighbor_map.get(anchor_id, []):
+        if _type(neighbor).lower() != "email":
+            continue
+        if _is_prior_holder(_edge_props(edge), _props(neighbor)):
+            address = str(
+                _props(neighbor).get("email") or _label(neighbor)
+            ).strip().lower()
+            if address:
+                prior_holder_emails[address] = address
     for email in dossier.get("emails") or []:
+        if str(email.get("email") or "").strip().lower() in prior_holder_emails:
+            builder.add(
+                "excluded_email",
+                f"Email {email['email']} is recorded as a prior-holder "
+                "address, not the subject's current mailbox",
+                sources=email.get("sources") or [],
+                collected_at=email.get("collected_at"),
+                admiralty=node_grade(email.get("node_id")),
+                contradicted=True,
+                refs={"node_id": email.get("node_id"), "email": email.get("email")},
+            )
+            continue
         builder.add(
             "email",
             f"Email {email['email']}",
@@ -932,6 +1111,32 @@ def extract_facts(
             text += f"; co-residents recorded: {', '.join(address['co_residents'])}"
         if address.get("property_details"):
             text += f"; property: {', '.join(address['property_details'])}"
+        if address.get("property_details"):
+            builder.add(
+                "public_record",
+                f"Property record for {address.get('full_address')}: "
+                + ", ".join(address["property_details"]),
+                sources=address.get("sources") or [],
+                collected_at=address.get("collected_at"),
+                admiralty=node_grade(address.get("node_id")),
+                refs={
+                    "node_id": address.get("node_id"),
+                    "full_address": address.get("full_address"),
+                },
+            )
+        if str(address.get("relation") or "").upper() == "OWNS":
+            builder.add(
+                "asset",
+                f"Owned property: {address.get('full_address')} "
+                f"({'; '.join(period_bits)})",
+                sources=address.get("sources") or [],
+                collected_at=address.get("collected_at"),
+                admiralty=node_grade(address.get("node_id")),
+                refs={
+                    "node_id": address.get("node_id"),
+                    "full_address": address.get("full_address"),
+                },
+            )
         builder.add(
             "address",
             text,
@@ -984,7 +1189,15 @@ def extract_facts(
             "; ".join(bits),
             sources=person.get("sources") or [],
             admiralty=node_grade(person.get("id")),
-            refs={"node_id": person.get("id"), "uuid": person.get("uuid")},
+            refs={
+                "node_id": person.get("id"),
+                "uuid": person.get("uuid"),
+                "name": person.get("name"),
+                "relationship": person.get("relationship"),
+                "edge_label": person.get("edge_label"),
+                "direction": person.get("direction"),
+                "basis": person.get("basis"),
+            },
         )
     for person in dossier.get("associates") or []:
         known_persons.append(
@@ -1025,13 +1238,25 @@ def extract_facts(
 
     # --- Accounts / social ---
     for account in dossier.get("accounts") or []:
-        target = account.get("url") or account.get("username")
+        username = str(account.get("username") or "").strip()
+        url = str(account.get("url") or "").strip()
+        handle = username or url
+        text = f"{account.get('platform')} account: {handle}"
+        if url and url != handle:
+            text += f" ({url})"
+        text += f" (via {account.get('via')})"
         builder.add(
             "account",
-            f"{account.get('platform')}: {target} (via {account.get('via')})",
+            text,
             sources=account.get("sources") or [],
             admiralty=node_grade(account.get("node_id")),
-            refs={"node_id": account.get("node_id"), "url": account.get("url")},
+            refs={
+                "node_id": account.get("node_id"),
+                "url": account.get("url"),
+                "platform": account.get("platform"),
+                "username": account.get("username"),
+                "node_type": account.get("node_type"),
+            },
         )
 
     # --- Court cases ---
@@ -1051,25 +1276,115 @@ def extract_facts(
             admiralty=node_grade(case.get("node_id")),
             refs={"node_id": case.get("node_id"), "case_number": case.get("case_number")},
         )
+        case_text = " ".join(
+            str(case.get(key) or "")
+            for key in ("case_type", "summary", "parties")
+        ).lower()
+        if "marriage" in case_text and "license" in case_text:
+            builder.add(
+                "public_record",
+                f"Marriage license record: case {case.get('case_number')}"
+                + (f" — parties: {case['parties']}" if case.get("parties") else "")
+                + (f" — filed {case['filing_date']}" if case.get("filing_date") else ""),
+                sources=case.get("sources") or [],
+                admiralty=node_grade(case.get("node_id")),
+                refs={
+                    "node_id": case.get("node_id"),
+                    "case_number": case.get("case_number"),
+                    "record_kind": "marriage_license",
+                },
+            )
 
     # --- Other entities & documents ---
     for entity in dossier.get("other_entities") or []:
-        builder.add(
-            "other_entity",
-            f"{entity.get('type')}: {entity.get('label')} ({entity.get('relation')})"
-            + (f" — {entity['details']}" if entity.get("details") else ""),
-            sources=entity.get("sources") or [],
-            refs={"node_id": entity.get("node_id")},
-        )
+        entity_type = str(entity.get("type") or "").lower()
+        detail_suffix = f" — {entity['details']}" if entity.get("details") else ""
+        if entity_type == "vehicle":
+            builder.add(
+                "asset",
+                f"Vehicle: {entity.get('label')} ({entity.get('relation')}){detail_suffix}",
+                sources=entity.get("sources") or [],
+                refs={"node_id": entity.get("node_id"), "asset_kind": "vehicle"},
+            )
+        elif entity_type == "property":
+            builder.add(
+                "asset",
+                f"Owned property: {entity.get('label')} ({entity.get('relation')}){detail_suffix}",
+                sources=entity.get("sources") or [],
+                refs={"node_id": entity.get("node_id"), "asset_kind": "property"},
+            )
+            builder.add(
+                "public_record",
+                f"Property record: {entity.get('label')}{detail_suffix}",
+                sources=entity.get("sources") or [],
+                refs={"node_id": entity.get("node_id"), "record_kind": "property"},
+            )
+        elif entity_type == "license":
+            builder.add(
+                "public_record",
+                f"License record: {entity.get('label')} ({entity.get('relation')}){detail_suffix}",
+                sources=entity.get("sources") or [],
+                refs={"node_id": entity.get("node_id"), "record_kind": "license"},
+            )
+        else:
+            builder.add(
+                "other_entity",
+                f"{entity.get('type')}: {entity.get('label')} ({entity.get('relation')}){detail_suffix}",
+                sources=entity.get("sources") or [],
+                refs={"node_id": entity.get("node_id")},
+            )
+    _PUBLIC_RECORD_DOC_MARKERS = (
+        ("marriage", "marriage license"),
+        ("voter", "voter registration"),
+        ("beacon", "property record"),
+        ("parcel", "property record"),
+        ("deed", "property record"),
+        ("assessor", "property record"),
+        ("property", "property record"),
+        ("birth certificate", "vital record"),
+        ("death certificate", "vital record"),
+        ("obituary", "obituary"),
+        ("license", "license record"),
+    )
     for document_item in dossier.get("documents") or []:
-        builder.add(
-            "document",
-            f"Document: {document_item.get('title')} ({document_item.get('doc_type') or 'document'})",
-            sources=document_item.get("sources") or [],
-            collected_at=document_item.get("created_date"),
-            admiralty=node_grade(document_item.get("node_id")),
-            refs={"node_id": document_item.get("node_id")},
+        doc_text = (
+            f"{document_item.get('doc_type') or ''} "
+            f"{document_item.get('title') or ''}"
+        ).lower()
+        record_kind = next(
+            (
+                label
+                for marker, label in _PUBLIC_RECORD_DOC_MARKERS
+                if marker in doc_text
+            ),
+            None,
         )
+        if record_kind:
+            builder.add(
+                "public_record",
+                f"{record_kind.capitalize()} document: {document_item.get('title')}"
+                + (
+                    f" ({document_item['source_url']})"
+                    if document_item.get("source_url")
+                    else ""
+                ),
+                sources=document_item.get("sources") or [],
+                collected_at=document_item.get("created_date"),
+                admiralty=node_grade(document_item.get("node_id")),
+                refs={
+                    "node_id": document_item.get("node_id"),
+                    "record_kind": record_kind,
+                },
+            )
+        else:
+            builder.add(
+                "document",
+                f"Document: {document_item.get('title')} ({document_item.get('doc_type') or 'document'})",
+                sources=document_item.get("sources") or [],
+                collected_at=document_item.get("created_date"),
+                admiralty=node_grade(document_item.get("node_id")),
+                refs={"node_id": document_item.get("node_id")},
+            )
 
     # --- Timeline events (subject-relevant, chronological) ---
     timeline_events: List[Dict[str, Any]] = []
@@ -1238,6 +1553,17 @@ def extract_facts(
         add_gap("social media", "No online accounts or profiles recorded")
     if not (subject.get("occupation") or subject.get("employer") or subject.get("employment_history")):
         add_gap("occupation", "No occupation or employer recorded")
+    if not builder.of_kind("public_record"):
+        add_gap(
+            "public records",
+            "No public records (marriage license, property/Beacon, "
+            "voter, licensing) recorded in sketch data",
+        )
+    if not builder.of_kind("asset"):
+        add_gap(
+            "owned assets",
+            "No owned assets (property ownership, vehicles) recorded in sketch data",
+        )
     family_without_birth = [
         person.get("name")
         for person in (dossier.get("family") or [])
@@ -1280,6 +1606,31 @@ def extract_facts(
                 "collected_from": dates[0] if dates else None,
                 "collected_to": dates[-1] if dates else None,
             }
+        )
+
+    # --- Investigation-path facts (tools evidenced by provenance) ---
+    # The generator has no enricher run ledger; tools are evidenced
+    # by fact provenance (per-source spans) and by the per-enricher
+    # record URLs stored on the subject node.
+    for entry in sources_summary:
+        span = ""
+        if entry.get("collected_from"):
+            span = f", collected {entry['collected_from']}"
+            if entry.get("collected_to") and entry["collected_to"] != entry["collected_from"]:
+                span += f" → {entry['collected_to']}"
+        builder.add(
+            "investigation",
+            f"Source {entry['source']}: {entry['fact_count']} cited fact(s){span}",
+            sources=[entry["source"]],
+            confidence="high",
+            refs={"source": entry["source"]},
+        )
+    for label, url in (subject.get("source_urls") or {}).items():
+        builder.add(
+            "investigation",
+            f"Record source {label}: {url}",
+            sources=subject_sources,
+            refs={"node_id": anchor_id, "url": url, "label": label},
         )
 
     return {
@@ -1344,11 +1695,18 @@ _DOSSIER_SYSTEM_PROMPT = (
     '"graph_intelligence_claims": [{"text": "...", '
     '"fact_ids": ["F001"]}], '
     '"pending_osint": [{"lane": "...", "why": "...", '
-    '"fact_ids": ["F001"]}]}\n'
+    '"fact_ids": ["F001"]}], '
+    '"notes": [{"subsection": "identity_corroboration|gaps|'
+    'strong_corroborations|stale_data_risk|operational_flags|'
+    'ethical_scope", "text": "...", "fact_ids": ["F001"]}]}\n'
     "Write 4-8 summary claims that read as a coherent summary, "
     "1-3 theories assessing identity or connection questions the "
-    "facts raise, hypotheses for the strongest connections, and "
-    "pending lanes only for gaps the facts actually show."
+    "facts raise, hypotheses for the strongest connections, "
+    "pending lanes only for gaps the facts actually show, and "
+    "notes entries only where cited facts support them "
+    "(identity corroboration, prioritized gaps, strong "
+    "corroborations, stale-data/reassignment risk, operational "
+    "flags, ethical/scope observations)."
 )
 
 _FACT_KIND_PRIORITY = {
@@ -1375,6 +1733,10 @@ _FACT_KIND_PRIORITY = {
     "partial_phone": 20,
     "partial_email": 21,
     "overview": 22,
+    "public_record": 18,
+    "asset": 19,
+    "excluded_email": 15,
+    "investigation": 24,
 }
 
 
@@ -1556,6 +1918,7 @@ def validate_llm_output(
         "excluded_hypotheses": [],
         "graph_intelligence_claims": [],
         "pending_osint": [],
+        "notes": [],
         "dropped": dropped,
         "parse_ok": False,
     }
@@ -1771,6 +2134,38 @@ def validate_llm_output(
             {"lane": lane, "why": why, "fact_ids": valid}
         )
 
+    # --- Notes (same citation bar as claims; uncited dropped) ---
+    valid_subsections = {key for key, _label in NOTES_SUBSECTIONS}
+    for item in (parsed.get("notes") or [])[:12]:
+        if not isinstance(item, dict):
+            drop("notes", str(item), "note was not an object")
+            continue
+        subsection = str(item.get("subsection") or "").strip().lower()
+        text = str(item.get("text") or "").strip()
+        valid, invalid = _clean_citations(item.get("fact_ids"), fact_by_id)
+        if subsection not in valid_subsections:
+            drop("notes", text or subsection, f"unknown notes subsection: {subsection}")
+            continue
+        if not text:
+            drop("notes", "(empty note)", "note text was empty", invalid)
+            continue
+        if not valid:
+            drop(
+                "notes",
+                text,
+                "no valid fact citations"
+                + (f" (unknown: {', '.join(invalid)})" if invalid else ""),
+                invalid,
+            )
+            continue
+        guard = _identifier_guard(text, cited_facts(valid))
+        if guard:
+            drop("notes", text, guard, invalid)
+            continue
+        validated["notes"].append(
+            {"subsection": subsection, "text": text, "fact_ids": valid}
+        )
+
     return validated
 
 
@@ -1920,6 +2315,7 @@ def fallback_llm_output(factset: Dict[str, Any]) -> Dict[str, Any]:
         "excluded_hypotheses": excluded[:8],
         "graph_intelligence_claims": [],
         "pending_osint": pending[:10],
+        "notes": [],
         "dropped": [],
         "parse_ok": False,
     }
@@ -1936,6 +2332,189 @@ def _fact_line(fact: Dict[str, Any]) -> str:
 def _person_wikilink(name: str) -> str:
     """Obsidian-style person wikilink for frontmatter/body use."""
     return f"[[PERSON - {name}]]"
+
+
+def classify_kinship(person: Dict[str, Any]) -> str:
+    """Classify one family entry's kinship to the subject.
+
+    Deterministic from the recorded edge label, edge direction,
+    relationship text, and relationship basis — never inferred
+    from surnames or shared identifiers.
+
+    Args:
+        person: Family entry from ``assemble_poi_dossier`` (name,
+            relationship, edge_label, direction, basis).
+
+    Returns:
+        One of ``parent``, ``child``, ``sibling``, ``spouse``,
+        ``ex_spouse``, or ``relative``.
+    """
+    label = str(person.get("edge_label") or "").upper()
+    direction = str(person.get("direction") or "").lower()
+    text = " ".join(
+        str(person.get(key) or "")
+        for key in ("relationship", "basis")
+    ).lower()
+    ex_hint = any(
+        marker in text
+        for marker in ("ex-", "ex ", "ex_", "former spouse", "divorc", "dissolution")
+    ) or label.startswith("EX_")
+    spouseish = label in ("MARRIED_TO", "SPOUSE_OF", "WIFE_OF", "HUSBAND_OF") or any(
+        marker in text for marker in ("wife", "husband", "spouse", "married")
+    )
+    if ex_hint and (spouseish or "ex" in text):
+        return "ex_spouse"
+    if spouseish:
+        return "spouse"
+    if label in ("PARENT_OF", "MOTHER_OF", "FATHER_OF"):
+        return "parent" if direction == "incoming" else "child"
+    if label in ("CHILD_OF", "SON_OF", "DAUGHTER_OF"):
+        return "child" if direction == "incoming" else "parent"
+    if label in ("SIBLING_OF", "BROTHER_OF", "SISTER_OF"):
+        return "sibling"
+    if any(marker in text for marker in ("mother", "father", "parent")):
+        return "parent"
+    if any(marker in text for marker in ("son", "daughter", "child")):
+        return "child"
+    if any(marker in text for marker in ("brother", "sister", "sibling")):
+        return "sibling"
+    return "relative"
+
+
+def derive_kinship(factset: Dict[str, Any]) -> Dict[str, List[str]]:
+    """Group family names by kinship class for frontmatter.
+
+    Args:
+        factset: Output of ``extract_facts``.
+
+    Returns:
+        ``{class: [names]}`` for parent/child/sibling/spouse/
+        ex_spouse, sorted, de-duplicated. A spouse also named in
+        a divorce/dissolution court case is reclassified as an
+        ex-spouse.
+    """
+    dossier = factset.get("dossier") or {}
+    groups: Dict[str, List[str]] = {
+        "parent": [],
+        "child": [],
+        "sibling": [],
+        "spouse": [],
+        "ex_spouse": [],
+    }
+    for person in dossier.get("family") or []:
+        name = str(person.get("name") or "").strip()
+        if not name:
+            continue
+        kind = classify_kinship(person)
+        if kind in groups and name not in groups[kind]:
+            groups[kind].append(name)
+    divorce_parties: set = set()
+    for case in dossier.get("court_cases") or []:
+        case_text = " ".join(
+            str(case.get(key) or "")
+            for key in ("case_type", "summary", "parties")
+        ).lower()
+        if any(
+            marker in case_text
+            for marker in ("divorce", "dissolution", "domestic relations")
+        ):
+            parties = str(case.get("parties") or "").lower()
+            for name in groups["spouse"]:
+                tokens = [t for t in name.lower().split() if len(t) > 1]
+                # Party lists are often "Surname, First" — match
+                # on name tokens, not the full-name substring.
+                if tokens and all(t in parties for t in tokens):
+                    divorce_parties.add(name)
+    for name in sorted(divorce_parties):
+        groups["spouse"].remove(name)
+        if name not in groups["ex_spouse"]:
+            groups["ex_spouse"].append(name)
+    for names in groups.values():
+        names.sort(key=str.lower)
+    return groups
+
+
+def derive_marital_status(factset: Dict[str, Any]) -> Optional[str]:
+    """Derive marital status from recorded graph evidence only.
+
+    Precedence: a recorded ``marital_status`` property, then a
+    divorce/dissolution case naming an ex-spouse, then a recorded
+    spouse edge, then a marriage-license public record. Returns
+    None when no evidence supports a status.
+
+    Args:
+        factset: Output of ``extract_facts``.
+
+    Returns:
+        Marital-status text, or None.
+    """
+    dossier = factset.get("dossier") or {}
+    subject = dossier.get("subject") or {}
+    if subject.get("marital_status"):
+        return str(subject["marital_status"])
+    kinship = derive_kinship(factset)
+    divorce_cases = [
+        case
+        for case in (dossier.get("court_cases") or [])
+        if any(
+            marker
+            in " ".join(
+                str(case.get(key) or "")
+                for key in ("case_type", "summary", "parties")
+            ).lower()
+            for marker in ("divorce", "dissolution", "domestic relations")
+        )
+    ]
+    if kinship["ex_spouse"]:
+        status = f"divorced from {', '.join(kinship['ex_spouse'])}"
+        if divorce_cases:
+            status += f" ({divorce_cases[0].get('case_number')})"
+        return status
+    if divorce_cases:
+        return f"divorce/dissolution recorded ({divorce_cases[0].get('case_number')})"
+    if kinship["spouse"]:
+        return f"married to {', '.join(kinship['spouse'])}"
+    license_facts = [
+        fact
+        for fact in (factset.get("facts") or [])
+        if fact.get("kind") == "public_record"
+        and (fact.get("refs") or {}).get("record_kind") == "marriage_license"
+    ]
+    if license_facts:
+        return "marriage license recorded (see Public Records)"
+    return None
+
+
+def derive_dob_range(factset: Dict[str, Any]) -> Optional[str]:
+    """Derive a birth-year range when no exact birth date exists.
+
+    Uses a recorded ``dob_range`` property when present; otherwise
+    computes the two possible birth years from the recorded age
+    at generation time (birthday may or may not have occurred).
+
+    Args:
+        factset: Output of ``extract_facts``.
+
+    Returns:
+        ``"YYYY-YYYY"`` range text, or None.
+    """
+    dossier = factset.get("dossier") or {}
+    subject = dossier.get("subject") or {}
+    if subject.get("dob_range"):
+        return str(subject["dob_range"])
+    birth_date = str(subject.get("birth_date") or "")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", birth_date):
+        return None
+    age = subject.get("age")
+    try:
+        age_value = int(str(age).strip())
+    except (TypeError, ValueError):
+        return None
+    generated_year_match = _YEAR_RE.search(str(factset.get("generated_at") or ""))
+    if not generated_year_match:
+        return None
+    latest = int(generated_year_match.group(1)) - age_value
+    return f"{latest - 1}-{latest}"
 
 
 def render_frontmatter(
@@ -1956,9 +2535,15 @@ def render_frontmatter(
     overall = (assessment.get("Overall") or {}).get("grade") or "low"
     generated_date = str(factset.get("generated_at") or "")[:10]
     status = "deceased" if (subject.get("is_deceased") or subject.get("death_date")) else "living"
+    kinship = derive_kinship(factset)
     relatives = [
         _person_wikilink(str(person.get("name")))
         for person in (dossier.get("family") or [])
+        if person.get("name")
+    ]
+    associates = [
+        _person_wikilink(str(person.get("name")))
+        for person in (dossier.get("associates") or [])
         if person.get("name")
     ]
     addresses = [
@@ -1966,15 +2551,43 @@ def render_frontmatter(
         for address in (dossier.get("addresses") or [])
         if address.get("full_address")
     ]
+    # Prior-holder identifiers are excluded from the live
+    # phone/email lists and recorded as removed (example format).
+    removed_phone_numbers = {
+        re.sub(r"\D", "", str((fact.get("refs") or {}).get("number") or ""))[-10:]
+        for fact in (factset.get("facts") or [])
+        if fact.get("kind") == "excluded_phone"
+    }
+    removed_email_addresses = {
+        str((fact.get("refs") or {}).get("email") or "").strip().lower()
+        for fact in (factset.get("facts") or [])
+        if fact.get("kind") == "excluded_email"
+    }
     phones = [
         f"[[PHONE - {phone.get('number')}]]"
         for phone in (dossier.get("phones") or [])
         if phone.get("number")
+        and re.sub(r"\D", "", str(phone.get("number")))[-10:]
+        not in removed_phone_numbers
+    ]
+    removed_phones = [
+        f"[[PHONE - {phone.get('number')}]]"
+        for phone in (dossier.get("phones") or [])
+        if phone.get("number")
+        and re.sub(r"\D", "", str(phone.get("number")))[-10:]
+        in removed_phone_numbers
     ]
     emails = [
         f"[[EMAIL - {email.get('email')}]]"
         for email in (dossier.get("emails") or [])
         if email.get("email")
+        and str(email.get("email")).strip().lower() not in removed_email_addresses
+    ]
+    removed_emails = [
+        f"[[EMAIL - {email.get('email')}]]"
+        for email in (dossier.get("emails") or [])
+        if email.get("email")
+        and str(email.get("email")).strip().lower() in removed_email_addresses
     ]
     sources = [
         f"source/{_slug(entry['source'])}"
@@ -1989,25 +2602,85 @@ def render_frontmatter(
         disconfirming_bits.append(
             f"{len(factset['exclusions'])} excluded candidate(s)"
         )
+    # Provenance maps frontmatter/body fields to their sources.
+    _FIELD_BY_KIND = {
+        "identity": "identity",
+        "seed_anchor": "identity",
+        "phone": "phone_numbers",
+        "partial_phone": "phone_numbers",
+        "email": "emails",
+        "partial_email": "emails",
+        "address": "linked_addresses",
+        "family": "relatives",
+        "associate": "associates",
+        "court": "court_records",
+        "public_record": "public_records",
+        "asset": "owned_assets",
+        "account": "known_accounts",
+        "occupation": "occupation",
+        "visual": "visual_identification",
+        "document": "documents",
+        "timeline": "timeline",
+        "link": "graph_intelligence",
+    }
+    provenance: Dict[str, List[str]] = {}
+    for fact in factset.get("facts") or []:
+        field = _FIELD_BY_KIND.get(str(fact.get("kind") or ""))
+        if not field:
+            continue
+        for source in fact.get("sources") or []:
+            bucket = provenance.setdefault(field, [])
+            tag = f"source/{_slug(source)}"
+            if tag not in bucket:
+                bucket.append(tag)
+    collected_dates = sorted(
+        str(fact["collected_at"])[:10]
+        for fact in (factset.get("facts") or [])
+        if fact.get("collected_at")
+    )
+    dob = subject.get("birth_date")
+    if not dob and subject.get("birth_summary") not in (None, "", "not recorded"):
+        dob = subject.get("birth_summary")
+    ex_spouses = [_person_wikilink(name) for name in kinship["ex_spouse"]]
     frontmatter: Dict[str, Any] = {
         "entity_type": "person",
         "name": subject.get("name"),
+        "uid": subject.get("uuid"),
         "aliases": subject.get("aliases") or [],
-        "dob": subject.get("birth_date") or subject.get("birth_summary"),
+        "middle_name": subject.get("middle_name"),
+        "dob": dob,
+        "dob_range": derive_dob_range(factset),
         "age": subject.get("age"),
-        "gender": subject.get("gender") or "",
+        "gender": subject.get("gender"),
+        "marital_status": derive_marital_status(factset),
+        # Example format: scalar for one ex-spouse, list for several.
+        "ex_spouse": ex_spouses[0] if len(ex_spouses) == 1 else ex_spouses,
+        "children": [_person_wikilink(name) for name in kinship["child"]],
+        "parents": [_person_wikilink(name) for name in kinship["parent"]],
+        "siblings": [_person_wikilink(name) for name in kinship["sibling"]],
+        "relatives": relatives,
+        "associates": associates,
         "status": status,
         "role": subject.get("role"),
-        "relatives": relatives,
-        "linked_addresses": addresses,
+        "phone_numbers": phones,
         "linked_phones": phones,
+        "removed_phones": removed_phones,
         "emails": emails,
+        "removed_emails": removed_emails,
+        "linked_addresses": addresses,
         "confidence": overall,
-        "created": generated_date,
+        "created": collected_dates[0] if collected_dates else generated_date,
         "last_updated": generated_date,
+        "investigations": (
+            [f"[[{factset['investigation_name']}]]"]
+            if factset.get("investigation_name")
+            else []
+        ),
         "sketch": factset.get("sketch_title"),
         "investigation": factset.get("investigation_name"),
         "sources": sources,
+        "tags": sources + [f"confidence/{overall}", "flowsint/dossier"],
+        "provenance": provenance,
         "dossier_run": {
             "run_id": meta.get("run_id"),
             "generated_at": factset.get("generated_at"),
@@ -2016,6 +2689,7 @@ def render_frontmatter(
             "model": LLM_MODEL_LABEL if meta.get("llm_status") == "llm" else "none (facts-only fallback)",
             "fact_count": len(factset.get("facts") or []),
             "dropped_claims": meta.get("dropped_count", 0),
+            "prior_update_sections_preserved": len(meta.get("prior_updates") or []),
         },
         "validation": {
             "discovered_via": "sketch graph (Flowsint)",
@@ -2034,11 +2708,422 @@ def render_frontmatter(
     }
     lines: List[str] = ["---"]
     for key, value in frontmatter.items():
-        if value in (None, "") and key not in ("gender",):
+        # Omit fields with no data; entity_type/name always render.
+        if key not in ("entity_type", "name") and value in (None, "", [], {}):
             continue
         lines.extend(_yaml_lines(key, value))
     lines.append("---")
     return "\n".join(lines)
+
+
+def _notes_items(
+    factset: Dict[str, Any],
+    validated: Dict[str, Any],
+    by_kind: Dict[str, List[Dict[str, Any]]],
+    meta: Dict[str, Any],
+) -> List[Tuple[str, Any]]:
+    """Build the Notes section items in example-subsection order.
+
+    Each subsection is filled deterministically from verification,
+    gap, corroboration, stale-data, and flag facts; citation-
+    validated LLM notes append under their subsection. Empty
+    subsections render an explicit-empty line.
+
+    Args:
+        factset: Output of ``extract_facts``.
+        validated: Validated (or fallback) analytic layer.
+        by_kind: Facts grouped by kind.
+        meta: Run metadata (dropped count).
+
+    Returns:
+        Section items: ``("h3", label)`` per subsection followed
+        by bullet/paragraph items.
+    """
+    llm_notes: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for note in validated.get("notes") or []:
+        llm_notes[str(note.get("subsection") or "")].append(note)
+
+    def llm_lines(key: str) -> List[Tuple[str, Any]]:
+        return [
+            ("b", f"{note['text']} {_citations(note['fact_ids'])}")
+            for note in llm_notes.get(key, [])
+        ]
+
+    items: List[Tuple[str, Any]] = []
+
+    # Identity corroboration: verification block, seed anchors,
+    # legal-name and other high-confidence identity facts.
+    items.append(("h3", "Identity corroboration"))
+    corroboration: List[Tuple[str, Any]] = []
+    seen_ids: set = set()
+    for fact in by_kind.get("seed_anchor", []):
+        corroboration.append(("b", _fact_line(fact)))
+        seen_ids.add(fact["id"])
+    for fact in by_kind.get("identity", []):
+        text = fact["text"].lower()
+        if (
+            "verification" in text
+            or "legal name" in text
+            or fact.get("confidence") == "high"
+        ) and fact["id"] not in seen_ids:
+            corroboration.append(("b", _fact_line(fact)))
+            seen_ids.add(fact["id"])
+    corroboration.extend(llm_lines("identity_corroboration"))
+    items.extend(
+        corroboration
+        or [
+            (
+                "p",
+                f"{EMPTY_SECTION_LINE} No verification block, seed "
+                "anchors, or multi-source identity facts recorded.",
+            )
+        ]
+    )
+
+    # Gaps (prioritized): gap facts ordered by lane priority.
+    items.append(("h3", "Gaps (prioritized)"))
+    gap_facts = sorted(
+        by_kind.get("gap", []),
+        key=lambda fact: (
+            _GAP_PRIORITY.get(str((fact.get("refs") or {}).get("lane") or ""), 99),
+            fact["id"],
+        ),
+    )
+    gap_lines: List[Tuple[str, Any]] = [
+        ("b", f"{index}. {_fact_line(fact)}")
+        for index, fact in enumerate(gap_facts, start=1)
+    ]
+    gap_lines.extend(llm_lines("gaps"))
+    items.extend(
+        gap_lines
+        or [("p", f"{EMPTY_SECTION_LINE} No gaps flagged from sketch data.")]
+    )
+
+    # Strong corroborations: multi-source (high-confidence) facts.
+    items.append(("h3", "Strong corroborations"))
+    strong = [
+        fact
+        for fact in (factset.get("facts") or [])
+        if fact.get("confidence") == "high"
+        and fact.get("kind")
+        in (
+            "identity",
+            "address",
+            "phone",
+            "email",
+            "family",
+            "court",
+            "public_record",
+            "account",
+        )
+    ][:8]
+    strong_lines: List[Tuple[str, Any]] = [
+        ("b", _fact_line(fact)) for fact in strong
+    ]
+    strong_lines.extend(llm_lines("strong_corroborations"))
+    items.extend(
+        strong_lines
+        or [
+            (
+                "p",
+                f"{EMPTY_SECTION_LINE} No fact is corroborated by "
+                "2+ sources yet.",
+            )
+        ]
+    )
+
+    # Stale-data / reassignment risk: partials, prior holders,
+    # undated addresses, and facts collected long before this run.
+    items.append(("h3", "Stale-data / reassignment risk"))
+    stale_lines: List[Tuple[str, Any]] = []
+    for kind in ("partial_phone", "partial_email"):
+        stale_lines.extend(("b", _fact_line(fact)) for fact in by_kind.get(kind, []))
+    for kind in ("excluded_phone", "excluded_email", "excluded_person"):
+        stale_lines.extend(("b", _fact_line(fact)) for fact in by_kind.get(kind, []))
+    for fact in by_kind.get("gap", []):
+        if "no recorded period" in fact["text"]:
+            stale_lines.append(("b", _fact_line(fact)))
+    generated_date = str(factset.get("generated_at") or "")[:10]
+
+    def _is_stale_dated(fact: Dict[str, Any]) -> bool:
+        """True when an identifier fact was collected >1 year pre-run."""
+        if fact.get("kind") not in ("phone", "email", "address"):
+            return False
+        collected = str(fact.get("collected_at") or "")[:10]
+        if not collected or not generated_date:
+            return False
+        try:
+            collected_dt = datetime.fromisoformat(collected)
+            generated_dt = datetime.fromisoformat(generated_date)
+        except ValueError:
+            return False
+        return (generated_dt - collected_dt).days > 365
+
+    stale_dated = [
+        fact for fact in (factset.get("facts") or []) if _is_stale_dated(fact)
+    ]
+    for fact in stale_dated[:4]:
+        stale_lines.append(
+            (
+                "b",
+                f"Collected {str(fact['collected_at'])[:10]}, over a year "
+                f"before this run ({generated_date}); re-verify before relying: "
+                f"{_fact_line(fact)}",
+            )
+        )
+    stale_lines.extend(llm_lines("stale_data_risk"))
+    items.extend(
+        stale_lines
+        or [
+            (
+                "p",
+                f"{EMPTY_SECTION_LINE} No partial identifiers, prior "
+                "holders, undated addresses, or pre-run identifier "
+                "facts recorded.",
+            )
+        ]
+    )
+
+    # Operational flags: contradictions, exclusions, review gaps,
+    # dropped analytic items.
+    items.append(("h3", "Operational flags"))
+    flag_lines: List[Tuple[str, Any]] = []
+    flag_lines.extend(
+        ("b", _fact_line(fact)) for fact in by_kind.get("contradiction", [])
+    )
+    flag_lines.extend(
+        ("b", _fact_line(fact)) for fact in by_kind.get("exclusion", [])
+    )
+    for fact in by_kind.get("gap", []):
+        if str((fact.get("refs") or {}).get("lane") or "") in (
+            "contradictions",
+            "review",
+        ):
+            flag_lines.append(("b", _fact_line(fact)))
+    dropped_count = int(meta.get("dropped_count") or 0)
+    if dropped_count:
+        flag_lines.append(
+            (
+                "b",
+                f"{dropped_count} analytic item(s) were dropped by "
+                "citation validation; see Verification / Validation "
+                "for the dropped list.",
+            )
+        )
+    flag_lines.extend(llm_lines("operational_flags"))
+    items.extend(
+        flag_lines
+        or [
+            (
+                "p",
+                f"{EMPTY_SECTION_LINE} No contradictions, exclusions, "
+                "review flags, or dropped analytic items.",
+            )
+        ]
+    )
+
+    # Ethical / scope notes: process guarantees of this generator.
+    items.append(("h3", "Ethical / scope notes"))
+    overview_facts = by_kind.get("overview", [])
+    overview_cite = (
+        f" {_citations([overview_facts[0]['id']])}" if overview_facts else ""
+    )
+    items.append(
+        (
+            "b",
+            "Generated from sketch data only; no new collection was "
+            f"performed for this run.{overview_cite}",
+        )
+    )
+    items.append(
+        (
+            "b",
+            "Hypotheses are labeled as hypotheses with cited "
+            "supporting/contradicting evidence; no graph edges were "
+            "created by this dossier.",
+        )
+    )
+    items.append(
+        (
+            "b",
+            "Prior identifier holders and excluded candidates are "
+            "kept with their reasons and are not treated as the "
+            "subject; contradicted data is annotated, never deleted.",
+        )
+    )
+    items.extend(llm_lines("ethical_scope"))
+    return items
+
+
+_UPDATE_HEADING_RE = re.compile(r"^## (Update\b[^\n]*)$", re.M)
+
+
+def extract_update_sections(markdown: str) -> List[Tuple[str, str]]:
+    """Extract append-only Update sections from a prior dossier.
+
+    An Update section runs from its ``## Update ...`` heading to
+    the next ``## Update`` heading or end of document (generated
+    dossiers always place Update sections last, so merged-note
+    content nested under an Update heading is preserved whole).
+
+    Args:
+        markdown: Prior dossier Markdown text.
+
+    Returns:
+        ``[(heading, body)]`` in document order; body excludes
+        the heading line and is stripped of surrounding blanks.
+    """
+    matches = list(_UPDATE_HEADING_RE.finditer(markdown or ""))
+    sections: List[Tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(markdown)
+        sections.append((match.group(1).strip(), markdown[start:end].strip()))
+    return sections
+
+
+def _populated_section_names(
+    sections: Sequence[Tuple[str, List[Tuple[str, Any]]]],
+) -> List[str]:
+    """Canonical section names carrying real content.
+
+    Args:
+        sections: ``(heading, items)`` pairs from section building.
+
+    Returns:
+        Populated canonical headings in order. A section counts
+        as populated when it holds a bullet/table item or a
+        paragraph other than the explicit-empty line.
+    """
+    populated: List[str] = []
+    for heading_text, items in sections:
+        if heading_text not in CANONICAL_DOSSIER_SECTIONS:
+            continue
+        for kind, payload in items:
+            if kind in ("b", "table"):
+                populated.append(heading_text)
+                break
+            if kind == "p" and not str(payload).startswith(EMPTY_SECTION_LINE):
+                populated.append(heading_text)
+                break
+    return populated
+
+
+def _populated_from_markdown(markdown: str) -> List[str]:
+    """Canonical sections populated in a prior dossier Markdown.
+
+    Args:
+        markdown: Prior dossier Markdown text.
+
+    Returns:
+        Populated canonical headings in canonical order.
+    """
+    bodies: Dict[str, str] = {}
+    current: Optional[str] = None
+    for line in (markdown or "").splitlines():
+        match = re.match(r"^## (.+)$", line)
+        if match:
+            current = match.group(1).strip()
+            bodies.setdefault(current, "")
+            continue
+        if current is not None:
+            bodies[current] += line + "\n"
+    populated: List[str] = []
+    for heading_text in CANONICAL_DOSSIER_SECTIONS:
+        body = bodies.get(heading_text, "")
+        content_lines = [
+            line.strip()
+            for line in body.splitlines()
+            if line.strip() and not line.strip().startswith("###")
+        ]
+        if any(
+            line.startswith(("- ", "|"))
+            or (
+                not line.startswith(EMPTY_SECTION_LINE)
+                and line != "No data in sketch."
+            )
+            for line in content_lines
+        ):
+            populated.append(heading_text)
+    return populated
+
+
+def _update_sections(
+    factset: Dict[str, Any],
+    meta: Dict[str, Any],
+    populated: Sequence[str],
+) -> List[Tuple[str, List[Tuple[str, Any]]]]:
+    """Build preserved + new append-only Update sections.
+
+    Args:
+        factset: Output of ``extract_facts``.
+        meta: Run metadata; ``prior_updates`` carries
+            ``[(heading, body)]`` from the subject's previous
+            dossier and ``prior_populated_sections`` its populated
+            canonical sections.
+        populated: Canonical sections populated by this run.
+
+    Returns:
+        Prior Update sections (verbatim ``raw`` bodies) followed
+        by this run's Update section summarizing fact count,
+        populated/newly populated sections, and timestamp. With
+        no prior dossier, a single initial Update section notes
+        first generation.
+    """
+    subject = (factset.get("dossier") or {}).get("subject") or {}
+    subject_name = str(subject.get("name") or "Subject")
+    generated_at = str(factset.get("generated_at") or "")
+    stamp = generated_at[:16].replace("T", " ")
+    fact_count = len(factset.get("facts") or [])
+    prior_updates: List[Tuple[str, str]] = list(meta.get("prior_updates") or [])
+    prior_populated = list(meta.get("prior_populated_sections") or [])
+    sections: List[Tuple[str, List[Tuple[str, Any]]]] = [
+        (heading_text, [("raw", body)]) for heading_text, body in prior_updates
+    ]
+    items: List[Tuple[str, Any]] = [
+        (
+            "p",
+            f"Dossier regenerated {generated_at} (run "
+            f"{meta.get('run_id') or ''}; narrative: "
+            f"{meta.get('llm_status') or 'unknown'}).",
+        ),
+        ("b", f"Cited facts: {fact_count}"),
+        (
+            "b",
+            "Sections populated: "
+            + (", ".join(populated) if populated else "none"),
+        ),
+    ]
+    if prior_updates or prior_populated:
+        newly = [name for name in populated if name not in prior_populated]
+        items.append(
+            (
+                "b",
+                "Newly populated since previous dossier: "
+                + (", ".join(newly) if newly else "none"),
+            )
+        )
+        items.append(
+            (
+                "b",
+                f"Prior Update sections preserved: {len(prior_updates)}"
+                + (
+                    f" (from \"{meta['prior_dossier_title']}\")"
+                    if meta.get("prior_dossier_title")
+                    else ""
+                ),
+            )
+        )
+    else:
+        items.append(
+            (
+                "b",
+                f"First dossier generation for {subject_name}; no "
+                "prior Update sections to preserve.",
+            )
+        )
+    sections.append((f"Update {stamp}", items))
+    return sections
 
 
 def _build_sections(
@@ -2048,6 +3133,12 @@ def _build_sections(
 ) -> List[Tuple[str, List[Tuple[str, Any]]]]:
     """Build ordered dossier sections shared by Markdown + TipTap.
 
+    Sections follow :data:`CANONICAL_DOSSIER_SECTIONS` (the
+    Obsidian PERSON-note format); extra sections interleave
+    without breaking that relative order. Every canonical
+    section renders even when empty (EMPTY_SECTION_LINE) so
+    dossiers are structurally comparable across subjects.
+
     Args:
         factset: Output of ``extract_facts``.
         validated: Output of ``validate_llm_output`` or the fallback.
@@ -2055,8 +3146,9 @@ def _build_sections(
 
     Returns:
         List of ``(heading, items)`` where each item is
-        ``("p", text)``, ``("b", text)``, ``("h3", text)``, or
-        ``("table", [(key, value), ...])``.
+        ``("p", text)``, ``("b", text)``, ``("h3", text)``,
+        ``("table", [(key, value), ...])``, or ``("raw", text)``
+        for preserved prior Update bodies (verbatim Markdown).
     """
     dossier = factset.get("dossier") or {}
     subject = dossier.get("subject") or {}
@@ -2067,7 +3159,10 @@ def _build_sections(
         by_kind[fact["kind"]].append(fact)
     sections: List[Tuple[str, List[Tuple[str, Any]]]] = []
 
-    # --- Summary ---
+    def _linked_line(fact: Dict[str, Any], link: str) -> str:
+        return f"{link} — {_fact_line(fact)}" if link else _fact_line(fact)
+
+    # --- Summary (+ theories with confidence) ---
     summary_items: List[Tuple[str, Any]] = []
     if meta.get("llm_status") != "llm":
         summary_items.append(
@@ -2090,9 +3185,9 @@ def _build_sections(
         summary_items.append(
             ("p", "No validated summary claims; see the fact sections below.")
         )
+    summary_items.append(("h3", "Theories"))
     theories = validated.get("theories") or []
     if theories:
-        summary_items.append(("h3", "Theories"))
         for theory in theories:
             contradicting = (
                 _citations(theory["contradicting_fact_ids"])
@@ -2108,6 +3203,10 @@ def _build_sections(
                     f"Contradicting: {contradicting}.",
                 )
             )
+    else:
+        summary_items.append(
+            ("p", "No theories survived citation validation for this run.")
+        )
     sections.append(("Summary", summary_items))
 
     # --- Identity / Identifiers ---
@@ -2119,24 +3218,38 @@ def _build_sections(
         for label, url in subject["source_urls"].items():
             identity_items.append(("b", f"Source link ({label}): {url}"))
     if not identity_items:
-        identity_items.append(("p", "No data in sketch."))
+        identity_items.append(("p", EMPTY_SECTION_LINE))
     sections.append(("Identity / Identifiers", identity_items))
 
-    # --- Addresses ---
-    address_items: List[Tuple[str, Any]] = [
-        ("b", _fact_line(fact)) for fact in by_kind.get("address", [])
-    ]
-    if not address_items:
-        address_items.append(("p", "No data in sketch."))
+    # --- Addresses (chronological, confidence-graded) ---
+    address_items: List[Tuple[str, Any]] = []
+    for fact in by_kind.get("address", []):
+        full = str((fact.get("refs") or {}).get("full_address") or "")
+        link = f"[[ADDR - {full}]]" if full else ""
+        address_items.append(("b", _linked_line(fact, link)))
+    if address_items:
+        address_items.insert(
+            0,
+            (
+                "p",
+                "Chronological by recorded period (undated last); "
+                "each address carries its confidence grade and "
+                "provenance. Undated addresses are flagged in "
+                "Pending OSINT.",
+            ),
+        )
+    else:
+        address_items.append(("p", EMPTY_SECTION_LINE))
     sections.append(("Addresses", address_items))
 
     # --- Phones ---
-    phone_items: List[Tuple[str, Any]] = [
-        ("b", _fact_line(fact))
-        for fact in by_kind.get("phone", []) + by_kind.get("partial_phone", [])
-    ]
+    phone_items: List[Tuple[str, Any]] = []
+    for fact in by_kind.get("phone", []) + by_kind.get("partial_phone", []):
+        number = str((fact.get("refs") or {}).get("number") or "")
+        link = f"[[PHONE - {number}]]" if number else ""
+        phone_items.append(("b", _linked_line(fact, link)))
     if not phone_items:
-        phone_items.append(("p", "No data in sketch."))
+        phone_items.append(("p", EMPTY_SECTION_LINE))
     removed_phones = by_kind.get("excluded_phone", [])
     if removed_phones:
         phone_items.append(("h3", "Removed / not theirs"))
@@ -2144,78 +3257,68 @@ def _build_sections(
     sections.append(("Phones", phone_items))
 
     # --- Emails ---
-    email_items: List[Tuple[str, Any]] = [
-        ("b", _fact_line(fact))
-        for fact in by_kind.get("email", []) + by_kind.get("partial_email", [])
-    ]
+    email_items: List[Tuple[str, Any]] = []
+    for fact in by_kind.get("email", []) + by_kind.get("partial_email", []):
+        address = str((fact.get("refs") or {}).get("email") or "")
+        link = f"[[EMAIL - {address}]]" if address else ""
+        email_items.append(("b", _linked_line(fact, link)))
     if not email_items:
-        email_items.append(("p", "No data in sketch."))
+        email_items.append(("p", EMPTY_SECTION_LINE))
+    removed_emails = by_kind.get("excluded_email", [])
+    if removed_emails:
+        email_items.append(("h3", "Removed / not theirs"))
+        email_items.extend(("b", _fact_line(fact)) for fact in removed_emails)
     sections.append(("Emails", email_items))
 
     # --- Family & Relationships ---
     family_items: List[Tuple[str, Any]] = []
     for fact in by_kind.get("family", []):
-        family_items.append(("b", _fact_line(fact)))
+        name = str(fact["text"]).split(" — ")[0].strip()
+        link = _person_wikilink(name) if name and name != subject_name else ""
+        family_items.append(("b", _linked_line(fact, link)))
     if not family_items:
-        family_items.append(("p", "No data in sketch."))
+        family_items.append(("p", EMPTY_SECTION_LINE))
     sections.append(("Family & Relationships", family_items))
 
     # --- Associates ---
-    associate_items: List[Tuple[str, Any]] = [
-        ("b", _fact_line(fact)) for fact in by_kind.get("associate", [])
-    ]
+    associate_items: List[Tuple[str, Any]] = []
+    for fact in by_kind.get("associate", []):
+        name = str(fact["text"]).split(" — ")[0].strip()
+        link = _person_wikilink(name) if name and name != subject_name else ""
+        associate_items.append(("b", _linked_line(fact, link)))
     if not associate_items:
-        associate_items.append(("p", "No data in sketch."))
+        associate_items.append(("p", EMPTY_SECTION_LINE))
     excluded_people = by_kind.get("excluded_person", [])
     if excluded_people:
         associate_items.append(("h3", "Excluded / prior holders"))
         associate_items.extend(("b", _fact_line(fact)) for fact in excluded_people)
     sections.append(("Associates", associate_items))
 
-    # --- Occupation ---
+    # --- Occupation / Employment ---
     occupation_items: List[Tuple[str, Any]] = [
         ("b", _fact_line(fact)) for fact in by_kind.get("occupation", [])
     ]
     if not occupation_items:
-        occupation_items.append(("p", "No data in sketch."))
-    sections.append(("Occupation", occupation_items))
+        occupation_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Occupation / Employment", occupation_items))
 
-    # --- Social Media ---
-    social_items: List[Tuple[str, Any]] = [
-        ("b", _fact_line(fact)) for fact in by_kind.get("account", [])
-    ]
-    if not social_items:
-        social_items.append(("p", "No data in sketch."))
-    sections.append(("Social Media", social_items))
-
-    # --- Court / Criminal ---
+    # --- Court Records ---
     court_items: List[Tuple[str, Any]] = [
         ("b", _fact_line(fact)) for fact in by_kind.get("court", [])
     ]
     if not court_items:
-        court_items.append(("p", "No data in sketch."))
-    sections.append(("Court / Criminal", court_items))
+        court_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Court Records", court_items))
 
-    # --- Other entities (only when present) ---
-    if by_kind.get("other_entity"):
-        sections.append(
-            (
-                "Organizations, Property & Other Linked Entities",
-                [("b", _fact_line(fact)) for fact in by_kind["other_entity"]],
-            )
-        )
-
-    # --- Visual Identification ---
-    visual_items: List[Tuple[str, Any]] = [
-        ("b", _fact_line(fact)) for fact in by_kind.get("visual", [])
+    # --- Public Records ---
+    public_items: List[Tuple[str, Any]] = [
+        ("b", _fact_line(fact)) for fact in by_kind.get("public_record", [])
     ]
-    if not visual_items:
-        visual_items.append(
-            ("p", "No photo or image on file in sketch data. No data in sketch.")
-        )
-    sections.append(("Visual Identification", visual_items))
+    if not public_items:
+        public_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Public Records", public_items))
 
-    # --- Documents ---
+    # --- Documents & Evidence (extra, only when present) ---
     if by_kind.get("document"):
         sections.append(
             (
@@ -2224,12 +3327,65 @@ def _build_sections(
             )
         )
 
+    # --- Owned Assets ---
+    asset_items: List[Tuple[str, Any]] = [
+        ("b", _fact_line(fact)) for fact in by_kind.get("asset", [])
+    ]
+    if not asset_items:
+        asset_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Owned Assets", asset_items))
+
+    # --- Other entities (extra, only when present) ---
+    if by_kind.get("other_entity"):
+        sections.append(
+            (
+                "Organizations & Other Linked Entities",
+                [("b", _fact_line(fact)) for fact in by_kind["other_entity"]],
+            )
+        )
+
+    # --- Social Media (platform profiles) ---
+    _SOCIAL_NODE_TYPES = {"socialaccount", "socialmedia", "website"}
+    social_items: List[Tuple[str, Any]] = []
+    for fact in by_kind.get("account", []):
+        refs = fact.get("refs") or {}
+        if str(refs.get("node_type") or "").lower() in _SOCIAL_NODE_TYPES or refs.get("url"):
+            social_items.append(("b", _fact_line(fact)))
+    if not social_items:
+        social_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Social Media", social_items))
+
+    # --- Known Accounts (accounts + email accounts) ---
+    account_items: List[Tuple[str, Any]] = [
+        ("b", _fact_line(fact)) for fact in by_kind.get("account", [])
+    ]
+    for fact in by_kind.get("email", []):
+        address = str((fact.get("refs") or {}).get("email") or "")
+        link = f"[[EMAIL - {address}]]" if address else ""
+        account_items.append(
+            ("b", f"Email account: {_linked_line(fact, link)}")
+        )
+    if not account_items:
+        account_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Known Accounts", account_items))
+
+    # --- Visual Identification ---
+    visual_items: List[Tuple[str, Any]] = []
+    for fact in by_kind.get("visual", []):
+        visual_items.append(("b", _fact_line(fact)))
+        photo_url = str((fact.get("refs") or {}).get("photo_url") or "")
+        if photo_url:
+            visual_items.append(("p", f"![{subject_name}]({photo_url})"))
+    if not visual_items:
+        visual_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Visual Identification", visual_items))
+
     # --- Timeline ---
     timeline_items: List[Tuple[str, Any]] = [
         ("b", _fact_line(fact)) for fact in by_kind.get("timeline", [])
     ]
     if not timeline_items:
-        timeline_items.append(("p", "No dated events in sketch data."))
+        timeline_items.append(("p", EMPTY_SECTION_LINE))
     else:
         timeline_items.append(
             (
@@ -2240,47 +3396,160 @@ def _build_sections(
         )
     sections.append(("Timeline", timeline_items))
 
+    # --- Verification / Validation ---
+    dropped = validated.get("dropped") or []
+    assessment = factset.get("confidence_assessment") or {}
+    if subject.get("verification"):
+        verification_text = (
+            "identity verification recorded on the subject node "
+            "(person-verification gate passed)"
+        )
+    elif by_kind.get("seed_anchor"):
+        verification_text = (
+            "investigator seed anchors recorded; no verification "
+            "block on the subject node — treat matches as "
+            "anchor-checked only where facts cite the gate"
+        )
+    else:
+        verification_text = (
+            "no identity verification or seed anchors recorded — "
+            "identity rests on name/context; verify before relying"
+        )
+    validation_rows: List[Tuple[str, str]] = [
+        ("Discovered via", "sketch graph (Flowsint)"),
+        ("Identity verification", verification_text),
+        (
+            "Cross-corroborated by",
+            ", ".join(
+                entry["source"] for entry in (factset.get("sources_summary") or [])
+            )
+            or "none recorded",
+        ),
+        (
+            "Reverse-check",
+            "citation validation against the sketch fact set; "
+            f"{len(builder_facts)} facts, {len(dropped)} analytic item(s) dropped",
+        ),
+        ("Confidence", str((assessment.get("Overall") or {}).get("grade") or "low")),
+        ("Date verified", str(factset.get("generated_at") or "")[:10]),
+        (
+            "Disconfirming evidence",
+            (
+                f"{len(factset.get('contradictions') or [])} unresolved contradiction(s); "
+                f"{len(factset.get('exclusions') or [])} excluded candidate(s)"
+            )
+            if (factset.get("contradictions") or factset.get("exclusions"))
+            else "none recorded",
+        ),
+        ("LLM status", str(meta.get("llm_status") or "unknown")),
+        ("Run ID", str(meta.get("run_id") or "")),
+    ]
+    validation_items: List[Tuple[str, Any]] = [("table", validation_rows)]
+    contradiction_facts = by_kind.get("contradiction", [])
+    if contradiction_facts:
+        validation_items.append(("h3", "Unresolved contradictions"))
+        validation_items.extend(("b", _fact_line(fact)) for fact in contradiction_facts)
+    if dropped:
+        validation_items.append(("h3", "Dropped analytic items (citation validation)"))
+        for entry in dropped:
+            validation_items.append(
+                (
+                    "b",
+                    f"[{entry.get('section')}] {entry.get('item')} — dropped: "
+                    f"{entry.get('reason')}",
+                )
+            )
+    else:
+        validation_items.append(
+            (
+                "p",
+                "No analytic items were dropped; every retained claim cites "
+                "existing sketch facts.",
+            )
+        )
+    sections.append(("Verification / Validation", validation_items))
+
+    # --- Notes (deterministic + citation-validated LLM notes) ---
+    sections.append(
+        ("Notes", _notes_items(factset, validated, by_kind, meta))
+    )
+
+    # --- Excluded Hypotheses ---
+    excluded_items: List[Tuple[str, Any]] = []
+    for entry in validated.get("excluded_hypotheses") or []:
+        excluded_items.append(
+            (
+                "b",
+                f"{entry['title']} — {entry['reason']} "
+                f"{_citations(entry['fact_ids'])}",
+            )
+        )
+    for fact in by_kind.get("exclusion", []):
+        excluded_items.append(("b", _fact_line(fact)))
+    # Deterministic not-theirs records (also shown in their own
+    # sections) are indexed here so exclusions read in one place.
+    for kind, label in (
+        ("excluded_phone", "Excluded phone"),
+        ("excluded_email", "Excluded email"),
+        ("excluded_person", "Excluded person"),
+    ):
+        for fact in by_kind.get(kind, []):
+            excluded_items.append(
+                ("b", f"{label}: {_fact_line(fact)}")
+            )
+    if not excluded_items:
+        excluded_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Excluded Hypotheses", excluded_items))
+
+    # --- Pending OSINT ---
+    pending_items: List[Tuple[str, Any]] = [("h3", "Gaps")]
+    gap_facts = by_kind.get("gap", [])
+    if gap_facts:
+        pending_items.extend(("b", _fact_line(fact)) for fact in gap_facts)
+    else:
+        pending_items.append(("b", "No gaps flagged from sketch data."))
+    pending_items.append(("h3", "Suggested next lanes"))
+    lane_lines: List[str] = []
+    seen_lanes: set = set()
+    for gap in factset.get("gaps") or []:
+        lane_key = str(gap.get("lane") or "")
+        lane_text = _GAP_LANES.get(lane_key)
+        if lane_text and lane_key not in seen_lanes:
+            seen_lanes.add(lane_key)
+            lane_lines.append(
+                f"{lane_key}: {lane_text} {_citations([gap['fact_id']])}"
+                if gap.get("fact_id")
+                else f"{lane_key}: {lane_text}"
+            )
+    for lane in validated.get("pending_osint") or []:
+        lane_lines.append(
+            f"{lane['lane']}"
+            + (f" — {lane['why']}" if lane.get("why") else "")
+            + f" {_citations(lane['fact_ids'])}"
+        )
+    if lane_lines:
+        pending_items.extend(("b", line) for line in lane_lines)
+    else:
+        pending_items.append(("b", "No additional lanes suggested."))
+    sections.append(("Pending OSINT", pending_items))
+
     # --- Investigation Path ---
     path_items: List[Tuple[str, Any]] = [
         (
             "p",
             "This dossier was generated from sketch data only; no new "
-            "collection was performed for this run. Facts below trace to "
-            "the sources and collection dates recorded in the graph.",
+            "collection was performed for this run. The generator has "
+            "no enricher run ledger, so tools below are evidenced by "
+            "fact provenance (source + collection dates) and by the "
+            "per-enricher record URLs stored on the subject node.",
         )
     ]
-    for entry in factset.get("sources_summary") or []:
-        span = ""
-        if entry.get("collected_from"):
-            span = f", collected {entry['collected_from']}"
-            if entry.get("collected_to") and entry["collected_to"] != entry["collected_from"]:
-                span += f" → {entry['collected_to']}"
-        path_items.append(
-            ("b", f"{entry['source']}: {entry['fact_count']} cited fact(s){span}")
-        )
-    if len(path_items) == 1:
-        path_items.append(("b", "No source provenance recorded on subject facts."))
+    investigation_facts = by_kind.get("investigation", [])
+    if investigation_facts:
+        path_items.extend(("b", _fact_line(fact)) for fact in investigation_facts)
+    else:
+        path_items.append(("p", EMPTY_SECTION_LINE))
     sections.append(("Investigation Path", path_items))
-
-    # --- Confidence Assessment ---
-    confidence_items: List[Tuple[str, Any]] = []
-    for area, grade_info in (factset.get("confidence_assessment") or {}).items():
-        confidence_items.append(
-            (
-                "b",
-                f"{area}: {str(grade_info.get('grade') or 'low').upper()} — "
-                f"{grade_info.get('rationale') or ''}",
-            )
-        )
-    confidence_items.append(
-        (
-            "p",
-            "Grades are deterministic: high = corroborated by 2+ sources, "
-            "medium = single source, low = unsourced or partial, "
-            "excluded = contradicted or investigator-excluded.",
-        )
-    )
-    sections.append(("Confidence Assessment", confidence_items))
 
     # --- Sources ---
     source_items: List[Tuple[str, Any]] = [
@@ -2288,7 +3557,7 @@ def _build_sections(
         for entry in (factset.get("sources_summary") or [])
     ]
     if not source_items:
-        source_items.append(("p", "No sources recorded."))
+        source_items.append(("p", EMPTY_SECTION_LINE))
     sections.append(("Sources", source_items))
 
     # --- Graph Intelligence ---
@@ -2346,102 +3615,29 @@ def _build_sections(
         )
     sections.append(("Graph Intelligence", graph_items))
 
-    # --- Validation ---
-    dropped = validated.get("dropped") or []
-    assessment = factset.get("confidence_assessment") or {}
-    validation_rows: List[Tuple[str, str]] = [
-        ("Discovered via", "sketch graph (Flowsint)"),
-        (
-            "Cross-corroborated by",
-            ", ".join(
-                entry["source"] for entry in (factset.get("sources_summary") or [])
-            )
-            or "none recorded",
-        ),
-        (
-            "Reverse-check",
-            "citation validation against the sketch fact set; "
-            f"{len(builder_facts)} facts, {len(dropped)} analytic item(s) dropped",
-        ),
-        ("Confidence", str((assessment.get("Overall") or {}).get("grade") or "low")),
-        ("Date verified", str(factset.get("generated_at") or "")[:10]),
-        (
-            "Disconfirming evidence",
-            (
-                f"{len(factset.get('contradictions') or [])} unresolved contradiction(s); "
-                f"{len(factset.get('exclusions') or [])} excluded candidate(s)"
-            )
-            if (factset.get("contradictions") or factset.get("exclusions"))
-            else "none recorded",
-        ),
-        ("LLM status", str(meta.get("llm_status") or "unknown")),
-        ("Run ID", str(meta.get("run_id") or "")),
-    ]
-    validation_items: List[Tuple[str, Any]] = [("table", validation_rows)]
-    contradiction_facts = by_kind.get("contradiction", [])
-    if contradiction_facts:
-        validation_items.append(("h3", "Unresolved contradictions"))
-        validation_items.extend(("b", _fact_line(fact)) for fact in contradiction_facts)
-    if dropped:
-        validation_items.append(("h3", "Dropped analytic items (citation validation)"))
-        for entry in dropped:
-            validation_items.append(
-                (
-                    "b",
-                    f"[{entry.get('section')}] {entry.get('item')} — dropped: "
-                    f"{entry.get('reason')}",
-                )
-            )
-    else:
-        validation_items.append(
-            (
-                "p",
-                "No analytic items were dropped; every retained claim cites "
-                "existing sketch facts.",
-            )
-        )
-    sections.append(("Validation", validation_items))
-
-    # --- Excluded Hypotheses ---
-    excluded_items: List[Tuple[str, Any]] = []
-    for entry in validated.get("excluded_hypotheses") or []:
-        excluded_items.append(
+    # --- Confidence Assessment ---
+    confidence_items: List[Tuple[str, Any]] = []
+    for area, grade_info in (factset.get("confidence_assessment") or {}).items():
+        confidence_items.append(
             (
                 "b",
-                f"{entry['title']} — {entry['reason']} "
-                f"{_citations(entry['fact_ids'])}",
+                f"{area}: {str(grade_info.get('grade') or 'low').upper()} — "
+                f"{grade_info.get('rationale') or ''}",
             )
         )
-    for fact in by_kind.get("exclusion", []):
-        excluded_items.append(("b", _fact_line(fact)))
-    if not excluded_items:
-        excluded_items.append(("p", "None recorded in sketch data."))
-    sections.append(("Excluded Hypotheses", excluded_items))
+    if not confidence_items:
+        confidence_items.append(("p", EMPTY_SECTION_LINE))
+    confidence_items.append(
+        (
+            "p",
+            "Grades are deterministic: high = corroborated by 2+ sources, "
+            "medium = single source, low = unsourced or partial, "
+            "excluded = contradicted or investigator-excluded.",
+        )
+    )
+    sections.append(("Confidence Assessment", confidence_items))
 
-    # --- Pending OSINT ---
-    pending_items: List[Tuple[str, Any]] = [("h3", "Gaps")]
-    gap_facts = by_kind.get("gap", [])
-    if gap_facts:
-        pending_items.extend(("b", _fact_line(fact)) for fact in gap_facts)
-    else:
-        pending_items.append(("b", "No gaps flagged from sketch data."))
-    pending_items.append(("h3", "Suggested next lanes"))
-    lanes = validated.get("pending_osint") or []
-    if lanes:
-        for lane in lanes:
-            pending_items.append(
-                (
-                    "b",
-                    f"{lane['lane']}"
-                    + (f" — {lane['why']}" if lane.get("why") else "")
-                    + f" {_citations(lane['fact_ids'])}",
-                )
-            )
-    else:
-        pending_items.append(("b", "No additional lanes suggested."))
-    sections.append(("Pending OSINT", pending_items))
-
-    # --- Appendix: fact index ---
+    # --- Fact Index ---
     index_items: List[Tuple[str, Any]] = [
         (
             "b",
@@ -2450,7 +3646,13 @@ def _build_sections(
         )
         for fact in builder_facts
     ]
-    sections.append(("Appendix: Fact Index (citation key)", index_items))
+    if not index_items:
+        index_items.append(("p", EMPTY_SECTION_LINE))
+    sections.append(("Fact Index", index_items))
+
+    # --- Append-only Update sections (preserved + this run) ---
+    populated = _populated_section_names(sections)
+    sections.extend(_update_sections(factset, meta, populated))
     _ = subject_name
     return sections
 
@@ -2497,7 +3699,11 @@ def render_markdown(
         lines.append(f"## {heading_text}")
         lines.append("")
         for kind, payload in items:
-            if kind == "h3":
+            if kind == "raw":
+                # Preserved prior Update body, emitted verbatim.
+                lines.append(str(payload))
+                lines.append("")
+            elif kind == "h3":
                 lines.append(f"### {payload}")
                 lines.append("")
             elif kind == "b":
@@ -2544,7 +3750,11 @@ def render_tiptap(
         TipTap ``doc`` dict; the YAML frontmatter rides in a
         codeBlock so the Markdown download can restore it verbatim.
     """
-    blocks: List[Dict[str, Any]] = [heading(1, title)]
+    subject = (factset.get("dossier") or {}).get("subject") or {}
+    subject_name = str(subject.get("name") or "Subject")
+    # PERSON-note H1 (Mat's Obsidian format); the versioned
+    # analysis title stays on the Analysis record itself.
+    blocks: List[Dict[str, Any]] = [heading(1, f"PERSON - {subject_name}")]
     meta_bits = []
     if factset.get("investigation_name"):
         meta_bits.append(f"Investigation: {factset['investigation_name']}")
@@ -2573,7 +3783,23 @@ def render_tiptap(
                 bullets.clear()
 
         for kind, payload in items:
-            if kind == "b":
+            if kind == "raw":
+                # Preserved prior Update body: re-block line-wise
+                # (nested headings demote to h3, bullets stay).
+                flush_bullets()
+                for raw_line in str(payload).splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith(("### ", "## ")):
+                        blocks.append(
+                            heading(3, stripped.lstrip("#").strip())
+                        )
+                    elif stripped.startswith("- "):
+                        blocks.append(bullet_list([stripped[2:]]))
+                    else:
+                        blocks.append(paragraph(stripped))
+            elif kind == "b":
                 bullets.append(str(payload))
             elif kind == "h3":
                 flush_bullets()
@@ -2752,6 +3978,7 @@ def generate_llm_dossier(
     """
     from ..enums import AuditActorType
     from ..repositories import (
+        AnalysisRepository,
         InvestigationRepository,
         ObservationRepository,
         SketchRepository,
@@ -2851,10 +4078,43 @@ def generate_llm_dossier(
         llm_status = "fallback_unavailable"
 
     dropped_count = len(validated.get("dropped") or [])
+
+    # Append-only Updates: locate the subject's previous dossier
+    # Analysis in this investigation (latest LLM Dossier version
+    # for the subject) and carry its Update sections forward.
+    prior_updates: List[Tuple[str, str]] = []
+    prior_populated: List[str] = []
+    prior_title: Optional[str] = None
+    try:
+        title_prefix = f"LLM Dossier — {subject_name}"
+        candidates = [
+            row
+            for row in AnalysisRepository(db).get_by_investigation(
+                investigation_uuid
+            )
+            if str(getattr(row, "title", "") or "").startswith(title_prefix)
+            or f"User-initiated LLM dossier for {subject_name}"
+            in str(getattr(row, "description", "") or "")
+        ]
+        if candidates:
+            latest = max(
+                candidates,
+                key=lambda row: str(getattr(row, "created_at", "") or ""),
+            )
+            prior_markdown = tiptap_to_markdown(getattr(latest, "content", None))
+            prior_updates = extract_update_sections(prior_markdown)
+            prior_populated = _populated_from_markdown(prior_markdown)
+            prior_title = str(getattr(latest, "title", "") or "") or None
+    except Exception as exc:  # noqa: BLE001 - degrade, never fail generation
+        print(f"[llm-dossier] prior dossier lookup failed: {exc}")
+
     meta = {
         "run_id": run_id,
         "llm_status": llm_status,
         "dropped_count": dropped_count,
+        "prior_updates": prior_updates,
+        "prior_populated_sections": prior_populated,
+        "prior_dossier_title": prior_title,
     }
     final_title = (title or "").strip() or default_dossier_title(subject_name, now)
     content = render_tiptap(factset, validated, meta, final_title)
@@ -2876,6 +4136,7 @@ def generate_llm_dossier(
         "run_id": run_id,
         "subject": subject_name,
         "subject_id": factset.get("selected_subject_id"),
+        "prior_update_sections_preserved": len(prior_updates),
         "fact_count": len(factset.get("facts") or []),
         "hypothesis_count": hypothesis_count,
         "theory_count": len(validated.get("theories") or []),

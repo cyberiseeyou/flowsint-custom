@@ -715,9 +715,16 @@ class ProvenanceService(SketchScopedService):
         }
 
     def _evidence_for(self, sketch_id: UUID, target_uuid: str) -> List[Dict[str, Any]]:
-        """Evidence records linked to one node/edge uuid."""
+        """Evidence records linked to one node/edge uuid.
+
+        Automatic run evidence (Track I3) carries its outcome,
+        source URLs, payload reference, and the link type that
+        ties it to this target (created_by_run / updated_by_run /
+        retrieval_target) so the Details panel can show how the
+        run relates to the node.
+        """
         rows = (
-            self._db.query(EvidenceRecord)
+            self._db.query(EvidenceRecord, EvidenceLink.link_type)
             .join(EvidenceLink, EvidenceLink.evidence_id == EvidenceRecord.id)
             .filter(
                 EvidenceLink.target_uuid == target_uuid,
@@ -732,13 +739,17 @@ class ProvenanceService(SketchScopedService):
                 "title": row.title,
                 "source_type": row.source_type,
                 "source_url": row.source_url,
+                "source_urls": list(getattr(row, "source_urls", None) or []),
+                "payload_ref": getattr(row, "payload_ref", None),
+                "outcome": getattr(row, "outcome", None),
                 "description": row.description,
                 "collected_at": _iso(row.collected_at),
                 "enrichment_job_id": (
                     str(row.enrichment_job_id) if row.enrichment_job_id else None
                 ),
+                "link_type": link_type,
             }
-            for row in rows
+            for row, link_type in rows
         ]
 
     def get_node_provenance(
