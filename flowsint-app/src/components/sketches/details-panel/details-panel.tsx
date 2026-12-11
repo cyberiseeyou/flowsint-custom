@@ -63,6 +63,9 @@ import { Button } from '@/components/ui/button'
 import { TagsInput } from '@/components/ui/tags-input'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { MinimalTiptapEditor } from '@/components/analyses/editor/minimal-tiptap'
+import { DocumentViewer } from './document-viewer'
+import { Link } from '@tanstack/react-router'
+import { NotebookText } from 'lucide-react'
 import type { Content } from '@tiptap/react'
 import {
   useCoordinationStore,
@@ -452,7 +455,7 @@ function ImagePreview({ node }: { node: GraphNode }) {
 // ── Main Component ────────────────────────────────────────────────────────────
 
 const DetailsPanel = memo(() => {
-  const { id: sketchId } = useParams({ strict: false })
+  const { id: sketchId, investigationId } = useParams({ strict: false })
   const { canEdit } = usePermissions()
   const nodesLength = useGraphStore((s) => s.nodesLength)
   const node = useGraphStore((s) => s.getCurrentNode())
@@ -737,7 +740,12 @@ const DetailsPanel = memo(() => {
     )
   }
 
-  const propertiesFields = Object.entries(formData.nodeProperties)
+  const isDocument = (node.nodeType ?? '').toLowerCase() === 'document'
+  const propertiesFields = Object.entries(formData.nodeProperties).filter(
+    ([key]) =>
+      !isDocument ||
+      !['content', 'content_format', 'description'].includes(key)
+  )
   const metadataFields = Object.entries(formData.nodeMetadata).filter(([key]) => key !== 'notes')
 
   // ── Render ──────────────────────────────────────────────────────────────────
@@ -875,6 +883,34 @@ const DetailsPanel = memo(() => {
         <TabsContent value="details" className="flex-1 min-h-0 overflow-y-auto mt-0 pb-6">
           {provenance && <ProvenanceSummaryStrip prov={provenance} />}
           <ImagePreview node={node} />
+          {isDocument && <DocumentViewer node={node} />}
+          {(node.nodeType ?? '').toLowerCase() === 'individual' &&
+            typeof formData.nodeProperties.dossier_analysis_id === 'string' &&
+            formData.nodeProperties.dossier_analysis_id && (
+              <div className="px-6 pt-4">
+                <Link
+                  to="/dashboard/investigations/$investigationId/$type/$id"
+                  params={{
+                    investigationId: investigationId as string,
+                    type: 'analysis',
+                    id: formData.nodeProperties.dossier_analysis_id
+                  }}
+                  className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-[13px] hover:bg-muted/50 transition-colors"
+                >
+                  <NotebookText className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="flex-1">
+                    <span className="font-medium">Dossier</span>
+                    <span className="text-muted-foreground">
+                      {' '}
+                      — saved in the analysis area
+                      {formData.nodeProperties.dossier_generated_at
+                        ? ` · ${String(formData.nodeProperties.dossier_generated_at).slice(0, 10)}`
+                        : ''}
+                    </span>
+                  </span>
+                </Link>
+              </div>
+            )}
           {(node.nodeType ?? '').toLowerCase() === 'individual' && (
             <InvestigationPanel node={node} />
           )}

@@ -57,6 +57,14 @@ class Document(FlowsintType):
     description: Optional[str] = Field(
         None, description="Document description", title="Description"
     )
+    content: Optional[str] = Field(
+        None,
+        description="Readable document body (Markdown), rendered in the UI document viewer",
+        title="Content",
+    )
+    content_format: Optional[str] = Field(
+        None, description="Content format (markdown)", title="Content Format"
+    )
     source: Optional[str] = Field(
         None, description="Source of document information", title="Source"
     )
