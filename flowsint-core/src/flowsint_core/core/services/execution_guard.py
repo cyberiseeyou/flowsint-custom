@@ -65,9 +65,10 @@ class RetryNotAllowedError(Exception):
             "enricher": str(getattr(job, "enricher_name", "") or ""),
             "last_status": status.lower(),
             "detail": (
-                "Only failed jobs can be retried. This job ended "
-                f"'{status.lower() or 'unknown'}'; its pair is settled "
-                "and will not re-run."
+                "Only failed jobs can be retried, or incomplete "
+                "jobs with a recorded investigator rerun reason. "
+                f"This job ended '{status.lower() or 'unknown'}'; "
+                "its pair is settled and will not re-run."
             ),
         }
         super().__init__(self.payload["detail"])
@@ -315,19 +316,28 @@ def partition_targets(
     return kept, executed
 
 
-def assert_retryable(job: Any) -> None:
-    """Raise RetryNotAllowedError unless the job FAILED.
+def assert_retryable(
+    job: Any, investigator_reason: Optional[str] = None
+) -> None:
+    """Raise RetryNotAllowedError unless the job may be retried.
 
-    Retry is investigator-only and failed-only: succeeded,
-    incomplete, cancelled, queued, and running jobs can never
-    be retried (their pairs are settled).
+    Retry is investigator-only. FAILED jobs retry as before.
+    INCOMPLETE jobs may be rerun only with a recorded
+    investigator reason (Mat 2026-12-11: a tool defect that
+    caused the incomplete outcome, since fixed, must not
+    permanently settle the pair). Succeeded, cancelled,
+    queued, and running jobs are always settled. AI/chat
+    paths never reach this function with a reason.
     """
     status = str(
         getattr(getattr(job, "status", ""), "value", getattr(job, "status", ""))
         or ""
     ).strip().lower()
-    if status != "failed":
-        raise RetryNotAllowedError(job)
+    if status == "failed":
+        return
+    if status == "incomplete" and str(investigator_reason or "").strip():
+        return
+    raise RetryNotAllowedError(job)
 
 
 def executed_enrichers(
