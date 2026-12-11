@@ -10,8 +10,9 @@ candidates write nothing; the rejection reasons are logged.
 
 Calls the host API bridge (/trigger-ftn), which wraps ftn.py.
 
-Investigation-role rules: the seed Individual (and its FTN profile,
-linked SAME_AS) is the primary subject. Relatives and associates are
+Investigation-role rules: the seed Individual is the primary
+subject and the verified FTN profile folds onto it (no duplicate
+profile node). Relatives are family members; associates are
 related people with enrichment blocked.
 """
 
@@ -44,6 +45,7 @@ from flowsint_enrichers.osint_common import (
     record_url_from_result,
     reject_suspect_url,
     search_city_state,
+    set_node_prop,
     stamp,
     write_address_reconciled,
     unverified_message,
@@ -278,34 +280,57 @@ class IndividualToFtnEnricher(Enricher):
                     ind, record_url,
                     enricher="individual_to_ftn", source=SOURCE,
                 )
-            enriched_ind = self._person_to_individual(person)
-            mark_subject(enriched_ind)
-            if record_url:
-                attach_record_url(
-                    enriched_ind, record_url,
-                    enricher="individual_to_ftn", source=SOURCE,
-                )
-            # Name-variant update: if FTN found a different (formal) name
-            # than the seed (e.g. seed "Jim Behnke", found "James Behnke"),
-            # update the seed node to the formal name and keep the seed
-            # name as an alias instead of creating a duplicate node.
+            # The gate verified this profile AS the seed subject,
+            # so its facts fold onto the subject node (Track K
+            # variant-first doctrine): no duplicate "enriched"
+            # person under the record's surname form.
+            profile_ind = self._person_to_individual(person)
+            if profile_ind.age and not ind.age:
+                ind.age = profile_ind.age
+            if profile_ind.birth_date and not ind.birth_date:
+                ind.birth_date = profile_ind.birth_date
             found_name = (person.get("name") or "").strip()
             seed_name = (ind.full_name or "").strip()
+            if ind.aliases is None:
+                ind.aliases = []
+            # Associated names + the profile's own name form are
+            # aliases of the subject, never separate people.
+            for alias in [found_name, *(person.get("aliases") or [])]:
+                alias = str(alias or "").strip()
+                if alias and alias != seed_name and alias not in ind.aliases:
+                    ind.aliases.append(alias)
+            # Middle name from the fullest name form seen
+            # ("Nickole" beats the initial "N").
+            middles = [
+                " ".join(str(c or "").split()[1:-1])
+                for c in [found_name, *(person.get("aliases") or [])]
+                if len(str(c or "").split()) >= 3
+            ]
+            if middles:
+                fullest = max(middles, key=len)
+                if len(fullest) > len(ind.middle_name or ""):
+                    ind.middle_name = fullest
+            # Rename only for same-surname formal expansion
+            # (seed "Jim Behnke", found "James Behnke"): a
+            # variant surname is an alias, never a rename.
             if found_name and seed_name and not names_match(found_name, seed_name):
-                if ind.aliases is None:
-                    ind.aliases = []
-                if seed_name not in ind.aliases:
-                    ind.aliases.append(seed_name)
-                ind.full_name = found_name
-                parts = found_name.split()
-                if len(parts) >= 2:
-                    ind.first_name = parts[0]
-                    ind.last_name = parts[-1]
-                    ind.middle_name = " ".join(parts[1:-1])
-            # Audit trail: record how identity was verified on the
-            # enriched profile node.
+                found_parts = found_name.split()
+                seed_parts = seed_name.split()
+                same_surname = (
+                    len(found_parts) >= 2 and len(seed_parts) >= 2
+                    and found_parts[-1].lower() == seed_parts[-1].lower()
+                )
+                if same_surname:
+                    if seed_name not in ind.aliases:
+                        ind.aliases.append(seed_name)
+                    ind.full_name = found_name
+                    ind.first_name = found_parts[0]
+                    ind.last_name = found_parts[-1]
+                    if len(found_parts) >= 3:
+                        ind.middle_name = " ".join(found_parts[1:-1])
+            # Audit trail: record how identity was verified.
             try:
-                enriched_ind.identity_verification = json.dumps(
+                ind.identity_verification = json.dumps(
                     verification_summary(outcome.get("verification"))
                 )
             except Exception:
@@ -313,13 +338,12 @@ class IndividualToFtnEnricher(Enricher):
             self._extracted_data.append(
                 {
                     "individual": ind,
-                    "enriched": enriched_ind,
                     "person": person,
                     "record_url": record_url,
                     "verification": outcome.get("verification"),
                 }
             )
-            enriched.append(stamp(enriched_ind, source=SOURCE))
+            enriched.append(stamp(ind, source=SOURCE))
 
         return enriched
 
@@ -339,7 +363,6 @@ class IndividualToFtnEnricher(Enricher):
         prov = provenance(SOURCE)
         for extraction in self._extracted_data:
             ind = extraction["individual"]
-            enriched = extraction["enriched"]
             person = extraction["person"]
             # Re-check the gate before any graph write: scan()
             # already filtered, but postprocess must never fan out
@@ -352,32 +375,63 @@ class IndividualToFtnEnricher(Enricher):
                 continue
 
             self.create_node(stamp(ind, source=SOURCE))
-            reconcile_partials_with_graph(self, enriched, SOURCE)
-            self.create_node(stamp(enriched, source=SOURCE))
+            reconcile_partials_with_graph(self, ind, SOURCE)
             src_key = person_key(
-                enriched.full_name or "", getattr(enriched, "age", None)
+                ind.full_name or "", getattr(ind, "age", None)
             )
-            seed_key = person_key(ind.full_name or "", getattr(ind, "age", None))
-            if tracker.should_create_relationship(src_key, seed_key, "SAME_AS"):
-                self.create_relationship(
-                    enriched, ind, "SAME_AS", properties=prov
-                )
 
-            # Track I4: reconciled writes against the seed
-            # person's known addresses (enriched mirrors it).
+            # Track I4: reconciled writes against the subject's
+            # known addresses, with the reported residence
+            # period on the edge and county/property facts on
+            # the Location (mirrors the TPS fan-out).
+            from flowsint_enrichers import temporal_relevance as _tr
+
+            def _period_props(addr: Dict[str, Any], current: bool) -> Dict[str, Any]:
+                props: Dict[str, Any] = {}
+                if current:
+                    props["is_current"] = True
+                raw = str(addr.get("date_range") or "").strip()
+                period = _tr.period_from_reported(raw)
+                valid_from = _tr.format_month_index(period.start)
+                valid_until = _tr.format_month_index(period.end)
+                if valid_from:
+                    props["valid_from"] = valid_from
+                if valid_until:
+                    props["valid_until"] = valid_until
+                if raw:
+                    props["reported_period_raw"] = raw
+                return props
+
+            def _location_props(addr: Dict[str, Any]) -> Dict[str, Any]:
+                props: Dict[str, Any] = {}
+                if addr.get("county"):
+                    props["county"] = str(addr["county"])
+                if addr.get("property"):
+                    props["property_summary"] = str(addr["property"])
+                record = addr.get("property_record") or {}
+                for key, value in record.items():
+                    if value not in (None, ""):
+                        props[f"property_{key}"] = str(value)
+                return props
+
             curr = person.get("current_address") or {}
             if curr.get("street"):
                 _outcome, loc = write_address_reconciled(
-                    self, enriched, curr, "LIVES_AT", SOURCE, tracker,
+                    self, ind, curr, "LIVES_AT", SOURCE, tracker,
+                    edge_props=_period_props(curr, current=True),
+                    extra_node_props=_location_props(curr),
                     src_key=src_key,
                     record_url=extraction.get("record_url"),
                 )
+                ind.current_address = loc
 
             for addr in person.get("past_addresses", []):
                 if not addr.get("street"):
                     continue
                 _outcome, loc = write_address_reconciled(
-                    self, enriched, addr, "LIVED_AT", SOURCE, tracker,
+                    self, ind, addr, "LIVED_AT", SOURCE, tracker,
+                    edge_props=_period_props(addr, current=False),
+                    extra_node_props=_location_props(addr),
                     src_key=src_key,
                     record_url=extraction.get("record_url"),
                 )
@@ -387,7 +441,14 @@ class IndividualToFtnEnricher(Enricher):
                 if not num:
                     continue
                 key = f"phone:{num}"
-                phone_obj = Phone(number=num)
+                phone_obj = Phone(
+                    number=num,
+                    carrier=(phone_info.get("carrier") or None),
+                )
+                if phone_info.get("type"):
+                    set_node_prop(
+                        phone_obj, "line_type", str(phone_info["type"])
+                    )
                 attach_record_url(
                     phone_obj, extraction.get("record_url"),
                     source=SOURCE, own_record=False,
@@ -396,9 +457,24 @@ class IndividualToFtnEnricher(Enricher):
                     tracker.mark_node(key)
                     self.create_node(stamp(phone_obj, source=SOURCE))
                 if tracker.should_create_relationship(src_key, key, "HAS_PHONE"):
+                    phone_props = provenance(SOURCE)
+                    last_reported = phone_info.get("last_reported")
+                    if last_reported:
+                        normalized = _tr.format_month_index(
+                            _tr.parse_month(last_reported)
+                        )
+                        phone_props["last_reported"] = (
+                            normalized or str(last_reported)
+                        )
+                    if phone_info.get("is_primary"):
+                        phone_props["possible_primary"] = True
                     self.create_relationship(
-                        enriched, phone_obj, "HAS_PHONE", properties=prov
+                        ind, phone_obj, "HAS_PHONE", properties=phone_props
                     )
+                if not ind.phone_numbers:
+                    ind.phone_numbers = []
+                if phone_obj not in ind.phone_numbers:
+                    ind.phone_numbers.append(phone_obj)
 
             for category, rel_type, is_family in [
                 ("relatives", "RELATED_TO", True),
@@ -431,7 +507,7 @@ class IndividualToFtnEnricher(Enricher):
                         self.create_node(stamp(rel_ind, source=SOURCE))
                     if tracker.should_create_relationship(src_key, key, rel_type):
                         self.create_relationship(
-                            enriched, rel_ind, rel_type, properties=prov
+                            ind, rel_ind, rel_type, properties=prov
                         )
 
         return results

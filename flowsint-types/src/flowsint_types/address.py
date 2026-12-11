@@ -10,6 +10,9 @@ class Location(FlowsintType):
 
     address: str = Field(..., description="Street address", title="Street Address", json_schema_extra={"primary": True})
     city: str = Field(..., description="City name", title="City")
+    state: Optional[str] = Field(
+        None, description="State or province (e.g. IN)", title="State"
+    )
     country: str = Field(..., description="Country name", title="Country")
     zip: str = Field(..., description="ZIP or postal code", title="ZIP/Postal Code")
     latitude: Optional[float] = Field(
@@ -21,7 +24,13 @@ class Location(FlowsintType):
 
     @model_validator(mode="after")
     def compute_label(self) -> Self:
-        self.nodeLabel = f"{self.address}, {self.city}, {self.country}"
+        if self.state:
+            self.nodeLabel = (
+                f"{self.address}, {self.city}, {self.state}, "
+                f"{self.country}"
+            )
+        else:
+            self.nodeLabel = f"{self.address}, {self.city}, {self.country}"
         return self
 
     @classmethod
