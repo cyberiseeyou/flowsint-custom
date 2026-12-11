@@ -7,11 +7,11 @@ the merge engine; the outcome is recorded back on the candidate.
 """
 
 import os
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import Body, APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -135,17 +135,23 @@ def list_jobs(
 def retry_job(
     sketch_id: UUID,
     job_id: UUID,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
 ):
     """Investigator retry of a FAILED job (Track H1).
 
-    The only re-execution path in the system: failed jobs
-    only, investigator-initiated only. Succeeded, incomplete,
-    cancelled, queued, and running jobs are settled and
-    return 409 retry_not_allowed. The pair stays settled for
+    The only re-execution path in the system, and
+    investigator-initiated only. FAILED jobs retry directly.
+    INCOMPLETE jobs rerun only with a recorded investigator
+    reason in the request body ({"reason": "..."}) — the
+    tool-defect escape hatch (Mat 2026-12-11); the reason is
+    stamped on the new job and audited. Succeeded, cancelled,
+    queued, and running jobs are settled and return 409
+    retry_not_allowed. The pair stays settled for
     AI/next-steps regardless of the retry's outcome.
     """
+    rerun_reason = str((payload or {}).get("reason") or "").strip() or None
     try:
         from flowsint_core.core.celery import celery
         from flowsint_core.core.graph import create_graph_service
@@ -165,7 +171,7 @@ def retry_job(
         if job.sketch_id != sketch_id:
             raise NotFoundError("Enrichment job not found in sketch")
         try:
-            assert_retryable(job)
+            assert_retryable(job, investigator_reason=rerun_reason)
         except RetryNotAllowedError as exc:
             return JSONResponse(status_code=409, content=exc.payload)
         graph_service = create_graph_service(
@@ -197,6 +203,7 @@ def retry_job(
                 target_labels=list(job.target_labels or []),
                 created_by=current_user.id,
                 retry_of=job_id,
+                rerun_reason=rerun_reason,
             )
         except RetryNotAllowedError as exc:
             return JSONResponse(status_code=409, content=exc.payload)

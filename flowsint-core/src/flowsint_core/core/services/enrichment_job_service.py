@@ -122,6 +122,7 @@ class EnrichmentJobService(BaseService):
         created_by: Optional[UUID] = None,
         clear_stop: bool = True,
         retry_of: Optional[UUID] = None,
+        rerun_reason: Optional[str] = None,
     ) -> EnrichmentJob:
         """Create a queued job, or return the identical active job.
 
@@ -142,7 +143,9 @@ class EnrichmentJobService(BaseService):
         if retry_of is not None:
             from .execution_guard import assert_retryable
 
-            assert_retryable(self._get(retry_of))
+            assert_retryable(
+                self._get(retry_of), investigator_reason=rerun_reason
+            )
         elif target_node_uuids:
             from .execution_guard import guard_launch
 
@@ -180,6 +183,10 @@ class EnrichmentJobService(BaseService):
                     "retry_initiated_by": (
                         str(created_by) if created_by else None
                     ),
+                    **(
+                        {"rerun_reason": str(rerun_reason).strip()}
+                        if str(rerun_reason or "").strip() else {}
+                    ),
                 }
                 if retry_of is not None else None
             ),
@@ -201,7 +208,14 @@ class EnrichmentJobService(BaseService):
                 if target_labels else None
             ),
             extra_meta=(
-                {"retry_of": str(retry_of)} if retry_of is not None else None
+                {
+                    "retry_of": str(retry_of),
+                    **(
+                        {"rerun_reason": str(rerun_reason).strip()}
+                        if str(rerun_reason or "").strip() else {}
+                    ),
+                }
+                if retry_of is not None else None
             ),
         )
         if self._audit:
