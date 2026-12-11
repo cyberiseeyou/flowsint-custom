@@ -61,7 +61,10 @@ def _surname(props: Dict[str, Any]) -> str:
         return maiden.split()[-1].lower()
     name = str(props.get("full_name") or "").strip()
     parts = name.split()
-    return parts[-1].lower() if parts else ""
+    from flowsint_types.name_normalization import parse_person_name
+
+    parsed = parse_person_name(full_name=" ".join(parts))
+    return (parsed["last_name"] or "").lower()
 
 
 def _year(value: Any) -> Optional[int]:

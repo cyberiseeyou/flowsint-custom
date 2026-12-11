@@ -24,6 +24,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Individual
 
 from flowsint_enrichers.osint_common import (
+    apply_found_name,
     RelationshipTracker,
     _set_prop,
     age_from_yyyy_mm,
@@ -359,12 +360,10 @@ class IndividualToTpsEnricher(Enricher):
                 else:
                     if seed_name not in individual.aliases:
                         individual.aliases.append(seed_name)
-                    individual.full_name = found_name
-                    parts = found_name.split()
-                    if len(parts) >= 2:
-                        individual.first_name = parts[0]
-                        individual.last_name = parts[-1]
-                        individual.middle_name = " ".join(parts[1:-1])
+                    # Shared parser: suffixes/captions land
+                    # in the right fields (never surname
+                    # "Jr" from "Malcolm L Conder JR").
+                    apply_found_name(individual, found_name)
             if person_data.get("aliases"):
                 if individual.aliases is None:
                     individual.aliases = []

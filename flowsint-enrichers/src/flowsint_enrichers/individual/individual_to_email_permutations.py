@@ -147,7 +147,13 @@ class IndividualToEmailPermutationsEnricher(Enricher):
             if not (first and last) and individual.full_name:
                 parts = individual.full_name.split()
                 if len(parts) >= 2:
-                    first, last = parts[0], parts[-1]
+                    from flowsint_types.name_normalization import (
+                        parse_person_name as _parse_perm,
+                    )
+
+                    _perm = _parse_perm(full_name=" ".join(parts))
+                    first = _perm["first_name"] or parts[0]
+                    last = _perm["last_name"] or parts[-1]
                     middle = " ".join(parts[1:-1])
             if not (first and last):
                 continue

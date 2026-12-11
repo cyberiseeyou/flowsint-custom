@@ -136,8 +136,8 @@ class GraphService:
                 key: neo4j_dict.get(f"nodeProperties.{key}")
                 for key in (
                     "full_name", "first_name", "middle_name",
-                    "middle_initial", "last_name", "aliases",
-                    "name_repair",
+                    "middle_initial", "last_name", "name_suffix",
+                    "aliases", "name_repair",
                 )
             }
             if not (props.get("last_name") or props.get("full_name")):
@@ -147,8 +147,8 @@ class GraphService:
                 return
             for key in (
                 "full_name", "first_name", "middle_name",
-                "middle_initial", "last_name", "aliases",
-                "name_repair",
+                "middle_initial", "last_name", "name_suffix",
+                "aliases", "name_repair",
             ):
                 if key in repaired:
                     neo4j_dict[f"nodeProperties.{key}"] = repaired[key]
@@ -169,6 +169,47 @@ class GraphService:
         except Exception:
             return
 
+
+    def _ensure_document_content(
+        self, neo4j_dict: Dict[str, Any]
+    ) -> None:
+        """Fill readable ``content`` on Document nodes.
+
+        A Document node without rendered content is a stub
+        the investigator cannot read; render its description
+        payload (JSON or text) into Markdown at the write
+        boundary so every writer produces a real document.
+        Best-effort: failures leave the write unchanged.
+        """
+        try:
+            node_type = str(neo4j_dict.get("nodeType") or "").lower()
+            if node_type != "document":
+                return
+            if str(
+                neo4j_dict.get("nodeProperties.content") or ""
+            ).strip():
+                return
+            description = neo4j_dict.get(
+                "nodeProperties.description"
+            )
+            if not str(description or "").strip():
+                return
+            from flowsint_core.core.services.document_render import (
+                render_document_markdown,
+            )
+
+            title = str(
+                neo4j_dict.get("nodeProperties.title")
+                or neo4j_dict.get("nodeLabel")
+                or "Document"
+            )
+            neo4j_dict["nodeProperties.content"] = (
+                render_document_markdown(title, description)
+            )
+            neo4j_dict["nodeProperties.content_format"] = "markdown"
+        except Exception:
+            return
+
     def _normalize_person_name_updates(
         self, flatten_updates: Dict[str, Any]
     ) -> None:
@@ -182,8 +223,8 @@ class GraphService:
         try:
             name_keys = (
                 "full_name", "first_name", "middle_name",
-                "middle_initial", "last_name", "aliases",
-                "name_repair",
+                "middle_initial", "last_name", "name_suffix",
+                "aliases", "name_repair",
             )
             props = {
                 key: flatten_updates.get(f"nodeProperties.{key}")
@@ -911,6 +952,7 @@ class GraphService:
 
         neo4j_node_dict: GraphDict = GraphSerializer.graph_node_to_neo4j_dict(node_obj)
         self._normalize_person_names(neo4j_node_dict)
+        self._ensure_document_content(neo4j_node_dict)
         # Track K2: investigator-path creation of a variant
         # duplicate is refused with a redirect.
         self._guard_variant_duplicate(neo4j_node_dict, enricher_path=False)
@@ -953,6 +995,7 @@ class GraphService:
             node_obj
         )
         self._normalize_person_names(neo4j_node_dict, entity=node_obj)
+        self._ensure_document_content(neo4j_node_dict)
         # Track K2: enricher writes stamp suspected variant
         # duplicates for review instead of failing the job.
         self._guard_variant_duplicate(neo4j_node_dict, enricher_path=True)

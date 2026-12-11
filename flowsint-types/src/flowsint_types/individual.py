@@ -33,6 +33,11 @@ class Individual(FlowsintType):
     maiden_name: Optional[str] = Field(
         None, description="Maiden name (if applicable)", title="Maiden Name"
     )
+    name_suffix: Optional[str] = Field(
+        None,
+        description="Generational suffix (Jr, Sr, II, III, IV, V)",
+        title="Name Suffix",
+    )
     aliases: Optional[List[str]] = Field(
         None, description="Known aliases or nicknames", title="Aliases"
     )
@@ -404,8 +409,45 @@ class Individual(FlowsintType):
 
     @model_validator(mode="after")
     def compute_label(self) -> Self:
-        # Use full_name if available, otherwise concatenate first and last name
-        if self.full_name:
+        # Route every name through the shared parser: suffix
+        # forms and glued initials repair here, so no caller
+        # can mint a surname of "Jr" or a duplicated suffix.
+        from .name_normalization import parse_person_name
+
+        parsed = parse_person_name(
+            full_name=self.full_name,
+            first_name=self.first_name,
+            last_name=self.last_name,
+            middle_name=self.middle_name,
+        )
+        if parsed["first_name"]:
+            self.first_name = parsed["first_name"]
+            self.middle_name = parsed["middle_name"] or self.middle_name
+            self.last_name = parsed["last_name"] or self.last_name
+            self.name_suffix = parsed["suffix"] or self.name_suffix
+            # Keep an explicitly provided full_name when it
+            # already states first + surname (+ suffix): the
+            # composed form inserts the middle name/initial,
+            # which would change the dedupe key and fork
+            # duplicates ("Racheal Kimberling" stored vs
+            # "Racheal N Kimberling" composed). Defective
+            # forms (duplicated suffix, wrong surname) still
+            # recompose.
+            provided = (self.full_name or "").strip()
+            keep_provided = False
+            if provided:
+                from .name_normalization import parse_person_name as _p
+
+                provided_parsed = _p(full_name=provided)
+                keep_provided = (
+                    provided_parsed["first_name"] == parsed["first_name"]
+                    and provided_parsed["last_name"] == parsed["last_name"]
+                    and provided_parsed["suffix"] == parsed["suffix"]
+                    and provided_parsed["full_name"] == provided
+                )
+            self.full_name = provided if keep_provided else parsed["full_name"]
+            self.nodeLabel = self.full_name
+        elif self.full_name:
             self.nodeLabel = self.full_name
         elif self.first_name and self.last_name:
             self.nodeLabel = f"{self.first_name} {self.last_name}"
@@ -413,28 +455,29 @@ class Individual(FlowsintType):
             self.nodeLabel = self.first_name
         elif self.last_name:
             self.nodeLabel = self.last_name
-        self.full_name = self.nodeLabel
+        if self.nodeLabel:
+            self.full_name = self.nodeLabel
         return self
 
     @classmethod
     def from_string(cls, line: str):
         """Parse an individual from a raw string (full name).
 
-        Splits the string on space to extract first_name and last_name.
-        Example: "John Doe" -> first_name="John", last_name="Doe"
+        Uses the shared name parser: generational suffixes,
+        comma/caption forms, and middle initials split
+        correctly ("Malcolm L, Jr. Conder" -> Malcolm / L /
+        Conder / Jr).
         """
-        line = line.strip()
-        parts = line.split(maxsplit=1)
+        from .name_normalization import parse_person_name
 
-        if len(parts) == 1:
-            # Only one name provided, use it as first_name
-            return cls(first_name=parts[0], last_name="")
-        elif len(parts) >= 2:
-            # At least two parts, first is first_name, rest is last_name
-            return cls(first_name=parts[0], last_name=parts[1])
-        else:
-            # Empty string
-            return cls(first_name="", last_name="")
+        parsed = parse_person_name(full_name=(line or "").strip())
+        return cls(
+            first_name=parsed["first_name"],
+            middle_name=parsed["middle_name"] or None,
+            last_name=parsed["last_name"],
+            name_suffix=parsed["suffix"] or None,
+            full_name=parsed["full_name"] or None,
+        )
 
     @classmethod
     def detect(cls, line: str) -> bool:

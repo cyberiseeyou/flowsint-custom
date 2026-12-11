@@ -188,8 +188,8 @@ def normalize_individual_names(individual: Any) -> Any:
             key: _get_prop(individual, key)
             for key in (
                 "full_name", "first_name", "middle_name",
-                "middle_initial", "last_name", "aliases",
-                "name_repair",
+                "middle_initial", "last_name", "name_suffix",
+                "aliases", "name_repair",
             )
         }
         if not (props.get("last_name") or props.get("full_name")):
@@ -199,7 +199,8 @@ def normalize_individual_names(individual: Any) -> Any:
             return individual
         for key in (
             "full_name", "first_name", "middle_name",
-            "middle_initial", "last_name", "aliases", "name_repair",
+            "middle_initial", "last_name", "name_suffix",
+            "aliases", "name_repair",
         ):
             if key in repaired:
                 _set_prop(individual, key, repaired[key])
@@ -233,6 +234,7 @@ def individual_from_name_string(name: str) -> Any:
             first_name=parsed["first_name"],
             middle_name=parsed["middle_name"],
             last_name=parsed["last_name"],
+            name_suffix=parsed["suffix"] or None,
             full_name=parsed["full_name"] or name,
         )
     parts = str(name or "").strip().split()
@@ -242,6 +244,32 @@ def individual_from_name_string(name: str) -> Any:
         last_name=parts[-1] if len(parts) >= 2 else "",
         full_name=name,
     )
+
+
+def apply_found_name(individual: Any, found_name: str) -> bool:
+    """Set an Individual's name fields from a found profile name.
+
+    Parses through the shared name parser so generational
+    suffixes, caption forms, and glued initials land in the
+    right fields ("Malcolm L Conder JR" -> Malcolm / L /
+    Conder / Jr, never surname "Jr"). Returns True when the
+    name was applied.
+    """
+    found = str(found_name or "").strip()
+    if not found:
+        return False
+    if _nn is not None:
+        parsed = _nn.parse_person_name(full_name=found)
+        if not parsed["first_name"]:
+            return False
+        _set_prop(individual, "first_name", parsed["first_name"])
+        _set_prop(individual, "middle_name", parsed["middle_name"] or None)
+        _set_prop(individual, "last_name", parsed["last_name"])
+        _set_prop(individual, "name_suffix", parsed["suffix"] or None)
+        _set_prop(individual, "full_name", parsed["full_name"] or found)
+        return True
+    _set_prop(individual, "full_name", found)
+    return True
 
 
 def stamp(
@@ -1365,6 +1393,16 @@ def verification_summary(verification: Optional[Dict[str, Any]]) -> Dict[str, An
     }
 
 
+try:
+    from flowsint_core.core.services.document_render import (
+        render_document_markdown,
+    )
+except Exception:  # noqa: BLE001 - enrichers must not fail to import
+    def render_document_markdown(title: str, payload: Any) -> str:  # type: ignore[no-redef]
+        """Fallback: title + raw payload text."""
+        return f"# {title}\n\n{payload}\n"
+
+
 def write_leads_document(
     enricher: Any,
     individual: Any,
@@ -1420,9 +1458,7 @@ def write_leads_document(
         for v in verdicts
         if isinstance(v, dict) and v.get("rejects")
     ]
-    doc = Document(
-        title=f"{source_label} candidate leads: {subject_name}",
-        description=json.dumps({
+    leads_payload = {
             "identity_verification": verification_summary(verification),
             "leads": lead_rows,
             "rejected_candidates": rejected_rows,
@@ -1430,7 +1466,15 @@ def write_leads_document(
                 "No candidate passed the person-verification gate; "
                 "these candidates are leads only and were not fanned out."
             ),
-        }, indent=1, default=str)[:12000],
+    }
+    leads_title = f"{source_label} candidate leads: {subject_name}"
+    doc = Document(
+        title=leads_title,
+        description=json.dumps(
+            leads_payload, indent=1, default=str
+        )[:12000],
+        content=render_document_markdown(leads_title, leads_payload),
+        content_format="markdown",
         doc_type="People Search Leads",
         created_date=datetime.now(timezone.utc).isoformat(),
         author=source,
