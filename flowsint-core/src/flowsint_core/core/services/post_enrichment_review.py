@@ -113,6 +113,27 @@ Your duties, in order:
 4. NEXT TOOLS from gaps only: the facts list executed_pairs (tools already run per target — "already ran, do not call"). Executed pairs are settled forever under the no-rerun rule: never recommend one, even if new inputs appeared or a prerequisite completed (the server drops executed pairs). The only exception in the system is an investigator retry of a failed job, which you cannot invoke — do not recommend retries either."""
 
 
+def _count_by_kind(actions: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Count reconciliation actions by their ``kind`` field.
+
+    Args:
+        actions: Applied-action dicts from ``reconcile_sketch``;
+            each carries a ``kind`` such as
+            ``complete_partial_phone`` or ``merge_location_node``.
+
+    Returns:
+        Mapping of kind to count; entries without a usable kind
+        are counted under ``"unknown"``.
+    """
+    counts: Dict[str, int] = {}
+    for action in actions or []:
+        kind = ""
+        if isinstance(action, dict):
+            kind = str(action.get("kind") or "").strip()
+        counts[kind or "unknown"] = counts.get(kind or "unknown", 0) + 1
+    return counts
+
+
 def _now_iso() -> str:
     """Current UTC time as an ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat()
