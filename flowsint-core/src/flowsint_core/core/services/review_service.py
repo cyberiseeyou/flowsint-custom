@@ -1610,11 +1610,132 @@ class ReviewService(SketchScopedService):
             contradiction["key"] = contradiction_key(contradiction)
         self._annotate_contradictions(sketch_id, contradictions, graph)
         if _auto_review:
-            self._auto_review_contradictions(
+            self._schedule_auto_review(
                 sketch_id, user_id, contradictions, graph, observations
             )
             self._annotate_contradictions(sketch_id, contradictions, graph)
         return contradictions
+
+    def _schedule_auto_review(
+        self,
+        sketch_id: UUID,
+        user_id: UUID,
+        contradictions: List[Dict[str, Any]],
+        graph: Any,
+        observations: List[Any],
+    ) -> None:
+        """Queue background AI review for stale contradictions.
+
+        The read path must stay fast: LLM verdicts run in a
+        celery task, never inline, so a contended local model
+        cannot stall the Review tab (Cloudflare 524). Stale
+        contradictions are flagged ``ai_review_pending``;
+        conclusive auto-resolution of rows whose verdict is
+        already current stays inline because it is cheap.
+        Never raises.
+        """
+        if self._contradiction_review_repo is None:
+            return
+        try:
+            self._get_sketch_with_permission(
+                sketch_id, user_id, ["update"]
+            )
+        except Exception:  # noqa: BLE001 - read-only users skip
+            return
+        rows = self._review_rows_by_key(sketch_id)
+        stale = 0
+        for contradiction in contradictions:
+            if contradiction.get("resolved"):
+                continue
+            try:
+                facts = self._contradiction_facts(
+                    sketch_id, contradiction,
+                    graph=graph, observations=observations,
+                )
+                row = rows.get(contradiction["key"])
+                existing_hash = (
+                    (row.verdict or {}).get("facts_hash") if row else None
+                )
+                if existing_hash != _facts_hash(facts):
+                    contradiction["ai_review_pending"] = True
+                    stale += 1
+                else:
+                    self._maybe_auto_resolve(
+                        sketch_id, user_id, contradiction, row
+                    )
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                print(f"[contradiction-review] schedule skipped: {exc}")
+        if not stale:
+            return
+        if self._enqueue_auto_review(sketch_id, user_id):
+            return
+        # Broker unavailable: one bounded inline verdict beats
+        # leaving the queue unreviewed indefinitely.
+        self._auto_review_contradictions(
+            sketch_id, user_id, contradictions, graph, observations,
+            limit=1,
+        )
+
+    def _enqueue_auto_review(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> bool:
+        """Send the auto-review celery task, deduped per sketch.
+
+        Returns:
+            True when the task was queued (or already queued).
+        """
+        try:
+            import os
+
+            import redis
+
+            client = redis.from_url(os.environ["REDIS_URL"])
+            fresh = client.set(
+                f"autoreview:{sketch_id}", "1", nx=True, ex=180
+            )
+            if not fresh:
+                return True  # a review is already queued/running
+        except Exception:  # noqa: BLE001 - dedupe is best-effort
+            pass
+        try:
+            from ..celery import celery
+
+            celery.send_task(
+                "auto_review_contradictions",
+                args=[str(sketch_id), str(user_id)],
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - caller falls back
+            print(f"[contradiction-review] enqueue failed: {exc}")
+            return False
+
+    def run_auto_review(
+        self, sketch_id: UUID, user_id: UUID
+    ) -> int:
+        """Review every stale contradiction (background entry).
+
+        Loops bounded batches until no stale verdicts remain,
+        so one queued task drains the whole backlog.
+
+        Returns:
+            Number of contradictions reviewed.
+        """
+        total = 0
+        for _batch in range(20):
+            contradictions = self.find_contradictions(
+                sketch_id, user_id, _auto_review=False
+            )
+            _, _, graph = self._graph_uuid_sets(sketch_id)
+            observations = self._observation_repo.get_by_sketch(
+                sketch_id, limit=5000
+            )
+            reviewed = self._auto_review_contradictions(
+                sketch_id, user_id, contradictions, graph, observations
+            )
+            total += reviewed
+            if reviewed == 0:
+                break
+        return total
 
     # Birth years this far apart cannot be one person with a
     # source typo; the pair is namesakes (often parent/child).
@@ -1628,7 +1749,8 @@ class ReviewService(SketchScopedService):
         contradictions: List[Dict[str, Any]],
         graph: Any,
         observations: List[Any],
-    ) -> None:
+        limit: Optional[int] = None,
+    ) -> int:
         """AI-review unreviewed contradictions; auto-resolve clear cases.
 
         Runs the same review path as the manual button for
@@ -1645,15 +1767,18 @@ class ReviewService(SketchScopedService):
         leaves the contradiction exactly as it was.
         """
         if self._contradiction_review_repo is None:
-            return
+            return 0
         try:
             self._get_sketch_with_permission(
                 sketch_id, user_id, ["update"]
             )
         except Exception:  # noqa: BLE001 - read-only users skip auto-review
-            return
+            return 0
         rows = self._review_rows_by_key(sketch_id)
         reviewed = 0
+        batch_limit = (
+            self._AUTO_REVIEW_LIMIT if limit is None else limit
+        )
         for contradiction in contradictions:
             if contradiction.get("resolved"):
                 continue
@@ -1667,7 +1792,7 @@ class ReviewService(SketchScopedService):
                     (row.verdict or {}).get("facts_hash") if row else None
                 )
                 if existing_hash != _facts_hash(facts):
-                    if reviewed >= self._AUTO_REVIEW_LIMIT:
+                    if reviewed >= batch_limit:
                         continue
                     self.review_contradiction(
                         sketch_id, user_id, contradiction["key"]
@@ -1680,6 +1805,7 @@ class ReviewService(SketchScopedService):
                 )
             except Exception as exc:  # noqa: BLE001 - auto-review is best-effort
                 print(f"[contradiction-review] auto-review skipped: {exc}")
+        return reviewed
 
     def _maybe_auto_resolve(
         self,
