@@ -97,7 +97,7 @@ services:
       # AI assistant (chat) runs on the local FLM model via its
       # OpenAI-compatible API. FLM ignores the key; any value works.
       - LLM_PROVIDER=openai
-      - LLM_MODEL=qwen3.5:9b
+      - LLM_MODEL=qwen3.5:4b
       - OPENAI_API_KEY=<redacted>
       - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
     depends_on:
@@ -133,24 +133,24 @@ services:
       - ./flowsint-enrichers:/app/flowsint-enrichers
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
-      - DATABASE_URL=postgresql://flowsint:flowsint@postgres:5432/flowsint
-      - NEO4J_URI_BOLT=bolt://neo4j:7687
+      - DATABASE_URL=postgresql://flowsint:flowsint@100.87.217.110:5433/flowsint
+      - NEO4J_URI_BOLT=bolt://100.87.217.110:7687
       - NEO4J_USERNAME=${NEO4J_USERNAME}
       - NEO4J_PASSWORD=${NEO4J_PASSWORD}
       - MASTER_VAULT_KEY_V1=${MASTER_VAULT_KEY_V1}
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://100.87.217.110:6380/0
       - SKIP_MIGRATIONS=true
       # Post-enrichment AI review runs in the worker on the same
       # local FLM model as the API chat assistant.
       - LLM_PROVIDER=openai
-      - LLM_MODEL=qwen3.5:9b
+      - LLM_MODEL=qwen3.5:4b
       - OPENAI_API_KEY=flm-local
       - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
       - AUTH_SECRET=${AUTH_SECRET}
       - TPS_HOST_API_TOKEN=${TPS_HOST_API_TOKEN:?TPS_HOST_API_TOKEN must be set in .env}
       # Browser-reachable API origin for signed media URLs minted
       # by enrichers (imagery previews).
-      - FLOWSINT_PUBLIC_API_URL=${VITE_API_URL:-http://localhost:5001}
+      - FLOWSINT_PUBLIC_API_URL=https://flowsint.cybermc.site
     healthcheck:
       # Celery has no HTTP server — Dockerfile's curl-based healthcheck always fails.
       # Use celery's own ping primitive instead.
@@ -159,15 +159,6 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      neo4j:
-        condition: service_healthy
-      api:
-        condition: service_healthy
     networks:
       - flowsint_network
 

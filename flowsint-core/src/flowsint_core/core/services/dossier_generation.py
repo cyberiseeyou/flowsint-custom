@@ -63,7 +63,7 @@ from .analysis_generation import (
 )
 from .dossier_service import assemble_poi_dossier
 
-LLM_MODEL_LABEL = "qwen3.5:9b via configured provider (temperature 0.1)"
+LLM_MODEL_LABEL = "qwen3.5:4b via configured provider (temperature 0.1)"
 
 # Canonical PERSON-note section order (Obsidian dossier format,
 # matched to the investigator's example dossiers). Extra sections

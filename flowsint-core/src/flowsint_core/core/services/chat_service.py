@@ -341,6 +341,99 @@ MAX_TOOL_ROUNDS = 12
 _MAX_REASONING_CHARS = 1200
 
 
+# Context budget for the tool loop. The local model serves a fixed
+# window (FLM --ctx-len); a long turn that appends full tool results
+# every round eventually overflows it and the provider returns
+# HTTP 400 ("Prompt does not fit in the context window"), killing
+# the turn. Compact older tool results before each LLM call so the
+# turn degrades gracefully instead. LLM_CONTEXT_TOKENS must match
+# the served window (FLM --ctx-len; 32768 since 2026-12-11).
+_LLM_CONTEXT_TOKENS = int(os.getenv("LLM_CONTEXT_TOKENS", "32768"))
+_CONTEXT_RESERVE_TOKENS = 4096
+_TOOL_RESULT_MAX_CHARS = 12000
+_COMPACTED_KEEP_CHARS = 400
+
+
+def _estimate_tokens(messages: List[LLMChatMessage]) -> int:
+    """Estimate prompt tokens for a message list (chars/3.5 heuristic).
+
+    Args:
+        messages: The chat messages about to be sent to the model.
+
+    Returns:
+        Estimated token count including per-message overhead.
+    """
+    total = 0
+    for message in messages:
+        total += len(message.content or "")
+        if message.tool_calls:
+            total += len(json.dumps(message.tool_calls))
+    return int(total / 3.5) + 16 * len(messages)
+
+
+def _compact_tool_messages(
+    messages: List[LLMChatMessage], budget_tokens: int
+) -> int:
+    """Compact oldest tool results until the estimate fits the budget.
+
+    System and user messages are never touched, and neither is the
+    most recent tool result: the model acts on it next round, so it
+    must stay complete. Compacted results keep a head excerpt plus a
+    marker telling the model to re-run the tool if it needs the rest.
+
+    Args:
+        messages: The mutable message list for the tool loop.
+        budget_tokens: Maximum estimated prompt tokens allowed.
+
+    Returns:
+        How many tool results were compacted.
+    """
+    tool_indexes = [
+        i for i, m in enumerate(messages) if m.role == MessageRole.TOOL
+    ]
+    keep_last = tool_indexes[-1] if tool_indexes else -1
+    compacted = 0
+    for i in tool_indexes:
+        if _estimate_tokens(messages) <= budget_tokens:
+            break
+        if i == keep_last:
+            continue
+        content = messages[i].content or ""
+        if len(content) <= _COMPACTED_KEEP_CHARS + 200:
+            continue
+        omitted = len(content) - _COMPACTED_KEEP_CHARS
+        # ChatMessage is a frozen dataclass: replace, do not assign.
+        messages[i] = LLMChatMessage(
+            role=messages[i].role,
+            content=(
+                content[:_COMPACTED_KEEP_CHARS]
+                + f"\n...[tool result compacted to fit the context "
+                f"window: {omitted} chars omitted; re-run the tool "
+                f"if the full result is needed]"
+            ),
+            tool_calls=messages[i].tool_calls,
+            tool_call_id=messages[i].tool_call_id,
+        )
+        compacted += 1
+    return compacted
+
+
+def _is_context_overflow(exc: Exception) -> bool:
+    """Return True when an LLM error reports a context-window overflow.
+
+    Args:
+        exc: The exception raised by the LLM call.
+
+    Returns:
+        True for provider context-length errors (e.g. FLM HTTP 400
+        "Prompt does not fit in the context window").
+    """
+    text = str(exc).lower()
+    return "context" in text and (
+        "fit" in text or "window" in text or "length" in text
+    )
+
+
 def _executor_sketch_id(tool_executor: ChatToolExecutor) -> Optional[str]:
     """Resolve the executor's sketch id, or None (fail-soft)."""
     try:
@@ -642,16 +735,47 @@ class ChatService(BaseService):
                 "",
             )
 
+            budget = _LLM_CONTEXT_TOKENS - _CONTEXT_RESERVE_TOKENS
+            n_compacted = _compact_tool_messages(tool_messages, budget)
+            if n_compacted:
+                print(
+                    f"[chat-tools] compacted {n_compacted} tool "
+                    f"result(s) to fit context budget {budget}"
+                )
+
             try:
                 result = await complete_with_tools(tool_messages, CHAT_TOOL_SCHEMAS)
             except Exception as exc:  # noqa: BLE001 - FLM NPU flakiness: retry once
-                print(f"[chat-tools] LLM tool call failed, retrying once: {exc}")
+                if _is_context_overflow(exc):
+                    print(
+                        f"[chat-tools] context overflow, compacting "
+                        f"hard and retrying: {exc}"
+                    )
+                    _compact_tool_messages(tool_messages, budget // 2)
+                else:
+                    print(
+                        f"[chat-tools] LLM tool call failed, "
+                        f"retrying once: {exc}"
+                    )
                 yield (
                     f"data: {json.dumps({'type': 'reasoning-delta', 'id': reasoning_id, 'delta': 'Retrying LLM call... '})}\n\n",
                     "",
                 )
                 await asyncio.sleep(5)
-                result = await complete_with_tools(tool_messages, CHAT_TOOL_SCHEMAS)
+                try:
+                    result = await complete_with_tools(
+                        tool_messages, CHAT_TOOL_SCHEMAS
+                    )
+                except Exception as exc2:  # noqa: BLE001 - end turn cleanly
+                    print(f"[chat-tools] LLM call failed after retry: {exc2}")
+                    final_text = (
+                        "The local model could not complete this turn "
+                        f"({exc2}). Data gathered so far is saved in "
+                        "the sketch. Send a shorter follow-up (for "
+                        "example, one enrichment step at a time) and "
+                        "I will continue from the current graph state."
+                    )
+                    break
 
             narration = str(result.get("content") or "").strip()
             tool_calls = result.get("tool_calls")
@@ -755,10 +879,24 @@ class ChatService(BaseService):
                         "",
                     )
 
+                # The UI event above carries the full result; the
+                # model copy is capped so one large payload (e.g.
+                # enricher guidance) cannot eat the context window.
+                stored_result = tool_result
+                if (
+                    isinstance(stored_result, str)
+                    and len(stored_result) > _TOOL_RESULT_MAX_CHARS
+                ):
+                    stored_result = (
+                        stored_result[:_TOOL_RESULT_MAX_CHARS]
+                        + f"\n...[tool result truncated at "
+                        f"{_TOOL_RESULT_MAX_CHARS} chars for the "
+                        f"model context; full result shown in the UI]"
+                    )
                 tool_messages.append(
                     LLMChatMessage(
                         role=MessageRole.TOOL,
-                        content=tool_result,
+                        content=stored_result,
                         tool_call_id=call.get("id"),
                     )
                 )

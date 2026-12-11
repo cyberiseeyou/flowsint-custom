@@ -37,6 +37,7 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       open: true,
+      allowedHosts: ["flowsint.cybermc.site"],
       proxy: {
         '/api': {
           target: apiUrl,
