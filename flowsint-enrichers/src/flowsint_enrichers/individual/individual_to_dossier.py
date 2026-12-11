@@ -4,8 +4,11 @@ Input: an Individual (primary subject or family member). Reads the
 sketch graph, builds a deterministic Markdown dossier (identity,
 contact, addresses, family, associates, accounts, court cases,
 documents, open questions — every fact with source provenance),
-and stores it as a Document linked HAS_DOSSIER. No model writes
-the dossier; the FLM summary enricher remains the narrative tool.
+and saves it as an Analysis in the investigation's analysis
+area (Mat, 2026-12-11: "Dossier should be saved in the
+analysis area"). The subject node records the analysis id.
+No model writes the dossier; the FLM summary enricher remains
+the narrative tool.
 """
 from __future__ import annotations
 
@@ -118,10 +121,74 @@ class IndividualToDossierEnricher(Enricher):
                 enriched.append(individual)
                 continue
             self._extracted_data.append(
-                {"individual": individual, "dossier": dossier}
+                {
+                    "individual": individual,
+                    "dossier": dossier,
+                    "anchor_id": anchor.get("id"),
+                }
             )
             enriched.append(individual)
         return enriched
+
+
+    def _save_analysis(
+        self, subject: str, markdown: str, dossier: Dict[str, Any]
+    ) -> Optional[str]:
+        """Persist the dossier as an Analysis; return its id.
+
+        Resolves the sketch's investigation and owner, then
+        creates the analysis with Tiptap content converted
+        from the dossier Markdown. Returns None on any
+        failure so the caller can fall back to a Document.
+        """
+        try:
+            from uuid import UUID
+
+            from flowsint_core.core.services import (
+                create_analysis_service,
+            )
+            from flowsint_core.core.services.markdown_tiptap import (
+                markdown_to_tiptap,
+            )
+            from flowsint_core.core.models import Sketch
+            from flowsint_core.core.postgre_db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                sketch = (
+                    db.query(Sketch)
+                    .filter(Sketch.id == UUID(str(self.sketch_id)))
+                    .first()
+                )
+                if sketch is None or sketch.investigation_id is None:
+                    return None
+                owner_id = sketch.owner_id
+                if owner_id is None:
+                    return None
+                stamp_text = datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M"
+                )
+                counts = dossier.get("counts") or {}
+                analysis = create_analysis_service(db).create(
+                    title=f"Dossier: {subject} — {stamp_text}",
+                    description=(
+                        "Deterministic dossier built from sketch "
+                        f"graph data for {subject} "
+                        f"({counts}); every fact carries its source."
+                    ),
+                    content=markdown_to_tiptap(markdown),
+                    investigation_id=sketch.investigation_id,
+                    owner_id=owner_id,
+                )
+                return str(analysis.id)
+            finally:
+                db.close()
+        except Exception as exc:  # noqa: BLE001
+            Logger.error(
+                self.sketch_id,
+                {"message": f"[Dossier] analysis save failed: {exc}"},
+            )
+            return None
 
     def postprocess(
         self, results: List[OutputType], original_input: List[InputType]
@@ -132,20 +199,63 @@ class IndividualToDossierEnricher(Enricher):
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             dossier = extraction["dossier"]
-            self.create_node(stamp(individual, source=SOURCE))
-            doc = Document(
-                title=f"Dossier: {dossier.get('subject') or individual.full_name}",
-                description=dossier["markdown"][:30000],
-                doc_type="Dossier",
-                created_date=datetime.now(timezone.utc).isoformat(),
-                author="dossier-builder",
-            )
-            self.create_node(stamp(doc, source=SOURCE))
-            self.create_relationship(
-                individual, doc, "HAS_DOSSIER", properties=provenance(SOURCE)
-            )
+            subject = dossier.get("subject") or individual.full_name
+            markdown = dossier["markdown"][:60000]
+            analysis_id = self._save_analysis(subject, markdown, dossier)
+            if analysis_id:
+                # Link from the subject node to its dossier
+                # analysis; the dossier itself lives in the
+                # analysis area. Update the existing subject
+                # node in place — recreating the Individual
+                # can fork a duplicate when its composed
+                # full_name differs from the stored label.
+                linked = False
+                anchor_id = extraction.get("anchor_id")
+                if anchor_id:
+                    try:
+                        self._graph_service.update_node(
+                            str(anchor_id),
+                            {
+                                "nodeProperties": {
+                                    "dossier_analysis_id": analysis_id,
+                                    "dossier_generated_at": datetime.now(
+                                        timezone.utc
+                                    ).isoformat(),
+                                }
+                            },
+                        )
+                        linked = True
+                    except Exception:  # noqa: BLE001
+                        linked = False
+                if not linked:
+                    try:
+                        individual.dossier_analysis_id = analysis_id
+                        individual.dossier_generated_at = datetime.now(
+                            timezone.utc
+                        ).isoformat()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.create_node(stamp(individual, source=SOURCE))
+            else:
+                # Fallback: never lose a built dossier — store
+                # it as a viewable Document node.
+                self.create_node(stamp(individual, source=SOURCE))
+                doc = Document(
+                    title=f"Dossier: {subject}",
+                    description=markdown[:30000],
+                    content=markdown,
+                    content_format="markdown",
+                    doc_type="Dossier",
+                    created_date=datetime.now(timezone.utc).isoformat(),
+                    author="dossier-builder",
+                )
+                self.create_node(stamp(doc, source=SOURCE))
+                self.create_relationship(
+                    individual, doc, "HAS_DOSSIER",
+                    properties=provenance(SOURCE),
+                )
             Logger.info(
                 self.sketch_id,
-                {"message": f"[Dossier] Built for {dossier.get('subject')}: {dossier.get('counts')}"},
+                {"message": f"[Dossier] Built for {subject}: {dossier.get('counts')}"},
             )
         return results
