@@ -2799,6 +2799,35 @@ class ChatToolExecutor:
             summary = build_graph_summary(
                 graph.get("nds", []), graph.get("rls", []), steps
             )
+            # Cleaned primary-subject fact table + temporal
+            # verdicts + explicit ALREADY RUN/ELIGIBLE lists
+            # (input_cleaning): deterministic presentation so the
+            # model reasons over explicit facts instead of
+            # computing timelines or recalling ledger state.
+            # Best-effort; failure leaves the summary unchanged.
+            try:
+                from flowsint_core.core.llm.input_cleaning import (
+                    graph_context_block,
+                )
+                from flowsint_core.core.services.run_ledger import (
+                    executed_summary,
+                )
+
+                ledger, _aliases, ledger_nodes = self._run_ledger()
+                executed = executed_summary(ledger, ledger_nodes)
+                eligible = sorted({
+                    str(step.get("enricher"))
+                    for step in (steps or [])
+                    if step.get("enricher")
+                })
+                block = graph_context_block(
+                    graph.get("nds", []), graph.get("rls", []),
+                    executed, eligible,
+                )
+                if block:
+                    summary = summary + "\n\n" + block[:4000]
+            except Exception:
+                pass
             return base + "\n\n" + summary
         except Exception:
             return base

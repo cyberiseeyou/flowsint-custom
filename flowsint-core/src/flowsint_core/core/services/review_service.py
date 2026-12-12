@@ -2172,6 +2172,15 @@ class ReviewService(SketchScopedService):
             facts_json = json.dumps(facts, default=str)
             if len(facts_json) > _MAX_LLM_FACT_CHARS:
                 facts_json = facts_json[:_MAX_LLM_FACT_CHARS] + "…(truncated)"
+            # Cleaned-input header (input_cleaning): standing
+            # rules restated next to the facts so the small model
+            # does not have to recall them from the system prompt.
+            try:
+                from ..llm.input_cleaning import RULES_HEADER
+
+                facts_block = RULES_HEADER + "\n\n" + facts_json
+            except Exception:
+                facts_block = facts_json
             messages = [
                 LLMChatMessage(
                     role=MessageRole.SYSTEM, content=_REVIEW_SYSTEM_PROMPT
@@ -2180,7 +2189,7 @@ class ReviewService(SketchScopedService):
                     role=MessageRole.USER,
                     content=(
                         "Review this contradiction from these facts "
-                        f"only:\n\n{facts_json}"
+                        f"only:\n\n{facts_block}"
                     ),
                 ),
             ]
