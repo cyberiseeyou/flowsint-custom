@@ -24,6 +24,7 @@ from flowsint_core.core.logger import Logger
 from flowsint_types import Individual, Phone
 
 from flowsint_enrichers.osint_common import (
+    apply_found_name,
     ROLE_ASSOCIATE,
     RelationshipTracker,
     age_from_yyyy_mm,
@@ -301,8 +302,12 @@ class IndividualToFtnEnricher(Enricher):
                     ind.aliases.append(alias)
             # Middle name from the fullest name form seen
             # ("Nickole" beats the initial "N").
+            from flowsint_types.name_normalization import (
+                parse_person_name as _parse_mid,
+            )
+
             middles = [
-                " ".join(str(c or "").split()[1:-1])
+                _parse_mid(full_name=str(c or ""))["middle_name"]
                 for c in [found_name, *(person.get("aliases") or [])]
                 if len(str(c or "").split()) >= 3
             ]
@@ -314,20 +319,22 @@ class IndividualToFtnEnricher(Enricher):
             # (seed "Jim Behnke", found "James Behnke"): a
             # variant surname is an alias, never a rename.
             if found_name and seed_name and not names_match(found_name, seed_name):
-                found_parts = found_name.split()
-                seed_parts = seed_name.split()
+                # Parsed surnames: a suffix is never the
+                # surname on either side of the comparison.
+                from flowsint_types.name_normalization import (
+                    parse_person_name as _parse_name,
+                )
+
+                found_last = _parse_name(full_name=found_name)["last_name"]
+                seed_last = _parse_name(full_name=seed_name)["last_name"]
                 same_surname = (
-                    len(found_parts) >= 2 and len(seed_parts) >= 2
-                    and found_parts[-1].lower() == seed_parts[-1].lower()
+                    bool(found_last) and bool(seed_last)
+                    and found_last.lower() == seed_last.lower()
                 )
                 if same_surname:
                     if seed_name not in ind.aliases:
                         ind.aliases.append(seed_name)
-                    ind.full_name = found_name
-                    ind.first_name = found_parts[0]
-                    ind.last_name = found_parts[-1]
-                    if len(found_parts) >= 3:
-                        ind.middle_name = " ".join(found_parts[1:-1])
+                    apply_found_name(ind, found_name)
             # Audit trail: record how identity was verified.
             try:
                 ind.identity_verification = json.dumps(

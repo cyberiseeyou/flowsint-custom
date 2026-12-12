@@ -185,7 +185,13 @@ def owner_matches_seed(seed: Individual, found: Dict[str, str]) -> bool:
     if not seed_first and seed.full_name:
         parts = seed.full_name.strip().split()
         if len(parts) >= 2:
-            seed_first, seed_last = parts[0], parts[-1]
+            from flowsint_types.name_normalization import (
+                parse_person_name as _parse_seed,
+            )
+
+            _seed = _parse_seed(full_name=" ".join(parts))
+            seed_first = _seed["first_name"] or parts[0]
+            seed_last = _seed["last_name"] or parts[-1]
     found_first = (found.get("first") or "").strip()
     found_last = (found.get("last") or "").strip()
     if not seed_last or not found_last:
