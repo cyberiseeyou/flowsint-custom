@@ -25,7 +25,7 @@ from flowsint_enrichers.osint_common import (
 )
 
 FLM_API_URL = "http://host.docker.internal:52625/v1/chat/completions"
-FLM_MODEL = "qwen3.5:4b"
+FLM_MODEL = "qwen3.5-dflash2:4b"
 
 SYSTEM_PROMPT = (
     "You are an expert legal analyst. Summarize the court case docket below "
