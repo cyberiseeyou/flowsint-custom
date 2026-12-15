@@ -352,6 +352,62 @@ class DispatchTests(unittest.TestCase):
             self.assertIn(path, host_api._ERROR_SHAPES, path)
 
 
+class ScraperImportTests(unittest.TestCase):
+    """Repo scrapers/ fallback when override dir lacks the module.
+
+    Live TPS_HOST_API_SCRAPERS_DIR points at tps_project, whose
+    diverged copies must keep precedence, while indiana_voter.py
+    exists only in the repo scrapers/ tree.
+    """
+
+    def _import_fresh(self, override_dir: str):
+        saved = sys.modules.pop("indiana_voter", None)
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {"TPS_HOST_API_SCRAPERS_DIR": override_dir},
+            ):
+                module = host_api._import_scraper("indiana_voter")
+            return module, saved
+        except Exception:
+            if saved is not None:
+                sys.modules["indiana_voter"] = saved
+            raise
+
+    def test_falls_back_to_repo_scrapers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            module, saved = self._import_fresh(tmp)
+            try:
+                self.assertTrue(
+                    str(module.__file__).startswith(
+                        str(ROOT / "scrapers")
+                    )
+                )
+                # Override dir stays ahead of repo on sys.path so
+                # lazy chrome_cdp imports resolve to the live copy.
+                self.assertLess(
+                    sys.path.index(tmp),
+                    sys.path.index(str(ROOT / "scrapers")),
+                )
+            finally:
+                sys.modules.pop("indiana_voter", None)
+                if saved is not None:
+                    sys.modules["indiana_voter"] = saved
+
+    def test_override_copy_wins_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "indiana_voter.py").write_text(
+                "MARKER = 'override'\n", encoding="utf-8"
+            )
+            module, saved = self._import_fresh(tmp)
+            try:
+                self.assertEqual(module.MARKER, "override")
+            finally:
+                sys.modules.pop("indiana_voter", None)
+                if saved is not None:
+                    sys.modules["indiana_voter"] = saved
+
+
 class CliRunnerTests(unittest.TestCase):
     """CLI runners use argv lists, '--', timeouts, scrubbed env."""
 

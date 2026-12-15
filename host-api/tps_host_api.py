@@ -140,6 +140,11 @@ def _host_token() -> str:
     return os.environ.get("TPS_HOST_API_TOKEN", "").strip()
 
 
+def _repo_scrapers_dir() -> Path:
+    """Return the in-repo ``scrapers/`` directory."""
+    return Path(__file__).resolve().parent.parent / "scrapers"
+
+
 def _scrapers_dir() -> Path:
     """Return the directory holding the repo ``scrapers/`` modules.
 
@@ -149,7 +154,7 @@ def _scrapers_dir() -> Path:
     override = os.environ.get("TPS_HOST_API_SCRAPERS_DIR", "").strip()
     if override:
         return Path(override).expanduser()
-    return Path(__file__).resolve().parent.parent / "scrapers"
+    return _repo_scrapers_dir()
 
 
 def _import_scraper(module_name: str) -> Any:
@@ -166,9 +171,24 @@ def _import_scraper(module_name: str) -> Any:
             this environment (missing file or missing dependency),
             so the endpoint can answer an explicit 501.
     """
-    scrapers = str(_scrapers_dir())
-    if scrapers not in sys.path:
-        sys.path.insert(0, scrapers)
+    primary = _scrapers_dir()
+    repo = _repo_scrapers_dir()
+    dirs = [primary]
+    if (
+        repo != primary
+        and not (primary / f"{module_name}.py").exists()
+        and (repo / f"{module_name}.py").exists()
+    ):
+        # Module exists only in the repo (e.g. indiana_voter.py
+        # while the live override dir is tps_project). Repo dir is
+        # a fallback only: primary stays first on sys.path so
+        # diverged live copies (chrome_cdp, tps) keep winning.
+        dirs.append(repo)
+    for directory in dirs:
+        if str(directory) in sys.path:
+            sys.path.remove(str(directory))
+    for directory in reversed(dirs):
+        sys.path.insert(0, str(directory))
     try:
         return importlib.import_module(module_name)
     except Exception as exc:  # noqa: BLE001 - surfaced as 501 reason
