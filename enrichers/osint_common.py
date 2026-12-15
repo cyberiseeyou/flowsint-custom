@@ -2491,6 +2491,7 @@ def host_api_post(
     path: str,
     payload: Dict[str, Any],
     timeout: int = 300,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """POST to the host API with its bearer token; returns (status, data).
 
@@ -2505,7 +2506,7 @@ def host_api_post(
         "HOST_API_BASE_URL", "http://host.docker.internal:8000"
     ).rstrip("/")
     try:
-        response = _post(f"{base}{path}", json=payload, timeout=timeout)
+        response = _post(f"{base}{path}", json=payload, timeout=timeout, headers=headers or {})
     except Exception as exc:  # noqa: BLE001 - caller logs and continues
         return 0, {"error": f"host API request failed: {exc}"}
     try:

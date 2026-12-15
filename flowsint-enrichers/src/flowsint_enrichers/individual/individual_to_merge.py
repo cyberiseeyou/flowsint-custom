@@ -57,6 +57,91 @@ def _node_props(node: Any) -> Dict[str, Any]:
     return props
 
 
+
+def _resolve_sketch_owner_identity(
+    sketch_id: Optional[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Resolve merge caller identity from the sketch owner in DB.
+
+    The hardened host API requires the caller's own Flowsint JWT
+    in ``X-Flowsint-Token`` and rejects ``requester_email``-only
+    calls. This enricher runs in Celery with no request user, so
+    identity comes from the sketch's owner profile loaded from
+    Postgres -- never from enricher params or node data.
+
+    Fail-closed: missing/invalid sketch, no owner, owner without
+    email, unmintable token, or audit failure all return an
+    error and the caller must not call the host. Successful
+    resolution writes an AuditEvent naming the owner as actor.
+
+    Args:
+        sketch_id: Sketch UUID string for this enricher run.
+
+    Returns:
+        ``({profile_id, email, headers}, None)`` on success, or
+        ``(None, error)`` when identity cannot be established.
+    """
+    if not sketch_id:
+        return None, "merge caller identity: no sketch_id"
+    try:
+        from uuid import UUID
+
+        from flowsint_core.core.enums import AuditActorType
+        from flowsint_core.core.host_merge_auth import host_merge_headers
+        from flowsint_core.core.models import Profile, Sketch
+        from flowsint_core.core.postgre_db import SessionLocal
+        from flowsint_core.core.services.audit_service import (
+            create_audit_service,
+        )
+
+        sketch_uuid = UUID(str(sketch_id))
+    except Exception as exc:  # noqa: BLE001 - fail closed below
+        return None, f"merge caller identity unavailable: {exc}"
+    db = SessionLocal()
+    try:
+        sketch = db.query(Sketch).filter(Sketch.id == sketch_uuid).first()
+        if sketch is None:
+            return None, "merge caller identity: sketch not found"
+        if sketch.owner_id is None:
+            return None, "merge caller identity: sketch has no owner"
+        profile = (
+            db.query(Profile).filter(Profile.id == sketch.owner_id).first()
+        )
+        if profile is None or not str(profile.email or "").strip():
+            return None, "merge caller identity: owner profile/email missing"
+        headers = host_merge_headers(profile)
+        if not headers.get("X-Flowsint-Token"):
+            return None, (
+                "merge caller identity: could not mint host merge "
+                "token (AUTH_SECRET unset in Celery?)"
+            )
+        # Audit before the host call; if the audit write fails we
+        # do not proceed unaudited.
+        create_audit_service(db).record(
+            action="merge_enricher_caller_identity",
+            actor_type=AuditActorType.SYSTEM,
+            actor_id=profile.id,
+            sketch_id=sketch.id,
+            investigation_id=sketch.investigation_id,
+            target_type="sketch",
+            target_id=str(sketch.id),
+            details={
+                "source": "sketch_owner_db_lookup",
+                "enricher": "individual_to_merge",
+                "owner_email": profile.email,
+            },
+        )
+        return {
+            "profile_id": str(profile.id),
+            "email": profile.email,
+            "headers": headers,
+        }, None
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        db.rollback()
+        return None, f"merge caller identity failed: {exc}"
+    finally:
+        db.close()
+
 @flowsint_enricher
 class IndividualToMergeEnricher(Enricher):
     """[Merge] Resolve duplicate Individual nodes in the sketch."""
@@ -183,14 +268,32 @@ class IndividualToMergeEnricher(Enricher):
             the caller must surface that as an incomplete job,
             never a silent success.
         """
+        identity, identity_error = _resolve_sketch_owner_identity(sketch_id)
+        if identity_error or identity is None:
+            # Fail closed: never call the host without a verified
+            # sketch-owner identity (new host would 401 anyway,
+            # and an unauthenticated merge must not be attempted).
+            error = identity_error or "merge caller identity missing"
+            Logger.error(
+                self.sketch_id, {"message": f"[Merge] {error}"}
+            )
+            return None, error
         Logger.info(
             self.sketch_id,
             {"message": f"[Merge] Resolving duplicates in sketch {sketch_id}..."},
         )
         status, data = host_api_post(
             "/trigger-merge",
-            {"sketch_id": sketch_id, "node_id": node_id, "use_llm": True},
+            {
+                "sketch_id": sketch_id,
+                "node_id": node_id,
+                "use_llm": True,
+                # Legacy field for the old host during the swap
+                # window; new host ignores it and uses the JWT.
+                "requester_email": identity["email"],
+            },
             timeout=600,
+            headers=identity["headers"],
         )
         if status == 200:
             if data.get("status") == "error":
