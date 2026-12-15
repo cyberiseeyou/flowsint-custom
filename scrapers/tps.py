@@ -52,6 +52,16 @@ from urllib.parse import quote_plus, urljoin
 
 import person_verification as pv
 
+
+class PageFetchError(RuntimeError):
+    """A page fetch failed on every available transport.
+
+    Raised when the CDP fetch (if attempted) and the standalone
+    StealthyFetcher fallback both fail, preserving both causes so
+    callers can record a clean incomplete/search_error result
+    instead of crashing or mistaking the failure for a no-match.
+    """
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -4526,19 +4536,39 @@ class TruePeopleSearch:
         StealthyFetcher profile. Returns a Scrapling response or a
         _CDPResult — both expose .status, .html_content, .url, and
         .get_all_text().
+
+        Raises:
+            PageFetchError: When every transport fails (CDP goto
+                timeout plus fallback failure included), with both
+                causes in the message. Callers turn this into a
+                clean incomplete/search_error outcome.
         """
+        cdp_error: Exception | None = None
         if self._cdp_browser is not None:
             try:
                 return self._fetch_via_cdp(self._cdp_browser, url, stage)
-            except Exception:
-                pass
-        from scrapling.fetchers import StealthyFetcher
+            except Exception as exc:  # noqa: BLE001 - fallback below
+                cdp_error = exc
+        try:
+            from scrapling.fetchers import StealthyFetcher
 
-        return StealthyFetcher.fetch(
-            url,
-            page_action=self._page_action(stage),
-            **self._browser_kwargs(),
-        )
+            return StealthyFetcher.fetch(
+                url,
+                page_action=self._page_action(stage),
+                **self._browser_kwargs(),
+            )
+        except Exception as exc:  # noqa: BLE001 - typed clean failure
+            if cdp_error is not None:
+                raise PageFetchError(
+                    f"{stage} fetch failed: CDP "
+                    f"{type(cdp_error).__name__}: {cdp_error}; "
+                    f"StealthyFetcher fallback "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            raise PageFetchError(
+                f"{stage} fetch failed: StealthyFetcher "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     # ---------------- person search ----------------
 
