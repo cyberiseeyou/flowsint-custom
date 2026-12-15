@@ -11,7 +11,12 @@ from typing import Any, Dict, List, Optional, Protocol
 from flowsint_types import FlowsintType
 from pydantic import BaseModel
 
-from .hooks import ObservationRecorder, SubjectSync, normalize_repository_props
+from .hooks import (
+    GlobalEntityRegistrar,
+    ObservationRecorder,
+    SubjectSync,
+    normalize_repository_props,
+)
 from .repository import Neo4jGraphRepository
 from .repository_protocol import GraphRepositoryProtocol
 from .serializer import GraphSerializer, TypeResolver
@@ -55,6 +60,7 @@ class GraphService:
         session_factory: Optional[Any] = None,
         observation_recorder: Optional[ObservationRecorder] = None,
         subject_sync: Optional[SubjectSync] = None,
+        global_entity_registrar: Optional[GlobalEntityRegistrar] = None,
     ):
         """
         Initialize the graph service.
@@ -96,6 +102,12 @@ class GraphService:
         )
         self._subject_sync = subject_sync or SubjectSync(
             db_session=db_session, session_factory=session_factory
+        )
+        self._global_entity_registrar = (
+            global_entity_registrar
+            or GlobalEntityRegistrar(
+                db_session=db_session, session_factory=session_factory
+            )
         )
 
     def _effective_observation_source(self) -> str:
@@ -852,7 +864,7 @@ class GraphService:
         the primary-subject record when role properties are present.
         Never raises into the graph write path.
         """
-        if not self.record_observations or not element_id:
+        if not element_id:
             return
         try:
             rows = self._repository.get_nodes_by_ids([element_id], self._sketch_id)
@@ -868,12 +880,19 @@ class GraphService:
             # after top-level duplicates so a stale top-level mirror
             # value can never win over the entity value.
             props = normalize_repository_props(props)
-            self._observation_recorder.record(
-                self._sketch_id, str(node_uuid), props,
-                source=self._effective_observation_source(),
+            if self.record_observations:
+                self._observation_recorder.record(
+                    self._sketch_id, str(node_uuid), props,
+                    source=self._effective_observation_source(),
+                )
+                if "investigation_role" in props:
+                    self._sync_subject_record(str(node_uuid), props)
+            # Global-entity registry: cross-investigation leads
+            # only, never an auto-merge. Runs even when
+            # observation recording is disabled for this instance.
+            self._global_entity_registrar.register_node_write(
+                self._sketch_id, str(node_uuid), props
             )
-            if "investigation_role" in props:
-                self._sync_subject_record(str(node_uuid), props)
         except Exception:
             # Provenance recording must never fail a graph write.
             pass
