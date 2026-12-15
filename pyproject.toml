@@ -27,3 +27,17 @@ flowsint-core = { workspace = true }
 flowsint-types = { workspace = true }
 flowsint-enrichers = { workspace = true }
 flowsint-api = { workspace = true }
+
+# Ruff: critical-error set only, until the baseline is burned
+# down (273 F821 findings at 2026-12-15 audit; see
+# docs/overlay.md). Widen `select` per package as each goes
+# clean -- do not widen globally first.
+[tool.ruff]
+target-version = "py312"
+extend-exclude = [
+    "docker/patches", # deprecated mirror; drift-checked, not linted
+    "flowsint-app", # frontend; eslint/tsc own it
+]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]
