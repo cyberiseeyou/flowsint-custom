@@ -58,6 +58,14 @@ KNOWN_DRIFT: dict[str, str] = {
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/review_service.py": "stale mirror; canonical service is newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/sketch_commands_service.py": "stale mirror",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/sketch_service.py": "stale mirror",
+    # Backend-review track (523696f) changed these canonical
+    # files after the 8aaed1d baseline; mirrors are stale and
+    # docker/patches is deprecated (docs/overlay.md), so the
+    # canonical copy wins and the mirror is not refreshed.
+    "docker/patches/collections/flowsint-api/app/main.py": "stale mirror; canonical main is newer (backend track)",
+    "docker/patches/collections/flowsint-core/src/flowsint_core/core/models.py": "stale mirror; canonical models are newer (backend track)",
+    "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/evidence_service.py": "stale mirror; canonical service is newer (backend track)",
+    "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/search_service.py": "stale mirror; canonical service is much newer (backend track)",
     "docker/patches/collections/flowsint-enrichers/src/flowsint_enrichers/email/email_to_emailrep.py": "stale mirror",
     "docker/patches/collections/flowsint-enrichers/tests/test_flm_retirement.py": "stale mirror",
     # Mirror files with no canonical counterpart: stale upstream

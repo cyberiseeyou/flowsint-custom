@@ -37,6 +37,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ..enums import MergeCandidateStatus
+from ..host_merge_auth import host_merge_headers
 from ..graph.types import GraphData, GraphEdge, GraphNode, node_props_dict
 from ..repositories import (
     InvestigationRepository,
@@ -481,8 +482,18 @@ class SketchCommandsService(SketchScopedService):
     def _call_host_merge(
         self, sketch_id: str, node_id: str,
         requester_email: Optional[str] = None,
+        requester_profile: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Run host merge resolution for one anchor (propose-only)."""
+        """Run host merge resolution for one anchor (propose-only).
+
+        ``requester_profile`` is the acting user's ``Profile``
+        row loaded from the database by id; a short-lived JWT
+        for that profile goes in ``X-Flowsint-Token`` for the
+        hardened host API, which rejects
+        ``requester_email``-only calls. The email stays in the
+        body for the old host during the swap window. Never pass
+        an identity from request input here.
+        """
         if self._host_merge_caller is not None:
             return self._host_merge_caller(sketch_id, node_id)
         import urllib.error
@@ -511,6 +522,11 @@ class SketchCommandsService(SketchScopedService):
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {host_token}",
+                **(
+                    host_merge_headers(requester_profile)
+                    if requester_profile is not None
+                    else {}
+                ),
             },
             method="POST",
         )
@@ -628,15 +644,20 @@ class SketchCommandsService(SketchScopedService):
         )
 
         requester_email: Optional[str] = None
+        requester_profile: Optional[Any] = None
         try:
             from ..models import Profile
 
-            profile = self._db.query(Profile).filter(
+            # Acting-user profile from the database (never
+            # request input): its email is the legacy body field
+            # and the subject of the X-Flowsint-Token JWT.
+            requester_profile = self._db.query(Profile).filter(
                 Profile.id == user_id
             ).first()
-            requester_email = getattr(profile, "email", None)
+            requester_email = getattr(requester_profile, "email", None)
         except Exception:  # noqa: BLE001 - retry aid only
             requester_email = None
+            requester_profile = None
 
         created = 0
         existing = 0
@@ -653,6 +674,7 @@ class SketchCommandsService(SketchScopedService):
             outcome = self._call_host_merge(
                 str(sketch_id), str(node.id),
                 requester_email=requester_email,
+                requester_profile=requester_profile,
             )
             if not isinstance(outcome, dict) or outcome.get("status") == "error":
                 error_text = (

@@ -4,7 +4,11 @@ Static cross-checks (the live `alembic upgrade head` runs against
 Kali Postgres during deployment verification):
 
 - revision chain is linear: e7a16f3a6aa0 -> b41d2a6c9f10 ->
-  c7d1e2f3a4b5 -> d4e5f6a7b8c9 -> e5f6a7b8c9d0, single head;
+  c7d1e2f3a4b5 -> d4e5f6a7b8c9 -> e5f6a7b8c9d0, then the
+  JSONB (5ec20261215) and global-entities (j4b1c2d3e4f5)
+  branches off i3a1b2c3d4e5 join at merge revision
+  k5a1b2c3d4e5, single head in both the overlay mirror tree
+  and the canonical flowsint-api tree;
 - c7d1e2f3a4b5 upgrade creates the five investigation tables, the
   classification validity columns, and the evidence->job FK;
 - e5f6a7b8c9d0 adds the INCOMPLETE job status and the outcome
@@ -26,6 +30,7 @@ VERSIONS = (
     ROOT / "docker" / "patches" / "collections"
     / "flowsint-api" / "alembic" / "versions"
 )
+CANONICAL_VERSIONS = ROOT / "flowsint-api" / "alembic" / "versions"
 CORE = (
     ROOT / "docker" / "patches" / "collections"
     / "flowsint-core" / "src" / "flowsint_core" / "core"
@@ -50,49 +55,86 @@ def _revision_of(path: Path) -> str:
     return m.group(1)
 
 
-def _down_revision_of(path: Path) -> str | None:
+def _down_revisions_of(path: Path) -> tuple[str, ...]:
+    """Parent revision ids of one migration (0, 1, or merge-many).
+
+    Handles ``down_revision = "x"``, ``= None``, and the merge
+    form ``= ("x", "y")`` (possibly spanning lines).
+    """
+    text = _read(path)
     m = re.search(
-        r"^down_revision(?:\s*:\s*[^=]+)?\s*=\s*(['\"][^'\"]+['\"]|None)",
-        _read(path), re.M,
+        r"^down_revision(?:\s*:\s*[^=]+)?\s*=\s*(\([^)]*\)|['\"][^'\"]+['\"]|None)",
+        text, re.M | re.S,
     )
     assert m, f"no down_revision in {path}"
-    value = m.group(1)
-    return None if value == "None" else value.strip("'\"")
+    return tuple(re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)))
+
+
+def _heads_of(versions_dir: Path) -> set[str]:
+    """Revision ids in a versions dir that nothing points down to."""
+    files = sorted(versions_dir.glob("*.py"))
+    revisions = {_revision_of(f) for f in files}
+    parents = {p for f in files for p in _down_revisions_of(f)}
+    return revisions - parents
 
 
 class MigrationChainTests(unittest.TestCase):
     def test_chain_is_linear_single_head(self) -> None:
         files = sorted(VERSIONS.glob("*.py"))
-        self.assertEqual(len(files), 16, f"unexpected migration set: {files}")
-        revisions = {_revision_of(f): _down_revision_of(f) for f in files}
+        self.assertEqual(len(files), 18, f"unexpected migration set: {files}")
+        revisions = {
+            _revision_of(f): _down_revisions_of(f) for f in files
+        }
         self.assertEqual(
             revisions,
             {
                 # e7a chains onto the upstream head f4d42260273d.
-                "e7a16f3a6aa0": "f4d42260273d",
-                "b41d2a6c9f10": "e7a16f3a6aa0",
-                "c7d1e2f3a4b5": "b41d2a6c9f10",
-                "d4e5f6a7b8c9": "c7d1e2f3a4b5",
-                "e5f6a7b8c9d0": "d4e5f6a7b8c9",
-                "f6a7b8c9d0e1": "e5f6a7b8c9d0",
-                "b7c8d9e0f1a2": "f6a7b8c9d0e1",
-                "c8d9e0f1a2b3": "b7c8d9e0f1a2",
-                "d9e0f1a2b3c4": "c8d9e0f1a2b3",
-                "e0f1a2b3c4d5": "d9e0f1a2b3c4",
-                "f1a2b3c4d5e6": "e0f1a2b3c4d5",
+                "e7a16f3a6aa0": ("f4d42260273d",),
+                "b41d2a6c9f10": ("e7a16f3a6aa0",),
+                "c7d1e2f3a4b5": ("b41d2a6c9f10",),
+                "d4e5f6a7b8c9": ("c7d1e2f3a4b5",),
+                "e5f6a7b8c9d0": ("d4e5f6a7b8c9",),
+                "f6a7b8c9d0e1": ("e5f6a7b8c9d0",),
+                "b7c8d9e0f1a2": ("f6a7b8c9d0e1",),
+                "c8d9e0f1a2b3": ("b7c8d9e0f1a2",),
+                "d9e0f1a2b3c4": ("c8d9e0f1a2b3",),
+                "e0f1a2b3c4d5": ("d9e0f1a2b3c4",),
+                "f1a2b3c4d5e6": ("e0f1a2b3c4d5",),
                 # F1 flow conditions, then F4 custom-type inheritance.
-                "f1c0nd202612": "f1a2b3c4d5e6",
-                "a7b8c9d0e1f2": "f1c0nd202612",
+                "f1c0nd202612": ("f1a2b3c4d5e6",),
+                "a7b8c9d0e1f2": ("f1c0nd202612",),
                 # I2 merge-candidate superseded status.
-                "i2a3b4c5d6e7": "a7b8c9d0e1f2",
+                "i2a3b4c5d6e7": ("a7b8c9d0e1f2",),
                 # I3 automatic run-evidence fields.
-                "i3a1b2c3d4e5": "i2a3b4c5d6e7",
+                "i3a1b2c3d4e5": ("i2a3b4c5d6e7",),
                 # Security review: JSON -> JSONB columns.
-                "5ec20261215": "i3a1b2c3d4e5",
+                "5ec20261215": ("i3a1b2c3d4e5",),
+                # Backend review: global entities/watchlists.
+                "j4b1c2d3e4f5": ("i3a1b2c3d4e5",),
+                # Integration: merge the two branch heads.
+                "k5a1b2c3d4e5": ("5ec20261215", "j4b1c2d3e4f5"),
             },
         )
-        heads = set(revisions) - {d for d in revisions.values() if d}
-        self.assertEqual(heads, {"5ec20261215"})
+        self.assertEqual(_heads_of(VERSIONS), {"k5a1b2c3d4e5"})
+
+    def test_canonical_tree_single_head(self) -> None:
+        # The canonical tree carries the full upstream history
+        # plus the same branch/merge revisions; it must also
+        # resolve to exactly the merge head, or
+        # `alembic upgrade head` is ambiguous at deploy time.
+        self.assertEqual(
+            _heads_of(CANONICAL_VERSIONS), {"k5a1b2c3d4e5"}
+        )
+        for name in (
+            "5ec20261215_jsonb_investigation_records.py",
+            "j4b1c2d3e4f5_global_entities_watchlists_members.py",
+            "k5a1b2c3d4e5_merge_jsonb_global_entities.py",
+        ):
+            self.assertEqual(
+                _read(CANONICAL_VERSIONS / name),
+                _read(VERSIONS / name),
+                f"overlay mirror diverged for {name}",
+            )
 
     def test_merge_candidate_superseded_migration(self) -> None:
         text = _read(

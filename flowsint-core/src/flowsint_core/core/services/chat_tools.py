@@ -86,6 +86,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from ..host_merge_auth import host_merge_headers
+
 HOST_API_BASE = os.environ.get(
     "CHAT_HOST_API_BASE", "http://host.docker.internal:8000"
 )
@@ -3669,6 +3671,24 @@ class ChatToolExecutor:
         body = {"sketch_id": sketch_id, "use_llm": True, "propose_only": True}
         if node_id:
             body["node_id"] = node_id
+        # Hardened host API requires the caller's own JWT in
+        # X-Flowsint-Token (requester_email impersonation is
+        # rejected). The identity is the chat user's Profile row
+        # loaded from the database by id -- never model/request
+        # input. requester_email stays in the body for the old
+        # host during the swap window.
+        merge_headers: Dict[str, str] = {}
+        try:
+            from ..models import Profile
+
+            profile = self._db.query(Profile).filter(
+                Profile.id == self._user_id
+            ).first()
+            if profile is not None:
+                body["requester_email"] = getattr(profile, "email", "") or ""
+                merge_headers = host_merge_headers(profile)
+        except Exception:  # noqa: BLE001 - host error will surface
+            merge_headers = {}
         host_token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
         if not host_token:
             raise ValueError("TPS_HOST_API_TOKEN is not configured; merge request refused")
@@ -3678,6 +3698,7 @@ class ChatToolExecutor:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {host_token}",
+                **merge_headers,
             },
             method="POST",
         )
