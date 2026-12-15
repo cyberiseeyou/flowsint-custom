@@ -92,6 +92,7 @@ ENTITY_TOOL_ORDER: Dict[str, Tuple[str, ...]] = {
         "location_to_birdseye",
         "location_to_historic_imagery",
         "location_to_beacon",
+        "location_to_indiana_parcel",
         "location_to_tps",
     ),
     "image": (
@@ -127,6 +128,7 @@ ENRICHER_PURPOSES: Dict[str, str] = {
     "individual_to_records": "public-records sweep",
     "individual_to_dorks": "search-engine dorks",
     "individual_to_beacon": "Beacon parcel lookup",
+    "individual_to_indiana_parcel": "Indiana parcel/assessor lookup (DLGF + IGIO)",
     "individual_to_nuwber": "Nuwber people search",
     "individual_to_reverse_image": "reverse image search",
     "individual_to_flm_summary": "AI narrative summary",
@@ -150,6 +152,7 @@ ENRICHER_PURPOSES: Dict[str, str] = {
     "location_to_birdseye": "Bing Bird's Eye imagery",
     "location_to_historic_imagery": "historic satellite imagery",
     "location_to_beacon": "Beacon property records",
+    "location_to_indiana_parcel": "Indiana parcel/assessor records (IGIO + DLGF)",
     "location_to_tps": "reverse address lookup",
     "image_to_yandex": "Yandex reverse image search",
     "website_to_evidence": "hashed evidence capture",

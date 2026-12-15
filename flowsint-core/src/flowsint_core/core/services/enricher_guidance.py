@@ -602,7 +602,15 @@ GUIDANCE.update({
         ("the person's counties are not on Beacon portals — coverage is county-by-county", "the target is restricted or not yet promoted", "the name is common in that county — verify parcel owner details against known anchors", SETTLED),
         ("target passes the enrichment gate (primary_subject or family_member with enrichment_allowed=true)", "host OSINT API (tps_project on the Kali box) reachable"),
     ),
-        "individual_to_records": _g(
+        "individual_to_indiana_parcel": _g(
+            "Find Indiana parcels a person owns via DLGF Assessment Search (statewide, county-scoped) verified against the IGIO statewide parcel layer.",
+            ("full name on the Individual node", "county param (name/code) or an unambiguous seed city such as Terre Haute -> Vigo", "surname variants are searched and pooled"),
+            ("parcel Location nodes (OWNS) with owner/mailing/assessed value and evidence Documents (HAS_RECORD, SHA-256)", "wrong-person DLGF rows kept as leads Documents only"),
+            ("property ownership in Indiana beyond Beacon county-portal coverage — DLGF covers all 92 counties", "independent official corroboration of a Beacon parcel (assessment roll + statewide GIS harvest, dated)"),
+            ("no county is known — DLGF owner search is county-scoped and the run ends incomplete rather than guessing", "sale/transfer history is needed — DLGF sales disclosure is captcha-gated and Beacon transfers remain the route", "the surname is common in that county — rows not matching seed first+surname stay leads", SETTLED),
+            ("target passes the enrichment gate (primary_subject or family_member with enrichment_allowed=true)",),
+        ),
+    "individual_to_records": _g(
         "Build a directory of official-source routes (court portals, registries, assessors, licensing, vital records) for the subject's jurisdiction.",
         ("full name on the Individual node", "jurisdiction signals from the node's graph locations (defaults to Indiana + federal + generic state routes)"),
         ("Document listing official sources with access/cost notes (HAS_RECORD)",),
@@ -750,7 +758,15 @@ GUIDANCE.update({
         ("the county is not on a Beacon portal — coverage is county-by-county and the run ends without parcel data", "the address lacks a street component — parcel search needs a street address", SETTLED),
         ("host OSINT API (tps_project on the Kali box) reachable",),
     ),
-        "location_to_geocode": _g(
+        "location_to_indiana_parcel": _g(
+            "Find the Indiana parcel record for an address via the IGIO statewide parcel layer plus DLGF assessment (owner, mailing, assessed value).",
+            ("Location node with a street address (street only is sent; city/state/zip verified from the parcel record)",),
+            ("parcel Location data (parcel id, taxing units, centroid, harvest load date) with owner Individuals (OWNS, LIVES_AT) and evidence Documents (HAS_RECORD, SHA-256)",),
+            ("property ownership for an Indiana address in any of the 92 counties, beyond Beacon portal coverage", "dated tier-1 address evidence for the current-address verdict (harvest/assessment reported dates)"),
+            ("the address is outside Indiana — IGIO/DLGF are Indiana-only and the run ends incomplete", "multiple exact-street parcels cannot be disambiguated by seed city/zip — candidates stay leads, never a guessed owner", "DLGF assessment search is erroring — the IGIO parcel still lands and the job ends incomplete naming the DLGF cause", SETTLED),
+            (),
+        ),
+    "location_to_geocode": _g(
         "Add latitude/longitude to an address (US Census geocoder, Nominatim fallback) with precision provenance.",
         ("Location node with a street address",),
         ("the Location node enriched with latitude/longitude, geocode_source, geocode_precision, geocode_matched_address",),

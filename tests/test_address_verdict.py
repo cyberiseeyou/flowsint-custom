@@ -162,3 +162,27 @@ def test_graph_gather_primary_subject() -> None:
     result = address_verdict_for_person(nodes, edges, today=TODAY)
     assert result["person_uuid"] == "p1"
     assert result["verdict"]["category"] == "verified_current"
+
+
+def test_parcel_edge_source_reported_at_feeds_verdict() -> None:
+    """Parcel/assessor OWNS edge dates count as tier-1 recency."""
+    assert classify_source_tier("indiana_parcel_assessor_igio") == 1
+    assert classify_source_tier("indiana_assessor_dlgf") == 1
+    nodes = [
+        {"uuid": "p1", "label": "Jane Doe", "type": "Individual",
+         "props": {"investigation_role": "primary_subject"}},
+        {"uuid": "l1", "label": ADDR, "type": "Location",
+         "props": {"address": "123 Main Street", "city": "Terre Haute",
+                   "state": "IN", "zip": "47805",
+                   "source": "indiana_parcel_assessor_igio",
+                   "source_reported_at": "2026-09-09"}},
+    ]
+    edges = [
+        {"source": "p1", "target": "l1", "label": "OWNS",
+         "props": {"source": "indiana_assessor_dlgf",
+                   "source_reported_at": "2026-09-09"}},
+    ]
+    result = address_verdict_for_person(nodes, edges, today=TODAY)
+    top = result["candidates"][0]
+    assert top["best_tier"] == 1
+    assert top["latest_reported_date"] == "2026-09-09"

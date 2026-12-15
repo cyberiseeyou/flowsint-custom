@@ -101,6 +101,7 @@ NAME_SEARCHING_ENRICHERS = frozenset({
     # Other name searches (variant-aware since Track J).
     "individual_to_registries",
     "individual_to_beacon",
+    "individual_to_indiana_parcel",
 })
 
 

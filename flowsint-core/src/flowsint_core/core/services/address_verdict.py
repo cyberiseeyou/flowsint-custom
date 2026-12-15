@@ -688,6 +688,14 @@ def gather_address_evidence(
                         or ep.get("reported_period")
                         or np.get("reported_period")
                     ),
+                    "reported_date": (
+                        ep.get("reported_date")
+                        or np.get("reported_date")
+                    ),
+                    "source_reported_at": (
+                        ep.get("source_reported_at")
+                        or np.get("source_reported_at")
+                    ),
                     "collected_at": ep.get("collected_at") or np.get("collected_at"),
                     "is_current": is_current,
                     "relation": rel,
