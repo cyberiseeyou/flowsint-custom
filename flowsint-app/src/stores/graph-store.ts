@@ -76,6 +76,21 @@ interface GraphState {
   path: Path | null
   setHighlightedNodes: (ids: string[]) => void
   setPath: (path: Path | null) => void
+  /** Backend K-shortest + shared-neighbor result for the path panel. */
+  pathfinding: {
+    fromLabel: string
+    toLabel: string
+    paths: Path[]
+    shared: {
+      graphNodeId: string
+      label: string | null
+      nodeType: string
+      labelsFromA: string[]
+      labelsFromB: string[]
+    }[]
+    source: 'backend' | 'client'
+  } | null
+  setPathfinding: (result: GraphState['pathfinding']) => void
 
   // === Utils ===
   nodesLength: number
@@ -482,6 +497,8 @@ export const useGraphStore = create<GraphState>()(
       path: null,
       setHighlightedNodes: (ids) => set({ highlightedNodeIds: ids }),
       setPath: (path) => set({ path }),
+      pathfinding: null,
+      setPathfinding: (result) => set({ pathfinding: result }),
 
       reset: () => {
         set({
@@ -499,7 +516,8 @@ export const useGraphStore = create<GraphState>()(
           filteredEdges: get().edges,
           selectedNodesWithEdgesAsList: [],
           highlightedNodeIds: [],
-          path: null
+          path: null,
+          pathfinding: null
         })
       },
       selectedNodesWithEdgesAsList: [],
