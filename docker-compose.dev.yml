@@ -97,7 +97,7 @@ services:
       # AI assistant (chat) runs on the local FLM model via its
       # OpenAI-compatible API. FLM ignores the key; any value works.
       - LLM_PROVIDER=openai
-      - LLM_MODEL=qwen3.5:4b
+      - LLM_MODEL=qwen3.5-dflash2:4b
       - OPENAI_API_KEY=<redacted>
       - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
     depends_on:
@@ -143,7 +143,7 @@ services:
       # Post-enrichment AI review runs in the worker on the same
       # local FLM model as the API chat assistant.
       - LLM_PROVIDER=openai
-      - LLM_MODEL=qwen3.5:4b
+      - LLM_MODEL=qwen3.5-dflash2:4b
       - OPENAI_API_KEY=flm-local
       - OPENAI_BASE_URL=http://host.docker.internal:52625/v1
       - AUTH_SECRET=${AUTH_SECRET}
