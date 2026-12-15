@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.enums import EvidenceTargetType
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     ConflictError,
@@ -23,7 +23,7 @@ from flowsint_core.core.services import (
     create_evidence_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 from app.api.schemas.evidence import (
     EvidenceCreate,
     EvidenceLinkCreate,
@@ -59,6 +59,9 @@ def create_record(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_evidence_service(db)
     try:
@@ -81,6 +84,9 @@ def list_records(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_evidence_service(db)
     try:
@@ -96,6 +102,9 @@ def list_by_target(
     target_uuid: str,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         target_type_enum = EvidenceTargetType(target_type)
@@ -116,6 +125,9 @@ def get_record(
     evidence_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_evidence_service(db)
     try:
@@ -133,6 +145,9 @@ def update_record(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_evidence_service(db)
     try:
@@ -149,6 +164,9 @@ def list_links(
     evidence_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_evidence_service(db)
     try:
@@ -170,6 +188,9 @@ def link_evidence(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_evidence_service(db)
     try:
@@ -201,6 +222,9 @@ def unlink_evidence(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     try:
         target_type_enum = EvidenceTargetType(target_type)

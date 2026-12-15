@@ -14,7 +14,7 @@ from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_sketch_access, get_current_user
 from app.api.schemas.chat import ChatCreate, ChatRead
 
 router = APIRouter()
@@ -64,6 +64,17 @@ async def stream_chat(
         chat = service.get_by_id(chat_id, current_user.id)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Chat not found")
+
+    if payload.sketch_id:
+        # Tool executor scopes to this sketch; caller must at
+        # least read it (mutations keep their own tool gates).
+        try:
+            scoped_sketch_id = UUID(payload.sketch_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Sketch not found")
+        enforce_sketch_access(
+            db, current_user.id, scoped_sketch_id, ("read",)
+        )
 
     service.add_user_message(chat_id, current_user.id, payload.prompt, payload.context)
 

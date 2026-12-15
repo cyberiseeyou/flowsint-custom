@@ -20,7 +20,7 @@ from flowsint_enrichers import ENRICHER_REGISTRY, load_all_enrichers
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_sketch_access, get_current_user
 
 load_all_enrichers()
 
@@ -110,6 +110,10 @@ async def launch_enricher(
         # identifiers authorized through their owner). Blocked
         # targets reject the whole launch, fail-closed.
         from uuid import UUID as _UUID
+
+        enforce_sketch_access(
+            db, current_user.id, _UUID(payload.sketch_id), ("update",)
+        )
 
         authorization = create_enrichment_authorization_service(db)
         authorization.authorize_launch(

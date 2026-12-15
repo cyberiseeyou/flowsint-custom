@@ -193,3 +193,190 @@ def test_viewer_cannot_pass_update_gate(env):
     assert not has_sketch_access(db, ids["stranger"].id,
                                  ids["sketch_id"], ("read",))
     db.close()
+
+
+# --- Slice 2: sketches/collections/evidence/records/etc. ---
+
+SLICE2_COUNTS = {
+    "sketches": 16, "collections": 14, "evidence": 8,
+    "investigation_records": 25,
+    "relationship_classifications": 4, "flows": 1,
+}
+
+
+def test_slice2_routes_carry_sketch_access_dependency():
+    """68 more sketch-scoped routes gated (16+14+8+25+4+1)."""
+    import importlib
+
+    for name, expected in SLICE2_COUNTS.items():
+        module = importlib.import_module(f"app.api.routes.{name}")
+        gated = 0
+        for route in module.router.routes:
+            dep_names = [
+                getattr(d.call, "__name__", "")
+                for d in route.dependant.dependencies
+            ]
+            if "dependency" in dep_names:
+                gated += 1
+        assert gated == expected, (name, gated, expected)
+
+
+@pytest.fixture()
+def env2(env):
+    """Slice-2 app: sketches/collections/evidence/records/analysis."""
+    client, state, ids, factory = env
+    from app.api.routes import (
+        analysis, collections, evidence, investigation_records,
+        relationship_classifications, sketches,
+    )
+
+    app = FastAPI()
+    app.include_router(sketches.router, prefix="/api/sketches")
+    app.include_router(
+        collections.router,
+        prefix="/api/sketches/{sketch_id}/collections",
+    )
+    app.include_router(
+        evidence.router, prefix="/api/sketches/{sketch_id}/evidence"
+    )
+    app.include_router(
+        investigation_records.router, prefix="/api/sketches/{sketch_id}"
+    )
+    app.include_router(
+        relationship_classifications.router,
+        prefix="/api/sketches/{sketch_id}/relationship-classifications",
+    )
+    app.include_router(analysis.router, prefix="/api/analyses")
+
+    def override_db():
+        session = factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[deps.get_current_user] = (
+        lambda: state["user"]
+    )
+    return (TestClient(app, raise_server_exceptions=False),
+            state, ids, factory)
+
+
+def _slice2_gets(sketch_id):
+    base = f"/api/sketches/{sketch_id}"
+    return [
+        base, f"{base}/graph", f"{base}/export",
+        f"{base}/collections/", f"{base}/evidence/",
+        f"{base}/subjects", f"{base}/jobs",
+        f"{base}/relationship-classifications/",
+    ]
+
+
+def test_slice2_stranger_forbidden_everywhere(env2):
+    """Stranger 403 on every slice-2 route group (fail-closed)."""
+    client, state, ids, factory = env2
+    state["user"] = ids["stranger"]
+    for url in _slice2_gets(ids["sketch_id"]):
+        assert client.get(url).status_code == 403, url
+    sid = ids["sketch_id"]
+    assert client.put(f"/api/sketches/{sid}",
+                      json={"title": "x"}).status_code == 403
+    assert client.delete(f"/api/sketches/{sid}").status_code == 403
+    assert client.post(
+        f"/api/sketches/{sid}/collections/",
+        json={"name": "c"},
+    ).status_code == 403
+
+
+def test_slice2_missing_sketch_404(env2):
+    """Unknown sketch -> 404 from dependency, all groups."""
+    client, state, ids, factory = env2
+    state["user"] = ids["owner"]
+    for url in _slice2_gets(uuid.uuid4()):
+        assert client.get(url).status_code == 404, url
+
+
+def test_slice2_viewer_reads_but_cannot_mutate(env2):
+    """Viewer grant: read gate passes, update/delete 403."""
+    client, state, ids, factory = env2
+    state["user"] = ids["viewer"]
+    sid = ids["sketch_id"]
+    # Read-gated routes pass the dependency (service may still
+    # 403/500 on its own role check -- never the dependency's
+    # bare Forbidden for a viewer read is indistinguishable, so
+    # assert mutation gates specifically).
+    assert client.put(f"/api/sketches/{sid}",
+                      json={"title": "x"}).status_code == 403
+    assert client.delete(f"/api/sketches/{sid}").status_code == 403
+    assert client.post(
+        f"/api/sketches/{sid}/collections/",
+        json={"name": "c"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/sketches/{sid}/evidence/", json={}
+    ).status_code == 403
+
+
+def test_payload_sketch_gate_analysis_generate(env2):
+    """Body-carried sketch_id: stranger 403, owner reaches service."""
+    client, state, ids, factory = env2
+    from app.api.routes import analysis
+
+    payload = {
+        "investigation_id": str(uuid.uuid4()),
+        "sketch_id": str(ids["sketch_id"]),
+    }
+    state["user"] = ids["stranger"]
+    assert client.post(
+        "/api/analyses/generate", json=payload
+    ).status_code == 403
+    assert client.post(
+        "/api/analyses/dossier", json=payload
+    ).status_code == 403
+    state["user"] = ids["owner"]
+    with mock.patch.object(
+        analysis, "generate_analysis",
+        side_effect=analysis.NotFoundError("x"),
+    ):
+        # Owner passes enforce_sketch_access; service 404s.
+        assert client.post(
+            "/api/analyses/generate", json=payload
+        ).status_code == 404
+
+
+def test_enforce_sketch_access_superset(env2):
+    """Investigation-role editor passes update; stranger denied.
+
+    Superset property: anyone the service investigation-role
+    check authorized also passes the dependency.
+    """
+    client, state, ids, factory = env2
+    from app.api.deps import enforce_sketch_access
+    from fastapi import HTTPException
+
+    db = factory()
+    editor = Profile(id=uuid.uuid4(), email="editor@x.io",
+                     hashed_password="x")
+    db.add(editor)
+    sketch = db.query(Sketch).filter_by(id=ids["sketch_id"]).first()
+    db.add(InvestigationUserRole(
+        id=uuid.uuid4(), user_id=editor.id,
+        investigation_id=sketch.investigation_id,
+        roles=["editor"],
+    ))
+    db.commit()
+    assert enforce_sketch_access(
+        db, editor.id, ids["sketch_id"], ("update",)
+    ).id == ids["sketch_id"]
+    with pytest.raises(HTTPException) as exc:
+        enforce_sketch_access(
+            db, ids["stranger"].id, ids["sketch_id"], ("read",)
+        )
+    assert exc.value.status_code == 403
+    with pytest.raises(HTTPException) as exc:
+        enforce_sketch_access(
+            db, ids["owner"].id, uuid.uuid4(), ("read",)
+        )
+    assert exc.value.status_code == 404
+    db.close()

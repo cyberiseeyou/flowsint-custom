@@ -157,6 +157,37 @@ def has_sketch_access(
     )
 
 
+def enforce_sketch_access(
+    db: Session,
+    user_id: UUID,
+    sketch_id: UUID,
+    actions: Sequence[str] = ("read",),
+) -> Sketch:
+    """Enforce sketch access for payload-carried sketch ids.
+
+    Route handlers whose sketch id arrives in the request body
+    (enricher/flow launch, analysis generation, chat stream)
+    cannot use the path-parameter dependency; they call this
+    before touching graph data. Same verdict as
+    ``require_sketch_access``: 404 missing sketch, 403 no access.
+
+    Args:
+        db: Database session.
+        user_id: Profile id of the caller.
+        sketch_id: Sketch being accessed.
+        actions: Actions the caller needs, e.g. ("update",).
+
+    Returns:
+        The Sketch when access is granted.
+    """
+    sketch = db.query(Sketch).filter(Sketch.id == sketch_id).first()
+    if sketch is None:
+        raise HTTPException(status_code=404, detail="Sketch not found")
+    if not has_sketch_access(db, user_id, sketch_id, actions):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return sketch
+
+
 def require_sketch_access(actions: Sequence[str] = ("read",)):
     """Build a dependency requiring authenticated sketch access.
 
@@ -177,12 +208,9 @@ def require_sketch_access(actions: Sequence[str] = ("read",)):
         db: Session = Depends(get_db),
     ) -> Sketch:
         """Resolve the sketch and enforce the caller's access."""
-        sketch = db.query(Sketch).filter(Sketch.id == sketch_id).first()
-        if sketch is None:
-            raise HTTPException(status_code=404, detail="Sketch not found")
-        if not has_sketch_access(db, current_user.id, sketch_id, actions):
-            raise HTTPException(status_code=403, detail="Forbidden")
-        return sketch
+        return enforce_sketch_access(
+            db, current_user.id, sketch_id, actions
+        )
 
     return dependency
 

@@ -11,7 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     DatabaseError,
@@ -21,7 +21,7 @@ from flowsint_core.core.services import (
     create_relationship_classification_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 from app.api.schemas.relationship_classification import (
     ClassificationCreate,
     ClassificationRead,
@@ -53,6 +53,9 @@ def classify(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Create or update the classification for one relationship."""
     service = create_relationship_classification_service(db)
@@ -80,6 +83,9 @@ def list_classifications(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_relationship_classification_service(db)
     try:
@@ -94,6 +100,9 @@ def get_classification(
     relationship_uuid: str,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_relationship_classification_service(db)
     try:
@@ -111,6 +120,9 @@ def update_classification(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Update a classification; fields left out keep their values."""
     service = create_relationship_classification_service(db)
