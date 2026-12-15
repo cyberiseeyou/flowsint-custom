@@ -68,6 +68,32 @@ _SUFFIX_MAP: Dict[str, str] = {
 }
 
 
+# Deliverability/standardization sources (USPS validation, local
+# USPS-style formatting, geocoders): they prove an address exists
+# or how it is formatted, never that a person resides there, so
+# they must never count as residency corroboration in a verdict.
+_NON_RESIDENCY_MARKERS: Tuple[str, ...] = (
+    "usps", "deliverability", "dpv", "zip+4 validation",
+    "address standardization", "local_usps_style",
+    "us_census_geocoder", "nominatim", "geocode",
+)
+
+
+def is_non_residency_source(source: str) -> bool:
+    """Whether a source is deliverability/formatting, not residency.
+
+    Args:
+        source: Source/enricher name as recorded on the evidence.
+
+    Returns:
+        True for USPS deliverability validation, local address
+        standardization, and geocoding sources. Such evidence is
+        excluded from verdict scoring entirely.
+    """
+    name = (source or "").strip().lower()
+    return any(marker in name for marker in _NON_RESIDENCY_MARKERS)
+
+
 def classify_source_tier(source: str) -> int:
     """Classify a source name into quality tier 1 (best) to 3.
 
@@ -270,6 +296,10 @@ def score_address_evidence(
         if not key:
             continue
         source = str(item.get("source") or "unknown").strip() or "unknown"
+        if is_non_residency_source(source):
+            # Deliverability/formatting only (e.g. USPS): a real
+            # delivery point is not evidence anyone lives there.
+            continue
         reported = _evidence_date(item)
         group = groups.setdefault(
             key,

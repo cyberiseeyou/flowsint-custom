@@ -774,6 +774,14 @@ GUIDANCE.update({
         ("expecting street-level detail — vintages are satellite overheads, not Street View", "expecting a vintage for every year — Wayback releases are irregular; gaps are reported, not filled", SETTLED),
         ("host OSINT API (tps_project on the Kali box) reachable",),
     ),
+    "location_to_usps": _g(
+        "Standardize an address USPS-style locally and, only with Mat-approved USPS API credentials configured, validate deliverability (standardized address, ZIP+4, DPV/delivery-point indicators).",
+        ("Location node with a street address (house number or PO Box), city/state or ZIP",),
+        ("the Location node enriched with usps_standardized_address, usps_deliverability_status, usps_zip_plus4 (+verified flag), usps_dpv_confirmation, usps_evidence_sha256, usps_collected_at",),
+        ("normalizing address formatting for dedup/grouping before comparing sources", "checking whether an address is a real USPS delivery point (DPV Y/D/S/N, vacant, CMRA, business) when credentials are configured", "filling a verified ZIP+4 for mailing/identity matching when credentials are configured"),
+        ("proving residency — USPS validation proves a delivery point exists, never that the subject lives there; it is excluded from address-verdict residency corroboration", "expecting ZIP+4/deliverability without credentials — USPS registration/license needs Mat approval, so unconfigured runs return local standardization only and close incomplete usps_registration_required", "non-US addresses (USPS validation is domestic-only) or street-less/vague addresses", SETTLED),
+        ("optional USPS_CONSUMER_KEY + USPS_CONSUMER_SECRET vault keys (Mat-approved USPS developer registration; confirm Addresses API license/fees first) for live validation",),
+    ),
     # --- Username / social ---
         "username_to_sherlock": _g(
         "Find accounts for a username across ~400 sites (Sherlock, host-side).",
