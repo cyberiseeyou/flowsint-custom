@@ -111,6 +111,7 @@ POSTURES: Dict[str, Tuple[str, str]] = {
     "location_to_geocode": (POSTURE_PASSIVE, "Geocoding service lookup."),
     "location_to_historic_imagery": (POSTURE_PASSIVE, "Archived satellite imagery tiles (Wayback vintages)."),
     "location_to_imagery": (POSTURE_PASSIVE, "Satellite/street imagery tiles from a mapping service."),
+    "location_to_usps": (POSTURE_PASSIVE, "Local address standardization; with configured credentials, USPS deliverability dataset lookup (address disclosed to USPS only)."),
     # --- Public chain data (passive) ---
     "cryptowallet_to_nfts": (POSTURE_PASSIVE, "Public blockchain data (Etherscan)."),
     "cryptowallet_to_transactions": (POSTURE_PASSIVE, "Public blockchain data (Etherscan)."),
