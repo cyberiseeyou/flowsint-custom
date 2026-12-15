@@ -77,6 +77,25 @@ KNOWN_DRIFT: dict[str, str] = {
     "docker/patches/collections/flowsint-api/app/api/routes/obsidian_export.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
     "docker/patches/collections/flowsint-api/app/api/routes/provenance.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
     "docker/patches/collections/flowsint-api/app/api/routes/undo.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    # Frontend review track (ad8895d..eab6cdc) changed these
+    # canonical files; mirrors stale, deprecated (docs/overlay.md).
+    "docker/patches/collections/flowsint-app/src/components/layout/status-bar.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/map/map-panel.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/components/graph-main.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/components/graph-tooltip.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/context-menu/node-context-menu.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/edge/link-renderer.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/hooks/use-highlight-state.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/hooks/use-tooltip.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/index.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/node/node-renderer.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/utils/collection-graph-projection.test.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/utils/collection-graph-projection.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/utils/render-context.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/graph/utils/types.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/components/sketches/review/review-panel.tsx": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/env.d.ts": "stale mirror; canonical newer (frontend review track)",
+    "docker/patches/collections/flowsint-app/src/stores/graph-store.ts": "stale mirror; canonical newer (frontend review track)",
     # Mirror files with no canonical counterpart: stale upstream
     # to_* enricher shadows, already listed for deletion in
     # docker/patches/collections-deletions.txt.
