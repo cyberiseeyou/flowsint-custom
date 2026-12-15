@@ -35,3 +35,98 @@ jobs:
           # connections (redis.from_url, create_engine) are lazy.
           AUTH_SECRET: ci-only-dummy-secret
           REDIS_URL: redis://127.0.0.1:6379/0
+
+  overlay-drift:
+    name: Overlay drift + deploy dry-run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Fails on NEW divergence between deprecated mirrors
+      # (docker/patches/**, enrichers/ overlay) and the canonical
+      # trees. Known pre-existing drift is a documented baseline
+      # in the script; --strict reports all of it. See
+      # docs/overlay.md.
+      - name: Check overlay drift
+        run: python3 scripts/check_overlay_drift.py
+
+      - name: Deploy dry-run with checksum manifest
+        run: |
+          bash -n setup.sh scripts/deploy_overlay.sh
+          ./setup.sh --dry-run --manifest /tmp/overlay-manifest.sha256
+          test -s /tmp/overlay-manifest.sha256
+
+  lint:
+    name: Ruff + mypy (non-blocking baseline)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      # Blocking: the overlay tooling itself stays clean.
+      - name: Ruff (overlay tooling, blocking)
+        run: uvx ruff check scripts/check_overlay_drift.py
+
+      # Non-blocking initially: 273 F821 findings at the
+      # 2026-12-15 audit (docs/overlay.md). Flip to blocking
+      # per package as each baseline reaches zero.
+      - name: Ruff (full tree, non-blocking)
+        continue-on-error: true
+        run: >-
+          uvx ruff check flowsint-api flowsint-core
+          flowsint-enrichers flowsint-types enrichers scrapers
+          scripts tests
+
+      # Non-blocking initially: each package already carries a
+      # strict-ish [tool.mypy] config, but the baseline is large
+      # (739 errors in flowsint-types alone at audit). Flip per
+      # package when clean.
+      - name: Mypy (per package, non-blocking)
+        continue-on-error: true
+        run: |
+          (cd flowsint-types && uv run mypy src/flowsint_types) || true
+          (cd flowsint-core && uv run mypy src/flowsint_core) || true
+          (cd flowsint-enrichers && uv run mypy src/flowsint_enrichers) || true
+          (cd flowsint-api && uv run mypy app) || true
+
+  frontend:
+    name: Frontend vitest (+ tsc non-blocking)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: flowsint-app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: yarn
+          cache-dependency-path: flowsint-app/yarn.lock
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      # Blocking: 144 vitest tests passing at the 2026-12-15 audit.
+      - name: Vitest
+        run: yarn test
+
+      # Non-blocking initially: 92 tsc errors at the 2026-12-15
+      # audit (docs/overlay.md). Flip to blocking when clean.
+      - name: Typecheck (non-blocking)
+        continue-on-error: true
+        run: yarn typecheck
