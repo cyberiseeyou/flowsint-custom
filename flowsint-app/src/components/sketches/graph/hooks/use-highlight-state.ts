@@ -4,6 +4,7 @@ export const useHighlightState = () => {
   const [highlightNodes, setHighlightNodes] = useState<Set<string>>(new Set())
   const [highlightLinks, setHighlightLinks] = useState<Set<string>>(new Set())
   const [hoverNode, setHoverNode] = useState<string | null>(null)
+  const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null)
   const hoverFrameRef = useRef<number | null>(null)
 
   const handleNodeHover = useCallback((node: any) => {
@@ -28,8 +29,10 @@ export const useHighlightState = () => {
           })
         }
         setHoverNode(node.id)
+        setHoveredLinkId(null)
       } else {
         setHoverNode(null)
+        setHoveredLinkId(null)
       }
 
       setHighlightNodes(newHighlightNodes)
@@ -56,6 +59,7 @@ export const useHighlightState = () => {
       }
 
       setHoverNode(null)
+      setHoveredLinkId(link ? (link.id ?? null) : null)
       setHighlightNodes(newHighlightNodes)
       setHighlightLinks(newHighlightLinks)
       hoverFrameRef.current = null
@@ -66,6 +70,7 @@ export const useHighlightState = () => {
     setHighlightNodes(new Set())
     setHighlightLinks(new Set())
     setHoverNode(null)
+    setHoveredLinkId(null)
   }, [])
 
   useEffect(() => {
@@ -80,6 +85,7 @@ export const useHighlightState = () => {
     highlightNodes,
     highlightLinks,
     hoverNode,
+    hoveredLinkId,
     handleNodeHover,
     handleLinkHover,
     clearHighlights
