@@ -1997,6 +1997,41 @@ CHAT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_address_verdict",
+            "description": (
+                "Deterministic current-address verdict for one "
+                "person in this sketch (no LLM): groups address "
+                "evidence by normalized address and scores recency "
+                "x independent sources x source tier. Aggregator "
+                "sites (TPS/FastPeopleSearch/ThatsThem/AnyWho) "
+                "count as ONE recycled source unit together. "
+                "Returns category (verified_current, conflict, "
+                "latest_reported, stale, unverified_lead, no_data), "
+                "Admiralty confidence, cited sources with reported "
+                "dates, and what would confirm. Call this after "
+                "each enrichment batch on any current-address "
+                "goal and report its category exactly — never "
+                "present aggregator-only evidence as verified."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "person_name": {
+                        "type": "string",
+                        "description": "Person to adjudicate, as named; omit for the primary subject",
+                    },
+                    "person_id": {
+                        "type": "string",
+                        "description": "Graph element id or uuid of the person, if already known",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "build_dossier",
             "description": (
                 "Build a new LLM dossier version for one person in "
@@ -5383,6 +5418,92 @@ class ChatToolExecutor:
         "dossier", "profile", "report", "write-up", "write up", "writeup",
     )
 
+
+    def get_address_verdict(
+        self,
+        person_name: Optional[str] = None,
+        person_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Deterministic current-address verdict for one person.
+
+        Args:
+            person_name: Person as named; resolved via search_nodes
+                when no person_id is given. Omit both for the
+                primary subject.
+            person_id: Graph element id or uuid, if known.
+
+        Returns:
+            Verdict payload: category, address, Admiralty
+            confidence, rationale, what_would_confirm, and ranked
+            candidates with cited sources/dates. Report the
+            category exactly; aggregator-only is never verified.
+
+        Raises:
+            ValueError: Named person not found in this sketch.
+        """
+        from flowsint_core.core.models import Observation
+        from flowsint_core.core.services.address_verdict import (
+            address_verdict_for_person,
+        )
+
+        sketch_id = self._require_sketch()
+        resolved_id = str(person_id).strip() if person_id else None
+        graph = self._get_graph_raw()
+        nodes = graph.get("nds", [])
+        edges = graph.get("rls", [])
+        if person_name and not resolved_id:
+            search = self.search_nodes(str(person_name), node_type="Individual")
+            matches = search.get("matches") or []
+            if not matches:
+                raise ValueError(
+                    f"no Individual matching '{person_name}' in this "
+                    "sketch; use search_nodes to check who is present"
+                )
+            resolved_id = str(matches[0].get("id") or "") or None
+        # Raw graph nodes key on element id; verdict service also
+        # accepts uuid, so translate element id -> uuid when present.
+        person_uuid = resolved_id
+        if resolved_id:
+            for node in nodes:
+                if str(node.get("id")) == resolved_id:
+                    props = _props_of(node)
+                    person_uuid = str(
+                        node.get("uuid") or props.get("uuid") or resolved_id
+                    )
+                    break
+        observations = []
+        try:
+            rows = (
+                self._db.query(Observation)
+                .filter(Observation.sketch_id == UUID(sketch_id))
+                .all()
+            )
+            observations = [
+                {
+                    "node_uuid": row.node_uuid,
+                    "property_name": row.property_name,
+                    "value_text": row.value_text,
+                    "value_json": row.value_json,
+                    "source": row.source,
+                    "source_reported_at": row.source_reported_at,
+                    "collected_at": row.collected_at,
+                }
+                for row in rows
+            ]
+        except Exception:  # noqa: BLE001 - graph evidence still adjudicates
+            observations = []
+        result = address_verdict_for_person(
+            nodes, edges, person_uuid=person_uuid,
+            observations=observations,
+        )
+        result["note"] = (
+            "Report the verdict category and Admiralty confidence "
+            "exactly, cite sources with reported dates, and state "
+            "what would confirm. Aggregator-only evidence is never "
+            "verified current."
+        )
+        return result
+
     def build_dossier(
         self,
         investigator_request: str,
@@ -5982,6 +6103,15 @@ class ChatToolExecutor:
             elif name == "create_analysis":
                 result = self.create_analysis(
                     str(args["title"]) if args.get("title") else None
+                )
+            elif name == "get_address_verdict":
+                result = self.get_address_verdict(
+                    person_name=(
+                        str(args["person_name"]) if args.get("person_name") else None
+                    ),
+                    person_id=(
+                        str(args["person_id"]) if args.get("person_id") else None
+                    ),
                 )
             elif name == "build_dossier":
                 result = self.build_dossier(

@@ -47,6 +47,7 @@ from .analysis_generation import (
     heading,
     paragraph,
 )
+from .address_verdict import render_verdict_markdown, verdict_from_dossier_addresses
 from .collection_base import SketchScopedService
 from .provenance_service import _normalize_observation
 
@@ -882,6 +883,7 @@ def assemble_poi_dossier(
         "partial_emails": partial_emails,
         "completed_partials": completed_partials,
         "addresses": addresses,
+        "address_verdict": verdict_from_dossier_addresses(addresses),
         "family": family,
         "associates": associates,
         "accounts": accounts,
@@ -959,6 +961,8 @@ def render_dossier_markdown(
         lines.append(f"- Notes: {sub['notes']}")
     lines.append("")
 
+    if dossier.get("address_verdict"):
+        lines.extend(render_verdict_markdown(dossier["address_verdict"]))
     lines.append("## Addresses")
     lines.append("Chronological by recorded period; sources in brackets.")
     if dossier["addresses"]:

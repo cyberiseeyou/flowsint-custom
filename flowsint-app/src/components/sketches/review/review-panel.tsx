@@ -17,6 +17,7 @@ import { SuggestionsSection } from './suggestions-section'
 import { ContradictionsSection } from './contradictions-section'
 import { NextStepsSection, stepKey } from './next-steps-section'
 import { JobsSection } from './jobs-section'
+import { AddressVerdictSection } from './address-verdict-section'
 import {
   buildReviewFocusItems,
   moveReviewFocus,
@@ -33,13 +34,21 @@ import {
   type SharedIdentifierItem
 } from '@/api/investigation-records-service'
 
-type ReviewTab = 'all' | 'merges' | 'suggestions' | 'contradictions' | 'steps' | 'jobs'
+type ReviewTab =
+  | 'all'
+  | 'merges'
+  | 'suggestions'
+  | 'contradictions'
+  | 'address'
+  | 'steps'
+  | 'jobs'
 
 const REVIEW_TABS: { id: ReviewTab; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'merges', label: 'Merges' },
   { id: 'suggestions', label: 'Suggestions' },
   { id: 'contradictions', label: 'Contradictions' },
+  { id: 'address', label: 'Address' },
   { id: 'steps', label: 'Next steps' },
   { id: 'jobs', label: 'Jobs' }
 ]
@@ -47,7 +56,8 @@ const REVIEW_TABS: { id: ReviewTab; label: string }[] = [
 /**
  * Review tab: everything awaiting an investigator decision — merge
  * candidates (approve/reject/retry), relationship suggestions,
- * contradictions, flagged nodes, enrichment jobs, and next steps.
+ * contradictions, flagged nodes, the address verdict, enrichment
+ * jobs, and next steps.
  * Backed by /review-queue + /jobs + /merge-candidates.
  *
  * Decomposed into section components (merge-candidates / suggestions
@@ -527,7 +537,8 @@ export const ReviewPanel = memo(function ReviewPanel() {
   }
 
   const show = (section: Exclude<ReviewTab, 'all'>) => tab === 'all' || tab === section
-  const tabCounts: Record<ReviewTab, number> = {
+  // Address verdict is not a decision count; its badge is hidden (null).
+  const tabCounts: Record<ReviewTab, number | null> = {
     all:
       candidates.length +
       (queue?.shared_identifiers.length ?? 0) +
@@ -538,6 +549,7 @@ export const ReviewPanel = memo(function ReviewPanel() {
       (queue?.shared_identifiers.length ?? 0) +
       (queue?.relationship_suggestions.length ?? 0),
     contradictions: queue?.contradictions.length ?? 0,
+    address: null,
     steps: queue?.next_steps.length ?? 0,
     jobs: jobs.length
   }
@@ -590,9 +602,11 @@ export const ReviewPanel = memo(function ReviewPanel() {
                 onClick={() => setTab(t.id)}
               >
                 {t.label}
-                <Badge variant="outline" className="ml-1 text-[10px] px-1 py-0">
-                  {tabCounts[t.id]}
-                </Badge>
+                {tabCounts[t.id] != null && (
+                  <Badge variant="outline" className="ml-1 text-[10px] px-1 py-0">
+                    {tabCounts[t.id]}
+                  </Badge>
+                )}
               </Button>
             ))}
             <span className="ml-auto text-[10px] text-muted-foreground" title="Keyboard: j/k move, a accept, r reject/dismiss">
@@ -665,6 +679,9 @@ export const ReviewPanel = memo(function ReviewPanel() {
                     </div>
                   ))}
                 </>
+              )}
+              {show('address') && (
+                <AddressVerdictSection key={sketchId} sketchId={sketchId} />
               )}
               {show('steps') && (
                 <NextStepsSection

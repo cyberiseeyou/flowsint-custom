@@ -34,6 +34,7 @@ from app.api.routes import global_entities
 from app.api.routes import pathfinding
 from app.api.routes import reports
 from app.api.routes import watchlists
+from app.api.routes import address_verdict
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
 # Falls back to localhost dev origin when unset. Never use "*" with allow_credentials=True.
@@ -161,4 +162,10 @@ app.include_router(
     watchlists.router,
     prefix="/api/watchlists",
     tags=["watchlists"],
+)
+
+app.include_router(
+    address_verdict.router,
+    prefix="/api/sketches",
+    tags=["address-verdict"],
 )

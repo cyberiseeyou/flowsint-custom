@@ -48,6 +48,7 @@ KNOWN_DRIFT: dict[str, str] = {
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/chat_service.py": "stale mirror; canonical service is newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/chat_tools.py": "stale mirror; canonical service is newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/dossier_generation.py": "stale mirror",
+    "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/dossier_service.py": "stale mirror; canonical gained address-verdict section (2026-12-15)",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/enrichment_gate.py": "stale mirror; canonical gate is much newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/enrichment_job_service.py": "stale mirror",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/execution_guard.py": "stale mirror",
