@@ -422,7 +422,8 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     return merged
   }, [hoverHighlightLinks, tableHoverSets.links, currentNodeHighlights.links, pathHighlightLinks])
 
-  const { tooltip, showTooltip, showCollectionTooltip, hideTooltip } = useTooltip(graphRef)
+  const { tooltip, showTooltip, showCollectionTooltip, hideTooltip, hideTooltipNow, cancelHide } =
+    useTooltip(graphRef)
 
   const handleNodeHoverWithTooltip = useCallback(
     (node: any) => {
@@ -727,7 +728,7 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
         ...style
       }}
     >
-      <GraphTooltip tooltip={tooltip} />
+      <GraphTooltip tooltip={tooltip} onMouseEnter={cancelHide} onMouseLeave={hideTooltipNow} />
       {showBackgroundSetting && containerSize.width > 0 && containerSize.height > 0 && (
         <Background
           key={`background-${instanceId || 'main'}`}
