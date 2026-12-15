@@ -49,6 +49,7 @@ PERSON_TOOL_ORDER: Tuple[str, ...] = (
     "individual_to_imll",
     "individual_to_judyrecords",
     "individual_to_indiana_voter",
+    "individual_to_indiana_parcel",
     "individual_to_thatsthem",
     "individual_to_anywho",
     "individual_to_idcrawl",
@@ -93,6 +94,7 @@ ENTITY_TOOL_ORDER: Dict[str, Tuple[str, ...]] = {
         "location_to_historic_imagery",
         "location_to_beacon",
         "location_to_indiana_parcel",
+        "location_to_usps",
         "location_to_tps",
     ),
     "image": (
@@ -153,6 +155,7 @@ ENRICHER_PURPOSES: Dict[str, str] = {
     "location_to_historic_imagery": "historic satellite imagery",
     "location_to_beacon": "Beacon property records",
     "location_to_indiana_parcel": "Indiana parcel/assessor records (IGIO + DLGF)",
+    "location_to_usps": "USPS standardization/deliverability (registration-gated)",
     "location_to_tps": "reverse address lookup",
     "image_to_yandex": "Yandex reverse image search",
     "website_to_evidence": "hashed evidence capture",

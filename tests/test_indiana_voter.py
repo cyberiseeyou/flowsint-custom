@@ -200,7 +200,7 @@ def test_source_classifies_tier1_for_address_verdict() -> None:
 
 
 def test_guidance_and_posture_registered() -> None:
-    """Guidance + posture carry the new enricher (117 total)."""
+    """Guidance + posture carry the new enricher (120 total merged)."""
     services = (
         ROOT / "flowsint-core" / "src" / "flowsint_core"
         / "core" / "services"
@@ -233,7 +233,7 @@ def test_guidance_and_posture_registered() -> None:
     )
     assert "individual_to_indiana_voter" in guidance.GUIDANCE
     assert "individual_to_indiana_voter" in posture.POSTURES
-    assert len(guidance.GUIDANCE) == len(posture.POSTURES) == 117
+    assert len(guidance.GUIDANCE) == len(posture.POSTURES) == 120
     entry = guidance.GUIDANCE["individual_to_indiana_voter"]
     blob = " ".join(entry[1] + entry[4]).lower()
     assert "date of birth" in blob or "dob" in blob

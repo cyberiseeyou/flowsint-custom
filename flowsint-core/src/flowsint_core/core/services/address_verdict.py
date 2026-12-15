@@ -718,6 +718,10 @@ def gather_address_evidence(
                         or ep.get("reported_period")
                         or np.get("reported_period")
                     ),
+                    # Parcel/assessor edges carry harvest/assessment
+                    # dates as reported_date / source_reported_at;
+                    # without reading them here that tier-1 evidence
+                    # would score as undated.
                     "reported_date": (
                         ep.get("reported_date")
                         or np.get("reported_date")

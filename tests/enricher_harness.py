@@ -129,6 +129,11 @@ class StubEnricher:
         self.created_relationships: List[Dict[str, Any]] = []
         self.graph_messages: List[str] = []
 
+    def get_secret(self, key_name: str, default: Any = None) -> Any:
+        """Mirror the real base: secrets resolve from params."""
+        value = self.params.get(key_name, default)
+        return value if value is not None else default
+
     def create_node(self, node_obj: Any) -> None:
         self.created_nodes.append(node_obj)
 
@@ -303,7 +308,15 @@ def install_stubs() -> Dict[str, Any]:
 
     # flowsint_core.core.enricher_base + logger
     core = types.ModuleType("flowsint_core")
+    # Real __path__ so co-collected tests can still import real
+    # submodules (services.address_verdict etc.); the stub modules
+    # registered below shadow only enricher_base/logger.
+    core.__path__ = [str(ROOT / "flowsint-core" / "src" / "flowsint_core")]
     core_pkg = types.ModuleType("flowsint_core.core")
+    core_pkg.__path__ = [
+        str(ROOT / "flowsint-core" / "src" / "flowsint_core" / "core")
+    ]
+    core.core = core_pkg
     base_mod = types.ModuleType("flowsint_core.core.enricher_base")
     base_mod.Enricher = StubEnricher
     logger_mod = types.ModuleType("flowsint_core.core.logger")
@@ -324,7 +337,12 @@ def install_stubs() -> Dict[str, Any]:
 
     # flowsint_enrichers package with the real helper modules
     pkg = types.ModuleType("flowsint_enrichers")
-    pkg.__path__ = []
+    # Real __path__: stub-registered helpers win via sys.modules,
+    # other submodules (usps_address, location.*) resolve to the
+    # production package for co-collected tests.
+    pkg.__path__ = [
+        str(ROOT / "flowsint-enrichers" / "src" / "flowsint_enrichers")
+    ]
     sys.modules["flowsint_enrichers"] = pkg
     registry = types.ModuleType("flowsint_enrichers.registry")
     registry.flowsint_enricher = lambda cls: cls
@@ -397,9 +415,15 @@ def load_enricher(relative_path: str):
     # location_to_beacon imports helpers from the deployed package path
     # flowsint_enrichers.individual.to_beacon; alias the repo module.
     if "flowsint_enrichers.individual.to_beacon" not in sys.modules:
-        individual_pkg = types.ModuleType("flowsint_enrichers.individual")
-        individual_pkg.__path__ = []
-        sys.modules["flowsint_enrichers.individual"] = individual_pkg
+        if "flowsint_enrichers.individual" not in sys.modules:
+            individual_pkg = types.ModuleType(
+                "flowsint_enrichers.individual"
+            )
+            individual_pkg.__path__ = [str(
+                ROOT / "flowsint-enrichers" / "src"
+                / "flowsint_enrichers" / "individual"
+            )]
+            sys.modules["flowsint_enrichers.individual"] = individual_pkg
         _load_module(
             "flowsint_enrichers.individual.to_beacon",
             ROOT / "enrichers" / "individual" / "individual_to_beacon.py",
@@ -410,8 +434,13 @@ def load_enricher(relative_path: str):
     # location parcel enricher by their deployed package paths.
     if "flowsint_enrichers.individual.individual_to_beacon" not in sys.modules:
         if "flowsint_enrichers.individual" not in sys.modules:
-            individual_pkg = types.ModuleType("flowsint_enrichers.individual")
-            individual_pkg.__path__ = []
+            individual_pkg = types.ModuleType(
+                "flowsint_enrichers.individual"
+            )
+            individual_pkg.__path__ = [str(
+                ROOT / "flowsint-enrichers" / "src"
+                / "flowsint_enrichers" / "individual"
+            )]
             sys.modules["flowsint_enrichers.individual"] = individual_pkg
         _load_module(
             "flowsint_enrichers.individual.individual_to_beacon",
@@ -420,16 +449,23 @@ def load_enricher(relative_path: str):
     if "flowsint_enrichers.location.location_to_indiana_parcel" not in sys.modules:
         if "flowsint_enrichers.location" not in sys.modules:
             location_pkg = types.ModuleType("flowsint_enrichers.location")
-            location_pkg.__path__ = []
+            location_pkg.__path__ = [str(
+                ROOT / "flowsint-enrichers" / "src"
+                / "flowsint_enrichers" / "location"
+            )]
             sys.modules["flowsint_enrichers.location"] = location_pkg
         _load_module(
             "flowsint_enrichers.location.location_to_indiana_parcel",
             ROOT / "enrichers" / "location" / "location_to_indiana_parcel.py",
         )
     if "flowsint_enrichers.location.location_to_geocode" not in sys.modules:
-        location_pkg = types.ModuleType("flowsint_enrichers.location")
-        location_pkg.__path__ = []
-        sys.modules["flowsint_enrichers.location"] = location_pkg
+        if "flowsint_enrichers.location" not in sys.modules:
+            location_pkg = types.ModuleType("flowsint_enrichers.location")
+            location_pkg.__path__ = [str(
+                ROOT / "flowsint-enrichers" / "src"
+                / "flowsint_enrichers" / "location"
+            )]
+            sys.modules["flowsint_enrichers.location"] = location_pkg
         _load_module(
             "flowsint_enrichers.location.location_to_geocode",
             ROOT / "enrichers" / "location" / "location_to_geocode.py",
