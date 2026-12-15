@@ -586,6 +586,14 @@ GUIDANCE.update({
         ("no Indiana tie — licenses are Indiana-issued only", "divorce detail is needed — dissolutions live in MyCase", SETTLED),
         (AUTH_INDIVIDUAL, HOST_API),
     ),
+    "individual_to_indiana_voter": _g(
+        "Check Indiana voter registration via the official IndianaVoters portal (exact-match: name + full DOB + county); returns status, registration date, precinct/districts, and the registration residence address as tier-1 dated evidence.",
+        (NAME_SEED, "a FULL birth_date already on the Individual node (birth year/month alone cannot run it)", "county of current registration in the graph (explicit county, seed address/city) or the county launch param", VARIANTS),
+        ("Location residence-address node (REGISTERED_AT edge with registration-date valid_from, Active-status last_reported, is_current basis) feeding the current-address verdict", "voter_registration_* props on the subject (status, county, registration date, precinct)", "Document record with verification reasons and evidence SHA-256 (HAS_RECORD)"),
+        ("verifying a current address for an Indiana subject whose full DOB is already seeded — an Active registration is dated official evidence that pairs with one aggregator/court hit to verify", "confirming registration status/county/precinct or that a registration sits under a former surname variant"),
+        ("no full birth_date is seeded — the portal has no name-only or partial-DOB mode and birth dates are never guessed or brute-forced; seed it from a verified source first", "county of registration is unknown — exactly one county is submitted, never a sweep; a no-match may mean wrong county/name form, not non-registration", "expecting a name search or voter-roll browsing — the portal is an identity-gated self-lookup, and a registration address is not proof of current residence", SETTLED),
+        (AUTH_INDIVIDUAL, HOST_API),
+    ),
         "individual_to_beacon": _g(
         "Find parcels a person owns via Beacon county parcel portals (name search).",
         ("full name on the Individual node", "a county/state context from the node's addresses when available"),
