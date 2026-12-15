@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Protocol
 from flowsint_types import FlowsintType
 from pydantic import BaseModel
 
+from .hooks import ObservationRecorder, SubjectSync, normalize_repository_props
 from .repository import Neo4jGraphRepository
 from .repository_protocol import GraphRepositoryProtocol
 from .serializer import GraphSerializer, TypeResolver
@@ -50,6 +51,10 @@ class GraphService:
         logger: Optional[LoggerProtocol] = None,
         enable_batching: bool = False,
         type_resolver: Optional[TypeResolver] = None,
+        db_session: Optional[Any] = None,
+        session_factory: Optional[Any] = None,
+        observation_recorder: Optional[ObservationRecorder] = None,
+        subject_sync: Optional[SubjectSync] = None,
     ):
         """
         Initialize the graph service.
@@ -83,6 +88,15 @@ class GraphService:
         # variant-duplicate guard sees subjects created earlier in
         # the same (possibly batched) unit of work.
         self._pending_person_writes: List[Dict[str, Any]] = []
+        # Injected session (caller owns close) or factory for
+        # post-write hooks; defaults preserve legacy behavior.
+        self._db_session = db_session
+        self._observation_recorder = observation_recorder or ObservationRecorder(
+            db_session=db_session, session_factory=session_factory
+        )
+        self._subject_sync = subject_sync or SubjectSync(
+            db_session=db_session, session_factory=session_factory
+        )
 
     def _effective_observation_source(self) -> str:
         if self.observation_source != "investigator":
@@ -853,23 +867,10 @@ class GraphService:
             # nested entity keys are authoritative: overlay them
             # after top-level duplicates so a stale top-level mirror
             # value can never win over the entity value.
-            normalized: Dict[str, Any] = {}
-            for k, v in props.items():
-                if k.startswith("nodeMetadata."):
-                    continue
-                if not k.startswith("nodeProperties."):
-                    normalized[k] = v
-            for k, v in props.items():
-                if k.startswith("nodeProperties."):
-                    normalized[k[len("nodeProperties."):]] = v
-            props = normalized
-            from flowsint_core.core.services.observation_service import (
-                record_node_write_observations,
-            )
-
-            record_node_write_observations(
+            props = normalize_repository_props(props)
+            self._observation_recorder.record(
                 self._sketch_id, str(node_uuid), props,
-                default_source=self._effective_observation_source(),
+                source=self._effective_observation_source(),
             )
             if "investigation_role" in props:
                 self._sync_subject_record(str(node_uuid), props)
@@ -879,50 +880,7 @@ class GraphService:
 
     def _sync_subject_record(self, node_uuid: str, props: Dict[str, Any]) -> None:
         """Mirror role properties into the primary_subjects record."""
-        from uuid import UUID as _UUID
-
-        from flowsint_core.core.enums import InvestigationRole
-        from flowsint_core.core.models import PrimarySubject
-        from flowsint_core.core.postgre_db import SessionLocal
-        from flowsint_core.core.repositories import (
-            PrimarySubjectRepository,
-            SketchRepository,
-        )
-
-        role_raw = str(props.get("investigation_role") or "").lower()
-        try:
-            role = InvestigationRole(role_raw)
-        except ValueError:
-            return
-        allowed_raw = props.get("enrichment_allowed")
-        allowed = allowed_raw is True or (
-            isinstance(allowed_raw, str)
-            and allowed_raw.strip().lower() in {"true", "1", "yes"}
-        ) or allowed_raw == 1
-        allowed = allowed and role in (
-            InvestigationRole.PRIMARY_SUBJECT,
-            InvestigationRole.FAMILY_MEMBER,
-        )
-        session = SessionLocal()
-        try:
-            sketch_id = _UUID(str(self._sketch_id))
-            repo = PrimarySubjectRepository(session)
-            record = repo.get_by_node(sketch_id, node_uuid)
-            if record is None:
-                sketch = SketchRepository(session).get_by_id(sketch_id)
-                record = PrimarySubject(
-                    investigation_id=sketch.investigation_id if sketch else None,
-                    sketch_id=sketch_id,
-                    node_uuid=node_uuid,
-                    designated_via="graph_write",
-                )
-                repo.add(record)
-            record.node_label = props.get("nodeLabel") or record.node_label
-            record.role = role
-            record.enrichment_allowed = allowed
-            session.commit()
-        finally:
-            session.close()
+        self._subject_sync.sync(self._sketch_id, node_uuid, props)
 
     @property
     def sketch_id(self) -> str:
@@ -1259,6 +1217,8 @@ def create_graph_service(
     sketch_id: str,
     enable_batching: bool = True,
     type_resolver: Optional[TypeResolver] = None,
+    db_session: Optional[Any] = None,
+    session_factory: Optional[Any] = None,
 ) -> GraphService:
     """
     Factory function to create a GraphService instance with Neo4j repository.
@@ -1286,4 +1246,6 @@ def create_graph_service(
         logger=Logger,
         enable_batching=enable_batching,
         type_resolver=type_resolver,
+        db_session=db_session,
+        session_factory=session_factory,
     )
