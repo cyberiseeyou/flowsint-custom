@@ -355,6 +355,10 @@ def install_stubs() -> Dict[str, Any]:
         "flowsint_enrichers.geocoding",
         ROOT / "enrichers" / "geocoding.py",
     )
+    parcel_indiana = _load_module(
+        "flowsint_enrichers.parcel_indiana",
+        ROOT / "enrichers" / "parcel_indiana.py",
+    )
     _INSTALLED_HANDLES = {
         "types": type_classes,
         "osint_common": osint_common,
@@ -362,6 +366,7 @@ def install_stubs() -> Dict[str, Any]:
         "host_api_client": host_api_client,
         "report_builder": report_builder,
         "geocoding": geocoding,
+        "parcel_indiana": parcel_indiana,
         "partial_identifiers": partial_identifiers,
         "temporal_relevance": temporal_relevance,
         "_modules": {
@@ -380,6 +385,7 @@ def install_stubs() -> Dict[str, Any]:
             "flowsint_enrichers.osint_common": osint_common,
             "flowsint_enrichers.report_builder": report_builder,
             "flowsint_enrichers.geocoding": geocoding,
+            "flowsint_enrichers.parcel_indiana": parcel_indiana,
         },
     }
     return _INSTALLED_HANDLES
@@ -400,6 +406,26 @@ def load_enricher(relative_path: str):
         )
     # location_to_imagery imports the geocode enricher's apply
     # helper from the deployed package path; alias it the same way.
+    # Indiana parcel enrichers import the Beacon helpers and the
+    # location parcel enricher by their deployed package paths.
+    if "flowsint_enrichers.individual.individual_to_beacon" not in sys.modules:
+        if "flowsint_enrichers.individual" not in sys.modules:
+            individual_pkg = types.ModuleType("flowsint_enrichers.individual")
+            individual_pkg.__path__ = []
+            sys.modules["flowsint_enrichers.individual"] = individual_pkg
+        _load_module(
+            "flowsint_enrichers.individual.individual_to_beacon",
+            ROOT / "enrichers" / "individual" / "individual_to_beacon.py",
+        )
+    if "flowsint_enrichers.location.location_to_indiana_parcel" not in sys.modules:
+        if "flowsint_enrichers.location" not in sys.modules:
+            location_pkg = types.ModuleType("flowsint_enrichers.location")
+            location_pkg.__path__ = []
+            sys.modules["flowsint_enrichers.location"] = location_pkg
+        _load_module(
+            "flowsint_enrichers.location.location_to_indiana_parcel",
+            ROOT / "enrichers" / "location" / "location_to_indiana_parcel.py",
+        )
     if "flowsint_enrichers.location.location_to_geocode" not in sys.modules:
         location_pkg = types.ModuleType("flowsint_enrichers.location")
         location_pkg.__path__ = []

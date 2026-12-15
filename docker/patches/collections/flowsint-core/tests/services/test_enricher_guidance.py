@@ -471,7 +471,7 @@ def test_phone_variants_posture_is_standard(metas_by_name):
 
 
 def test_catalog_includes_n8n_with_launch_metadata(db_session, metas_by_name):
-    """Catalog count == registry count (116); n8n documented (I6)."""
+    """Catalog count == registry count (118); n8n documented (I6)."""
     from flowsint_core.core.services.enricher_catalog_service import (
         LAUNCH_EXCLUDED_ENRICHERS,
     )
@@ -487,7 +487,7 @@ def test_catalog_includes_n8n_with_launch_metadata(db_session, metas_by_name):
     catalog = service.build_catalog(user.id, registry)
     names = {entry["name"] for entry in catalog}
     assert names == set(metas_by_name)
-    assert len(catalog) == len(metas_by_name) == 116
+    assert len(catalog) == len(metas_by_name) == 118
     n8n = next(e for e in catalog if e["name"] == "n8n_connector")
     assert n8n["catalog_included"] is True
     assert n8n["launchable"] is False
@@ -500,9 +500,9 @@ def test_catalog_includes_n8n_with_launch_metadata(db_session, metas_by_name):
     assert detail["name"] == "n8n_connector"
 
     metadata = service.catalog_metadata(registry)
-    assert metadata["registry_total"] == 116
-    assert metadata["catalog_total"] == 116
-    assert metadata["guidance_total"] == 116
+    assert metadata["registry_total"] == 118
+    assert metadata["catalog_total"] == 118
+    assert metadata["guidance_total"] == 118
     assert metadata["launch_excluded"] == LAUNCH_EXCLUDED_ENRICHERS
 
 
