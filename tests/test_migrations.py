@@ -63,7 +63,7 @@ def _down_revision_of(path: Path) -> str | None:
 class MigrationChainTests(unittest.TestCase):
     def test_chain_is_linear_single_head(self) -> None:
         files = sorted(VERSIONS.glob("*.py"))
-        self.assertEqual(len(files), 15, f"unexpected migration set: {files}")
+        self.assertEqual(len(files), 16, f"unexpected migration set: {files}")
         revisions = {_revision_of(f): _down_revision_of(f) for f in files}
         self.assertEqual(
             revisions,
@@ -87,10 +87,12 @@ class MigrationChainTests(unittest.TestCase):
                 "i2a3b4c5d6e7": "a7b8c9d0e1f2",
                 # I3 automatic run-evidence fields.
                 "i3a1b2c3d4e5": "i2a3b4c5d6e7",
+                # Security review: JSON -> JSONB columns.
+                "5ec20261215": "i3a1b2c3d4e5",
             },
         )
         heads = set(revisions) - {d for d in revisions.values() if d}
-        self.assertEqual(heads, {"i3a1b2c3d4e5"})
+        self.assertEqual(heads, {"5ec20261215"})
 
     def test_merge_candidate_superseded_migration(self) -> None:
         text = _read(
