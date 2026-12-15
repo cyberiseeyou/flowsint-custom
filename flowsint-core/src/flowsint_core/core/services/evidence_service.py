@@ -284,6 +284,9 @@ class EvidenceService(SketchScopedService):
             description=description,
             created_by=user_id,
         )
+        from .evidence_archive import stamp_evidence_hash
+
+        stamp_evidence_hash(record)
         self._evidence_repo.add(record)
         self._commit()
         self._refresh(record)
@@ -438,6 +441,10 @@ class EvidenceService(SketchScopedService):
                 record.collected_at = collected_at
             if record.created_by is None and created_by is not None:
                 record.created_by = created_by
+
+        from .evidence_archive import stamp_evidence_hash
+
+        stamp_evidence_hash(record)
 
         # Desired links with precedence created > target > changed
         # (a target the run also updated stays retrieval_target;
