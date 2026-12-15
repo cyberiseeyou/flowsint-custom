@@ -14,6 +14,7 @@ import { activityService } from '@/api/activity-service'
 import { queryKeys } from '@/api/query-keys'
 import { PRESET_NAMES } from '@/components/sketches/workspace/panel-defs'
 import { applyPreset } from '@/components/sketches/workspace/workspace-actions'
+import { ServiceHealthIndicator } from './service-health'
 
 /**
  * Sketch status strip: investigation context, live run count, and
@@ -112,6 +113,7 @@ export const StatusBar = memo(() => {
         {sketch_id && type === 'graph' && <SketchStatus sketchId={sketch_id} />}
       </div>
       <div className="flex items-center gap-2">
+        <ServiceHealthIndicator />
         <Link to={SETTINGS_ROUTES.vault}>
           <Button variant="ghost" size="sm" className="h-6 gap-1 text-xs">
             <Unlock strokeWidth={1.4} className="h-3 w-3 opacity-60" />
