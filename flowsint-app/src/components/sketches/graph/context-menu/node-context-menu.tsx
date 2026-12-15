@@ -35,6 +35,7 @@ import BaseContextMenu from '@/components/xyflow/context-menu'
 import { useGraphStore } from '@/stores/graph-store'
 import { CopyButton } from '@/components/copy'
 import { usePermissions } from '@/hooks/use-can'
+import { RolePromotionButtons, canPromoteNode } from '../role-promotion'
 
 interface GraphContextMenuProps {
   node: GraphNode
@@ -146,6 +147,13 @@ export default function ContextMenu({
 
       {/* View actions (Wave 2 declutter): focus, subtree + type clusters */}
       <ViewActions node={node} sketchId={sketchId} setMenu={setMenu} />
+
+      {/* One-click role promotion (Individuals): audit-logged modal. */}
+      {canEdit && canPromoteNode(node) && (
+        <div className="px-2 py-1.5 border-b border-border shrink-0">
+          <RolePromotionButtons node={node} compact onRequested={() => setMenu(null)} />
+        </div>
+      )}
 
       {/* Tabs - editor+ only */}
       {canEdit && (

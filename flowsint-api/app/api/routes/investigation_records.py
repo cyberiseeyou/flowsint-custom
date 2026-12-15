@@ -17,7 +17,8 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.enums import MergeCandidateStatus
-from flowsint_core.core.models import Profile
+from flowsint_core.core.host_merge_auth import host_merge_headers
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     ConflictError,
@@ -34,7 +35,7 @@ from flowsint_core.core.services import (
     create_subject_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 from app.api.schemas.investigation_records import (
     AuditEventRead,
     EnrichmentJobRead,
@@ -74,6 +75,9 @@ def list_subjects(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_subject_service(db).list_subjects(sketch_id, current_user.id)
@@ -87,6 +91,9 @@ def designate_subject(
     payload: SubjectDesignate,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     try:
         return create_subject_service(db).designate(
@@ -102,6 +109,9 @@ def sync_subjects(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Backfill subject records from existing node role properties."""
     try:
@@ -122,6 +132,9 @@ def list_jobs(
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_enrichment_job_service(db).list_for_sketch(
@@ -138,6 +151,9 @@ def retry_job(
     payload: Optional[Dict[str, Any]] = Body(default=None),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Investigator retry of a FAILED job (Track H1).
 
@@ -226,6 +242,9 @@ def list_executed_enrichers(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Executed (enricher, target) pairs for the sketch.
 
@@ -247,6 +266,9 @@ def list_node_executed_enrichers(
     node_uuid: str,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Executed enrichers for one node (merge aliases resolved)."""
     try:
@@ -267,6 +289,9 @@ def list_merge_candidates(
     status: Optional[MergeCandidateStatus] = Query(None),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_merge_candidate_service(db).list_for_sketch(
@@ -282,6 +307,9 @@ def propose_merge_candidate(
     payload: MergeCandidateCreate,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Record a candidate proposed by entity resolution (service path)."""
     try:
@@ -319,6 +347,9 @@ def merge_nodes(
     payload: MergeNodesPayload,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Merge duplicate into canonical, removing the duplicate node.
 
@@ -348,6 +379,9 @@ def decide_merge_candidate(
     payload: MergeCandidateDecision,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Approve (and execute via host API) or reject a candidate."""
     try:
@@ -357,6 +391,7 @@ def decide_merge_candidate(
             result = _execute_approved_candidate(
                 db, candidate, current_user.id,
                 requester_email=getattr(current_user, "email", None),
+                requester_profile=current_user,
             )
             candidate = service.record_execution(
                 candidate_id, result, actor_id=current_user.id
@@ -373,6 +408,9 @@ def retry_merge_candidate(
     candidate_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Re-execute a failed or partially-failed approved candidate."""
     try:
@@ -387,6 +425,7 @@ def retry_merge_candidate(
         result = _execute_approved_candidate(
             db, candidate, current_user.id,
             requester_email=getattr(current_user, "email", None),
+            requester_profile=current_user,
         )
         return service.record_execution(
             candidate_id, result, actor_id=current_user.id
@@ -403,6 +442,9 @@ def report_merge_execution(
     payload: MergeExecutionReport,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Host-API callback recording a merge execution outcome."""
     try:
@@ -419,7 +461,9 @@ def report_merge_execution(
         _handle_errors(e)
 
 
-def _execute_approved_candidate(db, candidate, user_id, requester_email=None) -> dict:
+def _execute_approved_candidate(
+    db, candidate, user_id, requester_email=None, requester_profile=None
+) -> dict:
     """Execute an approved candidate core-side; return its report.
 
     Core execution (canonical selection + lossless transfer +
@@ -437,7 +481,9 @@ def _execute_approved_candidate(db, candidate, user_id, requester_email=None) ->
             user_id,
         )
     except Exception as core_exc:  # noqa: BLE001 - fall back to host
-        result = _execute_merge_via_host(candidate, requester_email)
+        result = _execute_merge_via_host(
+            candidate, requester_email, requester_profile=requester_profile
+        )
         warnings = list(result.get("warnings") or [])
         warnings.append(
             f"core execution failed ({core_exc}); host fallback used"
@@ -448,12 +494,26 @@ def _execute_approved_candidate(db, candidate, user_id, requester_email=None) ->
         return result
 
 
-def _execute_merge_via_host(candidate, requester_email=None) -> dict:
-    """Ask the host API to execute an approved merge; return its report."""
+def _execute_merge_via_host(
+    candidate, requester_email=None, requester_profile=None
+) -> dict:
+    """Ask the host API to execute an approved merge; return its report.
+
+    ``requester_profile`` is the authenticated ``current_user``
+    profile (resolved by ``get_current_user`` from the request
+    bearer token, never from request input); a short-lived JWT
+    for that user goes in ``X-Flowsint-Token`` for the hardened
+    host API, which rejects ``requester_email``-only calls. The
+    email stays in the body for the old host during the swap
+    window (old host ignores the header, new host ignores the
+    email).
+    """
     token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if requester_profile is not None:
+        headers.update(host_merge_headers(requester_profile))
     try:
         response = httpx.post(
             f"{HOST_API_BASE}/execute-merge-candidate",
@@ -484,6 +544,9 @@ def list_audit_events(
     limit: int = Query(200, ge=1, le=1000),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_audit_service(db).list_for_sketch(
@@ -500,6 +563,9 @@ def list_observations(
     limit: int = Query(1000, ge=1, le=5000),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         service = create_observation_service(db)
@@ -520,6 +586,9 @@ def list_contradictions(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_review_service(db).find_contradictions(
@@ -545,6 +614,9 @@ def review_contradiction(
     payload: ContradictionReviewRequest,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """AI-review one contradiction; returns the persisted verdict."""
     try:
@@ -560,6 +632,9 @@ def review_all_contradictions(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """AI-review every contradiction whose facts changed."""
     try:
@@ -576,6 +651,9 @@ def resolve_contradiction(
     payload: ContradictionResolveRequest,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Apply an investigator resolution (accept/merge/distinct)."""
     try:
@@ -592,6 +670,9 @@ def list_next_steps(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_review_service(db).suggest_next_steps(
@@ -606,6 +687,9 @@ def list_relationship_suggestions(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_review_service(db).suggest_relationships(
@@ -628,6 +712,9 @@ def accept_relationship_suggestion(
     payload: RelationshipSuggestionAccept,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     try:
         from flowsint_core.core.enums import ClassificationKind
@@ -655,6 +742,9 @@ def list_shared_identifiers(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_review_service(db).shared_identifier_items(
@@ -676,6 +766,9 @@ def dismiss_suggestion(
     payload: SuggestionDismiss,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     try:
         return create_review_service(db).dismiss_suggestion(
@@ -691,6 +784,9 @@ def get_review_queue(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     try:
         return create_review_service(db).review_queue(sketch_id, current_user.id)

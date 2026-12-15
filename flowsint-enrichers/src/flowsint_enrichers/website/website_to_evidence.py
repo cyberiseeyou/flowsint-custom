@@ -41,9 +41,40 @@ API_PATH = "/trigger-evidence-capture"
 SOURCE = "evidence_capture"
 
 
-def evidence_signature(sketch_id: str, node_uuid: str, filename: str) -> str:
-    """HMAC signature for one evidence media URL (mirrors the API)."""
+def _require_auth_secret() -> str:
+    """Return AUTH_SECRET or fail closed.
+
+    An empty secret would make every signed media URL forgeable
+    by anyone who knows the path shape, so signing refuses
+    instead of HMAC-ing with a known-empty key. Mirrors
+    ``_require_auth_secret`` in the API media route, which
+    likewise refuses to verify with an empty secret.
+
+    Returns:
+        The configured AUTH_SECRET.
+
+    Raises:
+        RuntimeError: When AUTH_SECRET is unset or empty. The
+            enricher job then fails/incompletes loudly instead
+            of minting forgeable URLs.
+    """
     secret = os.environ.get("AUTH_SECRET", "")
+    if not secret:
+        raise RuntimeError(
+            "AUTH_SECRET is not set; refusing to sign media URLs "
+            "with an empty secret"
+        )
+    return secret
+
+
+def evidence_signature(sketch_id: str, node_uuid: str, filename: str) -> str:
+    """HMAC signature for one evidence media URL (mirrors the API).
+
+    Raises:
+        RuntimeError: When AUTH_SECRET is unset or empty
+            (fail closed; see :func:`_require_auth_secret`).
+    """
+    secret = _require_auth_secret()
     message = f"evidence/{sketch_id}/{node_uuid}/{filename}"
     return hmac.new(
         secret.encode(), message.encode(), hashlib.sha256
@@ -230,7 +261,15 @@ class WebsiteToEvidenceEnricher(Enricher):
         return stamp(doc, source=SOURCE)
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
-        """Capture each Website as a hashed evidence bundle."""
+        """Capture each Website as a hashed evidence bundle.
+
+        Raises:
+            RuntimeError: When AUTH_SECRET is unset -- checked
+                before any host capture so a misconfigured
+                Celery env fails fast instead of capturing
+                evidence it cannot sign URLs for.
+        """
+        _require_auth_secret()
         override = str(self.params.get("url") or "").strip()
         enriched: List[OutputType] = []
         self._extracted_data = []

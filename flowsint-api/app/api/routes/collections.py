@@ -13,7 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.enums import CollectionMemberType, SuggestionStatus
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     ConflictError,
@@ -25,7 +25,7 @@ from flowsint_core.core.services import (
     create_collection_suggestion_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 from app.api.schemas.collection import (
     CollectionCreate,
     CollectionMove,
@@ -70,6 +70,9 @@ def generate_suggestions(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_suggestion_service(db)
     try:
@@ -84,6 +87,9 @@ def list_suggestions(
     status: Optional[SuggestionStatus] = None,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_collection_suggestion_service(db)
     try:
@@ -98,6 +104,9 @@ def get_suggestion(
     suggestion_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_collection_suggestion_service(db)
     try:
@@ -118,6 +127,9 @@ def accept_suggestion(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_suggestion_service(db)
     try:
@@ -140,6 +152,9 @@ def reject_suggestion(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_suggestion_service(db)
     try:
@@ -161,6 +176,9 @@ def create_collection(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -183,6 +201,9 @@ def list_collections(
     top_level_only: bool = False,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -197,6 +218,9 @@ def get_collection(
     collection_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -214,6 +238,9 @@ def update_collection(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -235,6 +262,9 @@ def delete_collection(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -252,6 +282,9 @@ def move_collection(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -268,6 +301,9 @@ def list_members(
     collection_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -289,6 +325,9 @@ def add_member(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_service(db)
     try:
@@ -315,6 +354,9 @@ def remove_member(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_collection_service(db)
     try:

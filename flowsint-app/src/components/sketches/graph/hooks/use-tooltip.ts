@@ -1,4 +1,5 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
+import { collectionBridgeForNode, roleBadgeForNode } from '../utils/epistemic'
 import { TooltipData, TooltipState } from '../utils/types'
 
 export const useTooltip = (graphRef: React.RefObject<any>) => {
@@ -8,6 +9,15 @@ export const useTooltip = (graphRef: React.RefObject<any>) => {
     data: null,
     visible: false
   })
+  // Grace period so the pointer can travel from node to the
+  // interactive hover card (role promotion buttons) before it hides.
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const cancelHide = useCallback(() => {
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current)
+      hideTimer.current = null
+    }
+  }, [])
 
   const positionNearNode = useCallback(
     (node: any, width: number, height: number): { x: number; y: number } | null => {
@@ -49,18 +59,22 @@ export const useTooltip = (graphRef: React.RefObject<any>) => {
         return
       }
 
+      cancelHide()
       setTooltip({
         x: pos.x,
         y: pos.y,
         data: {
           label,
           type: node.nodeType || 'unknown',
-          connections: weight.toString()
+          connections: weight.toString(),
+          node,
+          roleLabel: roleBadgeForNode(node)?.label,
+          bridgeCollectionNames: collectionBridgeForNode(node)?.collectionNames
         },
         visible: true
       })
     },
-    [graphRef, positionNearNode]
+    [graphRef, positionNearNode, cancelHide]
   )
 
   /**
@@ -100,19 +114,30 @@ export const useTooltip = (graphRef: React.RefObject<any>) => {
         collectionRelationshipCount: collection.relationshipCount,
         collectionColor: collection.color ?? undefined
       }
+      cancelHide()
       setTooltip({ x: pos.x, y: pos.y, data, visible: true })
     },
-    [graphRef, positionNearNode]
+    [graphRef, positionNearNode, cancelHide]
   )
 
   const hideTooltip = useCallback(() => {
+    cancelHide()
+    hideTimer.current = setTimeout(() => {
+      setTooltip((prev) => ({ ...prev, visible: false }))
+    }, 350)
+  }, [cancelHide])
+
+  const hideTooltipNow = useCallback(() => {
+    cancelHide()
     setTooltip((prev) => ({ ...prev, visible: false }))
-  }, [])
+  }, [cancelHide])
 
   return {
     tooltip,
     showTooltip,
     showCollectionTooltip,
-    hideTooltip
+    hideTooltip,
+    hideTooltipNow,
+    cancelHide
   }
 }

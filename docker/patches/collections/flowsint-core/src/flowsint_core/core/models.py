@@ -961,7 +961,7 @@ class AuditEvent(Base):
     action: Mapped[str] = mapped_column(String, nullable=False)
     target_type: Mapped[str] = mapped_column(String, nullable=True)
     target_id: Mapped[str] = mapped_column(String, nullable=True)
-    details: Mapped[dict] = mapped_column(JSON, nullable=True)
+    details: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
     created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
@@ -1040,7 +1040,9 @@ class EnrichmentJob(Base):
     )
     celery_task_id: Mapped[str] = mapped_column(String, nullable=True)
     enricher_name: Mapped[str] = mapped_column(String, nullable=False)
-    target_node_uuids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    target_node_uuids: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=list
+    )
     target_labels: Mapped[list] = mapped_column(JSON, nullable=True)
     status = Column(
         SQLEnum(EnrichmentJobStatus),
@@ -1056,7 +1058,7 @@ class EnrichmentJob(Base):
     # Structured terminal outcome for INCOMPLETE jobs: reason,
     # sources checked/unchecked, suggested prerequisite enrichers,
     # and per-subject detail. Null for other statuses.
-    outcome: Mapped[dict] = mapped_column(JSON, nullable=True)
+    outcome: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
         ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
@@ -1282,7 +1284,7 @@ class Observation(Base):
     node_uuid: Mapped[str] = mapped_column(String, nullable=False)
     property_name: Mapped[str] = mapped_column(String, nullable=False)
     value_text: Mapped[str] = mapped_column(Text, nullable=True)
-    value_json: Mapped[object] = mapped_column(JSON, nullable=True)
+    value_json: Mapped[object] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
     source: Mapped[str] = mapped_column(String, nullable=False)
     classification = Column(
         SQLEnum(InformationClassification),
@@ -1333,7 +1335,9 @@ class MergeCandidate(Base):
     node_a_label: Mapped[str] = mapped_column(Text, nullable=True)
     node_b_label: Mapped[str] = mapped_column(Text, nullable=True)
     confidence: Mapped[float] = mapped_column(Float, nullable=True)
-    matching_identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    matching_identifiers: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=list
+    )
     conflicting_identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     reasons: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     decision_source: Mapped[str] = mapped_column(String, nullable=True)
@@ -1383,7 +1387,9 @@ class ContradictionReview(Base):
     )
     contradiction_key: Mapped[str] = mapped_column(String, nullable=False)
     kind: Mapped[str] = mapped_column(String, nullable=False)
-    verdict: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    verdict: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
+    )
     model: Mapped[str] = mapped_column(String, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,

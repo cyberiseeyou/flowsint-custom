@@ -1,4 +1,5 @@
 import { CONSTANTS, GRAPH_COLORS } from './constants'
+import type { EpistemicInfo } from './epistemic'
 
 /**
  * Pre-computed per-frame values to avoid redundant work in per-element render loops.
@@ -44,6 +45,11 @@ export interface RenderContext {
    */
   labelTier: 'overview' | 'mid' | 'detail'
 
+  // --- Epistemic visuals: edge uuid -> verification/Admiralty info ---
+  epistemicByEdgeUuid: Map<string, EpistemicInfo>
+  /** Link id currently hovered (Admiralty pill target), or null. */
+  hoveredLinkId: string | null
+
   // Theme-resolved colors
   themeBgFill: string
   themeSubtleBorder: string
@@ -69,6 +75,8 @@ export interface DeclutterRenderState {
   temporalActive: boolean
   temporalNodeIds: Set<string>
   temporalLinkKeys: Set<string>
+  epistemicByEdgeUuid?: Map<string, EpistemicInfo>
+  hoveredLinkId?: string | null
 }
 
 const EMPTY_DECLUTTER: DeclutterRenderState = {
@@ -114,6 +122,8 @@ export const createRenderContext = (
     temporalActive: declutter.temporalActive,
     temporalNodeIds: declutter.temporalNodeIds,
     temporalLinkKeys: declutter.temporalLinkKeys,
+    epistemicByEdgeUuid: declutter.epistemicByEdgeUuid ?? new Map(),
+    hoveredLinkId: declutter.hoveredLinkId ?? null,
     labelTier:
       globalScale > CONSTANTS.ZOOM_NODE_DETAIL_THRESHOLD
         ? 'detail'

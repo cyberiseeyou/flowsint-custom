@@ -961,7 +961,7 @@ class AuditEvent(Base):
     action: Mapped[str] = mapped_column(String, nullable=False)
     target_type: Mapped[str] = mapped_column(String, nullable=True)
     target_id: Mapped[str] = mapped_column(String, nullable=True)
-    details: Mapped[dict] = mapped_column(JSON, nullable=True)
+    details: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
     created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
@@ -1040,7 +1040,9 @@ class EnrichmentJob(Base):
     )
     celery_task_id: Mapped[str] = mapped_column(String, nullable=True)
     enricher_name: Mapped[str] = mapped_column(String, nullable=False)
-    target_node_uuids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    target_node_uuids: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=list
+    )
     target_labels: Mapped[list] = mapped_column(JSON, nullable=True)
     status = Column(
         SQLEnum(EnrichmentJobStatus),
@@ -1056,7 +1058,7 @@ class EnrichmentJob(Base):
     # Structured terminal outcome for INCOMPLETE jobs: reason,
     # sources checked/unchecked, suggested prerequisite enrichers,
     # and per-subject detail. Null for other statuses.
-    outcome: Mapped[dict] = mapped_column(JSON, nullable=True)
+    outcome: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
         ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
@@ -1282,7 +1284,7 @@ class Observation(Base):
     node_uuid: Mapped[str] = mapped_column(String, nullable=False)
     property_name: Mapped[str] = mapped_column(String, nullable=False)
     value_text: Mapped[str] = mapped_column(Text, nullable=True)
-    value_json: Mapped[object] = mapped_column(JSON, nullable=True)
+    value_json: Mapped[object] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
     source: Mapped[str] = mapped_column(String, nullable=False)
     classification = Column(
         SQLEnum(InformationClassification),
@@ -1333,7 +1335,9 @@ class MergeCandidate(Base):
     node_a_label: Mapped[str] = mapped_column(Text, nullable=True)
     node_b_label: Mapped[str] = mapped_column(Text, nullable=True)
     confidence: Mapped[float] = mapped_column(Float, nullable=True)
-    matching_identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    matching_identifiers: Mapped[list] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=list
+    )
     conflicting_identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     reasons: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     decision_source: Mapped[str] = mapped_column(String, nullable=True)
@@ -1383,7 +1387,9 @@ class ContradictionReview(Base):
     )
     contradiction_key: Mapped[str] = mapped_column(String, nullable=False)
     kind: Mapped[str] = mapped_column(String, nullable=False)
-    verdict: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    verdict: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
+    )
     model: Mapped[str] = mapped_column(String, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid,
@@ -1451,4 +1457,190 @@ class SuggestionReview(Base):
             name="uq_suggestion_reviews_sketch_key",
         ),
         Index("idx_suggestion_reviews_sketch_id", "sketch_id"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Review 2026-12-15 backend-features additions (additive only; appended at
+# end of file to ease merge with the security track's JSONB edits above).
+# Global entities: one canonical row per real-world identifier seen across
+# investigations, linked to the sketches/investigations where it appeared.
+# Watchlists: investigator-defined identifier monitors (disabled by
+# default). InvestigationMember: RBAC groundwork mirroring
+# InvestigationUserRole with a single role per row (see access_control).
+# ---------------------------------------------------------------------------
+
+
+class GlobalEntity(Base):
+    """Canonical cross-investigation entity keyed by normalized identifier.
+
+    ``identifier_kind`` is phone/email/name/username/domain/other and
+    ``normalized_identifier`` is the canonical form produced by
+    ``global_entities.normalize_identifier``. Rows are never deleted
+    as a side effect; ``merged_into_id`` records a review-first merge.
+    """
+
+    __tablename__ = "global_entities"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    identifier_kind: Mapped[str] = mapped_column(String, nullable=False)
+    normalized_identifier: Mapped[str] = mapped_column(Text, nullable=False)
+    display_label: Mapped[str] = mapped_column(Text, nullable=True)
+    entity_type: Mapped[str] = mapped_column(String, nullable=True)
+    aliases: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    merged_into_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("global_entities.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    first_seen_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "identifier_kind",
+            "normalized_identifier",
+            name="uq_global_entities_kind_identifier",
+        ),
+        Index("idx_global_entities_identifier", "normalized_identifier"),
+        Index("idx_global_entities_kind", "identifier_kind"),
+    )
+
+
+class InvestigationEntity(Base):
+    """Link between a GlobalEntity and one sketch node occurrence."""
+
+    __tablename__ = "investigation_entities"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    global_entity_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("global_entities.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=True,
+    )
+    sketch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("sketches.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    node_uuid: Mapped[str] = mapped_column(String, nullable=True)
+    node_label: Mapped[str] = mapped_column(Text, nullable=True)
+    node_type: Mapped[str] = mapped_column(String, nullable=True)
+    first_seen_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "global_entity_id",
+            "sketch_id",
+            "node_uuid",
+            name="uq_investigation_entities_entity_sketch_node",
+        ),
+        Index("idx_investigation_entities_entity", "global_entity_id"),
+        Index("idx_investigation_entities_sketch", "sketch_id"),
+        Index("idx_investigation_entities_investigation", "investigation_id"),
+    )
+
+
+class Watchlist(Base):
+    """Investigator watchlist over normalized identifiers.
+
+    ``enabled`` defaults False: the Celery beat entry ships disabled
+    and a watchlist only runs when the investigator enables it.
+    ``last_snapshot`` holds the previous identifier->occurrence map
+    used by ``watchlists.diff_snapshots``.
+    """
+
+    __tablename__ = "watchlists"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    identifier_kind: Mapped[str] = mapped_column(String, nullable=False, default="name")
+    identifiers: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    check_interval_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1440
+    )
+    last_checked_at = mapped_column(DateTime(timezone=True), nullable=True)
+    last_snapshot: Mapped[dict] = mapped_column(JSON, nullable=True)
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_watchlists_owner", "owner_id"),
+        Index("idx_watchlists_enabled", "enabled"),
+    )
+
+
+class InvestigationMember(Base):
+    """RBAC groundwork: one role per (investigation, user) row.
+
+    Mirrors InvestigationUserRole (list-of-roles) with a single
+    ``role`` string (owner/admin/editor/viewer) so role checks are a
+    plain comparison; see services/access_control.py. Existing
+    InvestigationUserRole remains authoritative until migration.
+    """
+
+    __tablename__ = "investigation_members"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("investigations.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role: Mapped[str] = mapped_column(String, nullable=False, default="viewer")
+    invited_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("profiles.id", onupdate="CASCADE", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "investigation_id",
+            "user_id",
+            name="uq_investigation_members_investigation_user",
+        ),
+        CheckConstraint(
+            "role IN ('owner', 'admin', 'editor', 'viewer')",
+            name="ck_investigation_members_role",
+        ),
+        Index("idx_investigation_members_user", "user_id"),
+        Index("idx_investigation_members_investigation", "investigation_id"),
     )

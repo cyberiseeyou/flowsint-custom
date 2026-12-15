@@ -50,6 +50,12 @@ export interface TooltipData {
   collectionRelationshipCount?: number
   /** Accent color of the collection. */
   collectionColor?: string
+  /** Hovered graph node (plain card): enables role promotion buttons. */
+  node?: GraphNode
+  /** Investigation role label, e.g. "Primary subject". */
+  roleLabel?: string
+  /** Collapsed collections this bridge node is shared between. */
+  bridgeCollectionNames?: string[]
 }
 
 export interface TooltipState {

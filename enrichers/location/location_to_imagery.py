@@ -53,6 +53,32 @@ _KIND_DESCRIPTIONS = {
 }
 
 
+def _require_auth_secret() -> str:
+    """Return AUTH_SECRET or fail closed.
+
+    An empty secret would make every signed media URL forgeable
+    by anyone who knows the path shape, so signing refuses
+    instead of HMAC-ing with a known-empty key. Mirrors
+    ``_require_auth_secret`` in the API media route, which
+    likewise refuses to verify with an empty secret.
+
+    Returns:
+        The configured AUTH_SECRET.
+
+    Raises:
+        RuntimeError: When AUTH_SECRET is unset or empty. The
+            enricher job then fails/incompletes loudly instead
+            of minting forgeable URLs.
+    """
+    secret = os.environ.get("AUTH_SECRET", "")
+    if not secret:
+        raise RuntimeError(
+            "AUTH_SECRET is not set; refusing to sign media URLs "
+            "with an empty secret"
+        )
+    return secret
+
+
 def media_signature(sketch_id: str, location_uuid: str, filename: str) -> str:
     """HMAC signature for one imagery media URL.
 
@@ -64,8 +90,12 @@ def media_signature(sketch_id: str, location_uuid: str, filename: str) -> str:
     Returns:
         Truncated HMAC-SHA256 hex over the media path, keyed
         with AUTH_SECRET (shared by the API and Celery env).
+
+    Raises:
+        RuntimeError: When AUTH_SECRET is unset or empty
+            (fail closed; see :func:`_require_auth_secret`).
     """
-    secret = os.environ.get("AUTH_SECRET", "")
+    secret = _require_auth_secret()
     message = f"imagery/{sketch_id}/{location_uuid}/{filename}"
     return hmac.new(
         secret.encode(), message.encode(), hashlib.sha256
@@ -346,7 +376,15 @@ class LocationToImageryEnricher(Enricher):
         return stamp(image, source=entry.get("source") or SOURCE)
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
-        """Capture imagery for each Location (auto-geocoding first)."""
+        """Capture imagery for each Location (auto-geocoding first).
+
+        Raises:
+            RuntimeError: When AUTH_SECRET is unset -- checked
+                before any host capture so a misconfigured
+                Celery env fails fast instead of capturing
+                imagery it cannot sign URLs for.
+        """
+        _require_auth_secret()
         force = _truthy(self.params.get("force"))
         nodes, edges, uuid_by_id = self._graph_context()
         enriched: List[OutputType] = []

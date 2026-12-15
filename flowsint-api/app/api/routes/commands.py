@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     ConflictError,
@@ -24,7 +24,7 @@ from flowsint_core.core.services import (
     create_sketch_commands_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -48,6 +48,9 @@ def resolve_all_merges(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Check every person for duplicates (candidates only)."""
     try:
@@ -63,6 +66,9 @@ def geocode_all(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Launch geocoding for every address missing coordinates."""
     try:
@@ -78,6 +84,9 @@ def imagery_all(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Launch map-imagery capture for every street address."""
     try:
@@ -93,6 +102,9 @@ def repair_names(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Backfill-repair defective person name fields (initial+surname)."""
     try:
@@ -108,6 +120,9 @@ def derive_name_variants(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Derive surname variants from marriage/divorce evidence (Track J3)."""
     try:
@@ -124,6 +139,9 @@ def dedup_partials(
     dry_run: bool = Query(True),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Reconcile partial data: fuller values absorb lesser ones.
 
@@ -144,6 +162,9 @@ def resync_properties(
     dry_run: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Recompute person properties (addresses/phones/emails) from the graph."""
     try:
@@ -160,6 +181,9 @@ def export_structured(
     format: str = Query("json", pattern="^(json|csv)$"),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Download the structured sketch export (JSON or CSV zip)."""
     try:

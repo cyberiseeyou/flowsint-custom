@@ -177,7 +177,27 @@ def _install_stubs() -> Dict[str, types.ModuleType]:
     return {"merge_exec": merge_exec, "post_review": post_review}
 
 
+# Snapshot sys.modules so the stub tree installed for loading
+# these two modules does not leak into co-run test files
+# (it previously shadowed flowsint_core.core.models etc. and
+# broke combined-suite runs). Loaded modules keep their stub
+# references in their own globals after restore.
+_SAVED_MODULES = dict(sys.modules)
 MODS = _install_stubs()
+for _name in list(sys.modules):
+    if _name not in _SAVED_MODULES:
+        del sys.modules[_name]
+sys.modules.update(_SAVED_MODULES)
+# Parent-package attributes were also overwritten by stub
+# imports (``from flowsint_core.core import models`` resolves
+# via the attribute, not sys.modules); restore those too.
+for _mod_name, _module in _SAVED_MODULES.items():
+    _parent_name, _, _leaf = _mod_name.rpartition(".")
+    _parent = _SAVED_MODULES.get(_parent_name)
+    if _parent is not None:
+        setattr(_parent, _leaf, _module)
+del _SAVED_MODULES, _name, _mod_name, _module, _parent_name, _leaf
+del _parent
 ME = MODS["merge_exec"]
 PR = MODS["post_review"]
 
@@ -426,6 +446,16 @@ class RerankNextToolsTests(unittest.TestCase):
 class WorkflowGuardTests(unittest.TestCase):
     """Prerequisite chaining stops at the depth guard."""
 
+    def setUp(self) -> None:
+        self._saved_enrichers = sys.modules.get("flowsint_enrichers")
+
+    def tearDown(self) -> None:
+        # Stub registry must not leak into co-run suites.
+        if self._saved_enrichers is None:
+            sys.modules.pop("flowsint_enrichers", None)
+        else:
+            sys.modules["flowsint_enrichers"] = self._saved_enrichers
+
     def test_depth_exhausted_launches_nothing(self) -> None:
         registry = types.ModuleType("flowsint_enrichers")
         registry.ENRICHER_REGISTRY = SimpleNamespace(  # type: ignore[attr-defined]
@@ -479,6 +509,54 @@ class WorkflowGuardTests(unittest.TestCase):
 
 class FollowupCancellationTests(unittest.TestCase):
     """Track H1: legacy follow-ups are cancelled, never dispatched."""
+
+    def setUp(self) -> None:
+        self._saved_models = sys.modules.get(
+            "flowsint_core.core.models"
+        )
+        services = sys.modules.get("flowsint_core.core.services")
+        self._saved_svc_factory = getattr(
+            services, "create_enrichment_job_service", None
+        )
+        jobsvc = sys.modules.get(
+            "flowsint_core.core.services.enrichment_job_service"
+        )
+        self._saved_jobsvc_factory = getattr(
+            jobsvc, "create_enrichment_job_service", None
+        )
+        self._saved_pr_factory = getattr(
+            PR, "create_enrichment_job_service", None
+        )
+
+    def tearDown(self) -> None:
+        # Stub models/factories must not leak into co-run suites
+        # (they shadowed the real models module, breaking
+        # combined runs with "unknown location" ImportErrors).
+        if self._saved_models is None:
+            sys.modules.pop("flowsint_core.core.models", None)
+        else:
+            sys.modules["flowsint_core.core.models"] = (
+                self._saved_models
+            )
+            core = sys.modules.get("flowsint_core.core")
+            if core is not None:
+                core.models = self._saved_models  # type: ignore[attr-defined]
+        services = sys.modules.get("flowsint_core.core.services")
+        if services is not None and self._saved_svc_factory:
+            services.create_enrichment_job_service = (  # type: ignore[attr-defined]
+                self._saved_svc_factory
+            )
+        jobsvc = sys.modules.get(
+            "flowsint_core.core.services.enrichment_job_service"
+        )
+        if jobsvc is not None and self._saved_jobsvc_factory:
+            jobsvc.create_enrichment_job_service = (  # type: ignore[attr-defined]
+                self._saved_jobsvc_factory
+            )
+        if self._saved_pr_factory:
+            PR.create_enrichment_job_service = (  # type: ignore[attr-defined]
+                self._saved_pr_factory
+            )
 
     def test_queued_legacy_followup_cancelled(self) -> None:
         _FOLLOWUP_ID = uuid.uuid4()

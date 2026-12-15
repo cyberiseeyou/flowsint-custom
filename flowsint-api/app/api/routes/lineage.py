@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     DatabaseError,
@@ -20,7 +20,7 @@ from flowsint_core.core.services import (
     create_timeline_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -47,6 +47,9 @@ def get_lineage(
     limit: int = Query(10000, ge=1, le=50000),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Parent map + depths for the top-down flow layout."""
     try:
@@ -62,6 +65,9 @@ def get_timeline(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Coordinated timeline: events, lanes, highlights, activity."""
     try:
@@ -78,6 +84,9 @@ def get_enricher_tree(
     limit: int = Query(10000, ge=1, le=50000),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Enricher -> run/target -> created nodes tree.
 

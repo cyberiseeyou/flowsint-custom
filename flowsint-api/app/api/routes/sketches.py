@@ -12,7 +12,7 @@ from fastapi import (
     status,
 )
 from flowsint_core.core.graph import GraphNode
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     create_sketch_service,
@@ -32,7 +32,7 @@ from flowsint_core.core.graph import create_graph_service
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 from app.api.schemas.sketch import SketchCreate, SketchRead, SketchUpdate
 from app.api.sketch_utils import update_sketch_timestamp
 
@@ -143,6 +143,9 @@ def get_sketch_by_id(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -153,31 +156,37 @@ def get_sketch_by_id(
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
-@router.put("/{id}", response_model=SketchRead)
+@router.put("/{sketch_id}", response_model=SketchRead)
 def update_sketch(
-    id: UUID,
+    sketch_id: UUID,
     payload: SketchUpdate,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
-        return service.update(id, current_user.id, payload.model_dump(exclude_unset=True))
+        return service.update(sketch_id, current_user.id, payload.model_dump(exclude_unset=True))
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Sketch not found")
     except PermissionDeniedError:
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
-@router.delete("/{id}", status_code=204)
+@router.delete("/{sketch_id}", status_code=204)
 def delete_sketch(
-    id: UUID,
+    sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("delete",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
-        service.delete(id, current_user.id)
+        service.delete(sketch_id, current_user.id)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Sketch not found")
     except PermissionDeniedError:
@@ -192,6 +201,9 @@ async def get_sketch_nodes(
     format: str | None = None,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Get the nodes and edges for a sketch."""
     service = create_sketch_service(db)
@@ -211,6 +223,9 @@ def add_node(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -238,6 +253,9 @@ def add_edge(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -262,6 +280,9 @@ def edit_node(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -284,6 +305,9 @@ def update_node_positions(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Update positions (x, y) for multiple nodes in batch."""
     service = create_sketch_service(db)
@@ -306,6 +330,9 @@ def delete_nodes(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -326,6 +353,9 @@ def delete_relationships(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -348,6 +378,9 @@ def edit_relationship(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -374,6 +407,9 @@ def merge_nodes(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -397,6 +433,9 @@ def get_related_nodes(
     node_id: str,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     service = create_sketch_service(db)
     try:
@@ -415,6 +454,9 @@ async def analyze_import_file(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Analyze an uploaded TXT or JSON file for import."""
     service = create_sketch_service(db)
@@ -461,6 +503,9 @@ async def execute_import(
     background_tasks: BackgroundTasks = BackgroundTasks(),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Execute the import of entities into the sketch."""
     import json
@@ -518,17 +563,20 @@ async def execute_import(
     )
 
 
-@router.get("/{id}/export")
+@router.get("/{sketch_id}/export")
 async def export_sketch(
-    id: str,
+    sketch_id: str,
     format: str = "json",
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Export the sketch in the specified format."""
     service = create_sketch_service(db)
     try:
-        return service.export_sketch(UUID(id), current_user.id, format)
+        return service.export_sketch(UUID(sketch_id), current_user.id, format)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Sketch not found")
     except PermissionDeniedError:

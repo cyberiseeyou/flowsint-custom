@@ -9,7 +9,7 @@ from flowsint_core.core.flow_schema import (
     validate_flow_conditions,
 )
 from flowsint_core.core.graph import create_graph_service
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     NotFoundError,
@@ -47,7 +47,11 @@ from flowsint_types import (
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import (
+    enforce_sketch_access,
+    get_current_user,
+    require_sketch_access,
+)
 from app.api.schemas.flow import (
     FlowCreate,
     FlowExecutionRead,
@@ -179,6 +183,9 @@ def get_sketch_flow_executions(
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Recent flow executions on one sketch."""
     service = create_flow_execution_service(db)
@@ -342,6 +349,9 @@ async def launch_flow(
                 detail="Invalid flow conditions: "
                 + "; ".join(condition_problems),
             )
+        enforce_sketch_access(
+            db, current_user.id, UUID(payload.sketch_id), ("update",)
+        )
         service.get_sketch_for_launch(payload.sketch_id, current_user.id)
 
         # Launch authorization parity with the chat tools: every

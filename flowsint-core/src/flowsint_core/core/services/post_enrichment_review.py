@@ -48,6 +48,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from sqlalchemy.orm import Session
 
 from ..enums import ActivityKind, ActivityStatus, AuditActorType
+from ..host_merge_auth import host_merge_headers
 from ..graph import create_graph_service
 from ..graph.types import node_props_dict
 from ..logger import Logger
@@ -434,14 +435,24 @@ def _host_merge_check(
     sketch_id: str,
     element_id: str,
     requester_email: Optional[str] = None,
+    requester_profile: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Ask the host API to resolve one new person against the graph.
 
-    The requester email (job owner) lets the host retry graph
-    reads with a token the investigation accepts: the host's
-    service account lacks access to investigations it was never
-    added to, which silently errored every merge check on the
-    Farrah sketch (2026-12-02).
+    The job owner's identity lets the host retry graph reads
+    with a token the investigation accepts: the host's service
+    account lacks access to investigations it was never added
+    to, which silently errored every merge check on the Farrah
+    sketch (2026-12-02).
+
+    ``requester_profile`` is the job-owner ``Profile`` row loaded
+    from the database by ``job.created_by``; a short-lived JWT
+    for that profile goes in ``X-Flowsint-Token`` for the
+    hardened host API, which rejects ``requester_email``-only
+    calls. The email stays in the body for the old host during
+    the swap window (old host ignores the header, new host
+    ignores the email). Never pass an identity from request
+    input here.
     """
     import urllib.request
 
@@ -449,6 +460,8 @@ def _host_merge_check(
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if requester_profile is not None:
+        headers.update(host_merge_headers(requester_profile))
     # Anchor on the new node: host resolves it against everyone.
     body_dict: Dict[str, Any] = {
         "sketch_id": sketch_id,
@@ -1526,20 +1539,26 @@ def review_enrichment_delta(
         if node_types.get(u, "").lower() == "individual"
     ]
     requester_email: Optional[str] = None
+    requester_profile: Optional[Any] = None
     if getattr(job, "created_by", None):
         try:
             from ..models import Profile
 
-            profile = session.get(Profile, job.created_by)
-            if profile is not None:
-                requester_email = getattr(profile, "email", None)
+            # Job-owner profile from the database (never request
+            # input): its email is the legacy body field and the
+            # subject of the X-Flowsint-Token JWT.
+            requester_profile = session.get(Profile, job.created_by)
+            if requester_profile is not None:
+                requester_email = getattr(requester_profile, "email", None)
         except Exception:  # noqa: BLE001 - merge check still runs
             requester_email = None
+            requester_profile = None
     for node_uuid in new_people[:MAX_MERGE_CHECKS]:
         try:
             result = _host_merge_check(
                 sketch_id, element_by_uuid[node_uuid],
                 requester_email=requester_email,
+                requester_profile=requester_profile,
             ) or {}
             check: Dict[str, Any] = {
                 "node_uuid": node_uuid,

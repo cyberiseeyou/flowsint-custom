@@ -17,7 +17,7 @@ from flowsint_core.core.services.dossier_generation import (
     dossier_markdown_filename,
     tiptap_to_markdown,
 )
-from app.api.deps import get_current_user
+from app.api.deps import enforce_sketch_access, get_current_user
 from app.api.schemas.analysis import AnalysisRead, AnalysisCreate, AnalysisUpdate
 
 router = APIRouter()
@@ -79,6 +79,9 @@ def generate_analysis_endpoint(
     current_user: Profile = Depends(get_current_user),
 ):
     """Generate a new AI-completed analysis from a sketch's graph."""
+    enforce_sketch_access(
+        db, current_user.id, payload.sketch_id, ("read",)
+    )
     try:
         return generate_analysis(
             db,
@@ -108,6 +111,9 @@ def generate_dossier_endpoint(
     are deterministic and cited, with a citation-validated LLM
     analytic layer (facts-only fallback when the LLM is down).
     """
+    enforce_sketch_access(
+        db, current_user.id, payload.sketch_id, ("read",)
+    )
     try:
         return generate_llm_dossier(
             db,

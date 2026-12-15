@@ -5,12 +5,58 @@ This module provides a repository pattern implementation for Neo4j,
 handling raw GraphDict object and operations with batching support.
 """
 
+import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .connection import Neo4jConnection
 from .types import GraphDict
+
+# Cypher identifiers (node labels, relationship types, property
+# keys) cannot be bound as query parameters, so anything
+# interpolated into query text must match this shape exactly.
+# Without it, a label like "X} DETACH DELETE n //" is a Cypher
+# injection. Property keys additionally allow dotted segments
+# because node properties are stored flat ("nodeProperties.name").
+CYPHER_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PROPERTY_KEY_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$"
+)
+
+
+def validate_cypher_identifier(value: Any, kind: str) -> str:
+    """Validate a label/relationship type interpolated into Cypher.
+
+    Args:
+        value: Candidate identifier (node type or rel label).
+        kind: Human-readable kind for the error message.
+
+    Returns:
+        The validated identifier.
+
+    Raises:
+        ValueError: The value is not a plain Cypher identifier.
+    """
+    if not isinstance(value, str) or not CYPHER_IDENTIFIER_RE.match(value):
+        raise ValueError(f"Invalid Cypher {kind}: {value!r}")
+    return value
+
+
+def validate_property_keys(keys: Iterable[Any], kind: str) -> None:
+    """Validate property keys before they reach a Cypher query.
+
+    Args:
+        keys: Candidate property keys.
+        kind: Human-readable kind for the error message.
+
+    Raises:
+        ValueError: A key is not identifier-shaped (dotted
+            segments such as "nodeProperties.name" are allowed).
+    """
+    for key in keys:
+        if not isinstance(key, str) or not PROPERTY_KEY_RE.match(key):
+            raise ValueError(f"Invalid Cypher {kind} property key: {key!r}")
 
 
 class Neo4jGraphRepository:
@@ -107,7 +153,10 @@ class Neo4jGraphRepository:
         self, node_obj: GraphDict, sketch_id: str
     ) -> Tuple[str, Dict[str, Any]]:
         node_label = node_obj.get("nodeLabel")
-        node_type = node_obj.get("nodeType")
+        node_type = validate_cypher_identifier(
+            node_obj.get("nodeType"), "node label"
+        )
+        validate_property_keys(node_obj.keys(), "node")
 
         # paramètres Neo4j
         params = {
@@ -133,11 +182,18 @@ class Neo4jGraphRepository:
         rel_obj: GraphDict,
         sketch_id: str,
     ) -> Tuple[str, Dict[str, Any]]:
-        from_type = rel_obj["from_type"]
+        from_type = validate_cypher_identifier(
+            rel_obj["from_type"], "node label"
+        )
         from_label = rel_obj["from_label"]
-        to_type = rel_obj["to_type"]
+        to_type = validate_cypher_identifier(
+            rel_obj["to_type"], "node label"
+        )
         to_label = rel_obj["to_label"]
-        rel_label = rel_obj["rel_label"]
+        rel_label = validate_cypher_identifier(
+            rel_obj["rel_label"], "relationship type"
+        )
+        validate_property_keys(rel_obj.keys(), "relationship")
 
         params = {
             "from_label": from_label,
@@ -343,7 +399,10 @@ class Neo4jGraphRepository:
             try:
                 from_element_id = edge.get("from_element_id")
                 to_element_id = edge.get("to_element_id")
-                rel_label = edge.get("rel_label", "RELATED_TO")
+                rel_label = validate_cypher_identifier(
+                    edge.get("rel_label", "RELATED_TO"),
+                    "relationship type",
+                )
 
                 if not from_element_id or not to_element_id:
                     errors.append(
@@ -351,31 +410,32 @@ class Neo4jGraphRepository:
                     )
                     continue
 
-                edge["sketch_id"] = sketch_id
-
-                # Build relationship properties string
-                props_str = ", ".join([f"{k}: ${k}_{idx}" for k in edge.keys()])
-                rel_props = (
-                    f"{{{props_str}}}" if props_str else "{sketch_id: $sketch_id}"
-                )
+                # MERGE identity is the sketch alone; every other
+                # property rides in the $props map. Interpolating
+                # property keys into the MERGE pattern both risked
+                # Cypher injection through a crafted key and made
+                # re-runs create duplicate edges whenever any
+                # property value changed.
+                props = dict(edge)
+                props["sketch_id"] = sketch_id
+                validate_property_keys(props.keys(), "relationship")
 
                 query = f"""
                 MATCH (from) WHERE elementId(from) = $from_id_{idx}
                 MATCH (to) WHERE elementId(to) = $to_id_{idx}
-                MERGE (from)-[r:`{rel_label}` {rel_props}]->(to)
+                MERGE (from)-[r:`{rel_label}` {{sketch_id: $sketch_id_{idx}}}]->(to)
                 ON CREATE SET r.uuid = randomUUID()
                 ON MATCH SET r.uuid = coalesce(r.uuid, randomUUID())
+                SET r += $props_{idx}
                 SET r.deleted_at = null
                 """
 
-                # Build params with unique keys for batch execution
                 params = {
                     f"from_id_{idx}": from_element_id,
                     f"to_id_{idx}": to_element_id,
+                    f"sketch_id_{idx}": sketch_id,
+                    f"props_{idx}": props,
                 }
-                # Add serialized properties with index suffix
-                for k, v in edge.items():
-                    params[f"{k}_{idx}"] = v
 
                 batch_operations.append((query, params))
             except Exception as e:
@@ -402,6 +462,7 @@ class Neo4jGraphRepository:
     ) -> Optional[str]:
         if not self._connection:
             return None
+        validate_property_keys(updates.keys(), "node")
 
         query = """
         MATCH (n)
@@ -625,8 +686,12 @@ class Neo4jGraphRepository:
             return None
 
         new_label = rel_obj.pop("label", None)
+        validate_property_keys(rel_obj.keys(), "relationship")
 
         if new_label:
+            new_label = validate_cypher_identifier(
+                new_label, "relationship type"
+            )
             # Neo4j relationship types are immutable, so we need to
             # delete the old relationship and create a new one with the new type.
             query = f"""
@@ -687,11 +752,9 @@ class Neo4jGraphRepository:
         """
         if not self._connection:
             return None
-        serialized_props = {}
-        serialized_props["sketch_id"] = sketch_id
-
-        props_str = ", ".join([f"{k}: ${k}" for k in serialized_props.keys()])
-        rel_props = f"{{{props_str}}}"
+        rel_label = validate_cypher_identifier(
+            rel_label, "relationship type"
+        )
 
         # Optional provenance properties (collected_at, source,
         # information_classification, ...): primitives only.
@@ -707,10 +770,11 @@ class Neo4jGraphRepository:
                 ):
                     extra_props[key] = list(value)
 
+        validate_property_keys(extra_props.keys(), "relationship")
         query = f"""
         MATCH (a) WHERE elementId(a) = $from_id AND a.deleted_at IS NULL
         MATCH (b) WHERE elementId(b) = $to_id AND b.deleted_at IS NULL
-        MERGE (a)-[r:`{rel_label}` {rel_props}]->(b)
+        MERGE (a)-[r:`{rel_label}` {{sketch_id: $sketch_id}}]->(b)
         SET r += $extra_props
         SET r.deleted_at = null
         SET r.uuid = coalesce(r.uuid, randomUUID())
@@ -819,6 +883,7 @@ class Neo4jGraphRepository:
         """
         if not self._connection:
             return None
+        node_type = validate_cypher_identifier(node_type, "node label")
         query = f"""
         MATCH (n:{node_type} {{nodeLabel: $node_label, sketch_id: $sketch_id}})
         WHERE n.deleted_at IS NULL
@@ -854,9 +919,12 @@ class Neo4jGraphRepository:
         if not self._connection or not old_node_ids:
             return None
 
-        node_type = new_node_data.get("type", "Node")
+        node_type = validate_cypher_identifier(
+            new_node_data.get("type", "Node"), "node label"
+        )
         properties = {}
         properties["sketch_id"] = sketch_id
+        validate_property_keys(properties.keys(), "node")
 
         is_reusing_node = new_node_id and new_node_id in old_node_ids
 

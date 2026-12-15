@@ -1,6 +1,7 @@
 import { CONSTANTS, GRAPH_COLORS, tempPos, tempDimensions } from '../utils/constants'
 import { getNodeEdgeDistance } from '../node/node-renderer'
 import { RenderContext, isEdgeInViewport } from '../utils/render-context'
+import { epistemicForEdge } from '../utils/epistemic'
 
 interface LinkRenderParams {
   link: any
@@ -57,6 +58,13 @@ export const renderLink = ({
   const isHighlighted = highlightLinks.has(linkKey)
   const isSelected = rc.selectedEdgeIds.has(link.id)
   const isCurrent = currentEdge?.id === link.id
+  const isHoveredLink = rc.hoveredLinkId != null && rc.hoveredLinkId === link.id
+  // Synthetic membership edge from a shared-collection bridge node to a
+  // collapsed collection's virtual node (projection, P2.7).
+  const isBridgeLink = link.bridge === true
+  const epistemic =
+    (link.uuid ? rc.epistemicByEdgeUuid.get(link.uuid) : undefined) ??
+    epistemicForEdge(link)
 
   // Declutter: edge-type toggles hide whole relationship types.
   if (rc.hiddenEdgeTypes.has(link.label ?? '')) return
@@ -135,6 +143,17 @@ export const renderLink = ({
     lineWidth = CONSTANTS.LINK_WIDTH * (linkWidth / 5)
   }
 
+  // Epistemic override: disputed/false edges read muted red unless a
+  // stronger interaction state (current/path/focus-dim) owns the color.
+  if (epistemic.strokeOverride && !isCurrent && !isPathLink && !focusDimmed) {
+    strokeStyle = epistemic.strokeOverride
+    fillStyle = strokeStyle
+  }
+  if (isBridgeLink && !isCurrent && !focusDimmed) {
+    strokeStyle = 'rgba(139, 92, 246, 0.65)'
+    fillStyle = strokeStyle
+  }
+
   const arrowLengthSetting = forceSettings?.linkDirectionalArrowLength?.value
   const arrowLength = rc.shouldRenderDetails
     ? arrowLengthSetting
@@ -196,7 +215,12 @@ export const renderLink = ({
   }
   ctx.strokeStyle = strokeStyle
   ctx.lineWidth = lineWidth
+  if (epistemic.dashed || isBridgeLink) {
+    const dash = Math.max(1.2, 3 / Math.max(globalScale, 0.5))
+    ctx.setLineDash([dash, dash * 0.8])
+  }
   ctx.stroke()
+  ctx.setLineDash([])
 
   // Arrow
   if (arrowLength && arrowLength > 0) {
@@ -221,10 +245,8 @@ export const renderLink = ({
     ctx.restore()
   }
 
-  if (!link.label) return
-
   // Label (highlighted or focus-path links when zoomed in)
-  if ((isHighlighted || isPathLink) && globalScale > CONSTANTS.ZOOM_EDGE_DETAIL_THRESHOLD) {
+  if (link.label && (isHighlighted || isPathLink) && globalScale > CONSTANTS.ZOOM_EDGE_DETAIL_THRESHOLD) {
     let textAngle: number
     if (isCurved) {
       const t = 0.5
@@ -293,5 +315,43 @@ export const renderLink = ({
 
     ctx.fillText(link.label, 0, labelTextY)
     ctx.restore()
+  }
+
+  // Admiralty grade pill (e.g. B2) on hover/selection: source
+  // reliability + information credibility, offset above the midpoint
+  // so it never covers the edge label.
+  if (
+    epistemic.admiralty &&
+    (isHoveredLink || isSelected || isCurrent) &&
+    globalScale > CONSTANTS.ZOOM_EDGE_DETAIL_THRESHOLD
+  ) {
+    const midX = isCurved
+      ? 0.25 * adjustedStartX + 0.5 * ctrlX + 0.25 * adjustedEndX
+      : (adjustedStartX + adjustedEndX) * 0.5
+    const midY = isCurved
+      ? 0.25 * adjustedStartY + 0.5 * ctrlY + 0.25 * adjustedEndY
+      : (adjustedStartY + adjustedEndY) * 0.5
+    const fontSize = Math.max(2.4, 4.2 / Math.max(globalScale, 0.6))
+    ctx.font = `bold ${fontSize}px Sans-Serif`
+    const text = epistemic.admiralty
+    const w = ctx.measureText(text).width + fontSize * 0.9
+    const h = fontSize * 1.5
+    const pillY = midY - h * 0.9
+    ctx.beginPath()
+    ctx.roundRect(midX - w / 2, pillY - h / 2, w, h, h / 2)
+    ctx.fillStyle =
+      epistemic.state === 'disputed' || epistemic.state === 'false'
+        ? 'rgba(185, 28, 28, 0.92)'
+        : epistemic.state === 'verified' || epistemic.state === 'corroborated'
+          ? 'rgba(22, 163, 74, 0.92)'
+          : 'rgba(217, 119, 6, 0.92)'
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)'
+    ctx.lineWidth = 0.4 / globalScale
+    ctx.stroke()
+    ctx.fillStyle = '#FFFFFF'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(text, midX, pillY + fontSize * 0.05)
   }
 }

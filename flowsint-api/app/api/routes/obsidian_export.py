@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     DatabaseError,
@@ -23,7 +23,7 @@ from flowsint_core.core.services import (
     create_obsidian_export_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -53,6 +53,9 @@ def launch_obsidian_export(
     payload: Optional[ObsidianExportRequest] = None,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))  # zip export is read-level in service; path mode re-checked there
+    ),
 ):
     """Queue an Obsidian export job for the sketch."""
     try:
@@ -72,6 +75,9 @@ def obsidian_export_status(
     task_id: str,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Status (and summary when finished) of an export job."""
     try:
@@ -88,6 +94,9 @@ def obsidian_export_download(
     task_id: str,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Download the finished export zip."""
     try:

@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     DatabaseError,
@@ -24,7 +24,7 @@ from flowsint_core.core.services import (
     create_activity_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -54,6 +54,9 @@ def get_activity(
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Recent activity events plus the live running summary."""
     try:
@@ -70,6 +73,9 @@ def cancel_job(
     job_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Cancel one queued/running enrichment job."""
     try:
@@ -86,6 +92,9 @@ def stop_all_ai(
     payload: Optional[StopAllRequest] = None,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Stop all AI work on the sketch (jobs + automatic follow-ups)."""
     try:

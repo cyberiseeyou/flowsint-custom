@@ -19,6 +19,7 @@ import { renderNode } from './node/node-renderer'
 import { useKeyboardEvents } from './hooks/use-keyboard-events'
 import { renderLink } from './edge/link-renderer'
 import { createRenderContext, RenderContext } from './utils/render-context'
+import { buildEpistemicMap } from './utils/epistemic'
 import { useHighlightState } from './hooks/use-highlight-state'
 import { useComputedHighlights } from './hooks/use-computed-highlights'
 import { useTooltip } from './hooks/use-tooltip'
@@ -138,6 +139,11 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
   // The selected collection's virtual node renders highlighted like a
   // selected graph node, even though it is not in selectedNodes.
   const selectedCollectionId = useCollectionStore((s) => s.selectedCollectionId)
+  const classifications = useCollectionStore((s) => s.classifications)
+  const epistemicByEdgeUuid = useMemo(
+    () => buildEpistemicMap(classifications),
+    [classifications]
+  )
   const selectedClusterId = useDeclutterStore((s) => s.selectedClusterId)
   const selectedNodeIds = useMemo(() => {
     const ids = new Set(selectedNodes.map((n) => n.id))
@@ -265,6 +271,7 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     highlightNodes: hoverHighlightNodes,
     highlightLinks: hoverHighlightLinks,
     hoverNode,
+    hoveredLinkId,
     handleNodeHover,
     handleLinkHover,
     clearHighlights
@@ -415,7 +422,8 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     return merged
   }, [hoverHighlightLinks, tableHoverSets.links, currentNodeHighlights.links, pathHighlightLinks])
 
-  const { tooltip, showTooltip, showCollectionTooltip, hideTooltip } = useTooltip(graphRef)
+  const { tooltip, showTooltip, showCollectionTooltip, hideTooltip, hideTooltipNow, cancelHide } =
+    useTooltip(graphRef)
 
   const handleNodeHoverWithTooltip = useCallback(
     (node: any) => {
@@ -581,7 +589,9 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
     temporalSets,
     declutter.hiddenEdgeTypes,
     declutter.selectionEdgesOnly,
-    selectedNodeIds
+    selectedNodeIds,
+    epistemicByEdgeUuid,
+    hoveredLinkId
   ])
 
   const getOrCreateRC = useCallback(
@@ -604,7 +614,9 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
             selectedNodeIds,
             temporalActive: !!temporalSets,
             temporalNodeIds: temporalSets?.nodeIds ?? new Set(),
-            temporalLinkKeys: temporalSets?.linkKeys ?? new Set()
+            temporalLinkKeys: temporalSets?.linkKeys ?? new Set(),
+            epistemicByEdgeUuid,
+            hoveredLinkId
           }
         )
         rcRef.current.frameKey = frameKey
@@ -621,7 +633,9 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
       temporalSets,
       declutter.hiddenEdgeTypes,
       declutter.selectionEdgesOnly,
-      selectedNodeIds
+      selectedNodeIds,
+      epistemicByEdgeUuid,
+      hoveredLinkId
     ]
   )
 
@@ -714,7 +728,7 @@ const GraphViewer: React.FC<GraphViewerProps> = ({
         ...style
       }}
     >
-      <GraphTooltip tooltip={tooltip} />
+      <GraphTooltip tooltip={tooltip} onMouseEnter={cancelHide} onMouseLeave={hideTooltipNow} />
       {showBackgroundSetting && containerSize.width > 0 && containerSize.height > 0 && (
         <Background
           key={`background-${instanceId || 'main'}`}

@@ -32,7 +32,10 @@ from fastapi.responses import FileResponse
 
 from flowsint_core.core.models import Profile
 
-from app.api.deps import get_current_user_optional
+from app.api.deps import (
+    get_current_user_optional,
+    get_optional_sketch_access,
+)
 
 router = APIRouter()
 
@@ -47,6 +50,28 @@ _EVIDENCE_FILENAME_RE = re.compile(
 _LOCATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,120}$")
 
 
+def _require_auth_secret() -> str:
+    """Return AUTH_SECRET or fail closed.
+
+    An empty secret would make every media signature forgeable by
+    anyone who knows the path shape, so minting and verifying both
+    refuse with 503 instead of signing with a known-empty key.
+
+    Returns:
+        The configured AUTH_SECRET.
+
+    Raises:
+        HTTPException: 503 when AUTH_SECRET is unset or empty.
+    """
+    secret = os.environ.get("AUTH_SECRET", "")
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="media signing is not configured",
+        )
+    return secret
+
+
 def media_signature(sketch_id: str, location_uuid: str, filename: str) -> str:
     """HMAC signature for one imagery path (mirrors the enricher).
 
@@ -58,7 +83,7 @@ def media_signature(sketch_id: str, location_uuid: str, filename: str) -> str:
     Returns:
         Truncated HMAC-SHA256 hex keyed with AUTH_SECRET.
     """
-    secret = os.environ.get("AUTH_SECRET", "")
+    secret = _require_auth_secret()
     message = f"imagery/{sketch_id}/{location_uuid}/{filename}"
     return hmac.new(
         secret.encode(), message.encode(), hashlib.sha256
@@ -72,16 +97,28 @@ def get_imagery(
     filename: str,
     sig: Optional[str] = Query(None),
     current_user: Optional[Profile] = Depends(get_current_user_optional),
-):
-    """Serve one captured imagery PNG (signed URL or session)."""
+    sketch_access: bool = Depends(get_optional_sketch_access),
+) -> FileResponse:
+    """Serve one captured imagery PNG (signed URL or session).
+
+    A valid signature authorizes on its own (capability URL for
+    <img> tags); a session authorizes only with read access to
+    the owning sketch, so any authenticated user cannot read
+    another investigation's imagery by guessing ids.
+    """
     if not _FILENAME_RE.match(filename) or not _LOCATION_RE.match(
         location_uuid
     ):
         raise HTTPException(status_code=404, detail="not found")
-    expected = media_signature(str(sketch_id), location_uuid, filename)
-    signed = bool(sig) and hmac.compare_digest(sig.strip(), expected)
-    if not signed and current_user is None:
-        raise HTTPException(status_code=401, detail="unauthorized")
+    signed = False
+    if sig:
+        expected = media_signature(str(sketch_id), location_uuid, filename)
+        signed = hmac.compare_digest(sig.strip(), expected)
+    if not signed:
+        if current_user is None:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        if not sketch_access:
+            raise HTTPException(status_code=403, detail="forbidden")
     root = (MEDIA_ROOT / "imagery").resolve()
     path = (root / str(sketch_id) / location_uuid / filename).resolve()
     if root not in path.parents or not path.is_file():
@@ -104,7 +141,7 @@ def evidence_signature(sketch_id: str, node_uuid: str, filename: str) -> str:
     Returns:
         Truncated HMAC-SHA256 hex keyed with AUTH_SECRET.
     """
-    secret = os.environ.get("AUTH_SECRET", "")
+    secret = _require_auth_secret()
     message = f"evidence/{sketch_id}/{node_uuid}/{filename}"
     return hmac.new(
         secret.encode(), message.encode(), hashlib.sha256
@@ -118,7 +155,8 @@ def get_evidence(
     filename: str,
     sig: Optional[str] = Query(None),
     current_user: Optional[Profile] = Depends(get_current_user_optional),
-):
+    sketch_access: bool = Depends(get_optional_sketch_access),
+) -> FileResponse:
     """Serve one evidence artifact (signed URL or session).
 
     Captured HTML is served sandboxed (scripts inert) so a
@@ -130,10 +168,15 @@ def get_evidence(
         node_uuid
     ):
         raise HTTPException(status_code=404, detail="not found")
-    expected = evidence_signature(str(sketch_id), node_uuid, filename)
-    signed = bool(sig) and hmac.compare_digest(sig.strip(), expected)
-    if not signed and current_user is None:
-        raise HTTPException(status_code=401, detail="unauthorized")
+    signed = False
+    if sig:
+        expected = evidence_signature(str(sketch_id), node_uuid, filename)
+        signed = hmac.compare_digest(sig.strip(), expected)
+    if not signed:
+        if current_user is None:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        if not sketch_access:
+            raise HTTPException(status_code=403, detail="forbidden")
     root = (MEDIA_ROOT / "evidence").resolve()
     path = (root / str(sketch_id) / node_uuid / filename).resolve()
     if root not in path.parents or not path.is_file():

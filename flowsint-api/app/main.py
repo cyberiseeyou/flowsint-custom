@@ -30,6 +30,10 @@ from app.api.routes import lineage
 from app.api.routes import provenance
 from app.api.routes import search
 from app.api.routes import undo
+from app.api.routes import global_entities
+from app.api.routes import pathfinding
+from app.api.routes import reports
+from app.api.routes import watchlists
 
 # Comma-separated list of allowed origins, e.g. "https://app.example.com,https://staging.example.com"
 # Falls back to localhost dev origin when unset. Never use "*" with allow_credentials=True.
@@ -136,4 +140,25 @@ app.include_router(
     search.router,
     prefix="/api/search",
     tags=["search"],
+)
+
+app.include_router(
+    global_entities.router,
+    prefix="/api/global-entities",
+    tags=["global-entities"],
+)
+app.include_router(
+    pathfinding.router,
+    prefix="/api/sketches",
+    tags=["pathfinding"],
+)
+app.include_router(
+    reports.router,
+    prefix="/api/sketches",
+    tags=["reports"],
+)
+app.include_router(
+    watchlists.router,
+    prefix="/api/watchlists",
+    tags=["watchlists"],
 )

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services import (
     DatabaseError,
@@ -22,7 +22,7 @@ from flowsint_core.core.services import (
     create_exclusion_service,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -52,6 +52,9 @@ def list_exclusions(
     sketch_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """All wrong-person exclusions for the sketch."""
     try:
@@ -68,6 +71,9 @@ def create_exclusion(
     body: CreateExclusionRequest,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Exclude a wrong-person candidate; soft-deletes its fan-out."""
     try:
@@ -88,6 +94,9 @@ def revoke_exclusion(
     exclusion_id: UUID,
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("update",))
+    ),
 ):
     """Revoke an exclusion and restore its soft-deleted snapshot."""
     try:
