@@ -19,6 +19,7 @@ import {
   subtreeCollapsedCount
 } from '../utils/cluster-projection'
 import { PathPanel } from '../actions/path-finder'
+import { RolePromotionDialog } from '../role-promotion'
 import { useParams } from '@tanstack/react-router'
 import { type GraphNode, GraphEdge } from '@/types'
 import { useLinkCreation } from '../hooks/use-link-creation'
@@ -507,6 +508,7 @@ const GraphMain = () => {
         onCancel={closeQuickAdd}
       />
       <PathPanel />
+      <RolePromotionDialog />
       {sketchId && <SaveViewDialog sketchId={sketchId} />}
 
       {/* Focus-mode chip: depth control + exit (Esc also exits). */}

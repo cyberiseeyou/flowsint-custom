@@ -25,6 +25,11 @@ export type LocationPoint = {
   nodeType?: string
   color?: string | null
   icon?: string | null
+  /** Provenance date (reported/captured/collected) for the timeline. */
+  dateMs?: number | null
+  dateLabel?: string | null
+  /** Imagery thumbnail for imagery/photo nodes. */
+  imageUrl?: string | null
 }
 
 type MapFromAddressProps = {
@@ -118,6 +123,9 @@ export const MapFromAddress: React.FC<MapFromAddressProps> = ({
     label: string
     color: string
     nodeType: string
+    dateLabel?: string | null
+    imageUrl?: string | null
+    address?: string
   } | null>(null)
   const [isGlobe, setIsGlobe] = useState(true)
   const isGlobeRef = useRef(true)
@@ -250,7 +258,10 @@ export const MapFromAddress: React.FC<MapFromAddressProps> = ({
         lat,
         label: loc.label || loc.address || `${lat.toFixed(6)}, ${lon.toFixed(6)}`,
         color: loc.color || DEFAULT_MARKER_COLOR,
-        nodeType: loc.nodeType || ''
+        nodeType: loc.nodeType || '',
+        dateLabel: loc.dateLabel,
+        imageUrl: loc.imageUrl,
+        address: loc.address
       })
     },
     [setCurrentNodeId]
@@ -506,6 +517,22 @@ export const MapFromAddress: React.FC<MapFromAddressProps> = ({
               <div className="text-xs text-muted-foreground font-mono">
                 {popupInfo.lat.toFixed(6)}, {popupInfo.lng.toFixed(6)}
               </div>
+              {popupInfo.address && popupInfo.address !== popupInfo.label && (
+                <div className="text-xs text-muted-foreground">{popupInfo.address}</div>
+              )}
+              {popupInfo.dateLabel && (
+                <div className="text-xs text-muted-foreground">
+                  Reported {popupInfo.dateLabel}
+                </div>
+              )}
+              {popupInfo.imageUrl && (
+                <img
+                  src={popupInfo.imageUrl}
+                  alt={popupInfo.label}
+                  className="mt-1 max-h-32 w-full rounded object-cover"
+                  loading="lazy"
+                />
+              )}
             </div>
           </Popup>
         )}

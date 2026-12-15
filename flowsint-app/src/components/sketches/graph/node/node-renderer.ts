@@ -8,6 +8,7 @@ import {
 } from '../utils/image-cache'
 import { truncateText, calculateNodeSize } from '../utils/utils'
 import { RenderContext, isInViewport, getDimmedColor } from '../utils/render-context'
+import { collectionBridgeForNode, roleBadgeForNode } from '../utils/epistemic'
 
 type NodeVisual = {
   image: HTMLImageElement
@@ -324,12 +325,13 @@ const isFocusDimmed = (node: GraphNode, rc: RenderContext): boolean =>
   (rc.focusActive && !rc.egoNodeIds.has(node.id) && !rc.pathNodeIds.has(node.id)) ||
   (rc.temporalActive && !rc.temporalNodeIds.has(node.id))
 
-/** Count pill for cluster supernodes (`42`) and subtree roots (`+17`). */
-const drawCountBadge = (
+/** Small pill badge centered at (x, y); font scales against zoom. */
+const drawPillBadge = (
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   text: string,
+  fill: string,
   rc: RenderContext
 ) => {
   const fontSize = Math.max(2.2, 3.4 / Math.max(rc.globalScale, 0.6))
@@ -340,7 +342,7 @@ const drawCountBadge = (
   const h = fontSize * 1.5
   ctx.beginPath()
   ctx.roundRect(x - w / 2, y - h / 2, w, h, h / 2)
-  ctx.fillStyle = 'rgba(255, 115, 0, 0.95)'
+  ctx.fillStyle = fill
   ctx.fill()
   ctx.strokeStyle = 'rgba(255,255,255,0.85)'
   ctx.lineWidth = 0.4 / rc.globalScale
@@ -358,6 +360,44 @@ const nodeBadgeText = (node: GraphNode): string | null => {
   }
   const subtree = node.nodeProperties?.__subtreeCollapsedCount
   return typeof subtree === 'number' && subtree > 0 ? `+${subtree}` : null
+}
+
+/** Count pill for cluster supernodes (`42`) and subtree roots (`+17`). */
+const drawCountBadge = (
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  text: string,
+  rc: RenderContext
+) => drawPillBadge(ctx, x, y, text, 'rgba(255, 115, 0, 0.95)', rc)
+
+/**
+ * Investigation role badge (POI/FAM/ASSOC, top-left) and shared-
+ * collection bridge badge (`xN` violet, bottom-right) for one node
+ * anchored at its dot geometry. Card style passes card corners.
+ */
+const drawRoleAndBridgeBadges = (
+  ctx: CanvasRenderingContext2D,
+  node: GraphNode,
+  roleX: number,
+  roleY: number,
+  bridgeX: number,
+  bridgeY: number,
+  rc: RenderContext
+) => {
+  const role = roleBadgeForNode(node)
+  if (role) drawPillBadge(ctx, roleX, roleY, role.kind, role.fill, rc)
+  const bridge = collectionBridgeForNode(node)
+  if (bridge) {
+    drawPillBadge(
+      ctx,
+      bridgeX,
+      bridgeY,
+      `x${bridge.collectionIds.length}`,
+      'rgba(139, 92, 246, 0.95)',
+      rc
+    )
+  }
 }
 
 // --- Card layout constants ---
@@ -602,6 +642,16 @@ const renderCardNode = (params: NodeRenderParams) => {
   if (badge) {
     drawCountBadge(ctx, cardX + cardWidth, cardY, badge, rc)
   }
+  // Role badge top-left, bridge badge bottom-right.
+  drawRoleAndBridgeBadges(
+    ctx,
+    node,
+    cardX,
+    cardY,
+    cardX + cardWidth,
+    cardY + cardHeight,
+    rc
+  )
 
   ctx.globalAlpha = prevAlpha
 }
@@ -687,6 +737,15 @@ const renderDotNode = (params: NodeRenderParams) => {
     if (badge) {
       drawCountBadge(ctx, node.x + size * 0.85, node.y - size * 0.85, badge, rc)
     }
+    drawRoleAndBridgeBadges(
+      ctx,
+      node,
+      node.x - size * 0.85,
+      node.y - size * 0.85,
+      node.x + size * 0.85,
+      node.y + size * 0.85,
+      rc
+    )
     ctx.globalAlpha = prevAlpha
     return
   }
@@ -709,6 +768,15 @@ const renderDotNode = (params: NodeRenderParams) => {
   if (badge) {
     drawCountBadge(ctx, node.x + size * 0.85, node.y - size * 0.85, badge, rc)
   }
+  drawRoleAndBridgeBadges(
+    ctx,
+    node,
+    node.x - size * 0.85,
+    node.y - size * 0.85,
+    node.x + size * 0.85,
+    node.y + size * 0.85,
+    rc
+  )
 
   ctx.globalAlpha = prevAlpha
 }

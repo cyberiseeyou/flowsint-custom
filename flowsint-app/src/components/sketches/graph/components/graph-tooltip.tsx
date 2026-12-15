@@ -1,11 +1,19 @@
-import { Type, Share2, Folder, ArrowRight } from 'lucide-react'
+import { Type, Share2, Folder, ArrowRight, ShieldCheck, Layers } from 'lucide-react'
+import { RolePromotionButtons, canPromoteNode } from '../role-promotion'
 import { TooltipState } from '../utils/types'
 
 interface GraphTooltipProps {
   tooltip: TooltipState
+  /** Keep the card alive while the pointer is on it (promotion buttons). */
+  onMouseEnter?: () => void
+  onMouseLeave?: () => void
 }
 
-export const GraphTooltip: React.FC<GraphTooltipProps> = ({ tooltip }) => {
+export const GraphTooltip: React.FC<GraphTooltipProps> = ({
+  tooltip,
+  onMouseEnter,
+  onMouseLeave
+}) => {
   if (!tooltip.visible || !tooltip.data) return null
 
   // Collapsed collection (virtual) node: Maltego-style grouped-node card
@@ -66,14 +74,19 @@ export const GraphTooltip: React.FC<GraphTooltipProps> = ({ tooltip }) => {
     )
   }
 
+  const promotable = canPromoteNode(tooltip.data.node)
   return (
     <div
-      className="absolute z-20 bg-background border rounded-lg p-2 shadow-lg text-xs pointer-events-none"
+      className={`absolute z-20 bg-background border rounded-lg p-2 shadow-lg text-xs ${
+        promotable ? 'pointer-events-auto' : 'pointer-events-none'
+      }`}
       style={{
         left: tooltip.x,
         top: tooltip.y,
         transform: 'translate(-50%, -100%)'
       }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
     >
       <div className="whitespace-pre-line truncate flex flex-col gap-1">
         <span className="text-md font-semibold">{tooltip.data.label}</span>
@@ -89,6 +102,30 @@ export const GraphTooltip: React.FC<GraphTooltipProps> = ({ tooltip }) => {
           </span>{' '}
           <span className="font-medium">{tooltip.data.connections}</span>
         </span>
+        {tooltip.data.roleLabel && (
+          <span className="flex items-center gap-1">
+            <span className="flex items-center gap-1 opacity-60">
+              <ShieldCheck className="h-3 w-3" /> role:
+            </span>{' '}
+            <span className="font-medium">{tooltip.data.roleLabel}</span>
+          </span>
+        )}
+        {tooltip.data.bridgeCollectionNames &&
+          tooltip.data.bridgeCollectionNames.length > 1 && (
+            <span className="flex items-center gap-1">
+              <span className="flex items-center gap-1 opacity-60">
+                <Layers className="h-3 w-3" /> shared:
+              </span>{' '}
+              <span className="font-medium">
+                {tooltip.data.bridgeCollectionNames.join(' + ')}
+              </span>
+            </span>
+          )}
+        {promotable && tooltip.data.node && (
+          <div className="pt-1">
+            <RolePromotionButtons node={tooltip.data.node} compact />
+          </div>
+        )}
       </div>
     </div>
   )

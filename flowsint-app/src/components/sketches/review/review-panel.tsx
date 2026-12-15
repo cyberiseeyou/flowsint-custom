@@ -1,43 +1,31 @@
-import { memo, useCallback, useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { toast } from 'sonner'
-import {
-  AlertTriangle,
-  Check,
-  Eye,
-  EyeOff,
-  GitMerge,
-  Keyboard,
-  Link2,
-  ListChecks,
-  Loader2,
-  MessageSquare,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Share2,
-  Sparkles,
-  Split,
-  Star,
-  UserPlus,
-  X
-} from 'lucide-react'
+import { AlertTriangle, Keyboard, RefreshCw } from 'lucide-react'
 import { useCollectionStore } from '@/stores/collection-store'
 import { useLayoutStore } from '@/stores/layout-store'
 import { useGraphControls } from '@/stores/graph-controls-store'
 import { usePermissions } from '@/hooks/use-can'
 import { enricherService } from '@/api/enricher-service'
 import { sketchService } from '@/api/sketch-service'
-import { ExcludeWrongPersonButton } from '../exclude-wrong-person'
 import { AgeBadge, TriageMode } from './triage-mode'
+import { SectionTitle, contradictionKey } from './review-shared'
+import { MergeCandidatesSection } from './merge-candidates-section'
+import { SuggestionsSection } from './suggestions-section'
+import { ContradictionsSection } from './contradictions-section'
+import { NextStepsSection, stepKey } from './next-steps-section'
+import { JobsSection } from './jobs-section'
+import {
+  buildReviewFocusItems,
+  moveReviewFocus,
+  type ReviewFocusItem
+} from './review-keyboard'
 import {
   investigationRecordsService,
   type Contradiction,
-  type ContradictionAiReview,
   type EnrichmentJob,
-  type IdentifierEvidence,
   type MergeCandidate,
   type NextStep,
   type RelationshipSuggestion,
@@ -45,862 +33,35 @@ import {
   type SharedIdentifierItem
 } from '@/api/investigation-records-service'
 
-const identifierText = (entry: IdentifierEvidence): string => {
-  if (entry.shared && entry.shared.length > 0) {
-    return `${entry.field}: ${entry.shared.map(String).join(', ')}`
-  }
-  return `${entry.field}: ${String(entry.a ?? '?')} vs ${String(entry.b ?? '?')}`
-}
+type ReviewTab = 'all' | 'merges' | 'suggestions' | 'contradictions' | 'steps' | 'jobs'
 
-const SectionTitle = ({
-  icon,
-  title,
-  count,
-  id,
-  action
-}: {
-  icon: React.ReactNode
-  title: string
-  count: number
-  id?: string
-  action?: React.ReactNode
-}) => (
-  <div id={id} className="flex items-center gap-1.5 pt-3 pb-1 scroll-mt-2">
-    {icon}
-    <span className="text-xs font-medium">{title}</span>
-    <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
-      {count}
-    </Badge>
-    {action && <span className="ml-auto">{action}</span>}
-  </div>
-)
-
-const CandidateCard = memo(
-  ({
-    candidate,
-    busy,
-    canEdit,
-    sketchId,
-    onDecide,
-    onRetry,
-    onExcluded
-  }: {
-    candidate: MergeCandidate
-    busy: boolean
-    canEdit: boolean
-    sketchId: string | null
-    onDecide: (id: string, approve: boolean) => void
-    onRetry: (id: string) => void
-    onExcluded: () => void
-  }) => {
-    const failed = candidate.status === 'failed' || candidate.status === 'partial_failure'
-    return (
-      <div className="rounded-lg border bg-card p-3 space-y-2">
-        <div className="flex items-start justify-between gap-2">
-          <p className="text-sm font-medium leading-snug">
-            {candidate.node_a_label ?? 'Unknown'} ↔ {candidate.node_b_label ?? 'Unknown'}
-          </p>
-          {candidate.confidence != null && (
-            <Badge variant="outline" className="text-[10px] px-1.5 py-0 shrink-0">
-              {Math.round(candidate.confidence * 100)}%
-            </Badge>
-          )}
-          <AgeBadge firstSeenAt={candidate.first_seen_at ?? candidate.created_at} />
-        </div>
-        {candidate.matching_identifiers.length > 0 && (
-          <div className="text-[11px] leading-relaxed">
-            <span className="text-muted-foreground">Matching: </span>
-            {candidate.matching_identifiers.map(identifierText).join(' · ')}
-          </div>
-        )}
-        {candidate.conflicting_identifiers.length > 0 && (
-          <div className="text-[11px] leading-relaxed text-destructive">
-            <span>Conflicting: </span>
-            {candidate.conflicting_identifiers.map(identifierText).join(' · ')}
-          </div>
-        )}
-        {candidate.reasons.length > 0 && (
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
-            {candidate.reasons.join(' ')}
-          </p>
-        )}
-        {failed && (
-          <p className="text-[11px] text-destructive">
-            Execution {candidate.status.replace('_', ' ')} — retry re-runs the merge.
-          </p>
-        )}
-        {canEdit && candidate.status === 'proposed' && (
-          <div className="flex gap-2 pt-1">
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={busy}
-              onClick={() => onDecide(candidate.id, true)}
-            >
-              <Check className="h-3 w-3 mr-1" /> Approve merge
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 text-xs"
-              disabled={busy}
-              onClick={() => onDecide(candidate.id, false)}
-            >
-              <X className="h-3 w-3 mr-1" /> Reject
-            </Button>
-          </div>
-        )}
-        {canEdit && failed && (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            disabled={busy}
-            onClick={() => onRetry(candidate.id)}
-          >
-            <RotateCcw className="h-3 w-3 mr-1" /> Retry merge
-          </Button>
-        )}
-        {canEdit && sketchId && candidate.status === 'proposed' && (
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            <ExcludeWrongPersonButton
-              sketchId={sketchId}
-              nodeId={candidate.node_a_uuid}
-              personLabel={candidate.node_a_label ?? 'Person A'}
-              onExcluded={onExcluded}
-              compact
-            />
-            <ExcludeWrongPersonButton
-              sketchId={sketchId}
-              nodeId={candidate.node_b_uuid}
-              personLabel={candidate.node_b_label ?? 'Person B'}
-              onExcluded={onExcluded}
-              compact
-            />
-          </div>
-        )}
-      </div>
-    )
-  }
-)
-
-const JobRow = memo(
-  ({
-    job,
-    busy,
-    busyPrerequisite,
-    canEdit,
-    executedPairs,
-    onRetry,
-    onRunPrerequisite
-  }: {
-    job: EnrichmentJob
-    busy: boolean
-    busyPrerequisite: string | null
-    canEdit: boolean
-    /** `${enricher}|${targetUuid}` pairs with any execution record. */
-    executedPairs: Set<string>
-    onRetry: (id: string) => void
-    onRunPrerequisite: (job: EnrichmentJob, enricher: string) => void
-  }) => {
-    const incomplete = job.status === 'incomplete'
-    const variant =
-      job.status === 'succeeded'
-        ? 'secondary'
-        : job.status === 'failed'
-          ? 'destructive'
-          : 'outline'
-    const changes =
-      job.nodes_before != null && job.nodes_after != null
-        ? ` · +${job.nodes_after - job.nodes_before} nodes, +${(job.edges_after ?? 0) - (job.edges_before ?? 0)} edges`
-        : ''
-    const outcome = job.outcome ?? null
-    const prerequisites = outcome?.suggested_prerequisites ?? []
-    return (
-      <div className="rounded-lg border bg-card p-3 space-y-1">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-sm font-medium truncate">{job.enricher_name}</p>
-          <Badge
-            variant={variant}
-            className={`text-[10px] px-1.5 py-0 shrink-0 ${
-              incomplete
-                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
-                : ''
-            }`}
-          >
-            {job.status}
-          </Badge>
-        </div>
-        <p className="text-[11px] text-muted-foreground leading-relaxed">
-          {(job.target_labels ?? []).filter(Boolean).join(', ') || 'graph'}
-          {job.records_returned != null && ` · ${job.records_returned} records`}
-          {changes}
-        </p>
-        {incomplete && outcome && (
-          <div className="space-y-1.5">
-            {outcome.reason && (
-              <p className="text-[11px] leading-relaxed">{outcome.reason}</p>
-            )}
-            {(outcome.sources_unchecked ?? []).length > 0 && (
-              <p className="text-[11px] text-muted-foreground leading-relaxed">
-                Not checked: {(outcome.sources_unchecked ?? []).join(', ')}
-              </p>
-            )}
-            {prerequisites.length > 0 && (
-              <>
-                <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  Suggested next tools: {prerequisites.join(', ')}. This
-                  pair is settled and will not re-run — suggested tools
-                  run once, on their own merits.
-                </p>
-                {canEdit && (
-                  <div className="flex flex-wrap gap-2">
-                    {prerequisites.map((enricher) => {
-                      const alreadyExecuted = (job.target_node_uuids ?? []).some(
-                        (uuid) => executedPairs.has(`${enricher}|${uuid}`)
-                      )
-                      return (
-                        <Button
-                          key={enricher}
-                          size="sm"
-                          variant="outline"
-                          className="h-7 text-xs"
-                          disabled={
-                            busy || busyPrerequisite !== null || alreadyExecuted
-                          }
-                          title={
-                            alreadyExecuted
-                              ? 'Already executed on this target — executed pairs never re-run.'
-                              : undefined
-                          }
-                          onClick={() => onRunPrerequisite(job, enricher)}
-                        >
-                          {busyPrerequisite === enricher ? (
-                            <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-                          ) : (
-                            <Play className="h-3 w-3 mr-1" />
-                          )}
-                          {alreadyExecuted
-                            ? `${enricher} — Executed`
-                            : `Run ${enricher}`}
-                        </Button>
-                      )
-                    })}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        )}
-        {job.error && (
-          <p className="text-[11px] text-destructive leading-relaxed break-words">
-            {job.error.slice(0, 240)}
-          </p>
-        )}
-        {/* Retry is investigator-only and failed-only (no-rerun rule). */}
-        {canEdit && job.status === 'failed' && (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            disabled={busy}
-            onClick={() => onRetry(job.id)}
-          >
-            <Play className="h-3 w-3 mr-1" /> Retry
-          </Button>
-        )}
-      </div>
-    )
-  }
-)
-
-const PRIORITY_STYLES: Record<number, string> = {
-  1: 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30',
-  2: 'bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30',
-  3: 'bg-yellow-500/15 text-yellow-600 dark:text-yellow-400 border-yellow-500/30',
-  4: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30',
-  5: 'bg-muted text-muted-foreground border-border'
-}
-
-const NextStepCard = memo(
-  ({
-    step,
-    busy,
-    canEdit,
-    onLaunch,
-    onPromote,
-    onRetryJob,
-    onOpenReview
-  }: {
-    step: NextStep
-    busy: boolean
-    canEdit: boolean
-    onLaunch: (step: NextStep) => void
-    onPromote: (step: NextStep, role: string) => void
-    onRetryJob: (jobId: string) => void
-    onOpenReview: (section: 'merges' | 'contradictions') => void
-  }) => {
-    const action = step.action
-    const title =
-      step.title ?? step.label ?? step.enricher ?? step.kind.split('_').join(' ')
-    const priority = step.priority != null ? Math.min(5, Math.max(1, step.priority)) : null
-    const launchEnricher =
-      action?.type === 'launch_enricher' ? action.enricher : step.enricher
-    const launchNodeId = action?.type === 'launch_enricher' ? action.node_id : step.node_id
-    const promoteUuid = action?.type === 'promote' ? action.node_uuid : step.node_uuid
-    const retryJobId = action?.type === 'retry_job' ? action.job_id : step.job_id
-    return (
-      <div className="rounded-lg border bg-card p-3 space-y-2">
-        <div className="flex items-start justify-between gap-2">
-          <p className="text-sm font-medium leading-snug">{title}</p>
-          {priority != null && (
-            <Badge
-              variant="outline"
-              className={`text-[10px] px-1.5 py-0 shrink-0 ${PRIORITY_STYLES[priority]}`}
-            >
-              P{priority}
-            </Badge>
-          )}
-          <AgeBadge firstSeenAt={step.first_seen_at ?? null} />
-        </div>
-        {step.detail && (
-          <p className="text-[11px] text-muted-foreground leading-relaxed">{step.detail}</p>
-        )}
-        {step.phase === 2 && step.link_strength != null && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
-              <Link2 className="h-3 w-3 mr-1" />
-              {step.link_strength} link{step.link_strength === 1 ? '' : 's'} to primary
-            </Badge>
-            {(step.link_evidence ?? []).map((evidence) => (
-              <Badge
-                key={evidence}
-                variant="outline"
-                className="text-[10px] px-1.5 py-0 font-normal"
-              >
-                {evidence}
-              </Badge>
-            ))}
-          </div>
-        )}
-        {launchEnricher && launchNodeId && (
-          <Button
-            size="sm"
-            className="h-7 text-xs"
-            disabled={!canEdit || busy}
-            onClick={() => onLaunch(step)}
-          >
-            {busy ? (
-              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-            ) : (
-              <Play className="h-3 w-3 mr-1" />
-            )}
-            Run {launchEnricher}
-          </Button>
-        )}
-        {action?.type === 'promote' && promoteUuid && (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 text-xs"
-              disabled={!canEdit || busy}
-              onClick={() => onPromote(step, 'family_member')}
-            >
-              {busy ? (
-                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-              ) : (
-                <UserPlus className="h-3 w-3 mr-1" />
-              )}
-              Family member
-            </Button>
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={!canEdit || busy}
-              onClick={() => onPromote(step, 'primary_subject')}
-            >
-              {busy ? (
-                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-              ) : (
-                <Star className="h-3 w-3 mr-1" />
-              )}
-              Primary subject
-            </Button>
-          </div>
-        )}
-        {action?.type === 'retry_job' && retryJobId && (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            disabled={!canEdit || busy}
-            onClick={() => onRetryJob(retryJobId)}
-          >
-            {busy ? (
-              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3 w-3 mr-1" />
-            )}
-            Retry
-          </Button>
-        )}
-        {action?.type === 'open_review' && (
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            onClick={() => onOpenReview(action.section)}
-          >
-            <Eye className="h-3 w-3 mr-1" /> Review
-          </Button>
-        )}
-      </div>
-    )
-  }
-)
-
-const VERDICT_LABELS: Record<ContradictionAiReview['verdict'], string> = {
-  accept_value: 'Accept value',
-  ambiguous: 'Ambiguous',
-  same_person: 'Same person',
-  different_people: 'Different people'
-}
-
-const contradictionKey = (c: Contradiction): string | null =>
-  c.key ??
-  (c.kind === 'conflicting_values'
-    ? c.node_uuid && c.property
-      ? `conflicting_values:${c.node_uuid}:${c.property}`
-      : null
-    : c.node_a_uuid && c.node_b_uuid
-      ? `identity_conflict:${c.node_a_uuid}:${c.node_b_uuid}`
-      : null)
-
-const ContradictionCard = memo(
-  ({
-    contradiction,
-    reviewBusy,
-    actionBusy,
-    reviewAllBusy,
-    canEdit,
-    onAiReview,
-    onResolve,
-    onRunEnricher
-  }: {
-    contradiction: Contradiction
-    reviewBusy: boolean
-    actionBusy: boolean
-    reviewAllBusy: boolean
-    canEdit: boolean
-    onAiReview: (c: Contradiction) => void
-    onResolve: (
-      c: Contradiction,
-      action: 'accept_value' | 'propose_merge' | 'mark_distinct',
-      value?: string
-    ) => void
-    onRunEnricher: (c: Contradiction) => void
-  }) => {
-    const c = contradiction
-    const review = c.ai_review ?? null
-    // Backend: resolution object + resolved boolean (false again if a
-    // later enrichment overwrote the accepted value).
-    const resolved = c.resolved === false ? null : (c.resolution ?? null)
-    const key = contradictionKey(c)
-    const busy = reviewBusy || actionBusy || reviewAllBusy
-    const recommendedValue =
-      review?.verdict === 'accept_value' ? review.recommended_value : null
-    return (
-      <div className="rounded-lg border bg-card p-3 space-y-2">
-        <div className="flex items-start justify-between gap-2">
-          {c.kind === 'conflicting_values' ? (
-            <p className="text-sm font-medium">{c.property} conflicts</p>
-          ) : (
-            <p className="text-sm font-medium">
-              {c.node_a_label} vs {c.node_b_label}
-            </p>
-          )}
-          {resolved && (
-            <Badge
-              variant="outline"
-              className="text-[10px] px-1.5 py-0 shrink-0 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
-            >
-              <Check className="h-3 w-3 mr-1" /> Resolved
-            </Badge>
-          )}
-          <AgeBadge firstSeenAt={c.first_seen_at ?? null} />
-        </div>
-        {c.kind === 'conflicting_values' ? (
-          (c.values ?? []).map((v) => {
-            const isRecommended = recommendedValue != null && v.value === recommendedValue
-            return (
-              <p
-                key={v.value}
-                className={`text-[11px] leading-relaxed ${
-                  isRecommended
-                    ? 'rounded bg-emerald-500/10 px-1.5 py-0.5 font-medium'
-                    : 'text-muted-foreground'
-                }`}
-              >
-                {v.value} — {v.sources.join(', ')}
-                {isRecommended && (
-                  <Badge
-                    variant="outline"
-                    className="ml-1.5 text-[10px] px-1.5 py-0 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
-                  >
-                    recommended
-                  </Badge>
-                )}
-              </p>
-            )
-          })
-        ) : (
-          <p className="text-[11px] text-muted-foreground">
-            Share {(c.shared_identifiers ?? []).map((x) => `${x.type} ${x.label}`).join(', ')}
-            {c.birth_conflict ? ' · birth dates conflict' : ''}
-            {c.name_conflict ? ' · names conflict' : ''}
-          </p>
-        )}
-        {resolved && (
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
-            Resolved · {resolved.action.split('_').join(' ')}
-            {resolved.value ? `: ${resolved.value}` : ''}
-          </p>
-        )}
-        {review && (
-          <div className="rounded-md bg-muted/50 p-2 space-y-1">
-            <div className="flex items-center gap-1.5">
-              <Sparkles className="h-3 w-3 text-muted-foreground" />
-              <span className="text-[11px] font-medium">
-                AI verdict: {VERDICT_LABELS[review.verdict]}
-              </span>
-              <Badge variant="outline" className="text-[10px] px-1.5 py-0">
-                {Math.round(review.confidence * 100)}%
-              </Badge>
-            </div>
-            {review.reasoning && (
-              <p className="text-[11px] text-muted-foreground leading-relaxed">
-                {review.reasoning}
-              </p>
-            )}
-            {review.note && (
-              <p className="text-[11px] text-muted-foreground leading-relaxed">{review.note}</p>
-            )}
-            {(review.model || review.reviewed_at) && (
-              <p className="text-[10px] text-muted-foreground/70">
-                {[review.model, review.reviewed_at].filter(Boolean).join(' · ')}
-              </p>
-            )}
-          </div>
-        )}
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            disabled={!canEdit || busy || !key}
-            onClick={() => onAiReview(c)}
-          >
-            {reviewBusy ? (
-              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-            ) : (
-              <Sparkles className="h-3 w-3 mr-1" />
-            )}
-            AI review
-          </Button>
-          {canEdit && review && !resolved && review.recommended_action === 'accept_value' && (
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={busy || !review.recommended_value}
-              onClick={() => onResolve(c, 'accept_value', review.recommended_value ?? undefined)}
-            >
-              {actionBusy ? (
-                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-              ) : (
-                <Check className="h-3 w-3 mr-1" />
-              )}
-              Accept recommended value
-            </Button>
-          )}
-          {canEdit && review && !resolved && review.recommended_action === 'propose_merge' && (
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={busy}
-              onClick={() => onResolve(c, 'propose_merge')}
-            >
-              {actionBusy ? (
-                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-              ) : (
-                <GitMerge className="h-3 w-3 mr-1" />
-              )}
-              Propose merge
-            </Button>
-          )}
-          {canEdit && review && !resolved && review.recommended_action === 'mark_distinct' && (
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={busy}
-              onClick={() => onResolve(c, 'mark_distinct')}
-            >
-              {actionBusy ? (
-                <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-              ) : (
-                <Split className="h-3 w-3 mr-1" />
-              )}
-              Mark distinct
-            </Button>
-          )}
-          {canEdit &&
-            review &&
-            !resolved &&
-            review.recommended_action === 'run_enricher' &&
-            review.suggested_enricher && (
-              <Button
-                size="sm"
-                className="h-7 text-xs"
-                disabled={busy}
-                onClick={() => onRunEnricher(c)}
-              >
-                {actionBusy ? (
-                  <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-                ) : (
-                  <Play className="h-3 w-3 mr-1" />
-                )}
-                Run {review.suggested_enricher}
-              </Button>
-            )}
-        </div>
-      </div>
-    )
-  }
-)
-
-const VERDICT_BADGE: Record<string, { label: string; className: string }> = {
-  temporal_overlap: {
-    label: 'Timelines overlap — review',
-    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/40'
-  },
-  non_overlapping: {
-    label: 'No overlap — reuse',
-    className: 'bg-muted text-muted-foreground border-border'
-  },
-  temporal_unknown: {
-    label: 'Timing unknown',
-    className: 'bg-background text-muted-foreground border-border'
-  }
-}
-
-const SharedIdentifierCard = memo(
-  ({
-    item,
-    busy,
-    canEdit,
-    onDismiss,
-    onDiscuss,
-    onPromote
-  }: {
-    item: SharedIdentifierItem
-    busy: boolean
-    canEdit: boolean
-    onDismiss: (item: SharedIdentifierItem) => void
-    onDiscuss: (item: SharedIdentifierItem) => void
-    onPromote: (holderUuid: string, holderLabel: string) => void
-  }) => {
-    const badge = VERDICT_BADGE[item.verdict] ?? VERDICT_BADGE.temporal_unknown
-    return (
-      <div className="rounded-lg border bg-card p-3 space-y-2">
-        <div className="flex items-start justify-between gap-2">
-          <p className="text-sm font-medium leading-snug">
-            {item.identifier.type} {item.identifier.label}
-          </p>
-          <Badge variant="outline" className={`text-[10px] px-1.5 py-0 shrink-0 ${badge.className}`}>
-            {badge.label}
-          </Badge>
-          <AgeBadge firstSeenAt={item.first_seen_at ?? null} />
-        </div>
-        <div className="space-y-1">
-          {item.holders.map((h) => (
-            <div key={h.uuid} className="flex items-center gap-1.5 text-[11px] leading-relaxed">
-              <span className="font-medium">{h.label}</span>
-              <span className="text-muted-foreground">
-                {h.role.replace('_', ' ')}
-                {h.holder_kind ? ` · ${h.holder_kind} holder` : ''}
-                {h.last_reported ? ` · reported ${h.last_reported}` : ''}
-              </span>
-              {canEdit &&
-                h.temporal_relevance !== 'reference' &&
-                h.role !== 'primary_subject' &&
-                h.role !== 'family_member' && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-5 px-1.5 text-[10px] ml-auto"
-                    disabled={busy}
-                    onClick={() => onPromote(h.uuid, h.label)}
-                  >
-                    <UserPlus className="h-3 w-3 mr-0.5" /> Promote
-                  </Button>
-                )}
-            </div>
-          ))}
-        </div>
-        <p className="text-[11px] text-muted-foreground leading-relaxed">{item.evidence}</p>
-        <p className="text-[11px] text-muted-foreground">
-          Each person links to this {item.identifier.type.toLowerCase()} node — no direct
-          person-to-person edge is proposed.
-        </p>
-        <div className="flex flex-wrap gap-2 pt-1">
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            disabled={busy}
-            onClick={() => onDiscuss(item)}
-          >
-            <MessageSquare className="h-3 w-3 mr-1" /> Discuss with AI
-          </Button>
-          {canEdit && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 text-xs"
-              disabled={busy}
-              onClick={() => onDismiss(item)}
-            >
-              <EyeOff className="h-3 w-3 mr-1" /> Ignore
-            </Button>
-          )}
-        </div>
-      </div>
-    )
-  }
-)
-
-const RELATIONSHIP_LABELS = [
-  'ASSOCIATED_WITH',
-  'RELATED_TO',
-  'SPOUSE_OF',
-  'SIBLING_OF',
-  'PARENT_OF',
-  'CHILD_OF',
-  'ROOMMATE_OF'
+const REVIEW_TABS: { id: ReviewTab; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'merges', label: 'Merges' },
+  { id: 'suggestions', label: 'Suggestions' },
+  { id: 'contradictions', label: 'Contradictions' },
+  { id: 'steps', label: 'Next steps' },
+  { id: 'jobs', label: 'Jobs' }
 ]
-
-const RelationshipSuggestionCard = memo(
-  ({
-    suggestion,
-    busy,
-    canEdit,
-    onAccept,
-    onDismiss,
-    onDiscuss
-  }: {
-    suggestion: RelationshipSuggestion
-    busy: boolean
-    canEdit: boolean
-    onAccept: (suggestion: RelationshipSuggestion, label: string) => void
-    onDismiss: (suggestion: RelationshipSuggestion) => void
-    onDiscuss: (suggestion: RelationshipSuggestion) => void
-  }) => {
-    const [label, setLabel] = useState(suggestion.proposed_label)
-    const [customLabel, setCustomLabel] = useState('')
-    const effectiveLabel =
-      label === 'CUSTOM'
-        ? customLabel.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')
-        : label
-    return (
-      <div className="rounded-lg border bg-card p-3 space-y-2">
-        <div className="flex items-start justify-between gap-2">
-          <p className="text-sm font-medium leading-snug">
-            {suggestion.node_a_label} ↔ {suggestion.node_b_label}
-          </p>
-          <AgeBadge firstSeenAt={suggestion.first_seen_at ?? null} />
-        </div>
-        {(suggestion.shared_identifiers?.length ?? 0) > 0 && (
-          <p className="text-[11px] text-muted-foreground">
-            Shared:{' '}
-            {suggestion.shared_identifiers
-              ?.map((i) => `${i.type.toLowerCase()} ${i.label}`)
-              .join(', ')}
-          </p>
-        )}
-        <p className="text-[11px] text-muted-foreground leading-relaxed">{suggestion.evidence}</p>
-        {canEdit && (
-          <div className="flex items-center gap-2">
-            <label className="text-[11px] text-muted-foreground shrink-0">Relationship</label>
-            <select
-              className="h-7 text-xs rounded-md border bg-background px-1.5"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-            >
-              {RELATIONSHIP_LABELS.map((l) => (
-                <option key={l} value={l}>
-                  {l.replace(/_/g, ' ')}
-                </option>
-              ))}
-              <option value="CUSTOM">Custom…</option>
-            </select>
-            {label === 'CUSTOM' && (
-              <input
-                className="h-7 text-xs rounded-md border bg-background px-1.5 flex-1 min-w-0"
-                placeholder="e.g. EMPLOYED_BY"
-                value={customLabel}
-                onChange={(e) => setCustomLabel(e.target.value)}
-              />
-            )}
-          </div>
-        )}
-        <div className="flex flex-wrap gap-2 pt-1">
-          {canEdit && (
-            <Button
-              size="sm"
-              className="h-7 text-xs"
-              disabled={busy || !effectiveLabel}
-              onClick={() => onAccept(suggestion, effectiveLabel)}
-            >
-              <Check className="h-3 w-3 mr-1" /> Accept as reported
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            disabled={busy}
-            onClick={() => onDiscuss(suggestion)}
-          >
-            <MessageSquare className="h-3 w-3 mr-1" /> Discuss with AI
-          </Button>
-          {canEdit && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 text-xs"
-              disabled={busy}
-              onClick={() => onDismiss(suggestion)}
-            >
-              <EyeOff className="h-3 w-3 mr-1" /> Ignore
-            </Button>
-          )}
-        </div>
-      </div>
-    )
-  }
-)
 
 /**
  * Review tab: everything awaiting an investigator decision — merge
  * candidates (approve/reject/retry), relationship suggestions,
  * contradictions, flagged nodes, enrichment jobs, and next steps.
  * Backed by /review-queue + /jobs + /merge-candidates.
+ *
+ * Decomposed into section components (merge-candidates / suggestions
+ * / contradictions / next-steps / jobs); this panel owns loading,
+ * actions, tab filtering, and list-mode keyboard triage
+ * (j/k move, a accept, r reject/dismiss).
  */
 export const ReviewPanel = memo(function ReviewPanel() {
   const { canEdit } = usePermissions()
   const sketchId = useCollectionStore((s) => s.sketchId)
   const refreshGraph = useGraphControls((s) => s.refetchGraph)
   const [mode, setMode] = useState<'list' | 'triage'>('list')
+  const [tab, setTab] = useState<ReviewTab>('all')
+  const [focusedKey, setFocusedKey] = useState<string | null>(null)
   const [queue, setQueue] = useState<ReviewQueue | null>(null)
   const [candidates, setCandidates] = useState<MergeCandidate[]>([])
   const [jobs, setJobs] = useState<EnrichmentJob[]>([])
@@ -914,15 +75,17 @@ export const ReviewPanel = memo(function ReviewPanel() {
   const [reviewAllBusy, setReviewAllBusy] = useState(false)
   const [busyPrerequisites, setBusyPrerequisites] = useState<Record<string, string | null>>({})
 
-  const stepKey = (step: NextStep, index: number): string => step.id ?? `step-${index}`
-
   const setStepBusy = (key: string, value: boolean) =>
     setBusySteps((prev) => ({ ...prev, [key]: value }))
 
   const scrollToSection = (section: 'merges' | 'contradictions') => {
-    document
+    setTab('all')
+    // Wait for the tab switch to render the target section.
+    requestAnimationFrame(() =>
+      document
       .getElementById(section === 'merges' ? 'review-merges' : 'review-contradictions')
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    )
   }
 
   const load = useCallback(async () => {
@@ -1273,8 +436,110 @@ export const ReviewPanel = memo(function ReviewPanel() {
     }
   }
 
+  // --- Batch dismiss low-confidence merge candidates ---
+  const batchDismissLowConfidence = async (ids: string[]) => {
+    if (!sketchId || ids.length === 0) return
+    setBusy(true)
+    let dismissed = 0
+    try {
+      for (const id of ids) {
+        await investigationRecordsService.decideMergeCandidate(sketchId, id, false)
+        dismissed += 1
+      }
+      toast.success(`Dismissed ${dismissed} low-confidence candidate${dismissed === 1 ? '' : 's'}.`)
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? `Dismissed ${dismissed} of ${ids.length}: ${error.message}`
+          : 'Batch dismiss failed.'
+      )
+    } finally {
+      setBusy(false)
+      await load()
+    }
+  }
+
+  // --- List-mode keyboard: j/k move, a accept, r reject/dismiss ---
+  const focusItems = useMemo(
+    () => buildReviewFocusItems(candidates, queue),
+    [candidates, queue]
+  )
+
+  const actOnFocusItem = useCallback(
+    (item: ReviewFocusItem, accept: boolean) => {
+      if (!canEdit || busy) return
+      if (accept && !item.canAccept) return
+      if (!accept && !item.canReject) return
+      if (item.kind === 'merge') {
+        void decide(item.id, accept)
+      } else if (item.kind === 'relationship') {
+        const suggestion = queue?.relationship_suggestions.find((s) => s.key === item.id)
+        if (!suggestion) return
+        if (accept) void acceptRelationship(suggestion, suggestion.proposed_label)
+        else void dismissSuggestion(suggestion.key, 'relationship')
+      } else if (item.kind === 'shared') {
+        void dismissSuggestion(item.id, 'shared_identifier')
+      }
+    },
+    // decide/acceptRelationship/dismissSuggestion are re-created per
+    // render and close over current state; focusItems identity gates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canEdit, busy, queue, sketchId]
+  )
+
+  useEffect(() => {
+    if (mode !== 'list') return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const key = event.key.toLowerCase()
+      if (key === 'j' || key === 'k') {
+        event.preventDefault()
+        const next = moveReviewFocus(focusItems, focusedKey, key === 'j' ? 1 : -1)
+        setFocusedKey(next)
+        if (next) {
+          document
+            .getElementById(`review-item-${next}`)
+            ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        }
+      } else if (key === 'a' || key === 'r') {
+        const item = focusItems.find((i) => i.key === focusedKey)
+        if (!item) return
+        event.preventDefault()
+        actOnFocusItem(item, key === 'a')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [mode, focusItems, focusedKey, actOnFocusItem])
+
   if (!sketchId) {
     return <p className="text-xs text-muted-foreground px-3 py-3">No sketch selected.</p>
+  }
+
+  const show = (section: Exclude<ReviewTab, 'all'>) => tab === 'all' || tab === section
+  const tabCounts: Record<ReviewTab, number> = {
+    all:
+      candidates.length +
+      (queue?.shared_identifiers.length ?? 0) +
+      (queue?.relationship_suggestions.length ?? 0) +
+      (queue?.contradictions.length ?? 0),
+    merges: candidates.length,
+    suggestions:
+      (queue?.shared_identifiers.length ?? 0) +
+      (queue?.relationship_suggestions.length ?? 0),
+    contradictions: queue?.contradictions.length ?? 0,
+    steps: queue?.next_steps.length ?? 0,
+    jobs: jobs.length
   }
 
   return (
@@ -1314,219 +579,119 @@ export const ReviewPanel = memo(function ReviewPanel() {
           onExit={() => setMode('list')}
         />
       ) : (
-      <ScrollArea className="flex-1 min-h-0">
-        <div className="px-3 pb-4 space-y-2">
-          <SectionTitle
-            id="review-merges"
-            icon={<GitMerge className="h-3.5 w-3.5 text-muted-foreground" />}
-            title="Merge candidates"
-            count={candidates.length}
-          />
-          {candidates.length === 0 && (
-            <p className="text-[11px] text-muted-foreground">No candidates awaiting a decision.</p>
-          )}
-          {candidates.map((c) => (
-            <CandidateCard
-              key={c.id}
-              candidate={c}
-              busy={busy}
-              canEdit={canEdit}
-              sketchId={sketchId}
-              onDecide={decide}
-              onRetry={retryCandidate}
-              onExcluded={() => void load()}
-            />
-          ))}
-
-          <SectionTitle
-            icon={<Share2 className="h-3.5 w-3.5 text-muted-foreground" />}
-            title="Shared identifiers"
-            count={queue?.shared_identifiers?.length ?? 0}
-          />
-          {(queue?.shared_identifiers ?? []).map((item) => (
-            <SharedIdentifierCard
-              key={item.key}
-              item={item}
-              busy={busy}
-              canEdit={canEdit}
-              onDismiss={(i) => dismissSuggestion(i.key, 'shared_identifier')}
-              onDiscuss={discussSharedIdentifier}
-              onPromote={promoteHolder}
-            />
-          ))}
-          {queue && (queue.shared_identifiers?.length ?? 0) === 0 && (
-            <p className="text-[11px] text-muted-foreground">
-              No phones, emails, or usernames are shared between people.
-            </p>
-          )}
-
-          <SectionTitle
-            icon={<Link2 className="h-3.5 w-3.5 text-muted-foreground" />}
-            title="Relationship suggestions"
-            count={queue?.relationship_suggestions.length ?? 0}
-          />
-          {(queue?.relationship_suggestions ?? []).map((s) => (
-            <RelationshipSuggestionCard
-              key={s.key}
-              suggestion={s}
-              busy={busy}
-              canEdit={canEdit}
-              onAccept={acceptRelationship}
-              onDismiss={(sug) => dismissSuggestion(sug.key, 'relationship')}
-              onDiscuss={discussRelationship}
-            />
-          ))}
-          {queue && queue.relationship_suggestions.length === 0 && (
-            <p className="text-[11px] text-muted-foreground">
-              No co-residence suggestions. Shared phones and emails appear under Shared
-              identifiers — they never become direct edges.
-            </p>
-          )}
-
-          <SectionTitle
-            id="review-contradictions"
-            icon={<AlertTriangle className="h-3.5 w-3.5 text-muted-foreground" />}
-            title="Contradictions"
-            count={queue?.contradictions.length ?? 0}
-            action={
-              (queue?.contradictions.length ?? 0) > 0 ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-7 text-xs"
-                  disabled={!canEdit || reviewAllBusy}
-                  onClick={reviewAllContradictions}
-                >
-                  {reviewAllBusy ? (
-                    <Loader2 className="h-3 w-3 mr-1 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3 w-3 mr-1" />
-                  )}
-                  Review all (AI)
-                </Button>
-              ) : undefined
-            }
-          />
-          {(queue?.contradictions ?? []).map((c, i) => {
-            const key = contradictionKey(c) ?? `contradiction-${i}`
-            return (
-              <ContradictionCard
-                key={key}
-                contradiction={c}
-                reviewBusy={!!busyReviews[key]}
-                actionBusy={busy || !!busyContradictionActions[key]}
-                reviewAllBusy={reviewAllBusy}
-                canEdit={canEdit}
-                onAiReview={aiReviewContradiction}
-                onResolve={resolveContradiction}
-                onRunEnricher={runContradictionEnricher}
-              />
-            )
-          })}
-          {queue && queue.contradictions.length === 0 && (
-            <p className="text-[11px] text-muted-foreground">No contradictions detected.</p>
-          )}
-
-          {(queue?.flagged_nodes.length ?? 0) > 0 && (
-            <>
-              <SectionTitle
-                icon={<AlertTriangle className="h-3.5 w-3.5 text-muted-foreground" />}
-                title="Flagged nodes"
-                count={queue!.flagged_nodes.length}
-              />
-              {queue!.flagged_nodes.map((n, i) => (
-                <div key={i} className="rounded-lg border bg-card p-3 space-y-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="text-sm font-medium">{n.label}</p>
-                    <AgeBadge firstSeenAt={n.first_seen_at ?? null} />
-                  </div>
-                  {n.reason && (
-                    <p className="text-[11px] text-muted-foreground leading-relaxed">{n.reason}</p>
-                  )}
-                </div>
-              ))}
-            </>
-          )}
-
-          <SectionTitle
-            icon={<ListChecks className="h-3.5 w-3.5 text-muted-foreground" />}
-            title="Next steps"
-            count={queue?.next_steps.length ?? 0}
-          />
-          {(() => {
-            const steps = queue?.next_steps ?? []
-            const groups: { label: string; steps: NextStep[] }[] = []
-            for (const step of steps) {
-              const label =
-                step.phase_label ??
-                (step.phase === 1
-                  ? 'Phase 1 — Enrich primary target'
-                  : step.phase === 2
-                    ? 'Phase 2 — Next target'
-                    : step.phase === 3
-                      ? 'Phase 3 — Deepen linked entities'
-                      : 'Needs your decision')
-              const last = groups[groups.length - 1]
-              if (last && last.label === label) {
-                last.steps.push(step)
-              } else {
-                groups.push({ label, steps: [step] })
-              }
-            }
-            return groups.map((group) => (
-              <div key={group.label} className="space-y-2">
-                <div className="flex items-center gap-1.5 pt-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {group.label}
-                  </span>
-                  <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
-                    {group.steps.length}
-                  </Badge>
-                </div>
-                {group.steps.map((s) => {
-                  const i = steps.indexOf(s)
-                  return (
-                    <NextStepCard
-                      key={stepKey(s, i)}
-                      step={s}
-                      busy={busy || !!busySteps[stepKey(s, i)]}
-                      canEdit={canEdit}
-                      onLaunch={(step) => launchStep(step, i)}
-                      onPromote={(step, role) => promoteStep(step, i, role)}
-                      onRetryJob={retryJob}
-                      onOpenReview={scrollToSection}
-                    />
-                  )
-                })}
-              </div>
-            ))
-          })()}
-          {queue && queue.next_steps.length === 0 && (
-            <p className="text-[11px] text-muted-foreground">Nothing outstanding.</p>
-          )}
-
-          <SectionTitle
-            icon={<Play className="h-3.5 w-3.5 text-muted-foreground" />}
-            title="Enrichment jobs"
-            count={jobs.length}
-          />
-          {jobs.length === 0 && (
-            <p className="text-[11px] text-muted-foreground">No enrichment jobs recorded yet.</p>
-          )}
-          {jobs.map((j) => (
-            <JobRow
-              key={j.id}
-              job={j}
-              busy={busy}
-              busyPrerequisite={busyPrerequisites[j.id] ?? null}
-              canEdit={canEdit}
-              executedPairs={executedPairs}
-              onRetry={retryJob}
-              onRunPrerequisite={runPrerequisite}
-            />
-          ))}
-        </div>
-      </ScrollArea>
+        <>
+          <div className="flex flex-wrap items-center gap-1 px-3 py-1.5 border-b">
+            {REVIEW_TABS.map((t) => (
+              <Button
+                key={t.id}
+                size="sm"
+                variant={tab === t.id ? 'secondary' : 'ghost'}
+                className="h-6 text-[11px] px-1.5"
+                onClick={() => setTab(t.id)}
+              >
+                {t.label}
+                <Badge variant="outline" className="ml-1 text-[10px] px-1 py-0">
+                  {tabCounts[t.id]}
+                </Badge>
+              </Button>
+            ))}
+            <span className="ml-auto text-[10px] text-muted-foreground" title="Keyboard: j/k move, a accept, r reject/dismiss">
+              j/k · a/r
+            </span>
+          </div>
+          <ScrollArea className="flex-1 min-h-0">
+            <div className="px-3 pb-4 space-y-2">
+              {show('merges') && (
+                <MergeCandidatesSection
+                  candidates={candidates}
+                  busy={busy}
+                  canEdit={canEdit}
+                  sketchId={sketchId}
+                  focusedKey={focusedKey}
+                  onDecide={decide}
+                  onRetry={retryCandidate}
+                  onExcluded={() => void load()}
+                  onBatchDismissLowConfidence={batchDismissLowConfidence}
+                />
+              )}
+              {show('suggestions') && (
+                <SuggestionsSection
+                  sharedIdentifiers={queue?.shared_identifiers ?? []}
+                  relationshipSuggestions={queue?.relationship_suggestions ?? []}
+                  busy={busy}
+                  canEdit={canEdit}
+                  focusedKey={focusedKey}
+                  onDismissShared={(i) => dismissSuggestion(i.key, 'shared_identifier')}
+                  onDiscussShared={discussSharedIdentifier}
+                  onPromoteHolder={promoteHolder}
+                  onAcceptRelationship={acceptRelationship}
+                  onDismissRelationship={(s) => dismissSuggestion(s.key, 'relationship')}
+                  onDiscussRelationship={discussRelationship}
+                />
+              )}
+              {show('contradictions') && (
+                <ContradictionsSection
+                  contradictions={queue?.contradictions ?? []}
+                  busy={busy}
+                  busyReviews={busyReviews}
+                  busyContradictionActions={busyContradictionActions}
+                  reviewAllBusy={reviewAllBusy}
+                  canEdit={canEdit}
+                  focusedKey={focusedKey}
+                  onReviewAll={reviewAllContradictions}
+                  onAiReview={aiReviewContradiction}
+                  onResolve={resolveContradiction}
+                  onRunEnricher={runContradictionEnricher}
+                />
+              )}
+              {show('contradictions') && (queue?.flagged_nodes.length ?? 0) > 0 && (
+                <>
+                  <SectionTitle
+                    icon={<AlertTriangle className="h-3.5 w-3.5 text-muted-foreground" />}
+                    title="Flagged nodes"
+                    count={queue!.flagged_nodes.length}
+                  />
+                  {queue!.flagged_nodes.map((n, i) => (
+                    <div key={i} className="rounded-lg border bg-card p-3 space-y-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-medium">{n.label}</p>
+                        <AgeBadge firstSeenAt={n.first_seen_at ?? null} />
+                      </div>
+                      {n.reason && (
+                        <p className="text-[11px] text-muted-foreground leading-relaxed">
+                          {n.reason}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </>
+              )}
+              {show('steps') && (
+                <NextStepsSection
+                  steps={queue?.next_steps ?? []}
+                  busy={busy}
+                  busySteps={busySteps}
+                  canEdit={canEdit}
+                  onLaunch={launchStep}
+                  onPromote={promoteStep}
+                  onRetryJob={retryJob}
+                  onOpenReview={scrollToSection}
+                />
+              )}
+              {show('jobs') && (
+                <JobsSection
+                  jobs={jobs}
+                  busy={busy}
+                  busyPrerequisites={busyPrerequisites}
+                  canEdit={canEdit}
+                  executedPairs={executedPairs}
+                  onRetry={retryJob}
+                  onRunPrerequisite={runPrerequisite}
+                />
+              )}
+            </div>
+          </ScrollArea>
+        </>
       )}
     </div>
   )
