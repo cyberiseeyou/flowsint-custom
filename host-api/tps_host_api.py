@@ -1213,6 +1213,42 @@ def _handle_imll(body: Dict[str, Any], _token: Optional[str]) -> Dict[str, Any]:
     }
 
 
+def _handle_indiana_voter(body: Dict[str, Any], _token: Optional[str]) -> Dict[str, Any]:
+    """POST /trigger-indiana-voter: Indiana voter registration.
+
+    Seed-gated exact-match lookup (first + last + full DOB +
+    county of current registration) via scrapers/indiana_voter.py
+    in Mat's Chrome. The DOB is a form value only: it is never
+    logged, stored, or echoed in the response. Missing/partial
+    identifiers return a structured incomplete with a named
+    cause instead of a portal submission.
+    """
+    args = _person_args(body)
+    voter = _import_scraper("indiana_voter")
+    try:
+        result = voter.lookup_voter(
+            args["first"],
+            args["last"],
+            body.get("date_of_birth"),
+            body.get("county"),
+        )
+    except voter.IndianaVoterError as exc:
+        return {
+            "status": "incomplete",
+            "cause": exc.cause,
+            "error": exc.detail,
+            "record": {},
+            "address_parts": {},
+            "evidence_sha256": "",
+            "source": "indiana_voter_registration",
+        }
+    record = result.get("record") or {}
+    result["address_parts"] = voter.split_address(
+        str(record.get("residence_address") or "")
+    )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Scraper delegation handlers (validate first, then delegate)
 # ---------------------------------------------------------------------------
@@ -1925,6 +1961,7 @@ HANDLERS: Dict[str, Handler] = {
     "/trigger-mycase-case": _handle_mycase_case,
     "/trigger-mycase-docs": _handle_mycase_docs,
     "/trigger-imll": _handle_imll,
+    "/trigger-indiana-voter": _handle_indiana_voter,
     "/trigger-sherlock": _handle_sherlock,
     "/trigger-holehe": _handle_holehe,
     "/trigger-maigret": _handle_maigret,
@@ -1985,6 +2022,7 @@ _ERROR_SHAPES: Dict[str, Dict[str, Any]] = {
     "/trigger-mycase-case": {"docket_text": ""},
     "/trigger-mycase-docs": {"documents": []},
     "/trigger-imll": {"records": []},
+    "/trigger-indiana-voter": {"status": "incomplete", "record": {}},
     "/trigger-sherlock": {"found": [], "count": 0},
     "/trigger-holehe": {"registered": [], "count": 0},
     "/trigger-maigret": {"found": [], "count": 0},

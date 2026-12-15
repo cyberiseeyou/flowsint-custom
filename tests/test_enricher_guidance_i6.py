@@ -3,7 +3,7 @@
 Standalone (no DB/container): loads enricher_guidance and
 enricher_posture directly and asserts every curated entry carries
 non-trivial scenarios + limitations, the corrected postures, and
-the 116-entry catalog contract (n8n included with documented
+the 117-entry catalog contract (n8n included with documented
 launch exclusion; full DB-backed catalog test lives in
 flowsint-core tests/services/test_enricher_guidance.py).
 
@@ -56,8 +56,8 @@ POSTURES = posture_mod.POSTURES
 _PLACEHOLDERS = ("todo", "tbd", "placeholder", "lorem", "coming soon")
 
 
-def test_guidance_and_posture_cover_same_116_enrichers() -> None:
-    assert len(GUIDANCE) == 116
+def test_guidance_and_posture_cover_same_117_enrichers() -> None:
+    assert len(GUIDANCE) == 117
     assert set(GUIDANCE) == set(POSTURES)
     assert "n8n_connector" in GUIDANCE
 

@@ -80,6 +80,7 @@ POSTURES: Dict[str, Tuple[str, str]] = {
     "individual_to_ftn": (POSTURE_PASSIVE, "People-search aggregator query (FamilyTreeNow)."),
     "individual_to_idcrawl": (POSTURE_PASSIVE, "People-search aggregator query (IDCrawl)."),
     "individual_to_imll": (POSTURE_PASSIVE, "Public marriage-license record search."),
+    "individual_to_indiana_voter": (POSTURE_PASSIVE, "Official Indiana voter-registration exact-match lookup (seed-gated on full DOB + county)."),
     "individual_to_judyrecords": (POSTURE_PASSIVE, "Court-record aggregator query (Judy Records)."),
     "individual_to_legacy": (POSTURE_PASSIVE, "Obituary aggregator query (Legacy.com)."),
     "individual_to_mycase": (POSTURE_PASSIVE, "Public court-portal search (MyCase)."),

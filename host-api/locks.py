@@ -45,6 +45,7 @@ ENDPOINT_LOCKS: Dict[str, str] = {
     "/trigger-mycase-case": "chrome_cdp",
     "/trigger-mycase-docs": "chrome_cdp",
     "/trigger-imll": "chrome_cdp",
+    "/trigger-indiana-voter": "chrome_cdp",
     "/trigger-findagrave": "chrome_cdp",
     "/trigger-phone-variants": "chrome_cdp",
     "/trigger-behindtheemail": "chrome_cdp",

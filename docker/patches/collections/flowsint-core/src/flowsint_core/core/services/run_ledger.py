@@ -91,6 +91,7 @@ NAME_SEARCHING_ENRICHERS = frozenset({
     # Court / marriage / memorial name search.
     "individual_to_mycase",
     "individual_to_imll",
+    "individual_to_indiana_voter",
     "individual_to_judyrecords",
     "individual_to_findagrave",
     "individual_to_legacy",
