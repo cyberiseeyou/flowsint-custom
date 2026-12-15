@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.graph import create_graph_service
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services.lineage_service import normalize_graph
 from flowsint_core.core.services.report_export import (
@@ -20,7 +20,7 @@ from flowsint_core.core.services.report_export import (
     to_stix_bundle,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -38,6 +38,9 @@ def export_report(
     format: str = Query("html", pattern="^(graphml|stix|html|pdf)$"),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Export a sketch graph as GraphML, STIX 2.1, HTML, or PDF."""
     try:

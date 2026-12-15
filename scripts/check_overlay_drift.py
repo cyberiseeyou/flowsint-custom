@@ -68,6 +68,15 @@ KNOWN_DRIFT: dict[str, str] = {
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/search_service.py": "stale mirror; canonical service is much newer (backend track)",
     "docker/patches/collections/flowsint-enrichers/src/flowsint_enrichers/email/email_to_emailrep.py": "stale mirror",
     "docker/patches/collections/flowsint-enrichers/tests/test_flm_retirement.py": "stale mirror",
+    # RBAC route-migration slice changed these canonical
+    # routes after the baseline; mirrors stale, deprecated.
+    "docker/patches/collections/flowsint-api/app/api/routes/activity.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    "docker/patches/collections/flowsint-api/app/api/routes/commands.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    "docker/patches/collections/flowsint-api/app/api/routes/exclusions.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    "docker/patches/collections/flowsint-api/app/api/routes/lineage.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    "docker/patches/collections/flowsint-api/app/api/routes/obsidian_export.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    "docker/patches/collections/flowsint-api/app/api/routes/provenance.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
+    "docker/patches/collections/flowsint-api/app/api/routes/undo.py": "stale mirror; canonical route gained require_sketch_access (RBAC migration slice)",
     # Mirror files with no canonical counterpart: stale upstream
     # to_* enricher shadows, already listed for deletion in
     # docker/patches/collections-deletions.txt.

@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from flowsint_core.core.graph import create_graph_service
-from flowsint_core.core.models import Profile
+from flowsint_core.core.models import Profile, Sketch
 from flowsint_core.core.postgre_db import get_db
 from flowsint_core.core.services.lineage_service import normalize_graph
 from flowsint_core.core.services.pathfinding import (
@@ -20,7 +20,7 @@ from flowsint_core.core.services.pathfinding import (
     shared_neighbors,
 )
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_sketch_access
 
 router = APIRouter()
 
@@ -44,6 +44,9 @@ def find_paths(
     max_hops: int = Query(6, ge=1, le=10),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """K shortest simple paths between two nodes in a sketch."""
     try:
@@ -73,6 +76,9 @@ def find_shared_neighbors(
     b: str = Query(..., min_length=1),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
+    _sketch_access: Sketch = Depends(
+        require_sketch_access(("read",))
+    ),
 ):
     """Nodes adjacent to both given nodes (common connections)."""
     try:
