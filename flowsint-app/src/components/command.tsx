@@ -60,6 +60,7 @@ import { enricherService } from '@/api/enricher-service'
 import { collectionService } from '@/api/collection-service'
 import { investigationRecordsService } from '@/api/investigation-records-service'
 import { sketchCommandsService } from '@/api/sketch-commands-service'
+import { summarizeResolveAll } from '@/api/resolve-all-summary'
 import { obsidianExportService } from '@/api/obsidian-export-service'
 import { searchService } from '@/api/search-service'
 import { openGlobalSearch } from '@/components/global-search'
@@ -505,15 +506,12 @@ export function Command() {
     try {
       const result = await sketchCommandsService.resolveAllMerges(sketchCtx.sketchId)
       openActivity()
-      toast.success(
-        `Checked ${result.individuals_checked} of ${result.individuals_total} people: ` +
-          `${result.candidates_created} new merge candidate(s), ` +
-          `${result.candidates_existing} already open` +
-          (result.errors.length > 0 ? `, ${result.errors.length} error(s)` : '') +
-          (result.stopped ? ' (stopped early)' : '') +
-          '. Approve candidates in the Review tab.',
-        { id: toastId }
-      )
+      const summary = summarizeResolveAll(result)
+      if (summary.hasErrors) {
+        toast.error(summary.text, { id: toastId })
+      } else {
+        toast.success(summary.text, { id: toastId })
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Duplicate check failed.', {
         id: toastId

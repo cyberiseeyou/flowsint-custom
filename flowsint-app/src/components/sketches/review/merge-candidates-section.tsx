@@ -7,6 +7,7 @@ import { AgeBadge } from './triage-mode'
 import { SectionTitle, identifierText } from './review-shared'
 import { LOW_CONFIDENCE_THRESHOLD, lowConfidenceCandidates } from './review-keyboard'
 import type { MergeCandidate } from '@/api/investigation-records-service'
+import { executionWarnings } from './merge-candidate-warnings'
 
 /** Merge candidates section: approve/reject/retry + batch dismiss. */
 
@@ -29,6 +30,7 @@ export const CandidateCard = memo(
     onExcluded: () => void
   }) => {
     const failed = candidate.status === 'failed' || candidate.status === 'partial_failure'
+    const warnings = executionWarnings(candidate)
     return (
       <div className="rounded-lg border bg-card p-3 space-y-2">
         <div className="flex items-start justify-between gap-2">
@@ -63,6 +65,15 @@ export const CandidateCard = memo(
           <p className="text-[11px] text-destructive">
             Execution {candidate.status.replace('_', ' ')} — retry re-runs the merge.
           </p>
+        )}
+        {warnings.length > 0 && (
+          <ul className="list-disc pl-4 space-y-0.5">
+            {warnings.map((warning, index) => (
+              <li key={index} className="text-[11px] text-destructive leading-relaxed">
+                {warning}
+              </li>
+            ))}
+          </ul>
         )}
         {canEdit && candidate.status === 'proposed' && (
           <div className="flex gap-2 pt-1">

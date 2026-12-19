@@ -96,6 +96,9 @@ KNOWN_DRIFT: dict[str, str] = {
     "docker/patches/collections/flowsint-app/src/components/sketches/graph/utils/types.ts": "stale mirror; canonical newer (frontend review track)",
     "docker/patches/collections/flowsint-app/src/components/sketches/review/review-panel.tsx": "stale mirror; canonical newer (frontend review track)",
     "docker/patches/collections/flowsint-app/src/env.d.ts": "stale mirror; canonical newer (frontend review track)",
+    # Merge-fix track (2026-12-19) changed this canonical file;
+    # mirror stale, deprecated (docs/overlay.md).
+    "docker/patches/collections/flowsint-app/src/components/command.tsx": "stale mirror; canonical resolve-all toast surfaces per-node errors (merge-fix track)",
     "docker/patches/collections/flowsint-app/src/stores/graph-store.ts": "stale mirror; canonical newer (frontend review track)",
     # Mirror files with no canonical counterpart: stale upstream
     # to_* enricher shadows, already listed for deletion in
