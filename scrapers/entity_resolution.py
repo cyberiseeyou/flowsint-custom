@@ -1344,6 +1344,25 @@ def _score_pair_verdict(
     # James B) stay name_agree-only.
     if name_agree and _middles_compatible(ma, mb):
         same_name = True
+    # Token-order permutation: "Rick Lee Stevens" vs the
+    # roll-form "Stevens Rick Lee" — identical token multiset,
+    # different order. Positional first/last comparison misses
+    # it entirely. Permutation alone is NOT identity (a
+    # relative can carry the same tokens in another role), so
+    # it counts as name agreement only with an independent
+    # corroborator below; without one the pair stays distinct.
+    # Nickname-canonical tokens: normalize_name expands only
+    # the leading nickname ("Rick Lee Stevens" -> "richard
+    # lee stevens" vs roll-form "stevens rick lee"), so expand
+    # every token before comparing multisets.
+    tokens_a = [NICKNAMES.get(t, t) for t in name_a.split()]
+    tokens_b = [NICKNAMES.get(t, t) for t in name_b.split()]
+    token_permutation = bool(
+        name_a and name_b and name_a != name_b
+        and len(tokens_a) >= 2
+        and sorted(tokens_a) == sorted(tokens_b)
+        and sum(1 for t in tokens_a if len(t) > 1) >= 2
+    )
     age_birth_ok, age_birth_evidence = _age_birth_consistent(
         props_a, props_b
     )
@@ -1418,7 +1437,7 @@ def _score_pair_verdict(
             matched += ["full_name", "marriage_license"]
             return {"verdict": "review", "confidence": 0.6, "reasons": reasons,
                     "matched_fields": sorted(set(matched))}
-        if (same_name or name_agree) and (
+        if (same_name or name_agree or token_permutation) and (
             shared_phones or shared_emails
             or partial_tier in ("strong", "weak")
         ):
@@ -1484,6 +1503,50 @@ def _score_pair_verdict(
         matched += ["full_name", "birth_date"]
         matched += ["phone"] if shared_phones else ["email"]
         return {"verdict": "merge", "confidence": 0.9, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+
+    if token_permutation and (
+        same_birth or shared_phones or shared_emails or age_birth_ok
+    ):
+        corroborator = (
+            f"same birth month/year ({birth_a})" if same_birth
+            else f"shared phone {sorted(shared_phones)[0]}"
+            if shared_phones
+            else f"shared email {sorted(shared_emails)[0]}"
+            if shared_emails
+            else age_birth_evidence
+        )
+        reasons.append(
+            f"name tokens permuted ({name_a} vs {name_b}) and "
+            f"corroborated by {corroborator}"
+        )
+        matched += ["full_name"]
+        if same_birth or age_birth_ok:
+            matched += ["birth_date"]
+        if shared_phones:
+            matched += ["phone"]
+        elif shared_emails:
+            matched += ["email"]
+        return {"verdict": "merge", "confidence": 0.9, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if token_permutation and partial_tier == "strong":
+        reasons.append(
+            f"name tokens permuted ({name_a} vs {name_b}) and "
+            "masked identifiers corroborate: "
+            + "; ".join(partial["evidence"])
+        )
+        matched += ["full_name", "partial_identifier"]
+        return {"verdict": "merge", "confidence": 0.86, "reasons": reasons,
+                "matched_fields": sorted(set(matched))}
+    if token_permutation and same_age and (shared_addrs or same_city):
+        reasons.append(
+            f"name tokens permuted ({name_a} vs {name_b}), same "
+            f"age ({age_a}) and shared "
+            + ("address" if shared_addrs else f"city ({city_a})")
+        )
+        matched += ["full_name", "age"]
+        matched += ["address"] if shared_addrs else ["city"]
+        return {"verdict": "review", "confidence": 0.72, "reasons": reasons,
                 "matched_fields": sorted(set(matched))}
 
     # --- STRONG via masked identifiers: a partial that is consistent
@@ -1646,7 +1709,14 @@ def _score_pair_verdict(
                 "matched_fields": sorted(set(matched))}
 
     # --- WEAK: distinct ---
-    if same_name:
+    if token_permutation:
+        reasons.append(
+            f"name tokens permuted ({name_a} vs {name_b}) but no "
+            "independent corroborator (birth, age+address/city, "
+            "phone, email, masked identifier) — permutation "
+            "alone is not identity"
+        )
+    elif same_name:
         reasons.append(f"same name ({name_a}) but no shared identifier (DOB, phone, email, address)")
     elif nickname_variant:
         reasons.append(f"nickname variant ({name_a} vs {name_b}) but no shared identifier")
@@ -2460,6 +2530,32 @@ def _pick_canonical(
     score_a = _identifying_score(a)
     score_b = _identifying_score(b)
     if score_b > score_a:
+        return b_id, a_id, b, a
+    if score_a > score_b:
+        return a_id, b_id, a, b
+    # Tie-break toward the seed / primary / older node: a
+    # fresh enricher stub must never win canonical on a tie
+    # merely by being listed first (parcel stub 9-9 tie,
+    # 2026-12-19). Mirrors core pick_canonical_node.
+    def _tiebreak(props: Dict[str, Any]) -> Tuple[int, int, float]:
+        sources = props.get("sources") or []
+        if isinstance(sources, str):
+            sources = [sources]
+        seeded = 1 if (
+            "investigator_seed" in [str(v) for v in sources]
+            or props.get("source") == "investigator_seed"
+            or props.get("seed_anchors")
+        ) else 0
+        primary = 1 if (
+            str(props.get("investigation_role") or "")
+            == "primary_subject"
+        ) else 0
+        created = _parse_collected_at(
+            props.get("created_at") or props.get("collected_at")
+        )
+        return (seeded, primary, -created if created else 0.0)
+
+    if _tiebreak(b) > _tiebreak(a):
         return b_id, a_id, b, a
     return a_id, b_id, a, b
 
