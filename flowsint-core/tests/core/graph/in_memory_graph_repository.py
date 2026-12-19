@@ -32,32 +32,138 @@ class InMemoryGraphRepository:
     # Core node operations
     # -------------------------------------------------------------------------
 
+    _PROTECTED_KEYS = (
+        "deleted_at", "merged_into",
+        "nodeProperties.deleted_at", "nodeProperties.merged_into",
+    )
+
     def create_node(self, node_obj: Dict[str, Any], sketch_id: str) -> Optional[str]:
-        """Create or update a single node. Returns element ID."""
+        """Create or update a single node. Returns element ID.
+
+        Mirrors the Neo4j repository: a MERGE landing on a
+        soft-deleted node applies nothing (deleted stays
+        deleted, merged_into preserved), lifecycle markers
+        never ride an upsert, and the durable uuid coalesces
+        (existing wins).
+        """
         node_label = node_obj.get("nodeLabel")
         node_type = node_obj.get("nodeType")
+        props = {
+            k: v for k, v in dict(node_obj).items()
+            if k not in self._PROTECTED_KEYS
+        }
+        incoming_uuid = props.pop("uuid", None) or props.get(
+            "nodeProperties.uuid"
+        )
+        props.pop("nodeProperties.uuid", None)
 
         # Check if node already exists (MERGE behavior)
         for element_id, data in self._nodes.items():
             if (
                 data.get("nodeLabel") == node_label
                 and data.get("sketch_id") == sketch_id
+                and (not node_type or data.get("nodeType") == node_type)
             ):
-                # Update existing node
-                self._nodes[element_id].update(node_obj)
-                self._nodes[element_id]["deleted_at"] = None
+                if data.get("deleted_at") is not None:
+                    return element_id
+                existing_uuid = data.get("uuid") or data.get(
+                    "nodeProperties.uuid"
+                )
+                data.update(props)
+                data["uuid"] = existing_uuid or incoming_uuid or str(uuid4())
+                data["nodeProperties.uuid"] = data["uuid"]
                 return element_id
 
         # Create new node
         element_id = self._generate_element_id("node")
+        node_uuid = incoming_uuid or str(uuid4())
         self._nodes[element_id] = {
-            **node_obj,
+            **props,
+            "uuid": node_uuid,
+            "nodeProperties.uuid": node_uuid,
             "sketch_id": sketch_id,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "deleted_at": None,
             "_labels": [node_type] if node_type else ["Node"],
         }
         return element_id
+
+    def _flat_with_id(self, element_id, data):
+        out = dict(data)
+        out["_element_id"] = element_id
+        return out
+
+    def get_node_by_type_label(self, node_type, node_label, sketch_id,
+                               include_deleted=False):
+        """Flat props by MERGE identity (live first)."""
+        matches = [
+            (eid, d) for eid, d in self._nodes.items()
+            if d.get("nodeLabel") == node_label
+            and d.get("sketch_id") == sketch_id
+            and (not node_type or d.get("nodeType") == node_type)
+            and (include_deleted or d.get("deleted_at") is None)
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[1].get("deleted_at") is not None)
+        return self._flat_with_id(*matches[0])
+
+    def get_node_by_uuid(self, node_uuid, sketch_id,
+                         include_deleted=False):
+        """Flat props by durable uuid (live first)."""
+        matches = [
+            (eid, d) for eid, d in self._nodes.items()
+            if d.get("sketch_id") == sketch_id
+            and str(node_uuid) in (
+                str(d.get("uuid") or ""),
+                str(d.get("nodeProperties.uuid") or ""),
+            )
+            and (include_deleted or d.get("deleted_at") is None)
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[1].get("deleted_at") is not None)
+        return self._flat_with_id(*matches[0])
+
+    def get_node_by_element_id(self, element_id, sketch_id,
+                               include_deleted=False):
+        """Flat props by element id."""
+        data = self._nodes.get(element_id)
+        if not data or data.get("sketch_id") != sketch_id:
+            return None
+        if not include_deleted and data.get("deleted_at") is not None:
+            return None
+        return self._flat_with_id(element_id, data)
+
+    def find_canonical_for_merged(self, sketch_id, duplicate_uuid=None,
+                                  duplicate_label=None):
+        """Live canonical claiming a merged duplicate/alias."""
+        import json as _json
+
+        label_fragment = (
+            _json.dumps({"label": duplicate_label})[1:-1]
+            if duplicate_label else None
+        )
+        for eid, data in self._nodes.items():
+            if data.get("sketch_id") != sketch_id:
+                continue
+            if data.get("deleted_at") is not None:
+                continue
+            merged_from = str(
+                data.get("nodeProperties.merged_from") or ""
+            )
+            if duplicate_uuid and str(duplicate_uuid) in merged_from:
+                return self._flat_with_id(eid, data)
+            if label_fragment and label_fragment in merged_from:
+                return self._flat_with_id(eid, data)
+            if duplicate_label:
+                aliases = data.get("nodeProperties.aliases") or []
+                if any(
+                    str(a).lower() == str(duplicate_label).lower()
+                    for a in aliases
+                ):
+                    return self._flat_with_id(eid, data)
+        return None
 
     def update_node(
         self, element_id: str, updates: Dict[str, Any], sketch_id: str
@@ -91,6 +197,29 @@ class InMemoryGraphRepository:
                     self._nodes[node_id]["deleted_at"] = deleted_at
                     deleted += 1
         return deleted
+
+    def restore_nodes(self, node_ids, sketch_id):
+        """Undo soft delete; clear merged markers (mirror)."""
+        restored = 0
+        for node_id in node_ids:
+            data = self._nodes.get(node_id)
+            if data and data.get("sketch_id") == sketch_id:
+                data["deleted_at"] = None
+                data.pop("merged_into", None)
+                data.pop("nodeProperties.merged_into", None)
+                data.pop("nodeProperties.status", None)
+                restored += 1
+        return restored
+
+    def restore_relationships(self, relationship_ids, sketch_id):
+        """Undo soft delete on relationships (mirror)."""
+        restored = 0
+        for rel_id in relationship_ids:
+            data = self._edges.get(rel_id)
+            if data and data.get("sketch_id") == sketch_id:
+                data["deleted_at"] = None
+                restored += 1
+        return restored
 
     def delete_all_sketch_nodes(self, sketch_id: str) -> int:
         """Soft delete all nodes for a sketch. Returns count soft-deleted."""
@@ -163,9 +292,23 @@ class InMemoryGraphRepository:
                 target_id = eid
 
         if source_id and target_id:
+            for edge in self._edges.values():
+                if (
+                    edge.get("source") == source_id
+                    and edge.get("target") == target_id
+                    and edge.get("type") == rel_label
+                    and edge.get("sketch_id") == sketch_id
+                ):
+                    if edge.get("deleted_at") is not None:
+                        return
+                    edge.update({
+                        k: v for k, v in rel_obj.items()
+                        if k != "deleted_at"
+                    })
+                    return
             element_id = self._generate_element_id("rel")
             self._edges[element_id] = {
-                **rel_obj,
+                **{k: v for k, v in rel_obj.items() if k != "deleted_at"},
                 "source": source_id,
                 "target": target_id,
                 "type": rel_label,

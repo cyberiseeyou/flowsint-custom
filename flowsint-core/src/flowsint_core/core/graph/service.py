@@ -5,8 +5,11 @@ This module provides a service layer for graph operations,
 integrating repository and logging functionality.
 """
 
+import logging
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Protocol
+
+logger = logging.getLogger(__name__)
 
 from flowsint_types import FlowsintType
 from pydantic import BaseModel
@@ -130,6 +133,376 @@ class GraphService:
     )
     _SEED_IDENTITY_PREFIXES = ("current_address",)
 
+
+
+    # --- Identity write guard (stub / resurrection / role) ---
+    #
+    # Enricher fan-out writes people by name copy: the subject
+    # object an enricher re-emits carries a full_name form that
+    # may differ from the stored nodeLabel, relatives arrive as
+    # fresh Individuals with a restricted role, and merged
+    # duplicates keep their old label. Label-keyed MERGE then
+    # forked a subject stub, resurrected merged duplicates,
+    # downgraded family members, and flipped relatives to
+    # primary_subject (Scott Stevens sketch, 2026-12-19).
+    # Every node write resolves identity here first:
+    #
+    # * by durable uuid when the write carries one (subject
+    #   resolution is by uuid, never by name copy);
+    # * else by (type, label), including soft-deleted nodes;
+    # * a write addressed to a merged duplicate redirects to
+    #   the canonical survivor (merged_into stamp, else the
+    #   survivor's merged_from record, else an alias label);
+    # * a soft-deleted node with no survivor stays deleted —
+    #   enricher writes skip, investigator creates are refused
+    #   with a restore/merge redirect;
+    # * roles never downgrade and enrichment_allowed never
+    #   flips true->false on a write; enricher writes never
+    #   create or flip primary_subject (explicit designation
+    #   goes through create_primary_subject /
+    #   set_investigation_role, not fan-out);
+    # * provenance sources union instead of narrowing.
+
+    _ROLE_RANK = {
+        "primary_subject": 50,
+        "family_member": 40,
+        "candidate_subject": 20,
+        "related_person": 10,
+        "associate": 10,
+        "case_party": 10,
+        "organization_contact": 10,
+    }
+    _PROTECTED_WRITE_KEYS = (
+        "deleted_at", "merged_into",
+        "nodeProperties.deleted_at", "nodeProperties.merged_into",
+    )
+
+    @staticmethod
+    def _flat_prop(props: Dict[str, Any], name: str) -> Any:
+        """Prop by bare or nodeProperties.-prefixed flat key."""
+        if f"nodeProperties.{name}" in props:
+            return props[f"nodeProperties.{name}"]
+        return props.get(name)
+
+    def _repo_lookup(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Repository identity lookup, tolerant of older repos."""
+        lookup = getattr(self._repository, method, None)
+        if lookup is None:
+            return None
+        try:
+            result = lookup(*args, **kwargs)
+            return result if isinstance(result, dict) else None
+        except TypeError:
+            kwargs.pop("include_deleted", None)
+            try:
+                result = lookup(*args, **kwargs)
+                return result if isinstance(result, dict) else None
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    def _canonical_for_deleted(
+        self, existing: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Canonical survivor of a soft-deleted merged duplicate."""
+        current = existing
+        for _hop in range(5):
+            merged_into = self._flat_prop(current, "merged_into")
+            canonical = None
+            if merged_into:
+                canonical = self._repo_lookup(
+                    "get_node_by_uuid", str(merged_into),
+                    self._sketch_id, include_deleted=True,
+                )
+            if canonical is None:
+                dup_uuid = current.get("uuid") or self._flat_prop(
+                    current, "uuid"
+                )
+                if dup_uuid:
+                    canonical = self._repo_lookup(
+                        "find_canonical_for_merged", self._sketch_id,
+                        duplicate_uuid=str(dup_uuid),
+                    )
+            if not canonical:
+                return None
+            if not canonical.get("deleted_at"):
+                return canonical
+            current = canonical
+        return None
+
+    def _protect_role_and_sources(
+        self,
+        neo4j_dict: Dict[str, Any],
+        existing: Dict[str, Any],
+        *,
+        enricher_path: bool,
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Never downgrade role/enrichment; union provenance."""
+        existing_role = str(
+            self._flat_prop(existing, "investigation_role") or ""
+        ).strip().lower()
+        incoming_role = str(
+            neo4j_dict.get("nodeProperties.investigation_role") or ""
+        ).strip().lower()
+        if existing_role and self._is_person_dict(neo4j_dict):
+            keep_role: Optional[str] = None
+            if (
+                enricher_path
+                and incoming_role == "primary_subject"
+                and existing_role != "primary_subject"
+            ):
+                # Fan-out never flips a relative to primary.
+                keep_role = existing_role
+            elif self._ROLE_RANK.get(existing_role, 0) > (
+                self._ROLE_RANK.get(incoming_role, 0)
+            ):
+                keep_role = existing_role
+            if keep_role:
+                neo4j_dict["nodeProperties.investigation_role"] = (
+                    keep_role
+                )
+                if entity is not None and hasattr(
+                    entity, "investigation_role"
+                ):
+                    try:
+                        entity.investigation_role = keep_role
+                    except Exception:
+                        pass
+        existing_allowed = self._flat_prop(
+            existing, "enrichment_allowed"
+        )
+        incoming_allowed = neo4j_dict.get(
+            "nodeProperties.enrichment_allowed"
+        )
+        if existing_allowed in (True, "true", "True", 1) and (
+            incoming_allowed in (False, "false", "False", 0)
+        ):
+            neo4j_dict["nodeProperties.enrichment_allowed"] = True
+            if entity is not None and hasattr(
+                entity, "enrichment_allowed"
+            ):
+                try:
+                    entity.enrichment_allowed = True
+                except Exception:
+                    pass
+        # Provenance union: a parcel write must not narrow a
+        # family member's sources to the parcel source alone.
+        def _sources(props: Dict[str, Any]) -> List[str]:
+            out: List[str] = []
+            raw = self._flat_prop(props, "sources")
+            if isinstance(raw, (list, tuple)):
+                out.extend(str(v) for v in raw if v)
+            single = self._flat_prop(props, "source")
+            if single:
+                out.append(str(single))
+            return out
+
+        merged_sources = sorted(
+            set(_sources(existing)) | set(_sources(neo4j_dict))
+        )
+        if merged_sources:
+            neo4j_dict["nodeProperties.sources"] = merged_sources
+            if entity is not None and hasattr(entity, "sources"):
+                try:
+                    entity.sources = merged_sources
+                except Exception:
+                    pass
+
+    def _apply_existing_identity(
+        self,
+        neo4j_dict: Dict[str, Any],
+        existing: Dict[str, Any],
+        *,
+        enricher_path: bool,
+        entity: Optional[Any] = None,
+    ) -> None:
+        """Address a write at the stored node it resolved to."""
+        label = existing.get("nodeLabel")
+        if label:
+            neo4j_dict["nodeLabel"] = label
+            if entity is not None:
+                try:
+                    entity.nodeLabel = label
+                except Exception:
+                    pass
+        node_uuid = existing.get("uuid") or self._flat_prop(
+            existing, "uuid"
+        )
+        if node_uuid:
+            neo4j_dict["uuid"] = str(node_uuid)
+            if entity is not None:
+                try:
+                    entity.uuid = str(node_uuid)
+                except Exception:
+                    pass
+        self._protect_role_and_sources(
+            neo4j_dict, existing,
+            enricher_path=enricher_path, entity=entity,
+        )
+
+    def _resolve_write_target(
+        self,
+        neo4j_dict: Dict[str, Any],
+        *,
+        enricher_path: bool,
+        entity: Optional[Any] = None,
+    ) -> bool:
+        """Resolve a node write's identity before it lands.
+
+        Returns:
+            True to proceed with the (possibly redirected)
+            write, False to skip it because the addressed node
+            is soft-deleted with no canonical survivor
+            (enricher path).
+
+        Raises:
+            ValidationError: Investigator-path creation
+                addressed to a soft-deleted node.
+        """
+        for key in self._PROTECTED_WRITE_KEYS:
+            neo4j_dict.pop(key, None)
+        node_type = neo4j_dict.get("nodeType")
+        node_label = neo4j_dict.get("nodeLabel")
+        incoming_uuid = neo4j_dict.get("uuid") or neo4j_dict.get(
+            "nodeProperties.uuid"
+        )
+        existing: Optional[Dict[str, Any]] = None
+        if incoming_uuid:
+            existing = self._repo_lookup(
+                "get_node_by_uuid", str(incoming_uuid),
+                self._sketch_id, include_deleted=True,
+            )
+        if existing is None and node_type and node_label:
+            existing = self._repo_lookup(
+                "get_node_by_type_label", node_type, node_label,
+                self._sketch_id, include_deleted=True,
+            )
+        if existing is None:
+            # Fan-out relative under a merged duplicate's label
+            # or a canonical alias, with no node at that label:
+            # the canonical person already exists; write there
+            # instead of forking a duplicate relative.
+            if node_label and self._is_person_dict(neo4j_dict):
+                canonical = self._repo_lookup(
+                    "find_canonical_for_merged", self._sketch_id,
+                    duplicate_label=str(node_label),
+                )
+                if canonical:
+                    self._apply_existing_identity(
+                        neo4j_dict, canonical,
+                        enricher_path=enricher_path, entity=entity,
+                    )
+                    return True
+            if enricher_path and self._is_person_dict(neo4j_dict):
+                incoming_role = str(
+                    neo4j_dict.get(
+                        "nodeProperties.investigation_role"
+                    ) or ""
+                ).strip().lower()
+                if incoming_role == "primary_subject":
+                    # Enrichers never create a primary subject;
+                    # designation is explicit. A subject write
+                    # that resolved to no stored node is a
+                    # name-copy stub until reviewed.
+                    neo4j_dict[
+                        "nodeProperties.investigation_role"
+                    ] = "candidate_subject"
+                    neo4j_dict[
+                        "nodeProperties.enrichment_allowed"
+                    ] = False
+                    neo4j_dict["nodeProperties.needs_review"] = True
+                    neo4j_dict["nodeProperties.review_reason"] = (
+                        "enricher write marked a new node "
+                        "primary_subject without resolving to a "
+                        "stored subject; downgraded to candidate "
+                        "pending investigator designation"
+                    )
+                    if entity is not None:
+                        for attr, value in (
+                            ("investigation_role", "candidate_subject"),
+                            ("enrichment_allowed", False),
+                        ):
+                            if hasattr(entity, attr):
+                                try:
+                                    setattr(entity, attr, value)
+                                except Exception:
+                                    pass
+            return True
+        if not existing.get("deleted_at"):
+            self._apply_existing_identity(
+                neo4j_dict, existing,
+                enricher_path=enricher_path, entity=entity,
+            )
+            return True
+        canonical = self._canonical_for_deleted(existing)
+        if canonical:
+            logger.info(
+                "graph write redirected from merged duplicate "
+                "%s (%s) to canonical %s (%s) in sketch %s",
+                existing.get("nodeLabel"),
+                existing.get("uuid"),
+                canonical.get("nodeLabel"),
+                canonical.get("uuid"),
+                self._sketch_id,
+            )
+            self._apply_existing_identity(
+                neo4j_dict, canonical,
+                enricher_path=enricher_path, entity=entity,
+            )
+            return True
+        if enricher_path:
+            logger.info(
+                "graph write skipped: %s (%s) is soft-deleted "
+                "with no canonical survivor in sketch %s; "
+                "deleted stays deleted",
+                existing.get("nodeLabel"),
+                existing.get("uuid"),
+                self._sketch_id,
+            )
+            return False
+        from flowsint_core.core.services.exceptions import (
+            ValidationError,
+        )
+
+        raise ValidationError(
+            f"Node '{existing.get('nodeLabel')}' was deleted "
+            "in this sketch and has no merged survivor. "
+            "Restore it (undo) or merge into the surviving "
+            "node instead of recreating it by name."
+        )
+
+    def _resolve_endpoint_label(
+        self, obj: Any, node_type: str, node_label: str
+    ) -> Optional[str]:
+        """Stored label a relationship endpoint should address.
+
+        Redirects merged-duplicate endpoints to the canonical
+        survivor's label; returns None when the endpoint is
+        soft-deleted with no survivor (edge is skipped, the
+        deleted node regains no edges).
+        """
+        obj_uuid = getattr(obj, "uuid", None)
+        existing: Optional[Dict[str, Any]] = None
+        if obj_uuid:
+            existing = self._repo_lookup(
+                "get_node_by_uuid", str(obj_uuid),
+                self._sketch_id, include_deleted=True,
+            )
+        if existing is None and node_type and node_label:
+            existing = self._repo_lookup(
+                "get_node_by_type_label", node_type, node_label,
+                self._sketch_id, include_deleted=True,
+            )
+        if existing is None:
+            return node_label
+        if not existing.get("deleted_at"):
+            return str(existing.get("nodeLabel") or node_label)
+        canonical = self._canonical_for_deleted(existing)
+        if canonical:
+            return str(canonical.get("nodeLabel") or node_label)
+        return None
 
     def _normalize_person_names(
         self,
@@ -930,6 +1303,14 @@ class GraphService:
         neo4j_node_dict: GraphDict = GraphSerializer.graph_node_to_neo4j_dict(node_obj)
         self._normalize_person_names(neo4j_node_dict)
         self._ensure_document_content(neo4j_node_dict)
+        # Identity guard: uuid/label resolution, merged-
+        # duplicate redirect, deleted-stays-deleted, role
+        # protection. Runs before the variant guard so a
+        # redirected write is an update, not a creation.
+        if not self._resolve_write_target(
+            neo4j_node_dict, enricher_path=False
+        ):
+            return None
         # Track K2: investigator-path creation of a variant
         # duplicate is refused with a redirect.
         self._guard_variant_duplicate(neo4j_node_dict, enricher_path=False)
@@ -973,6 +1354,14 @@ class GraphService:
         )
         self._normalize_person_names(neo4j_node_dict, entity=node_obj)
         self._ensure_document_content(neo4j_node_dict)
+        # Identity guard (see _resolve_write_target): subject
+        # writes attach to the stored subject by uuid/label,
+        # merged duplicates redirect to the survivor, deleted
+        # nodes stay deleted, roles never downgrade/flip.
+        if not self._resolve_write_target(
+            neo4j_node_dict, enricher_path=True, entity=node_obj
+        ):
+            return None
         # Track K2: enricher writes stamp suspected variant
         # duplicates for review instead of failing the job.
         self._guard_variant_duplicate(neo4j_node_dict, enricher_path=True)
@@ -1011,7 +1400,22 @@ class GraphService:
 
     def get_nodes_by_ids_for_task(self, node_ids: List[str]) -> List[BaseModel]:
         nodes = self.get_nodes_by_ids(node_ids)
-        return [GraphSerializer.graph_node_to_flowsint_type(node) for node in nodes]
+        entities: List[BaseModel] = []
+        for node in nodes:
+            entity = GraphSerializer.graph_node_to_flowsint_type(node)
+            # Enricher inputs must carry the stored identity:
+            # without uuid + nodeLabel, a subject write-back
+            # resolves by name copy and forks a stub whenever
+            # full_name differs from the stored label.
+            try:
+                if node.uuid:
+                    entity.uuid = str(node.uuid)  # type: ignore[attr-defined]
+                if node.nodeLabel:
+                    entity.nodeLabel = node.nodeLabel
+            except Exception:
+                pass
+            entities.append(entity)
+        return entities
 
     def create_relationship(
         self,
@@ -1036,6 +1440,33 @@ class GraphService:
         neo4j_rel_dict: GraphDict = GraphSerializer.graph_edge_to_neo4j_dict(
             from_obj, to_obj, rel_label, properties=properties
         )
+        # Endpoint identity: merged-duplicate endpoints
+        # redirect to the canonical survivor; a soft-deleted
+        # endpoint with no survivor takes no new edges.
+        from_label = self._resolve_endpoint_label(
+            from_obj,
+            str(neo4j_rel_dict.get("from_type") or ""),
+            str(neo4j_rel_dict.get("from_label") or ""),
+        )
+        to_label = self._resolve_endpoint_label(
+            to_obj,
+            str(neo4j_rel_dict.get("to_type") or ""),
+            str(neo4j_rel_dict.get("to_label") or ""),
+        )
+        if from_label is None or to_label is None:
+            logger.info(
+                "relationship %s skipped: soft-deleted endpoint "
+                "with no canonical survivor in sketch %s",
+                rel_label, self._sketch_id,
+            )
+            return
+        neo4j_rel_dict["from_label"] = from_label
+        neo4j_rel_dict["to_label"] = to_label
+        for obj, label in ((from_obj, from_label), (to_obj, to_label)):
+            try:
+                obj.nodeLabel = label
+            except Exception:
+                pass
 
         if self._enable_batching:
             self._repository.add_to_batch(
@@ -1075,8 +1506,32 @@ class GraphService:
         edges = GraphSerializer.deserialize_edges(graph_data.get("edges", []))
         return GraphData(nodes=nodes, edges=edges)
 
-    def update_node(self, element_id: str, updates: Dict[str, Any]) -> str | None:
+    def update_node(
+        self,
+        element_id: str,
+        updates: Dict[str, Any],
+        *,
+        allow_identity_markers: bool = False,
+    ) -> str | None:
         flatten_updates = GraphSerializer.flatten(updates)
+        if not allow_identity_markers:
+            # deleted_at/merged_into are lifecycle markers
+            # owned by delete/restore and merge execution;
+            # ordinary updates never clear or set them. Merge
+            # execution stamps merged_into explicitly.
+            for key in self._PROTECTED_WRITE_KEYS:
+                flatten_updates.pop(key, None)
+        # A write addressed to a merged duplicate lands on the
+        # canonical survivor; a deleted node with no survivor
+        # stays deleted (repository update already no-ops).
+        existing = self._repo_lookup(
+            "get_node_by_element_id", element_id,
+            self._sketch_id, include_deleted=True,
+        )
+        if existing and existing.get("deleted_at"):
+            canonical = self._canonical_for_deleted(existing)
+            if canonical and canonical.get("_element_id"):
+                element_id = str(canonical["_element_id"])
         self._normalize_person_name_updates(flatten_updates)
         # Track K5: maiden-name updates derive variants in the
         # same write. (Creation is guarded; updates are the
@@ -1166,15 +1621,40 @@ class GraphService:
         write; a refused node raises ValidationError and the
         batch does not proceed.
         """
+        kept: List[GraphDict] = []
+        skipped_deleted: List[str] = []
         for node_dict in nodes:
             self._normalize_person_names(node_dict)
+            try:
+                proceed = self._resolve_write_target(
+                    node_dict, enricher_path=False
+                )
+            except Exception as exc:
+                # Batch import of a previously deleted node:
+                # skip it (deleted stays deleted) rather than
+                # failing the whole batch or resurrecting it.
+                logger.info(
+                    "batch node %s skipped: %s",
+                    node_dict.get("nodeLabel"), exc,
+                )
+                proceed = False
+            if not proceed:
+                skipped_deleted.append(
+                    str(node_dict.get("nodeLabel") or "")
+                )
+                continue
             self._guard_variant_duplicate(node_dict, enricher_path=False)
             self._derive_maiden_variants_flat(node_dict)
             self._track_pending_person_write(node_dict)
-        return self._repository.batch_create_nodes(
-            nodes=nodes,
+            kept.append(node_dict)
+        result = self._repository.batch_create_nodes(
+            nodes=kept,
             sketch_id=self._sketch_id,
         )
+        if skipped_deleted:
+            result = dict(result)
+            result["skipped_deleted"] = skipped_deleted
+        return result
 
     def batch_create_edges_by_element_id(
         self, edges: List[GraphDict]

@@ -59,6 +59,26 @@ def validate_property_keys(keys: Iterable[Any], kind: str) -> None:
             raise ValueError(f"Invalid Cypher {kind} property key: {key!r}")
 
 
+# Identity/lifecycle markers a graph upsert may never write.
+# ``deleted_at`` is owned by delete/restore, ``merged_into`` by
+# merge execution; an enricher fan-out re-emitting a merged or
+# deleted node must not clear either (stub resurrection,
+# 2026-12-19: a merged Scott stub resurfaced and absorbed
+# Beacon/IMLL/Judy/ThatsThem/AnyWho edges).
+_PROTECTED_NODE_KEYS = frozenset({
+    "deleted_at", "merged_into",
+    "nodeProperties.deleted_at", "nodeProperties.merged_into",
+})
+
+
+def _strip_protected_node_keys(props: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy of node props without lifecycle identity markers."""
+    return {
+        k: v for k, v in props.items()
+        if k not in _PROTECTED_NODE_KEYS
+    }
+
+
 class Neo4jGraphRepository:
     """
     Neo4j main implementation of the graph repository.
@@ -158,20 +178,37 @@ class Neo4jGraphRepository:
         )
         validate_property_keys(node_obj.keys(), "node")
 
-        # paramètres Neo4j
+        # Identity/lifecycle markers never ride an upsert, and
+        # the durable uuid is coalesced (existing wins) instead
+        # of overwritten by a copy carrying a different uuid.
+        props = _strip_protected_node_keys(dict(node_obj))
+        incoming_uuid = props.pop("uuid", None) or props.get(
+            "nodeProperties.uuid"
+        )
+        props.pop("nodeProperties.uuid", None)
         params = {
-            "props": node_obj,  # flat with keys containing "."
+            "props": props,  # flat with keys containing "."
             "node_label": node_label,
             "sketch_id": sketch_id,
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "incoming_uuid": str(incoming_uuid) if incoming_uuid else None,
         }
 
+        # A MERGE that lands on a soft-deleted node (merged
+        # duplicate, excluded candidate, investigator-deleted)
+        # applies nothing and leaves deleted_at/merged_into
+        # untouched: deleted stays deleted. GraphService
+        # redirects merged-duplicate writes to the canonical
+        # survivor before they reach here; this is the
+        # defense-in-depth floor for direct repository callers.
         query = f"""
         MERGE (n:{node_type} {{ nodeLabel: $node_label, sketch_id: $sketch_id }})
         ON CREATE SET n.created_at = $created_at
-        SET n += $props
-        SET n.deleted_at = null
-        SET n.uuid = coalesce(n.uuid, randomUUID())
+        FOREACH (_ IN CASE WHEN n.deleted_at IS NULL THEN [1] ELSE [] END |
+            SET n += $props
+            SET n.uuid = coalesce(n.uuid, $incoming_uuid, randomUUID())
+            SET n.`nodeProperties.uuid` = n.uuid
+        )
         RETURN elementId(n) AS id
         """
 
@@ -195,22 +232,31 @@ class Neo4jGraphRepository:
         )
         validate_property_keys(rel_obj.keys(), "relationship")
 
+        rel_props = {
+            k: v for k, v in rel_obj.items() if k != "deleted_at"
+        }
         params = {
             "from_label": from_label,
             "to_label": to_label,
             "sketch_id": sketch_id,
-            "props": rel_obj,
+            "props": rel_props,
         }
 
+        # Endpoints must be live (a deleted/merged endpoint
+        # never regains edges here; GraphService redirects the
+        # label to the canonical survivor first), and a
+        # soft-deleted relationship stays deleted: re-emitting
+        # it from enricher fan-out applies nothing.
         query = f"""
         MATCH (from:{from_type} {{nodeLabel: $from_label, sketch_id: $sketch_id}})
         WHERE from.deleted_at IS NULL
         MATCH (to:{to_type} {{nodeLabel: $to_label, sketch_id: $sketch_id}})
         WHERE to.deleted_at IS NULL
         MERGE (from)-[r:{rel_label} {{sketch_id: $sketch_id}}]->(to)
-        SET r += $props
-        SET r.deleted_at = null
-        SET r.uuid = coalesce(r.uuid, randomUUID())
+        FOREACH (_ IN CASE WHEN r.deleted_at IS NULL THEN [1] ELSE [] END |
+            SET r += $props
+            SET r.uuid = coalesce(r.uuid, randomUUID())
+        )
         """
 
         return query, params
@@ -416,7 +462,10 @@ class Neo4jGraphRepository:
                 # Cypher injection through a crafted key and made
                 # re-runs create duplicate edges whenever any
                 # property value changed.
-                props = dict(edge)
+                props = {
+                    k: v for k, v in dict(edge).items()
+                    if k != "deleted_at"
+                }
                 props["sketch_id"] = sketch_id
                 validate_property_keys(props.keys(), "relationship")
 
@@ -519,6 +568,10 @@ class Neo4jGraphRepository:
     def restore_nodes(self, node_ids: List[str], sketch_id: str) -> int:
         """Undo a soft delete: clear deleted_at on nodes by element ID.
 
+        Restoring a merged duplicate (merge undo) also clears
+        its merged_into/status stamp: a live node must never
+        still read as merged into another identity.
+
         Args:
             node_ids: Neo4j element IDs previously soft-deleted.
             sketch_id: Investigation sketch ID (for safety).
@@ -533,6 +586,9 @@ class Neo4jGraphRepository:
         MATCH (n)
         WHERE elementId(n) = node_id AND n.sketch_id = $sketch_id
         SET n.deleted_at = null
+        SET n.merged_into = null
+        SET n.`nodeProperties.merged_into` = null
+        SET n.`nodeProperties.status` = null
         RETURN count(DISTINCT n) as restored_count
         """
         result = self._connection.query(
@@ -868,7 +924,11 @@ class Neo4jGraphRepository:
         return result
 
     def get_node_by_type_label(
-        self, node_type: str, node_label: str, sketch_id: str
+        self,
+        node_type: str,
+        node_label: str,
+        sketch_id: str,
+        include_deleted: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Fetch one node's flat properties by its MERGE identity.
 
@@ -876,18 +936,25 @@ class Neo4jGraphRepository:
             node_type: Neo4j label (nodeType) of the node.
             node_label: nodeLabel value.
             sketch_id: Investigation sketch ID.
+            include_deleted: Also match soft-deleted nodes (the
+                write guard needs them to redirect merged
+                duplicates and refuse resurrection). Live nodes
+                sort first when duplicates share a label.
 
         Returns:
-            Flat properties dict (keys like "nodeProperties.<name>"),
-            or None when no live node matches.
+            Flat properties dict (keys like
+            "nodeProperties.<name>", plus "_element_id"), or
+            None when nothing matches.
         """
         if not self._connection:
             return None
         node_type = validate_cypher_identifier(node_type, "node label")
+        deleted_filter = "" if include_deleted else "WHERE n.deleted_at IS NULL"
         query = f"""
         MATCH (n:{node_type} {{nodeLabel: $node_label, sketch_id: $sketch_id}})
-        WHERE n.deleted_at IS NULL
-        RETURN properties(n) AS data
+        {deleted_filter}
+        RETURN properties(n) AS data, elementId(n) AS element_id
+        ORDER BY CASE WHEN n.deleted_at IS NULL THEN 0 ELSE 1 END
         LIMIT 1
         """
         result = self._connection.query(
@@ -895,7 +962,148 @@ class Neo4jGraphRepository:
         )
         if not result:
             return None
-        return result[0].get("data") or result[0]
+        data = dict(result[0].get("data") or {})
+        data["_element_id"] = result[0].get("element_id")
+        return data
+
+    def get_node_by_uuid(
+        self,
+        node_uuid: str,
+        sketch_id: str,
+        include_deleted: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch one node's flat properties by durable uuid.
+
+        Subject identity for enricher writes is the uuid, never
+        a name copy: the write guard resolves the incoming
+        uuid to the stored node (or its canonical survivor
+        when the uuid belongs to a merged duplicate).
+
+        Args:
+            node_uuid: Durable node uuid.
+            sketch_id: Investigation sketch ID.
+            include_deleted: Also match soft-deleted nodes.
+
+        Returns:
+            Flat properties dict plus "_element_id", or None.
+        """
+        if not self._connection or not node_uuid:
+            return None
+        deleted_filter = "" if include_deleted else "AND n.deleted_at IS NULL"
+        query = f"""
+        MATCH (n {{sketch_id: $sketch_id}})
+        WHERE (n.uuid = $node_uuid
+               OR n.`nodeProperties.uuid` = $node_uuid)
+        {deleted_filter}
+        RETURN properties(n) AS data, elementId(n) AS element_id
+        ORDER BY CASE WHEN n.deleted_at IS NULL THEN 0 ELSE 1 END
+        LIMIT 1
+        """
+        result = self._connection.query(
+            query, {"node_uuid": str(node_uuid), "sketch_id": sketch_id}
+        )
+        if not result:
+            return None
+        data = dict(result[0].get("data") or {})
+        data["_element_id"] = result[0].get("element_id")
+        return data
+
+    def get_node_by_element_id(
+        self,
+        element_id: str,
+        sketch_id: str,
+        include_deleted: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch one node's flat properties by element id."""
+        if not self._connection or not element_id:
+            return None
+        deleted_filter = "" if include_deleted else "AND n.deleted_at IS NULL"
+        query = f"""
+        MATCH (n)
+        WHERE elementId(n) = $element_id
+          AND n.sketch_id = $sketch_id
+        {deleted_filter}
+        RETURN properties(n) AS data, elementId(n) AS element_id
+        LIMIT 1
+        """
+        result = self._connection.query(
+            query,
+            {"element_id": str(element_id), "sketch_id": sketch_id},
+        )
+        if not result:
+            return None
+        data = dict(result[0].get("data") or {})
+        data["_element_id"] = result[0].get("element_id")
+        return data
+
+    def find_canonical_for_merged(
+        self,
+        sketch_id: str,
+        duplicate_uuid: Optional[str] = None,
+        duplicate_label: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Live canonical survivor of a merged duplicate, if any.
+
+        Merges record the duplicate on the canonical node's
+        ``merged_from`` JSON (uuid + label). A write addressed
+        to the duplicate — by uuid, or by a fan-out relative
+        carrying the duplicate's exact label — redirects to
+        that survivor instead of resurrecting the duplicate
+        or forking a new relative. Alias labels on the
+        canonical match the same way.
+
+        Args:
+            sketch_id: Investigation sketch ID.
+            duplicate_uuid: Merged duplicate's uuid.
+            duplicate_label: Merged duplicate's nodeLabel.
+
+        Returns:
+            Canonical flat properties plus "_element_id", or
+            None when no live canonical claims the duplicate.
+        """
+        if not self._connection:
+            return None
+        if not duplicate_uuid and not duplicate_label:
+            return None
+        import json as _json
+
+        label_fragment = (
+            _json.dumps({"label": duplicate_label})[1:-1]
+            if duplicate_label else None
+        )
+        query = """
+        MATCH (n {sketch_id: $sketch_id})
+        WHERE n.deleted_at IS NULL
+          AND (
+            ($duplicate_uuid IS NOT NULL
+             AND coalesce(n.`nodeProperties.merged_from`, '')
+                 CONTAINS $duplicate_uuid)
+            OR ($label_fragment IS NOT NULL
+                AND coalesce(n.`nodeProperties.merged_from`, '')
+                    CONTAINS $label_fragment)
+            OR ($duplicate_label IS NOT NULL
+                AND ANY(a IN coalesce(n.`nodeProperties.aliases`, [])
+                        WHERE toLower(toString(a)) = toLower($duplicate_label)))
+          )
+        RETURN properties(n) AS data, elementId(n) AS element_id
+        LIMIT 1
+        """
+        result = self._connection.query(
+            query,
+            {
+                "sketch_id": sketch_id,
+                "duplicate_uuid": (
+                    str(duplicate_uuid) if duplicate_uuid else None
+                ),
+                "duplicate_label": duplicate_label,
+                "label_fragment": label_fragment,
+            },
+        )
+        if not result:
+            return None
+        data = dict(result[0].get("data") or {})
+        data["_element_id"] = result[0].get("element_id")
+        return data
 
     def merge_nodes(
         self,

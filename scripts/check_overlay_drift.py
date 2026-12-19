@@ -45,6 +45,11 @@ KNOWN_DRIFT: dict[str, str] = {
     "docker/patches/collections/flowsint-app/src/components/sketches/details-panel/details-panel.tsx": "stale mirror; canonical component is newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/celery.py": "stale mirror",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/graph/service.py": "stale mirror; canonical graph service is much newer",
+    # Stub/resurrection + parcel-credit fix track (2026-12-19)
+    # changed the canonical graph repository; mirror stale,
+    # deprecated (docs/overlay.md), canonical wins.
+    "docker/patches/collections/flowsint-core/src/flowsint_core/core/graph/repository.py": "stale mirror; canonical graph repository newer (stub/resurrection fix track)",
+    "docker/patches/collections/flowsint-core/tests/core/graph/test_graph_repository.py": "stale mirror; canonical test updated (stub/resurrection fix track)",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/chat_service.py": "stale mirror; canonical service is newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/chat_tools.py": "stale mirror; canonical service is newer",
     "docker/patches/collections/flowsint-core/src/flowsint_core/core/services/dossier_generation.py": "stale mirror",

@@ -891,7 +891,14 @@ class TestUuidAssignment:
             sketch_id="sketch-1",
         )
 
-        assert "n.uuid = coalesce(n.uuid, randomUUID())" in query
+        # Existing uuid wins, then the write's uuid, then a
+        # fresh one; soft-deleted nodes apply nothing.
+        assert (
+            "n.uuid = coalesce(n.uuid, $incoming_uuid, randomUUID())"
+            in query
+        )
+        assert "n.deleted_at IS NULL" in query
+        assert "SET n.deleted_at = null" not in query
 
     def test_build_relationship_query_assigns_uuid(self):
         mock_connection = MagicMock()
