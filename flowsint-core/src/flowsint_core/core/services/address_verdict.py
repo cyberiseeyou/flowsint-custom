@@ -31,11 +31,20 @@ undated/aggregator claim), ``no_data``.
 
 Parcel/assessor evidence is residency evidence ONLY when the
 subject matches the record's owner/mailing/occupant name
-(see ``owner_matches_subject``). A parcel record naming other
-owners is context/contradiction for the subject — it never
-counts as a corroborating unit and never lends its date to
-aggregator claims. DLGF, IGIO, Beacon, and parcel enrichers
-are one official property-record unit, not independent units.
+(see ``owner_matches_subject``) or the graph asserts the
+subject OWNS the location. This gate applies on EVERY gather
+path — location edges, inline ``current_address`` /
+``previous_addresses`` props, observations, and dossier
+addresses — and empty/missing owner text fails closed: a
+property record with no documented owner-name match is
+context/contradiction for the subject, never a corroborating
+unit, and never lends its date to aggregator claims. DLGF,
+IGIO, Beacon, and parcel enrichers are one official
+property-record unit, not independent units. Inline address
+props are attributed only to sources recorded on the address
+entry itself, never to every person-level source: the person
+node's source list proves those enrichers touched the person,
+not that each of them reported that address.
 
 Nothing is deleted or overwritten: superseded ``is_current`` flags
 are annotated as stale in the verdict output only.
@@ -145,8 +154,8 @@ def is_seed_source(source: str) -> bool:
 # These prove who OWNS a parcel and where tax mail goes; they
 # prove subject residency only on an owner-name match.
 _PROPERTY_MARKERS: Tuple[str, ...] = (
-    "parcel", "assessor", "beacon", "dlgf", "igio",
-    "property record", "deed", "tax record", "recorder",
+    "parcel", "assessor", "beacon", "schneider", "dlgf", "igio",
+    "property", "deed", "tax record", "recorder",
 )
 
 
@@ -154,6 +163,30 @@ def is_property_source(source: str) -> bool:
     """Whether a source is a parcel/assessor property record."""
     name = (source or "").strip().lower()
     return any(marker in name for marker in _PROPERTY_MARKERS)
+
+
+_OWNER_TEXT_KEYS: Tuple[str, ...] = (
+    "owner_name", "owner_name_raw", "occupant_name",
+    "mailing_name", "taxpayer_name", "owner",
+)
+
+
+def _owner_text(bag: Any) -> str:
+    """Owner/mailing/occupant name text from an evidence bag.
+
+    Every gather path (location node/edge, inline address
+    entry, observation payload, dossier entry, scored item)
+    reads the owner name through this one key list, so no path
+    can bypass the parcel-owner gate by storing the name under
+    a variant key.
+    """
+    if not isinstance(bag, dict):
+        return ""
+    for key in _OWNER_TEXT_KEYS:
+        value = bag.get(key)
+        if value and str(value).strip():
+            return str(value).strip()
+    return ""
 
 
 _NAME_SUFFIX_TOKENS = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
@@ -635,26 +668,34 @@ def score_address_evidence(
         # the subject OWNS it). Other-owner parcel evidence is
         # context/contradiction: listed, never scored, and its
         # date never lends recency to aggregator claims.
-        owner_text = (
-            item.get("owner_name")
-            or item.get("occupant_name")
-            or item.get("mailing_name")
-            or ""
-        )
+        owner_text = _owner_text(item)
         item_subject_names = item.get("subject_names") or subject_names
         context_only = False
         context_reason = ""
-        if is_property_source(source) and owner_text:
+        if is_property_source(source):
+            # Fail closed: empty owner text is NOT a match.
+            # Inline/observation property evidence frequently
+            # carries no owner name at all (the parcel enricher
+            # wrote the subject copy), and crediting it made
+            # other owners' parcels the subject's tier-1 unit.
             if item.get("owner_match") is True or owner_matches_subject(
                 owner_text, item_subject_names
             ):
                 pass
             else:
                 context_only = True
-                context_reason = (
-                    f"property record names {owner_text} as "
-                    "owner; not subject residency evidence"
-                )
+                if owner_text:
+                    context_reason = (
+                        f"property record names {owner_text} as "
+                        "owner; not subject residency evidence"
+                    )
+                else:
+                    context_reason = (
+                        "property record carries no documented "
+                        "owner/mailing/occupant name match for "
+                        "the subject; not subject residency "
+                        "evidence"
+                    )
         group = groups.setdefault(
             key,
             {
@@ -890,12 +931,21 @@ def score_address_evidence(
         )
 
     for ctx in top.get("context_sources") or []:
+        if ctx.get("owner_name"):
+            detail = (
+                f"names {ctx['owner_name']} as owner"
+            )
+        else:
+            detail = (
+                "carries no documented owner-name match "
+                "for the subject"
+            )
         rationale.append(
             f"Context only: {ctx['source']} record for this "
-            f"address names {ctx.get('owner_name')} as owner — "
-            "counted as contradiction/context, not as subject "
-            "residency corroboration, and its date does not "
-            "support the aggregator claim."
+            f"address {detail} — counted as "
+            "contradiction/context, not as subject residency "
+            "corroboration, and its date does not support "
+            "the aggregator claim."
         )
     if category != "verified_current":
         if top["independent_sources"] < 2:
@@ -1146,13 +1196,7 @@ def gather_address_evidence(
         names = edge_names + [n for n in node_names if n not in edge_names]
         if not names:
             names = ["unknown"]
-        owner_text = (
-            np.get("owner_name") or np.get("owner_name_raw")
-            or ep.get("owner_name") or ep.get("owner_name_raw")
-            or np.get("occupant_name") or ep.get("occupant_name")
-            or np.get("mailing_name") or ep.get("mailing_name")
-            or ""
-        )
+        owner_text = _owner_text(np) or _owner_text(ep)
         for name in names:
             # Unattributed dates (a bag with no source names)
             # may pair with the other bag's sources; attributed
@@ -1213,24 +1257,35 @@ def gather_address_evidence(
                     "valid_from": entry.get("valid_from"),
                     "valid_until": entry.get("valid_until"),
                     "last_reported": entry.get("last_reported"),
+                    "first_reported": entry.get("first_reported"),
+                    "reported_date": entry.get("reported_date"),
+                    "reported_period": (
+                        entry.get("reported_period_raw")
+                        or entry.get("reported_period")
+                    ),
+                    "source_reported_at": entry.get(
+                        "source_reported_at"
+                    ),
                 }
-                names = _source_names(entry, props) or ["investigator seed"]
+                # Attribution is entry-only. Inheriting every
+                # person-level source manufactured independent
+                # units (a DLGF/IMLL/Judy source on the person
+                # node became a tier-1 claim for an address it
+                # never reported, with empty owner text
+                # bypassing the parcel gate). An unattributed
+                # inline address is provenance, not
+                # corroboration; the LIVES_AT/LIVED_AT edge
+                # written with it carries the real claim.
+                names = _source_names(entry) or ["investigator seed"]
             elif isinstance(entry, str) and entry.strip():
                 address = entry.strip()
                 entry_dates = {}
-                names = _source_names(props) or ["investigator seed"]
+                names = ["investigator seed"]
             else:
                 continue
             if not address:
                 continue
-            owner_text = ""
-            if isinstance(entry, dict):
-                owner_text = str(
-                    entry.get("owner_name")
-                    or entry.get("occupant_name")
-                    or entry.get("mailing_name")
-                    or ""
-                )
+            owner_text = _owner_text(entry)
             for name in names:
                 evidence.append(
                     {
@@ -1256,22 +1311,29 @@ def gather_address_evidence(
             address = str(value or "").strip()
         if not address:
             continue
-        owner_text = ""
-        if isinstance(value, dict):
-            owner_text = str(
-                value.get("owner_name")
-                or value.get("occupant_name")
-                or value.get("mailing_name")
-                or ""
-            )
+        # A property-source observation on the subject node
+        # (the parcel enricher wrote the subject copy) is
+        # gated exactly like a location-edge parcel record:
+        # owner name comes from the payload when present, and
+        # empty owner text fails closed in scoring. Payload
+        # dates belong to the observation's own source.
+        payload = value if isinstance(value, dict) else {}
         evidence.append(
             {
                 "address": address,
                 "source": str(obs.get("source") or "unknown"),
                 "source_reported_at": obs.get("source_reported_at"),
+                "reported_date": payload.get("reported_date"),
+                "last_reported": payload.get("last_reported"),
+                "valid_from": payload.get("valid_from"),
+                "valid_until": payload.get("valid_until"),
+                "reported_period": (
+                    payload.get("reported_period_raw")
+                    or payload.get("reported_period")
+                ),
                 "collected_at": obs.get("collected_at"),
                 "is_current": "current" in prop_name,
-                "owner_name": owner_text,
+                "owner_name": _owner_text(payload),
             }
         )
     return evidence
@@ -1357,12 +1419,7 @@ def verdict_from_dossier_addresses(
                     "last_reported": entry.get("last_reported"),
                     "collected_at": entry.get("collected_at"),
                     "is_current": bool(entry.get("is_current")),
-                    "owner_name": str(
-                        entry.get("owner_name")
-                        or entry.get("occupant_name")
-                        or entry.get("mailing_name")
-                        or ""
-                    ),
+                    "owner_name": _owner_text(entry),
                 }
             )
     return score_address_evidence(
@@ -1405,10 +1462,16 @@ def render_verdict_markdown(result: Dict[str, Any]) -> List[str]:
                 for s in cand.get("sources") or []
             )
             for ctx in cand.get("context_sources") or []:
-                cited += (
-                    f"; context only: {ctx['source']} names "
-                    f"{ctx.get('owner_name')} as owner"
-                )
+                if ctx.get("owner_name"):
+                    cited += (
+                        f"; context only: {ctx['source']} names "
+                        f"{ctx['owner_name']} as owner"
+                    )
+                else:
+                    cited += (
+                        f"; context only: {ctx['source']} "
+                        "with no documented owner-name match"
+                    )
             stale = " [STALE/SUPERSEDED]" if cand.get("stale_flag") else ""
             lines.append(
                 f"  - [{cand.get('category')}] {cand.get('address')} "

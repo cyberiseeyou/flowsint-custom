@@ -66,13 +66,16 @@ def test_conflict_two_recent_dated_addresses() -> None:
             {"address": ADDR, "source": "MyCase",
              "reported_date": "2026-10-01"},
             {"address": ADDR, "source": "Beacon",
-             "reported_date": "2026-08-01"},
+             "reported_date": "2026-08-01",
+             "owner_name": "DOE, JANE"},
             {"address": ADDR2, "source": "MyCase",
              "reported_date": "2026-11-01"},
             {"address": ADDR2, "source": "Beacon",
-             "reported_date": "2026-09-15"},
+             "reported_date": "2026-09-15",
+             "owner_name": "DOE, JANE"},
         ],
         today=TODAY,
+        subject_names=["Jane Doe"],
     )
     assert result["verdict"]["category"] == "conflict"
     assert len(result["candidates"]) == 2
@@ -87,9 +90,11 @@ def test_stale_supersede_annotates_is_current() -> None:
             {"address": ADDR2, "source": "MyCase",
              "reported_date": "2026-10-01"},
             {"address": ADDR2, "source": "Beacon",
-             "reported_date": "2026-06-01"},
+             "reported_date": "2026-06-01",
+             "owner_name": "DOE, JANE"},
         ],
         today=TODAY,
+        subject_names=["Jane Doe"],
     )
     assert result["verdict"]["category"] == "verified_current"
     assert result["verdict"]["address"] == ADDR2
@@ -105,9 +110,11 @@ def test_old_only_evidence_is_stale_verdict() -> None:
             {"address": ADDR, "source": "MyCase",
              "reported_date": "2020-01-01"},
             {"address": ADDR, "source": "Beacon",
-             "reported_date": "2020-06-01"},
+             "reported_date": "2020-06-01",
+             "owner_name": "DOE, JANE"},
         ],
         today=TODAY,
+        subject_names=["Jane Doe"],
     )
     assert result["verdict"]["category"] == "stale"
 
@@ -119,9 +126,11 @@ def test_collected_at_is_not_recency() -> None:
             {"address": ADDR, "source": "MyCase",
              "collected_at": "2026-12-01"},
             {"address": ADDR, "source": "Beacon",
-             "collected_at": "2026-12-02"},
+             "collected_at": "2026-12-02",
+             "owner_name": "DOE, JANE"},
         ],
         today=TODAY,
+        subject_names=["Jane Doe"],
     )
     assert result["verdict"]["category"] != "verified_current"
     assert result["candidates"][0]["latest_reported_date"] is None
@@ -248,11 +257,12 @@ def test_seed_alone_is_not_independent_or_recent() -> None:
 
 
 def test_dated_parcel_plus_aggregator_still_verifies() -> None:
-    """Legitimate path preserved: dated tier-1 + aggregator unit."""
+    """Legitimate path preserved: subject-owner parcel + aggregator."""
     result = score_address_evidence(
         [
             {"address": ADDR, "source": "indiana_parcel_assessor_igio",
-             "reported_date": "2026-09-09"},
+             "reported_date": "2026-09-09",
+             "owner_name": "DOE, JANE"},
             {"address": ADDR, "source": "familytreenow",
              "reported_period": "Nov 2012 - Nov 2026",
              "is_current": True},
@@ -260,6 +270,7 @@ def test_dated_parcel_plus_aggregator_still_verifies() -> None:
              "is_current": True},
         ],
         today=date(2026, 12, 19),
+        subject_names=["Jane Doe"],
     )
     assert result["verdict"]["category"] == "verified_current"
     assert result["candidates"][0]["independent_sources"] == 2
