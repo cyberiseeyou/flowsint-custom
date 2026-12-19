@@ -2906,6 +2906,26 @@ class ReviewService(SketchScopedService):
             if src is not None and tgt is not None and src.uuid and tgt.uuid:
                 possible_edges[tuple(sorted([src.uuid, tgt.uuid]))].append(edge.id)
 
+        # Proposed merge-candidate pairs: name-agreeing
+        # holders are suppressed only when merge review
+        # actually owns every holder pair. Suppressing
+        # unconditionally hid shared phones/emails behind a
+        # [] whenever the resolver had not proposed the pair
+        # (Scott duplicates, 2026-12-19).
+        candidate_pairs = set()
+        try:
+            for cand in self._candidate_repo.get_by_sketch(
+                sketch_id, status=MergeCandidateStatus.PROPOSED
+            ):
+                a_uuid = getattr(cand, "node_a_uuid", None)
+                b_uuid = getattr(cand, "node_b_uuid", None)
+                if a_uuid and b_uuid:
+                    candidate_pairs.add(
+                        tuple(sorted([str(a_uuid), str(b_uuid)]))
+                    )
+        except Exception:
+            candidate_pairs = set()
+
         items: List[Dict[str, Any]] = []
         for entry in self._identifier_holders(graph).values():
             identifier = entry["node"]
@@ -2927,13 +2947,19 @@ class ReviewService(SketchScopedService):
             ]
             if pairs and all(p in direct for p in pairs):
                 continue
-            # Holders who all name-agree are duplicate nodes of one
-            # person — merge review owns them, not this list.
+            # Holders who all name-agree are duplicate nodes of
+            # one person — merge review owns them ONLY when a
+            # proposed candidate covers every holder pair.
+            # Otherwise surface the shared identifier here so
+            # the duplicate evidence is never invisible.
             holder_labels = [h["node"].nodeLabel or "" for h in holders]
-            if all(
+            duplicate_holders = all(
                 _labels_agree(holder_labels[i], holder_labels[j])
                 for i in range(len(holder_labels))
                 for j in range(i + 1, len(holder_labels))
+            )
+            if duplicate_holders and pairs and all(
+                p in candidate_pairs for p in pairs
             ):
                 continue
             reference = next(
@@ -2980,6 +3006,13 @@ class ReviewService(SketchScopedService):
             evidence = (
                 f"{identifier.nodeType} {identifier.nodeLabel} links "
                 f"{len(holder_rows)} people: {holder_text}. "
+                + (
+                    "Holders name-agree and no merge candidate "
+                    "covers them — likely duplicate nodes of one "
+                    "person sharing this identifier; run merge "
+                    "resolution. "
+                    if duplicate_holders else ""
+                )
                 + (
                     "Timelines overlap — a real connection is possible "
                     "and needs review."
