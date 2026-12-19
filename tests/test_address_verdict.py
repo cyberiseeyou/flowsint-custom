@@ -186,3 +186,142 @@ def test_parcel_edge_source_reported_at_feeds_verdict() -> None:
     top = result["candidates"][0]
     assert top["best_tier"] == 1
     assert top["latest_reported_date"] == "2026-09-09"
+
+
+def test_ftn_tps_and_seed_never_verify() -> None:
+    """2026-12-19 false positive: FTN + TPS + seed is ONE unit.
+
+    FamilyTreeNow is an aggregator, TruePeopleSearch is an
+    aggregator, and the investigator seed is historical
+    provenance — together they must not reach verified_current
+    even with a recent period-end date.
+    """
+    from flowsint_core.core.services.address_verdict import (
+        is_seed_source,
+    )
+
+    assert classify_source_tier("familytreenow") == 3
+    assert classify_source_tier("ftn") == 3
+    assert classify_source_tier("individual_to_ftn") == 3
+    assert classify_source_tier("idcrawl") == 3
+    assert classify_source_tier("nuwber") == 3
+    assert classify_source_tier("fastpeoplesearch") == 3
+    assert classify_source_tier("thatsthem") == 3
+    assert classify_source_tier("anywho") == 3
+    assert classify_source_tier("truepeoplesearch") == 3
+    assert is_seed_source("investigator_seed")
+    assert is_seed_source("investigator seed")
+    result = score_address_evidence(
+        [
+            {"address": ADDR, "source": "familytreenow",
+             "reported_period": "Nov 2012 - Nov 2026",
+             "is_current": True},
+            {"address": ADDR, "source": "truepeoplesearch",
+             "valid_from": "2012-11", "is_current": True},
+            {"address": ADDR, "source": "investigator_seed",
+             "reported_period": "Nov 2012 - Nov 2026",
+             "is_current": True},
+        ],
+        today=date(2026, 12, 19),
+    )
+    assert result["verdict"]["category"] != "verified_current"
+    top = result["candidates"][0]
+    assert top["independent_sources"] == 1
+    assert top["best_tier"] == 3
+    # Period end is the actual month end, never future Dec 31.
+    assert top["latest_reported_date"] == "2026-11-30"
+
+
+def test_seed_alone_is_not_independent_or_recent() -> None:
+    """A dated seed alone cannot verify or supply recency."""
+    result = score_address_evidence(
+        [
+            {"address": ADDR, "source": "investigator_seed",
+             "reported_date": "2026-12-01", "is_current": True},
+        ],
+        today=TODAY,
+    )
+    assert result["verdict"]["category"] != "verified_current"
+    top = result["candidates"][0]
+    assert top["independent_sources"] == 0
+    assert top["latest_reported_date"] is None
+
+
+def test_dated_parcel_plus_aggregator_still_verifies() -> None:
+    """Legitimate path preserved: dated tier-1 + aggregator unit."""
+    result = score_address_evidence(
+        [
+            {"address": ADDR, "source": "indiana_parcel_assessor_igio",
+             "reported_date": "2026-09-09"},
+            {"address": ADDR, "source": "familytreenow",
+             "reported_period": "Nov 2012 - Nov 2026",
+             "is_current": True},
+            {"address": ADDR, "source": "investigator_seed",
+             "is_current": True},
+        ],
+        today=date(2026, 12, 19),
+    )
+    assert result["verdict"]["category"] == "verified_current"
+    assert result["candidates"][0]["independent_sources"] == 2
+
+
+def test_junk_observation_values_filtered() -> None:
+    """Non-address subfields never become verdict candidates."""
+    from flowsint_core.core.services.address_verdict import (
+        is_plausible_address,
+    )
+
+    for junk in (
+        "2012-11", "47805", "False", "True", "IN",
+        "e891aede-1234-5678-9abc-def012345678",
+        '{"address": "123 Main St"}',
+        "address=123 Main St&city=Terre Haute",
+        "valid_from=2012-11",
+        "",
+        "unknown",
+    ):
+        assert not is_plausible_address(junk), junk
+    for real in (
+        ADDR,
+        "1911 Spang Ave, Terre Haute, IN 47805",
+        "PO Box 123, Terre Haute, IN 47805",
+        "3930 Bertrand Rd, Indianapolis, IN 46222",
+    ):
+        assert is_plausible_address(real), real
+    result = score_address_evidence(
+        [
+            {"address": "2012-11", "source": "truepeoplesearch"},
+            {"address": "47805", "source": "familytreenow"},
+            {"address": "False", "source": "investigator_seed"},
+            {"address": ADDR, "source": "truepeoplesearch",
+             "is_current": True},
+        ],
+        today=TODAY,
+    )
+    assert len(result["candidates"]) == 1
+    assert result["candidates"][0]["address"] == ADDR
+
+
+def test_period_end_and_future_dates_capped() -> None:
+    """Month precision ends at month end; nothing future-dates."""
+    from flowsint_core.core.services.address_verdict import (
+        parse_reported_date,
+    )
+
+    assert parse_reported_date("Nov 2026") == date(2026, 11, 30)
+    assert parse_reported_date("Nov 2012 - Nov 2026") == date(2026, 11, 30)
+    assert parse_reported_date("2012-11") == date(2012, 11, 30)
+    assert parse_reported_date("11/2026") == date(2026, 11, 30)
+    assert parse_reported_date("Jul 2024 - Sep 2024") == date(2024, 9, 30)
+    result = score_address_evidence(
+        [
+            {"address": ADDR, "source": "familytreenow",
+             "reported_period": "Jan 2026 - Dec 2026",
+             "is_current": True},
+            {"address": ADDR, "source": "MyCase",
+             "reported_date": "2027-06-01"},
+        ],
+        today=date(2026, 12, 19),
+    )
+    top = result["candidates"][0]
+    assert top["latest_reported_date"] == "2026-12-19"
