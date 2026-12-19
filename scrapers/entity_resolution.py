@@ -2719,7 +2719,11 @@ def resolve_sketch(
 
     Args:
         sketch_id: Flowsint sketch UUID.
-        anchor_id: Graph element id to anchor on, or None for all pairs.
+        anchor_id: Graph element id (``4:<uuid>:1230``) or node
+            UUID to anchor on, or None for all pairs. Element id
+            is the canonical form every caller sends; UUID is
+            accepted and resolved to the element id here so the
+            internal element-id keying stays consistent.
         api_base: Flowsint API base URL (e.g. http://127.0.0.1:5001/api).
         auth_token: JWT for the Flowsint API.
         use_llm: Whether to send MEDIUM pairs to the LLM.
@@ -2787,12 +2791,21 @@ def resolve_sketch(
 
     if anchor_id:
         anchor = next(
-            (p for p in individuals if p["element_id"] == anchor_id), None
+            (
+                p for p in individuals
+                if p["element_id"] == anchor_id
+                or (p.get("node_uuid") and p["node_uuid"] == anchor_id)
+            ),
+            None,
         )
         if anchor is None:
             return {"status": "error",
                     "error": f"anchor node {anchor_id} not found or already merged",
                     "merges": [], "flagged": [], "distinct": [], "reviewed": 0}
+        # Normalize to the element id: authorized_ids, pair
+        # identity, and merge application all key on it, even
+        # when the caller anchored by UUID.
+        anchor_id = anchor["element_id"]
         # An explicitly anchored check is investigator intent:
         # the anchor counts as authorized for pairing even when
         # its role alone would not anchor a sketch-wide sweep.

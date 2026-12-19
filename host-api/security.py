@@ -39,6 +39,16 @@ _PHONE_RE = re.compile(r"^\+?[0-9][0-9 ().-]{5,19}$")
 _NAME_RE = re.compile(r"^[^\W\d_][\w .'-]{0,79}$", re.UNICODE)
 _CASE_NUMBER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,39}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+# Neo4j elementId shape: "<db>:<uuid>:<internal id>", e.g.
+# "4:758db782-1234-5678-9abc-def012345678:1230". This is the anchor
+# form every /trigger-merge caller sends (graph node.id) and the
+# form entity_resolution.resolve_sketch keys on. It is accepted
+# ONLY for node_id (see validate_node_id); every other identifier
+# field keeps the colon-free _ID_RE above.
+_ELEMENT_ID_RE = re.compile(
+    r"^\d{1,10}:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:\d{1,19}$"
+)
 # Free-text fields (addresses, search names) may contain spaces and a
 # small punctuation set, but never shell/path metacharacters.
 _FREETEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ,.#'/-]{0,199}$")
@@ -210,7 +220,7 @@ def validate_case_number(value: Any, field: str = "case_number") -> str:
 
 
 def validate_id(value: Any, field: str) -> str:
-    """Validate a sketch/node identifier (UUID or element id shape).
+    """Validate a colon-free identifier (UUID / record key shape).
 
     Args:
         value: Raw identifier from the request body.
@@ -226,6 +236,34 @@ def validate_id(value: Any, field: str) -> str:
     if not _ID_RE.match(ident):
         raise ValidationError(f"{field} is not a valid identifier")
     return ident
+
+
+def validate_node_id(value: Any, field: str = "node_id") -> str:
+    """Validate a graph node anchor id for /trigger-merge.
+
+    Accepts the two forms callers legitimately hold: a Neo4j
+    elementId (``4:<uuid>:1230`` — what resolve-all, the merge
+    enricher, post-enrichment checks, and the chat tool all pass
+    from ``node.id``, and what ``entity_resolution`` anchors on)
+    or a plain node UUID. The elementId pattern is strict
+    (numeric db id, canonical UUID, numeric internal id) and is
+    scoped to this field only; no other identifier field gains
+    colon acceptance.
+
+    Args:
+        value: Raw node_id from the request body.
+        field: Field name used in error messages.
+
+    Returns:
+        The validated node identifier, unchanged.
+
+    Raises:
+        ValidationError: When neither shape matches.
+    """
+    ident = _reject_dangerous(_as_stripped_str(value, field), field)
+    if _ID_RE.match(ident) or _ELEMENT_ID_RE.match(ident):
+        return ident
+    raise ValidationError(f"{field} is not a valid identifier")
 
 
 def validate_url(value: Any, field: str = "url") -> str:

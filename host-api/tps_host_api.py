@@ -65,6 +65,7 @@ try:  # Package-style import (tests load host-api as a package dir).
         validate_email,
         validate_freetext,
         validate_id,
+        validate_node_id,
         validate_person_name,
         validate_phone,
         validate_target,
@@ -85,6 +86,7 @@ except ImportError:  # Script/app-dir import (uvicorn --app-dir host-api).
         validate_email,
         validate_freetext,
         validate_id,
+        validate_node_id,
         validate_person_name,
         validate_phone,
         validate_target,
@@ -1933,12 +1935,15 @@ def _handle_merge(body: Dict[str, Any], token: Optional[str]) -> Dict[str, Any]:
     """POST /trigger-merge: resolve duplicate Individuals in a sketch.
 
     Body: ``{"sketch_id", "node_id"|null, "use_llm", "propose_only"}``
-    plus the caller's JWT in X-Flowsint-Token. Duplicates are never
+    plus the caller's JWT in X-Flowsint-Token. ``node_id`` is the
+    anchor graph node: a Neo4j elementId (``4:<uuid>:1230``, what
+    every caller passes from ``node.id``) or a node UUID; see
+    ``security.validate_node_id``. Duplicates are never
     deleted by entity resolution (merged_into annotation + edge).
     """
     sketch_id = validate_id(body.get("sketch_id"), "sketch_id")
     node_id = body.get("node_id")
-    node_id = validate_id(node_id, "node_id") if node_id else None
+    node_id = validate_node_id(node_id, "node_id") if node_id else None
     caller_token = _require_caller_token(body, token)
     entity_resolution = _import_scraper("entity_resolution")
     return entity_resolution.resolve_sketch(
@@ -2030,6 +2035,11 @@ HANDLERS: Dict[str, Handler] = {
     "/trigger-merge": _handle_merge,
     "/execute-merge-candidate": _handle_execute_merge_candidate,
 }
+
+# Merge endpoints: validation failures answer HTTP 400 (see
+# dispatch) because all their callers handle HTTP errors and a
+# 200 error body hid a total candidate-generation outage.
+_MERGE_ENDPOINTS = frozenset({"/trigger-merge", "/execute-merge-candidate"})
 
 # Error-response skeletons preserving each endpoint's contract shape
 # (the shapes the old service returned for missing/invalid input).
@@ -2126,11 +2136,19 @@ def dispatch(
 ) -> Tuple[int, Dict[str, Any]]:
     """Run one endpoint handler under its resource lock.
 
-    Validation failures keep the old contract (HTTP 200 with the
-    endpoint's error shape, now plus ``error_code``) so enrichers
-    record an incomplete result instead of crashing; unavailable
-    delegates answer 501, merge-auth failures 401, lock timeouts
-    503, and unexpected failures a generic 500.
+    Validation failures on scraper endpoints keep the old contract
+    (HTTP 200 with the endpoint's error shape, now plus
+    ``error_code``) so enrichers record an incomplete result
+    instead of crashing. The merge endpoints are the exception:
+    every merge caller (resolve-all, post-enrichment checks, the
+    chat tool, the merge enricher, the execute fallback) already
+    handles HTTP errors explicitly, and a validation failure
+    riding in a 200 body masqueraded as success in API logs while
+    candidate generation silently produced nothing
+    (2026-12-19) — so merge validation failures answer HTTP 400
+    with the same error-shape body. Unavailable delegates answer
+    501, merge-auth failures 401, lock timeouts 503, and
+    unexpected failures a generic 500.
 
     Args:
         path: Endpoint path.
@@ -2150,7 +2168,8 @@ def dispatch(
             with _LOCKS.acquire(lock_for_endpoint(path), timeout=LOCK_TIMEOUT):
                 result = handler(body, flowsint_token)
     except ValidationError as exc:
-        return 200, _error_payload(path, str(exc), "validation_failed")
+        status = 400 if path in _MERGE_ENDPOINTS else 200
+        return status, _error_payload(path, str(exc), "validation_failed")
     except MergeAuthError as exc:
         return 401, _error_payload(path, str(exc), "merge_auth_failed")
     except DelegateUnavailable as exc:
@@ -2191,8 +2210,16 @@ def create_app() -> Any:
             )
         if request.method == "POST":
             if _RATE.limited(client):
+                retry_after = _RATE.retry_after_seconds(client)
                 return JSONResponse(
-                    {"error": "rate limit exceeded"}, status_code=429
+                    {
+                        "error": "rate limit exceeded",
+                        "retry_after_seconds": round(retry_after, 3),
+                    },
+                    status_code=429,
+                    headers={
+                        "Retry-After": str(max(1, int(retry_after + 0.999)))
+                    },
                 )
             length = request.headers.get("content-length")
             try:

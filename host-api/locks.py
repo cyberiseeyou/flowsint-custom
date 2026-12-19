@@ -230,3 +230,27 @@ class RateLimiter:
                 return True
             self._buckets[address] = (tokens - 1.0, now)
             return False
+
+    def retry_after_seconds(self, address: str) -> float:
+        """Seconds until ``address`` regains one token.
+
+        Lets the 429 response carry an honest ``Retry-After`` so
+        batch callers (resolve-all over dozens of anchors) can
+        pace themselves instead of guessing a backoff.
+
+        Args:
+            address: Client IP address string.
+
+        Returns:
+            Wait time in seconds; 0.0 when a token is available now.
+        """
+        now = time.monotonic()
+        refill = self.per_minute / 60.0
+        with self._lock:
+            tokens, updated = self._buckets.get(
+                address, (float(self.burst), now)
+            )
+            tokens = min(float(self.burst), tokens + (now - updated) * refill)
+        if tokens >= 1.0:
+            return 0.0
+        return (1.0 - tokens) / refill
