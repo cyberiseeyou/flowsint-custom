@@ -29,6 +29,14 @@ aggregator source, no newer conflicting address), ``conflict``
 (best evidence is old/superseded), ``unverified_lead`` (single
 undated/aggregator claim), ``no_data``.
 
+Parcel/assessor evidence is residency evidence ONLY when the
+subject matches the record's owner/mailing/occupant name
+(see ``owner_matches_subject``). A parcel record naming other
+owners is context/contradiction for the subject — it never
+counts as a corroborating unit and never lends its date to
+aggregator claims. DLGF, IGIO, Beacon, and parcel enrichers
+are one official property-record unit, not independent units.
+
 Nothing is deleted or overwritten: superseded ``is_current`` flags
 are annotated as stale in the verdict output only.
 """
@@ -133,6 +141,146 @@ def is_seed_source(source: str) -> bool:
     return any(marker in name for marker in _SEED_MARKERS)
 
 
+# Property-record sources: parcel/assessor/Beacon/DLGF/IGIO.
+# These prove who OWNS a parcel and where tax mail goes; they
+# prove subject residency only on an owner-name match.
+_PROPERTY_MARKERS: Tuple[str, ...] = (
+    "parcel", "assessor", "beacon", "dlgf", "igio",
+    "property record", "deed", "tax record", "recorder",
+)
+
+
+def is_property_source(source: str) -> bool:
+    """Whether a source is a parcel/assessor property record."""
+    name = (source or "").strip().lower()
+    return any(marker in name for marker in _PROPERTY_MARKERS)
+
+
+_NAME_SUFFIX_TOKENS = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
+_NAME_NOISE_TOKENS = frozenset({
+    "trust", "trustee", "estate", "et", "al", "llc", "inc",
+    "corp", "company", "revocable", "living", "family",
+})
+
+
+def _name_tokens(text: Any) -> List[str]:
+    """Lowercase name tokens without suffix/entity noise."""
+    tokens = re.findall(r"[a-z]+", str(text or "").lower())
+    return [
+        t for t in tokens
+        if t not in _NAME_SUFFIX_TOKENS and t not in _NAME_NOISE_TOKENS
+    ]
+
+
+def _subject_name_forms(
+    subject_names: Sequence[str],
+) -> List[Dict[str, str]]:
+    """(first, surname, middle_initial) forms for subject names.
+
+    Each supplied name form (display, legal, alias, maiden/
+    married variant) contributes one form: first token, last
+    token, and the middle initial when a middle token exists.
+    """
+    forms: List[Dict[str, str]] = []
+    seen = set()
+    for name in subject_names or ():
+        tokens = _name_tokens(name)
+        if len(tokens) < 2:
+            continue
+        form = {
+            "first": tokens[0],
+            "surname": tokens[-1],
+            "middle_initial": tokens[1][0] if len(tokens) > 2 else "",
+        }
+        key = (form["first"], form["surname"], form["middle_initial"])
+        if key not in seen:
+            seen.add(key)
+            forms.append(form)
+    return forms
+
+
+def owner_matches_subject(
+    owner_text: Any,
+    subject_names: Sequence[str],
+) -> bool:
+    """Whether a parcel owner/mailing/occupant name is the subject.
+
+    Documented match logic (fail-closed): the owner string is
+    split into co-owner segments on ``&``/``and``/``;``/``/``.
+    A segment matches a subject name form when it contains
+    BOTH the subject surname and the subject first name (any
+    order — roll form ``STEVENS NOAH L``, comma form
+    ``STEVENS, NOAH L``, and plain ``Noah L Stevens`` all
+    match), or the surname plus first initial plus matching
+    middle initial. A later co-owner segment carrying only
+    first + middle initial (``Conder Malcolm L Jr & Rhonda
+    L``) matches when another segment carries the surname.
+    Surname alone, first name alone, or initial alone never
+    match: relatives share surnames and households share
+    addresses, so anything weaker credits other people's
+    parcels to the subject.
+
+    Args:
+        owner_text: Owner/mailing/occupant name from the record.
+        subject_names: Subject name forms (display/legal/alias/
+            variant full names).
+
+    Returns:
+        True only on a documented name match.
+    """
+    forms = _subject_name_forms(subject_names)
+    if not forms or not str(owner_text or "").strip():
+        return False
+    segments = [
+        _name_tokens(part)
+        for part in re.split(
+            r"&|;|/|\band\b", str(owner_text), flags=re.IGNORECASE
+        )
+    ]
+    segments = [seg for seg in segments if seg]
+    if not segments:
+        return False
+    for form in forms:
+        first = form["first"]
+        surname = form["surname"]
+        middle = form["middle_initial"]
+        for seg in segments:
+            if surname in seg and first in seg:
+                return True
+            if (
+                surname in seg
+                and first[0] in seg
+                and middle
+                and middle in seg
+                and first not in seg
+            ):
+                return True
+            # Shared-surname co-owner: "Conder Malcolm L Jr &
+            # Rhonda L" — second segment is first + middle
+            # initial, surname rides the first segment.
+            if (
+                first in seg
+                and middle
+                and middle in seg
+                and surname not in seg
+                and any(surname in other for other in segments)
+            ):
+                return True
+    return False
+
+
+def _source_unit_key(source: str) -> str:
+    """Independent-unit key for a non-aggregator source.
+
+    DLGF, IGIO, Beacon, and the parcel enrichers all read the
+    same county property record: one official unit per record,
+    however many of those names appear on the evidence.
+    """
+    if is_property_source(source):
+        return "official_property_record"
+    return source.strip().lower()
+
+
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -230,22 +378,51 @@ def normalize_address(address: str) -> str:
     return " ".join(tokens).strip()
 
 
-def _address_key(normalized: str) -> str:
-    """Grouping key: house number + street tokens + ZIP when present.
+_DIRECTIONALS = frozenset({"n", "s", "e", "w", "ne", "nw", "se", "sw"})
 
-    City/state spelling variance should not split one address into
-    two candidates, so when a house number and ZIP exist the key
-    is house number + following street tokens up to the ZIP.
+
+def _address_key(normalized: str) -> str:
+    """Grouping key: house number + street + ZIP when present.
+
+    City/state variance must not split one address into two
+    candidates: "3930 Bertrand Rd, IN, 46222" and "3930
+    Bertrand Rd, Indianapolis, IN, 46222" are one candidate.
+    The street part is the tokens after the house number up
+    to and including the street suffix (directional after the
+    suffix, "Richmond Ave N", normalizes to the front; a unit
+    designator is kept). Everything after the suffix — city,
+    state — is grouping noise when a ZIP is present.
     """
     tokens = normalized.split()
     if not tokens:
         return ""
-    zip5 = next((t for t in reversed(tokens) if re.fullmatch(r"\d{5}", t)), None)
+    zip5 = next(
+        (t for t in reversed(tokens) if re.fullmatch(r"\d{5}", t)), None
+    )
+    # PO Box forms group on box number (+ZIP), city-free.
+    if tokens[:2] == ["po", "box"] and len(tokens) > 2:
+        key = f"po box {tokens[2]}"
+        return f"{key} {zip5}" if zip5 else key
     house = tokens[0] if tokens[0].isdigit() else None
     if house and zip5:
-        street = [t for t in tokens[1:] if t != zip5]
-        # Street name+suffix sit before city tokens; keep first 4.
-        return " ".join([house] + street[:4] + [zip5])
+        rest = [t for t in tokens[1:] if t != zip5]
+        street: List[str] = []
+        for idx, tok in enumerate(rest):
+            street.append(tok)
+            if tok in _STREET_SUFFIXES:
+                # Trailing directional belongs to the street.
+                nxt = rest[idx + 1] if idx + 1 < len(rest) else ""
+                if nxt in _DIRECTIONALS and street[0] not in _DIRECTIONALS:
+                    street.insert(0, nxt)
+                break
+            if len(street) >= 5:
+                break
+        # Keep a unit designator so distinct units stay distinct.
+        for idx, tok in enumerate(rest):
+            if tok in ("apt", "ste", "#") and idx + 1 < len(rest):
+                street.extend([tok, rest[idx + 1]])
+                break
+        return " ".join([house] + street + [zip5])
     return normalized
 
 
@@ -404,6 +581,7 @@ def score_address_evidence(
     evidence: Sequence[Dict[str, Any]],
     *,
     today: Optional[date] = None,
+    subject_names: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Score address evidence and return a current-address verdict.
 
@@ -412,9 +590,14 @@ def score_address_evidence(
             ``reported_date``/``last_reported``/``valid_from``/
             ``valid_until``/``first_reported``/``reported_period``/
             ``source_reported_at``, ``collected_at``, ``is_current``,
-            ``url``, ``relation``.
+            ``url``, ``relation``, and parcel owner fields
+            ``owner_name``/``occupant_name``/``mailing_name``.
         today: Reference date for recency (defaults to UTC today);
             injectable for deterministic tests.
+        subject_names: Subject name forms for the parcel-owner
+            gate. Property-record evidence naming other owners
+            is context/contradiction only: never a corroborating
+            unit, never a date source for other claims.
 
     Returns:
         Dict with ``verdict`` and ranked ``candidates`` per the
@@ -446,6 +629,32 @@ def score_address_evidence(
             # today (or a year rounded to Dec 31) is evidence
             # through today at most.
             reported = today
+        # Parcel-credit gate: a property record counts as
+        # subject residency only when the subject matches the
+        # owner/mailing/occupant name (or the graph asserts
+        # the subject OWNS it). Other-owner parcel evidence is
+        # context/contradiction: listed, never scored, and its
+        # date never lends recency to aggregator claims.
+        owner_text = (
+            item.get("owner_name")
+            or item.get("occupant_name")
+            or item.get("mailing_name")
+            or ""
+        )
+        item_subject_names = item.get("subject_names") or subject_names
+        context_only = False
+        context_reason = ""
+        if is_property_source(source) and owner_text:
+            if item.get("owner_match") is True or owner_matches_subject(
+                owner_text, item_subject_names
+            ):
+                pass
+            else:
+                context_only = True
+                context_reason = (
+                    f"property record names {owner_text} as "
+                    "owner; not subject residency evidence"
+                )
         group = groups.setdefault(
             key,
             {
@@ -454,30 +663,41 @@ def score_address_evidence(
                 "key": key,
                 "is_current_flag": False,
                 "sources": [],
+                "context_sources": [],
                 "_seen": set(),
             },
         )
         # Prefer the longest (fullest) display form of the address.
         if len(address) > len(group["address"]):
             group["address"] = address
-        if item.get("is_current") in (True, "true", "True"):
+        if not context_only and item.get("is_current") in (
+            True, "true", "True"
+        ):
             group["is_current_flag"] = True
-        dedup = (source.lower(), reported.isoformat() if reported else "")
+        dedup = (
+            source.lower(),
+            reported.isoformat() if reported else "",
+            context_only,
+        )
         if dedup in group["_seen"]:
             continue
         group["_seen"].add(dedup)
-        group["sources"].append(
-            {
-                "source": source,
-                "tier": classify_source_tier(source),
-                "seed": is_seed_source(source),
-                "reported_date": reported.isoformat() if reported else None,
-                "collected_at": (
-                    str(item["collected_at"]) if item.get("collected_at") else None
-                ),
-                "url": str(item["url"]) if item.get("url") else None,
-            }
-        )
+        entry = {
+            "source": source,
+            "tier": classify_source_tier(source),
+            "seed": is_seed_source(source),
+            "reported_date": reported.isoformat() if reported else None,
+            "collected_at": (
+                str(item["collected_at"]) if item.get("collected_at") else None
+            ),
+            "url": str(item["url"]) if item.get("url") else None,
+        }
+        if context_only:
+            entry["owner_name"] = str(owner_text)
+            entry["context_reason"] = context_reason
+            group["context_sources"].append(entry)
+        else:
+            group["sources"].append(entry)
 
     candidates: List[Dict[str, Any]] = []
     for group in groups.values():
@@ -488,10 +708,13 @@ def score_address_evidence(
         scoring_sources = [s for s in sources if not s.get("seed")]
         tiers = [s["tier"] for s in scoring_sources]
         best_tier = min(tiers) if tiers else 2
-        # Independence: distinct tier-1/tier-2 sources each count;
-        # all aggregators together count as one recycled unit.
+        # Independence: distinct tier-1/tier-2 units each count;
+        # all aggregators together count as one recycled unit,
+        # and DLGF/IGIO/Beacon/parcel are one official
+        # property-record unit however many names appear.
         independent_names = {
-            s["source"].lower() for s in scoring_sources if s["tier"] <= 2
+            _source_unit_key(s["source"])
+            for s in scoring_sources if s["tier"] <= 2
         }
         independent = len(independent_names) + (
             1 if any(s["tier"] == 3 for s in scoring_sources) else 0
@@ -506,9 +729,13 @@ def score_address_evidence(
         recent_dated = bool(latest and (today - latest).days <= 366)
         score = _recency_points(latest, today, group["is_current_flag"])
         score += min(independent, 4) * 10
-        score += {1: 20, 2: 12, 3: 5}[best_tier]
+        score += {1: 20, 2: 12, 3: 5}[best_tier] if scoring_sources else 0
         if group["is_current_flag"]:
             score += 5
+        if not scoring_sources:
+            # Context-only candidate (e.g. other-owner parcel):
+            # visible, but never scored as residency evidence.
+            score = min(score, 20)
         candidates.append(
             {
                 "address": group["address"],
@@ -524,6 +751,10 @@ def score_address_evidence(
                 "stale_flag": False,
                 "sources": sorted(
                     sources, key=lambda s: (s["tier"], s["source"].lower())
+                ),
+                "context_sources": sorted(
+                    group["context_sources"],
+                    key=lambda s: (s["tier"], s["source"].lower()),
                 ),
                 "_latest": latest,
             }
@@ -658,6 +889,14 @@ def score_address_evidence(
             "verify currency alone."
         )
 
+    for ctx in top.get("context_sources") or []:
+        rationale.append(
+            f"Context only: {ctx['source']} record for this "
+            f"address names {ctx.get('owner_name')} as owner — "
+            "counted as contradiction/context, not as subject "
+            "residency corroboration, and its date does not "
+            "support the aggregator claim."
+        )
     if category != "verified_current":
         if top["independent_sources"] < 2:
             confirm.append(
@@ -794,6 +1033,46 @@ def find_person_node(
     return individuals[0] if individuals else None
 
 
+def person_subject_names(person: Dict[str, Any]) -> List[str]:
+    """Subject name forms for the parcel-owner gate.
+
+    Display/legal/preferred names, aliases, and first-name +
+    surname-variant combinations (maiden/married), so a parcel
+    owned under a variant surname still matches its owner.
+    """
+    props = _props(person)
+    names: List[str] = []
+
+    def _add(value: Any) -> None:
+        text = str(value or "").strip()
+        if text and text not in names:
+            names.append(text)
+
+    for key in ("full_name", "legal_name", "preferred_name"):
+        _add(props.get(key))
+    _add(person.get("label") or person.get("nodeLabel"))
+    first = str(props.get("first_name") or "").strip()
+    middle = str(
+        props.get("middle_name") or props.get("middle_initial") or ""
+    ).strip()
+    last = str(props.get("last_name") or "").strip()
+    if first and last:
+        _add(f"{first} {middle} {last}" if middle else f"{first} {last}")
+    for alias in _as_list(props.get("aliases")):
+        _add(alias)
+    surnames: List[str] = []
+    for raw in _as_list(props.get("alternate_surnames")):
+        if isinstance(raw, str) and raw.strip():
+            surnames.append(raw.strip())
+    for entry in _as_list(props.get("name_variants")):
+        if isinstance(entry, dict) and entry.get("surname"):
+            surnames.append(str(entry["surname"]).strip())
+    if first:
+        for surname in surnames:
+            _add(f"{first} {middle} {surname}" if middle else f"{first} {surname}")
+    return names
+
+
 def gather_address_evidence(
     nodes: Sequence[Dict[str, Any]],
     edges: Sequence[Dict[str, Any]],
@@ -853,38 +1132,72 @@ def gather_address_evidence(
         address = _format_props_address(np, fallback=str(other.get("label") or other.get("nodeLabel") or ""))
         if not address:
             continue
+        person_is_source = source_id in person_aliases
         is_current = ep.get("is_current") in (True, "true") or rel == "LIVES_AT"
-        names = _source_names(ep, np) or ["unknown"]
+        # Source/date pairing: a date belongs to the source
+        # that recorded it. Edge sources take edge dates, node
+        # sources take node dates; crossing them let a parcel
+        # harvest date (written on the Location node) become
+        # the reported date of an aggregator LIVES_AT claim.
+        # Fallback across bags only when the other bag carries
+        # no source attribution at all.
+        edge_names = _source_names(ep)
+        node_names = _source_names(np)
+        names = edge_names + [n for n in node_names if n not in edge_names]
+        if not names:
+            names = ["unknown"]
+        owner_text = (
+            np.get("owner_name") or np.get("owner_name_raw")
+            or ep.get("owner_name") or ep.get("owner_name_raw")
+            or np.get("occupant_name") or ep.get("occupant_name")
+            or np.get("mailing_name") or ep.get("mailing_name")
+            or ""
+        )
         for name in names:
+            # Unattributed dates (a bag with no source names)
+            # may pair with the other bag's sources; attributed
+            # dates stay with their own source.
+            from_edge = name in edge_names or not edge_names
+            from_node = name in node_names or not node_names
+            if name == "unknown":
+                from_edge = from_node = True
+
+            def _pick(key: str, _fe=from_edge, _fn=from_node) -> Any:
+                if _fe and ep.get(key):
+                    return ep.get(key)
+                if _fn and np.get(key):
+                    return np.get(key)
+                return None
+
             evidence.append(
                 {
                     "address": address,
                     "source": name,
-                    "valid_from": ep.get("valid_from") or np.get("valid_from"),
-                    "valid_until": ep.get("valid_until") or np.get("valid_until"),
-                    "last_reported": ep.get("last_reported") or np.get("last_reported"),
-                    "first_reported": ep.get("first_reported") or np.get("first_reported"),
+                    "valid_from": _pick("valid_from"),
+                    "valid_until": _pick("valid_until"),
+                    "last_reported": _pick("last_reported"),
+                    "first_reported": _pick("first_reported"),
                     "reported_period": (
-                        ep.get("reported_period_raw")
-                        or ep.get("reported_period")
-                        or np.get("reported_period")
+                        _pick("reported_period_raw")
+                        or _pick("reported_period")
                     ),
-                    # Parcel/assessor edges carry harvest/assessment
-                    # dates as reported_date / source_reported_at;
-                    # without reading them here that tier-1 evidence
-                    # would score as undated.
-                    "reported_date": (
-                        ep.get("reported_date")
-                        or np.get("reported_date")
-                    ),
-                    "source_reported_at": (
-                        ep.get("source_reported_at")
-                        or np.get("source_reported_at")
-                    ),
-                    "collected_at": ep.get("collected_at") or np.get("collected_at"),
+                    # Parcel/assessor records carry harvest/
+                    # assessment dates as reported_date /
+                    # source_reported_at on their own edge/node.
+                    "reported_date": _pick("reported_date"),
+                    "source_reported_at": _pick("source_reported_at"),
+                    "collected_at": _pick("collected_at"),
                     "is_current": is_current,
                     "relation": rel,
                     "url": np.get("source_url") or ep.get("source_url"),
+                    "owner_name": str(owner_text or ""),
+                    # Graph-asserted ownership: subject -OWNS->
+                    # location is subject residency evidence
+                    # even when the record owner string is a
+                    # form the name matcher cannot parse.
+                    "owner_match": bool(
+                        rel == "OWNS" and person_is_source
+                    ),
                 }
             )
 
@@ -910,6 +1223,14 @@ def gather_address_evidence(
                 continue
             if not address:
                 continue
+            owner_text = ""
+            if isinstance(entry, dict):
+                owner_text = str(
+                    entry.get("owner_name")
+                    or entry.get("occupant_name")
+                    or entry.get("mailing_name")
+                    or ""
+                )
             for name in names:
                 evidence.append(
                     {
@@ -917,6 +1238,7 @@ def gather_address_evidence(
                         "source": name,
                         "is_current": is_current,
                         "collected_at": props.get("collected_at"),
+                        "owner_name": owner_text,
                         **entry_dates,
                     }
                 )
@@ -934,6 +1256,14 @@ def gather_address_evidence(
             address = str(value or "").strip()
         if not address:
             continue
+        owner_text = ""
+        if isinstance(value, dict):
+            owner_text = str(
+                value.get("owner_name")
+                or value.get("occupant_name")
+                or value.get("mailing_name")
+                or ""
+            )
         evidence.append(
             {
                 "address": address,
@@ -941,6 +1271,7 @@ def gather_address_evidence(
                 "source_reported_at": obs.get("source_reported_at"),
                 "collected_at": obs.get("collected_at"),
                 "is_current": "current" in prop_name,
+                "owner_name": owner_text,
             }
         )
     return evidence
@@ -980,7 +1311,10 @@ def address_verdict_for_person(
             **result,
         }
     evidence = gather_address_evidence(nodes, edges, person, observations)
-    result = score_address_evidence(evidence, today=today)
+    result = score_address_evidence(
+        evidence, today=today,
+        subject_names=person_subject_names(person),
+    )
     return {
         "person_uuid": _node_id(person),
         "person_label": str(person.get("label") or person.get("nodeLabel") or ""),
@@ -993,6 +1327,7 @@ def verdict_from_dossier_addresses(
     addresses: Sequence[Dict[str, Any]],
     *,
     today: Optional[date] = None,
+    subject_names: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Verdict from dossier ``addresses`` entries (sources expanded).
 
@@ -1022,9 +1357,17 @@ def verdict_from_dossier_addresses(
                     "last_reported": entry.get("last_reported"),
                     "collected_at": entry.get("collected_at"),
                     "is_current": bool(entry.get("is_current")),
+                    "owner_name": str(
+                        entry.get("owner_name")
+                        or entry.get("occupant_name")
+                        or entry.get("mailing_name")
+                        or ""
+                    ),
                 }
             )
-    return score_address_evidence(evidence, today=today)
+    return score_address_evidence(
+        evidence, today=today, subject_names=subject_names
+    )
 
 
 def render_verdict_markdown(result: Dict[str, Any]) -> List[str]:
@@ -1061,6 +1404,11 @@ def render_verdict_markdown(result: Dict[str, Any]) -> List[str]:
                 + ")"
                 for s in cand.get("sources") or []
             )
+            for ctx in cand.get("context_sources") or []:
+                cited += (
+                    f"; context only: {ctx['source']} names "
+                    f"{ctx.get('owner_name')} as owner"
+                )
             stale = " [STALE/SUPERSEDED]" if cand.get("stale_flag") else ""
             lines.append(
                 f"  - [{cand.get('category')}] {cand.get('address')} "

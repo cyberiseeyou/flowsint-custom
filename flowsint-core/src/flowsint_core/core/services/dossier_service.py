@@ -883,7 +883,9 @@ def assemble_poi_dossier(
         "partial_emails": partial_emails,
         "completed_partials": completed_partials,
         "addresses": addresses,
-        "address_verdict": verdict_from_dossier_addresses(addresses),
+        "address_verdict": verdict_from_dossier_addresses(
+            addresses, subject_names=[subject_name]
+        ),
         "family": family,
         "associates": associates,
         "accounts": accounts,
