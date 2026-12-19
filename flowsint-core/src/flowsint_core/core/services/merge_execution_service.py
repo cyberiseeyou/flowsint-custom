@@ -668,13 +668,46 @@ def _is_merge_authorized(props: Dict[str, Any]) -> bool:
     return role in {"primary_subject", "family_member"} and not explicitly_disallowed
 
 
-def pick_canonical_node(node_a: Any, node_b: Any) -> Tuple[Any, Any]:
+def _canonical_tiebreak_key(
+    node: Any, props: Dict[str, Any], degree: int
+) -> Tuple[int, int, int, float]:
+    """Tie-break strength for canonical selection (higher wins).
+
+    An investigator-seeded node, then a primary_subject, then
+    the higher-degree node, then the older node outrank a
+    fresh enricher stub: on an identifying-data tie the stub
+    must never become canonical over the seed (2026-12-19:
+    a 9-9 tie would have kept the parcel stub).
+    """
+    seeded = 1 if (
+        _is_investigator_seeded(props) or props.get("seed_anchors")
+    ) else 0
+    primary = 1 if (
+        str(props.get("investigation_role") or "") == "primary_subject"
+    ) else 0
+    created = _parse_ts(
+        props.get("created_at") or props.get("collected_at")
+    )
+    # _parse_ts defaults to epoch on failure; a missing date
+    # is unknown age, never "oldest".
+    older = -created.timestamp() if created.year > 1970 else 0.0
+    return (seeded, primary, degree, older)
+
+
+def pick_canonical_node(
+    node_a: Any,
+    node_b: Any,
+    degrees: Optional[Dict[str, int]] = None,
+) -> Tuple[Any, Any]:
     """Choose (canonical, duplicate) for a merge pair.
 
     An authorized node survives over a restricted duplicate;
     a plain Individual over an Individual-derived custom
-    type; otherwise the side with more identifying data
-    (ties keep the first). Mirrors the host engine.
+    type; otherwise the side with more identifying data.
+    Identifying-data ties break toward the investigator
+    seed, then primary_subject, then higher degree, then
+    the older node — never toward a fresh stub merely
+    because it was listed first. Mirrors the host engine.
     """
     props_a = node_props_dict(node_a)
     props_b = node_props_dict(node_b)
@@ -693,6 +726,17 @@ def pick_canonical_node(node_a: Any, node_b: Any) -> Tuple[Any, Any]:
     if derived_a != derived_b:
         return (node_b, node_a) if derived_a else (node_a, node_b)
     if _identifying_score(props_b) > _identifying_score(props_a):
+        return node_b, node_a
+    if _identifying_score(props_a) > _identifying_score(props_b):
+        return node_a, node_b
+    degrees = degrees or {}
+    key_a = _canonical_tiebreak_key(
+        node_a, props_a, degrees.get(str(getattr(node_a, "uuid", "") or ""), 0)
+    )
+    key_b = _canonical_tiebreak_key(
+        node_b, props_b, degrees.get(str(getattr(node_b, "uuid", "") or ""), 0)
+    )
+    if key_b > key_a:
         return node_b, node_a
     return node_a, node_b
 
@@ -1005,8 +1049,29 @@ class MergeExecutionService(BaseService):
             warnings.append({"operation": "repoint_collections",
                              "error": str(exc)})
 
-        # 4. Remove the duplicate node (soft delete: gone from the
-        #    graph, recoverable in Neo4j with its snapshot above).
+        # 4. Stamp the duplicate merged_into the canonical
+        #    survivor, then remove it (soft delete: gone from
+        #    the graph, recoverable in Neo4j with its snapshot
+        #    above). The stamp is what later writes addressed
+        #    to the duplicate redirect on; without it fan-out
+        #    resurrected merged duplicates by label.
+        try:
+            graph_service.update_node(
+                element_id=duplicate.id,
+                updates={
+                    "nodeProperties": {
+                        "merged_into": canonical_uuid,
+                        "status": "merged",
+                        "merge_operation_id": operation_id,
+                    }
+                },
+                allow_identity_markers=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            warnings.append({
+                "operation": "stamp_merged_into",
+                "error": str(exc),
+            })
         try:
             deleted = graph_service.delete_nodes([duplicate.id])
             if not deleted:
@@ -1164,7 +1229,18 @@ class MergeExecutionService(BaseService):
                 "canonical_uuid": node_a_uuid,
                 "duplicate_uuid": node_b_uuid,
             }
-        canonical, duplicate = pick_canonical_node(node_a, node_b)
+        degrees: Dict[str, int] = {}
+        id_to_uuid = {n.id: n.uuid for n in graph.nodes if n.uuid}
+        for edge in graph.edges:
+            for endpoint in (edge.source, edge.target):
+                endpoint_uuid = id_to_uuid.get(endpoint)
+                if endpoint_uuid:
+                    degrees[str(endpoint_uuid)] = (
+                        degrees.get(str(endpoint_uuid), 0) + 1
+                    )
+        canonical, duplicate = pick_canonical_node(
+            node_a, node_b, degrees=degrees
+        )
         return self.execute_merge(
             sketch_id,
             str(canonical.uuid),
