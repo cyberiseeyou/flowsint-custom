@@ -152,7 +152,7 @@ services:
       - HOST_API_BASE_URL=${HOST_API_BASE_URL:-http://host.docker.internal:8000}
       # Browser-reachable API origin for signed media URLs minted
       # by enrichers (imagery previews).
-      - FLOWSINT_PUBLIC_API_URL=https://flowsint.cybermc.site
+      - FLOWSINT_PUBLIC_API_URL=${FLOWSINT_PUBLIC_API_URL:-https://flowsint.cybermc.site}
     healthcheck:
       # Celery has no HTTP server — Dockerfile's curl-based healthcheck always fails.
       # Use celery's own ping primitive instead.

@@ -1,0 +1,58 @@
+# Flowsint dev stack resource limits (Kali box: 12 cores, 14 GiB RAM).
+# Adjusted 2026-12-11 for Mat's decision to keep FastFlowLM on qwen3.5:9b:
+# FLM is capped at 10 GiB, so container ceilings here sum to ~4.6 GiB,
+# leaving the OS, desktop, and Chrome their share.
+#
+# Copy to ~/Github/flowsint/docker-compose.override.yml and start with:
+#   docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d
+#
+# Why: without limits every container may use the whole machine. Neo4j's JVM
+# and Celery enrichment bursts grow into the memory FastFlowLM needs for NPU
+# pinned buffers; the amdxdna driver then fails allocations (-12 ENOMEM)
+# and the box thrashes swap, which presents as a lockup.
+#
+# Limits are ceilings, not reservations: idle containers use far less.
+# memswap_limit == mem_limit disables swap for that container, so a
+# runaway container is OOM-killed in its cgroup instead of dragging the
+# whole box into swap thrash.
+
+services:
+  postgres:
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+
+  redis:
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+
+  neo4j:
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 2.5
+    environment:
+      # Bound the JVM explicitly; container cap alone lets the heap +
+      # page cache fight until the cgroup OOM-kills the process.
+      NEO4J_server_memory_heap_initial__size: 384m
+      NEO4J_server_memory_heap_max__size: 768m
+      NEO4J_server_memory_pagecache_size: 768m
+
+  api:
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.5
+
+  celery:
+    mem_limit: 1024m
+    memswap_limit: 1024m
+    cpus: 3.0
+    # Was --concurrency=10: ten enricher threads (several driving Chrome)
+    # on a 12-core box shared with a 9b LLM. Four keeps enrichment moving
+    # without starving the API, Neo4j, and FLM's CPU-side prefill work.
+    command: celery -A flowsint_core.core.celery worker --loglevel=info --pool=threads --concurrency=4
+
+  app:
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.75
