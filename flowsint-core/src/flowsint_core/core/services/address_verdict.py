@@ -9,12 +9,17 @@ Source tiers:
     1: Official/dated records — court (MyCase, JudyRecords),
         property/parcel (Beacon, assessor), registries, marriage
         licenses. These carry real reported dates.
-    2: Other/unknown sources and investigator-seeded values.
-    3: People-search aggregators (TruePeopleSearch, FastPeople-
-        Search, ThatsThem, AnyWho, ...). Aggregators recycle each
-        other's data, so any number of them counts as ONE
-        independent source unit — circular corroboration never
-        verifies an address by itself.
+    2: Other/unknown sources. Investigator-seeded values are
+        listed for provenance but never count as an independent
+        unit or as recency: a seed is what the investigator
+        already believed (often explicitly historical), not
+        corroboration that the person lives there now.
+    3: People-search aggregators (TruePeopleSearch, FamilyTreeNow,
+        FastPeopleSearch, ThatsThem, AnyWho, IDCrawl, Nuwber,
+        ...). Aggregators recycle each other's data, so any
+        number of them counts as ONE independent source unit —
+        circular corroboration never verifies an address by
+        itself.
 
 Verdict categories: ``verified_current`` (>=2 independent source
 units, >=1 source dated within 12 months, at least one non-
@@ -30,6 +35,7 @@ are annotated as stale in the verdict output only.
 
 from __future__ import annotations
 
+import calendar
 import json
 import re
 from datetime import date, datetime, timezone
@@ -43,16 +49,33 @@ _TIER1_MARKERS: Tuple[str, ...] = (
     "voter", "registry", "marriage", "imll", "license lookup",
     "deed", "tax record", "government", "official",
 )
+# Every aggregator source name the enrichers actually write
+# (audited 2026-12-19: familytreenow, truepeoplesearch,
+# thatsthem, anywho, idcrawl, nuwber, fastpeoplesearch — plus
+# their enricher-name forms, which contain these markers) must
+# land here, or that aggregator counts as an independent
+# non-aggregator unit and circular corroboration verifies.
 _TIER3_MARKERS: Tuple[str, ...] = (
     "truepeoplesearch", "true people search", "tps",
+    "familytreenow", "family tree now", "ftn",
     "fastpeoplesearch", "fast people search", "thatsthem",
-    "thats them", "anywho", "beenverified", "peoplefinders",
-    "spokeo", "whitepages", "radaris", "nuwber", "relatedb",
-    "searchpeople", "usphonebook", "cyberbackgroundchecks",
-    "clustrmaps", "neighborwho", "peekyou", "intelius",
-    "truthfinder", "instantcheckmate", "peoplelooker",
-    "publicrecords", "checkpeople", "people-search",
-    "people search", "aggregator",
+    "thats them", "anywho", "idcrawl", "beenverified",
+    "peoplefinders", "spokeo", "whitepages", "radaris",
+    "nuwber", "relatedb", "searchpeople", "usphonebook",
+    "oldphonebook", "cyberbackgroundchecks", "clustrmaps",
+    "neighborwho", "peekyou", "intelius", "truthfinder",
+    "instantcheckmate", "peoplelooker", "publicrecords",
+    "checkpeople", "people-search", "people search",
+    "aggregator",
+)
+
+# Investigator-seeded provenance. The seed states what the
+# investigator supplied (frequently a historical address); it is
+# never independent corroboration of current residence and its
+# inherited edge dates are not recency evidence.
+_SEED_MARKERS: Tuple[str, ...] = (
+    "investigator_seed", "investigator seed", "investigator",
+    "seed_anchor", "seed anchor",
 )
 
 _SUFFIX_MAP: Dict[str, str] = {
@@ -92,6 +115,76 @@ def is_non_residency_source(source: str) -> bool:
     """
     name = (source or "").strip().lower()
     return any(marker in name for marker in _NON_RESIDENCY_MARKERS)
+
+
+def is_seed_source(source: str) -> bool:
+    """Whether a source is investigator-seeded provenance.
+
+    Args:
+        source: Source/enricher name as recorded on the evidence.
+
+    Returns:
+        True for investigator seed values. Seed evidence stays
+        visible in the candidate's source list but is excluded
+        from independence counting, best-tier, and recency: it
+        cannot corroborate current residence.
+    """
+    name = (source or "").strip().lower()
+    return any(marker in name for marker in _SEED_MARKERS)
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_STREET_SUFFIXES = frozenset({
+    "st", "street", "ave", "avenue", "rd", "road", "dr", "drive",
+    "ln", "lane", "ct", "court", "blvd", "boulevard", "pl",
+    "place", "cir", "circle", "hwy", "highway", "pkwy",
+    "parkway", "trl", "trail", "way", "ter", "terrace", "sq",
+    "square", "aly", "alley", "xing", "crossing", "fwy",
+    "freeway", "box",
+})
+
+
+def is_plausible_address(value: str) -> bool:
+    """Whether an evidence value looks like an address at all.
+
+    Observation subfields leak into address evidence as junk
+    candidates ("2012-11", "47805", "False", "IN", a location
+    UUID, raw JSON, leaked ``key=value`` parameter strings).
+    Those must never become verdict candidates.
+
+    Args:
+        value: Raw address candidate text.
+
+    Returns:
+        True only for text with letters plus an address signal:
+        a house/box number, a street suffix, or a comma
+        city/state form. Single tokens, bare dates/ZIPs/state
+        codes/booleans, UUIDs, JSON, and parameter strings are
+        rejected.
+    """
+    text = (value or "").strip()
+    if len(text) < 5:
+        return False
+    if text[0] in "{[" or "=" in text:
+        return False
+    if _UUID_RE.match(text):
+        return False
+    lowered = text.lower()
+    if lowered in ("true", "false", "none", "null", "unknown", "n/a"):
+        return False
+    if not re.search(r"[a-z]", lowered):
+        return False
+    tokens = re.findall(r"[a-z0-9#]+", lowered)
+    if len(tokens) < 2:
+        return False
+    if any(tok.isdigit() for tok in tokens):
+        return True
+    if any(tok in _STREET_SUFFIXES for tok in tokens):
+        return True
+    return "," in text
 
 
 def classify_source_tier(source: str) -> int:
@@ -156,12 +249,34 @@ def _address_key(normalized: str) -> str:
     return normalized
 
 
+_MONTH_NAMES: Dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3,
+    "march": 3, "apr": 4, "april": 4, "may": 5, "jun": 6,
+    "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12,
+    "december": 12,
+}
+
+
+def _month_end(year: int, month: int) -> Optional[date]:
+    """Last day of a month, or None for an invalid month."""
+    if not 1 <= month <= 12:
+        return None
+    return date(year, month, calendar.monthrange(year, month)[1])
+
+
 def parse_reported_date(value: Any) -> Optional[date]:
     """Parse a reported-date value into a ``date`` when possible.
 
-    Accepts ISO dates/datetimes, ``MM/DD/YYYY``, bare years, and
-    year ranges (``2019-2022`` -> end year). Returns ``None`` for
-    unparseable values rather than guessing.
+    Accepts ISO dates/datetimes, ``MM/DD/YYYY``, month-precision
+    values (``Nov 2026``, ``2026-11``, ``11/2026`` — resolved to
+    that month's actual last day, never rounded up to Dec 31),
+    periods (``Nov 2012 - Nov 2026`` -> the period-end month),
+    bare years, and year ranges. Returns ``None`` for
+    unparseable values rather than guessing. Callers cap the
+    result at today: a period ending in the future is evidence
+    through today, not future-dated recency.
 
     Args:
         value: Raw date-ish value from node/edge/observation props.
@@ -190,12 +305,34 @@ def parse_reported_date(value: Any) -> Optional[date]:
             return date(int(match.group(3)), int(match.group(1)), int(match.group(2)))
         except ValueError:
             return None
-    years = re.findall(r"\b(19|20)\d{2}\b", text)
+    # Month-name + year anywhere in the text (periods included):
+    # the latest such bound is the last-reported month.
+    month_years = [
+        (_MONTH_NAMES[name.lower()], int(year))
+        for name, year in re.findall(
+            r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|"
+            r"May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|"
+            r"Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+"
+            r"((?:19|20)\d{2})\b",
+            text,
+            flags=re.IGNORECASE,
+        )
+    ]
+    if month_years:
+        month, year = max(month_years, key=lambda my: (my[1], my[0]))
+        return _month_end(year, month)
+    # YYYY-MM (but not a year range like 2019-2022) and MM/YYYY.
+    match = re.search(r"\b((?:19|20)\d{2})-(0[1-9]|1[0-2])\b", text)
+    if match:
+        return _month_end(int(match.group(1)), int(match.group(2)))
+    match = re.search(r"\b(0?[1-9]|1[0-2])/((?:19|20)\d{2})\b", text)
+    if match:
+        return _month_end(int(match.group(2)), int(match.group(1)))
     full_years = [int(y) for y in re.findall(r"\b(?:19|20)\d{2}\b", text)]
     if full_years:
-        # Range/period: the latest year is the last-reported bound.
+        # Bare year / year range: the latest year is the
+        # last-reported bound (capped at today by the caller).
         return date(max(full_years), 12, 31)
-    _ = years
     return None
 
 
@@ -289,7 +426,10 @@ def score_address_evidence(
     groups: Dict[str, Dict[str, Any]] = {}
     for item in evidence:
         address = str(item.get("address") or "").strip()
-        if not address:
+        if not address or not is_plausible_address(address):
+            # Junk observation subfields (dates, ZIPs, booleans,
+            # state codes, UUIDs, JSON, parameter strings) are
+            # not address evidence.
             continue
         normalized = normalize_address(address)
         key = _address_key(normalized)
@@ -301,6 +441,11 @@ def score_address_evidence(
             # delivery point is not evidence anyone lives there.
             continue
         reported = _evidence_date(item)
+        if reported is not None and reported > today:
+            # Never future-date recency: a period ending after
+            # today (or a year rounded to Dec 31) is evidence
+            # through today at most.
+            reported = today
         group = groups.setdefault(
             key,
             {
@@ -325,6 +470,7 @@ def score_address_evidence(
             {
                 "source": source,
                 "tier": classify_source_tier(source),
+                "seed": is_seed_source(source),
                 "reported_date": reported.isoformat() if reported else None,
                 "collected_at": (
                     str(item["collected_at"]) if item.get("collected_at") else None
@@ -336,19 +482,23 @@ def score_address_evidence(
     candidates: List[Dict[str, Any]] = []
     for group in groups.values():
         sources = group["sources"]
-        tiers = [s["tier"] for s in sources]
+        # Seed evidence is provenance only: excluded from tier,
+        # independence, and recency so a historical seed address
+        # can never corroborate its own currency.
+        scoring_sources = [s for s in sources if not s.get("seed")]
+        tiers = [s["tier"] for s in scoring_sources]
         best_tier = min(tiers) if tiers else 2
         # Independence: distinct tier-1/tier-2 sources each count;
         # all aggregators together count as one recycled unit.
         independent_names = {
-            s["source"].lower() for s in sources if s["tier"] <= 2
+            s["source"].lower() for s in scoring_sources if s["tier"] <= 2
         }
         independent = len(independent_names) + (
-            1 if any(s["tier"] == 3 for s in sources) else 0
+            1 if any(s["tier"] == 3 for s in scoring_sources) else 0
         )
         dated = [
             parse_reported_date(s["reported_date"])
-            for s in sources
+            for s in scoring_sources
             if s["reported_date"]
         ]
         dated = [d for d in dated if d is not None]
@@ -512,7 +662,8 @@ def score_address_evidence(
         if top["independent_sources"] < 2:
             confirm.append(
                 "A second independent source — aggregator sites "
-                "(TPS/FastPeopleSearch/ThatsThem/AnyWho) count as "
+                "(TPS/FamilyTreeNow/FastPeopleSearch/ThatsThem/"
+                "AnyWho/IDCrawl/Nuwber) count as "
                 "one unit together, so this must be a court, "
                 "property, registry, or other non-aggregator record."
             )
