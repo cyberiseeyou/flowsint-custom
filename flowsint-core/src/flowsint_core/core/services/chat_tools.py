@@ -87,6 +87,10 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ..host_merge_auth import host_merge_headers
+from ..host_api_client import (
+    http_error_detail,
+    post_json_with_429_retry,
+)
 
 HOST_API_BASE = os.environ.get(
     "CHAT_HOST_API_BASE", "http://host.docker.internal:8000"
@@ -3727,21 +3731,21 @@ class ChatToolExecutor:
         host_token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
         if not host_token:
             raise ValueError("TPS_HOST_API_TOKEN is not configured; merge request refused")
-        req = urllib.request.Request(
-            HOST_API_BASE + "/trigger-merge",
-            data=json.dumps(body).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {host_token}",
-                **merge_headers,
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                result = json.loads(resp.read().decode())
+            # 429s are waited out (host token bucket) instead of
+            # failing the tool call.
+            result = post_json_with_429_retry(
+                HOST_API_BASE + "/trigger-merge",
+                body,
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {host_token}",
+                    **merge_headers,
+                },
+                timeout=300,
+            )
         except urllib.error.HTTPError as exc:
-            raise ValueError(f"merge service returned HTTP {exc.code}")
+            raise ValueError(http_error_detail(exc))
         except urllib.error.URLError as exc:
             raise ValueError(f"merge service unreachable: {exc.reason}")
         if isinstance(result, dict) and result.get("status") == "error":

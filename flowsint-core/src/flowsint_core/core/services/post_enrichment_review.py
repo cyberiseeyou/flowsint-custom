@@ -49,6 +49,7 @@ from sqlalchemy.orm import Session
 
 from ..enums import ActivityKind, ActivityStatus, AuditActorType
 from ..host_merge_auth import host_merge_headers
+from ..host_api_client import post_json_with_429_retry
 from ..graph import create_graph_service
 from ..graph.types import node_props_dict
 from ..logger import Logger
@@ -454,7 +455,6 @@ def _host_merge_check(
     ignores the email). Never pass an identity from request
     input here.
     """
-    import urllib.request
 
     token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
     headers = {"Content-Type": "application/json"}
@@ -470,13 +470,13 @@ def _host_merge_check(
     }
     if requester_email:
         body_dict["requester_email"] = requester_email
-    body = json.dumps(body_dict).encode()
-    request = urllib.request.Request(
-        f"{_HOST_API_BASE}/trigger-merge", data=body, method="POST",
-        headers=headers,
+    # 429s are waited out: up to MAX_MERGE_CHECKS anchors per job
+    # can burst against the host token bucket when jobs finish
+    # together or a resolve-all is running concurrently.
+    return post_json_with_429_retry(
+        f"{_HOST_API_BASE}/trigger-merge", body_dict, headers,
+        timeout=300,
     )
-    with urllib.request.urlopen(request, timeout=300) as resp:
-        return json.loads(resp.read().decode())
 
 
 def _parse_llm_json(text: str) -> Optional[Dict[str, Any]]:

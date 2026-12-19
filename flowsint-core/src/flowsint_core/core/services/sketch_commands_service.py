@@ -29,6 +29,7 @@ import io
 import json
 import logging
 import os
+import time
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -38,6 +39,10 @@ from sqlalchemy.orm import Session
 
 from ..enums import MergeCandidateStatus
 from ..host_merge_auth import host_merge_headers
+from ..host_api_client import (
+    http_error_detail,
+    post_json_with_429_retry,
+)
 from ..graph.types import GraphData, GraphEdge, GraphNode, node_props_dict
 from ..repositories import (
     InvestigationRepository,
@@ -48,6 +53,15 @@ from .collection_base import SketchScopedService
 from .exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
+
+#: Minimum spacing between resolve-all anchor calls. The host
+#: rate limiter refills 2 tokens/second (120/min, burst 30);
+#: spacing anchor starts by 0.55s keeps a long resolve-all under
+#: the sustained rate even when individual calls return fast,
+#: and the 429 retry in _call_host_merge covers bursts shared
+#: with other callers. Real anchor calls take far longer than
+#: this, so pacing adds no delay in the normal case.
+RESOLVE_ALL_ANCHOR_SPACING_SECONDS = 0.55
 
 
 def _gate_module() -> Any:
@@ -497,7 +511,6 @@ class SketchCommandsService(SketchScopedService):
         if self._host_merge_caller is not None:
             return self._host_merge_caller(sketch_id, node_id)
         import urllib.error
-        import urllib.request
 
         host_token = os.environ.get("TPS_HOST_API_TOKEN", "").strip()
         if not host_token:
@@ -508,33 +521,32 @@ class SketchCommandsService(SketchScopedService):
         base = os.environ.get(
             "HOST_API_BASE_URL", "http://host.docker.internal:8000"
         )
-        req = urllib.request.Request(
-            base.rstrip("/") + "/trigger-merge",
-            data=json.dumps(
+        try:
+            # 429s are waited out (host token bucket: burst 30,
+            # refill 120/min): a 62-anchor resolve-all must not
+            # fail its tail anchors on rate limiting.
+            return post_json_with_429_retry(
+                base.rstrip("/") + "/trigger-merge",
                 {
                     "sketch_id": sketch_id,
                     "node_id": node_id,
                     "use_llm": True,
                     "propose_only": True,
                     "requester_email": requester_email or "",
-                }
-            ).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {host_token}",
-                **(
-                    host_merge_headers(requester_profile)
-                    if requester_profile is not None
-                    else {}
-                ),
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=600) as resp:
-                return json.loads(resp.read().decode())
+                },
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {host_token}",
+                    **(
+                        host_merge_headers(requester_profile)
+                        if requester_profile is not None
+                        else {}
+                    ),
+                },
+                timeout=600,
+            )
         except urllib.error.HTTPError as exc:
-            return {"status": "error", "error": f"merge service HTTP {exc.code}"}
+            return {"status": "error", "error": http_error_detail(exc)}
         except urllib.error.URLError as exc:
             return {"status": "error", "error": f"merge service unreachable: {exc.reason}"}
 
@@ -666,10 +678,18 @@ class SketchCommandsService(SketchScopedService):
         errors: List[Dict[str, Any]] = []
         stopped = False
 
+        last_anchor_started: Optional[float] = None
         for node in individuals:
             if self._stop_requested(sketch_id):
                 stopped = True
                 break
+            if last_anchor_started is not None:
+                spacing_wait = RESOLVE_ALL_ANCHOR_SPACING_SECONDS - (
+                    time.monotonic() - last_anchor_started
+                )
+                if spacing_wait > 0:
+                    time.sleep(spacing_wait)
+            last_anchor_started = time.monotonic()
             checked += 1
             outcome = self._call_host_merge(
                 str(sketch_id), str(node.id),

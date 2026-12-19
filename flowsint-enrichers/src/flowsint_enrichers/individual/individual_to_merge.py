@@ -19,6 +19,7 @@ never as success.
 """
 
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -282,19 +283,32 @@ class IndividualToMergeEnricher(Enricher):
             self.sketch_id,
             {"message": f"[Merge] Resolving duplicates in sketch {sketch_id}..."},
         )
-        status, data = host_api_post(
-            "/trigger-merge",
-            {
-                "sketch_id": sketch_id,
-                "node_id": node_id,
-                "use_llm": True,
-                # Legacy field for the old host during the swap
-                # window; new host ignores it and uses the JWT.
-                "requester_email": identity["email"],
-            },
-            timeout=600,
-            headers=identity["headers"],
-        )
+        # Wait out host rate limiting (token bucket burst 30,
+        # refill 120/min) instead of failing the merge check:
+        # concurrent resolve-all / post-enrichment checks share
+        # the bucket. Retry-After from the host wins when sent.
+        status, data = 0, {}
+        for attempt in range(8):
+            status, data = host_api_post(
+                "/trigger-merge",
+                {
+                    "sketch_id": sketch_id,
+                    "node_id": node_id,
+                    "use_llm": True,
+                    # Legacy field for the old host during the swap
+                    # window; new host ignores it and uses the JWT.
+                    "requester_email": identity["email"],
+                },
+                timeout=600,
+                headers=identity["headers"],
+            )
+            if status != 429 or attempt == 7:
+                break
+            try:
+                wait = float(data.get("retry_after_seconds"))
+            except (TypeError, ValueError):
+                wait = float(2 ** attempt)
+            time.sleep(min(wait + 0.1, 30.0))
         if status == 200:
             if data.get("status") == "error":
                 error = str(data.get("error") or "host merge error")

@@ -528,8 +528,20 @@ def _execute_merge_via_host(
             timeout=600,
         )
         if response.status_code != 200:
+            # Surface the host's error body (e.g. a 400 validation
+            # failure) in the warning the Review card renders,
+            # not just the bare status code.
+            detail = ""
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("error"):
+                    detail = f": {str(payload['error'])[:300]}"
+            except Exception:  # noqa: BLE001 - body is advisory
+                detail = ""
             return {"status": "failed",
-                    "warnings": [f"host API HTTP {response.status_code}"]}
+                    "warnings": [
+                        f"host API HTTP {response.status_code}{detail}"
+                    ]}
         return response.json()
     except Exception as exc:
         return {"status": "failed", "warnings": [f"host API unreachable: {exc}"]}
