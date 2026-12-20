@@ -10,6 +10,13 @@ from flowsint_core.core.services.address_verdict import (
 )
 
 TODAY = date(2026, 12, 15)
+# Attributed subject-party court evidence (the only court
+# shape that counts as residency corroboration).
+COURT = {
+    "case_identity_attributed": True,
+    "address_party": "subject",
+    "case_number": "84D04-2601-CM-000001",
+}
 ADDR = "123 Main Street, Terre Haute, IN 47805"
 ADDR2 = "456 Oak Avenue, Terre Haute, IN 47803"
 
@@ -38,7 +45,7 @@ def test_dated_court_plus_aggregator_verifies() -> None:
     result = score_address_evidence(
         [
             {"address": ADDR, "source": "MyCase",
-             "reported_date": "2026-09-01"},
+             "reported_date": "2026-09-01", **COURT},
             {"address": ADDR, "source": "TruePeopleSearch",
              "is_current": True},
         ],
@@ -64,12 +71,12 @@ def test_conflict_two_recent_dated_addresses() -> None:
     result = score_address_evidence(
         [
             {"address": ADDR, "source": "MyCase",
-             "reported_date": "2026-10-01"},
+             "reported_date": "2026-10-01", **COURT},
             {"address": ADDR, "source": "Beacon",
              "reported_date": "2026-08-01",
              "owner_name": "DOE, JANE"},
             {"address": ADDR2, "source": "MyCase",
-             "reported_date": "2026-11-01"},
+             "reported_date": "2026-11-01", **COURT},
             {"address": ADDR2, "source": "Beacon",
              "reported_date": "2026-09-15",
              "owner_name": "DOE, JANE"},
@@ -88,7 +95,7 @@ def test_stale_supersede_annotates_is_current() -> None:
             {"address": ADDR, "source": "TruePeopleSearch",
              "reported_date": "2021-05-01", "is_current": True},
             {"address": ADDR2, "source": "MyCase",
-             "reported_date": "2026-10-01"},
+             "reported_date": "2026-10-01", **COURT},
             {"address": ADDR2, "source": "Beacon",
              "reported_date": "2026-06-01",
              "owner_name": "DOE, JANE"},
@@ -108,7 +115,7 @@ def test_old_only_evidence_is_stale_verdict() -> None:
     result = score_address_evidence(
         [
             {"address": ADDR, "source": "MyCase",
-             "reported_date": "2020-01-01"},
+             "reported_date": "2020-01-01", **COURT},
             {"address": ADDR, "source": "Beacon",
              "reported_date": "2020-06-01",
              "owner_name": "DOE, JANE"},
@@ -162,11 +169,13 @@ def test_graph_gather_primary_subject() -> None:
         {"uuid": "l1", "label": ADDR, "type": "Location",
          "props": {"address": "123 Main Street", "city": "Terre Haute",
                    "state": "IN", "zip": "47805",
-                   "sources": ["MyCase", "TruePeopleSearch"]}},
+                   "sources": ["MyCase"],
+                   "reported_date": "2026-09-01", **COURT}},
     ]
     edges = [
         {"source": "p1", "target": "l1", "label": "LIVES_AT",
-         "props": {"valid_from": "2026-09-01", "is_current": True}},
+         "props": {"source": "TruePeopleSearch",
+                   "valid_from": "2026-09-01", "is_current": True}},
     ]
     result = address_verdict_for_person(nodes, edges, today=TODAY)
     assert result["person_uuid"] == "p1"

@@ -56,6 +56,7 @@ from flowsint_enrichers.osint_common import (
     individual_from_name_string,
     name_parts_for,
     variant_name_forms_for,
+    write_address_reconciled,
 )
 from flowsint_enrichers.osint_policy import assert_enrichment_allowed
 from flowsint_enrichers.registry import flowsint_enricher
@@ -982,6 +983,93 @@ class IndividualToMyCaseEnricher(Enricher):
                 self.create_relationship(
                     individual, case, "INVOLVED_IN", properties=prov
                 )
+
+            # Subject party address -> dated historical
+            # residence evidence, only under the same identity
+            # gate as the subject DOB write: primary/variant
+            # identification plus a corroborating anchor, a
+            # filing date, and the subject party's OWN party
+            # address. Wrong-person/unattributed cases and
+            # other-party addresses write nothing, so the
+            # address verdict can credit this tier-1 court
+            # evidence at its filing date (never as current
+            # residence). Dissolution-context identification
+            # is a lead only, exactly as for DOB.
+            party_detail = _subject_party_detail(
+                case_data, subject_party
+            )
+            filing_date = str(
+                case_data.get("filing_date") or ""
+            ).strip()
+            if (
+                party_detail
+                and party_basis in ("primary", "variant")
+                and filing_date
+                and str(party_detail.get("address") or "").strip()
+            ):
+                party_role_text = str(
+                    party_detail.get("role") or ""
+                ).lower()
+                if not any(
+                    hint in party_role_text
+                    for hint in ("attorney", "counsel", "child", "minor")
+                ):
+                    try:
+                        facts = graph_subject_facts(self, individual)
+                    except Exception:  # noqa: BLE001 - best-effort
+                        facts = {}
+                    anchors = _dob_anchors(
+                        individual,
+                        case_data,
+                        party_detail,
+                        normalize_birth_date(party_detail.get("dob"))
+                        or "",
+                        facts,
+                    )
+                    if anchors:
+                        from flowsint_enrichers.partial_identifiers import (
+                            parse_address_components,
+                        )
+
+                        components = parse_address_components(
+                            str(party_detail.get("address") or "")
+                        )
+                        if components and components.get("house_number"):
+                            write_address_reconciled(
+                                self,
+                                individual,
+                                {
+                                    "street": components.get(
+                                        "street_raw"
+                                    )
+                                    or "",
+                                    "city": components.get("city")
+                                    or "",
+                                    "state": components.get("state")
+                                    or "",
+                                    "zip": components.get("zip5")
+                                    or "",
+                                },
+                                "LIVED_AT",
+                                SOURCE,
+                                tracker,
+                                edge_props={
+                                    "reported_date": filing_date,
+                                    "source_reported_at": filing_date,
+                                    "case_identity_attributed": True,
+                                    "address_party": "subject",
+                                    "case_number": str(
+                                        case.case_number
+                                    ),
+                                    "identification_basis": party_basis,
+                                    "identity_anchors": anchors,
+                                },
+                                src_key=seed_key,
+                                record_url=(
+                                    case_data.get("record_url")
+                                    or case_data.get("detail_url")
+                                ),
+                            )
 
             # Other parties become related people (attorneys are
             # organization contacts), each linked to the case.

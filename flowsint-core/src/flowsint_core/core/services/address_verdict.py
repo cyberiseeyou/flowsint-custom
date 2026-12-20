@@ -29,6 +29,19 @@ aggregator source, no newer conflicting address), ``conflict``
 (best evidence is old/superseded), ``unverified_lead`` (single
 undated/aggregator claim), ``no_data``.
 
+Court evidence (MyCase, JudyRecords, dockets) is residency
+evidence ONLY when the case is identity-attributed to the
+subject, the address is the subject party's own party address
+(not another party's, counsel's, or the court's), and it is
+dated by the filing/party-address date. Anything else —
+wrong-person or unattributed cases, other-party addresses,
+undated court claims (e.g. a subject-copy observation stamped
+with the court enricher's source) — is context only and never
+creates a tier-1 unit or lends recency. A dated historical
+court party address counts as historical evidence at its
+filing date, never as current. MyCase and JudyRecords read
+the same court record: one independent unit together.
+
 Parcel/assessor evidence is residency evidence ONLY when the
 subject matches the record's owner/mailing/occupant name
 (see ``owner_matches_subject``) or the graph asserts the
@@ -163,6 +176,81 @@ def is_property_source(source: str) -> bool:
     """Whether a source is a parcel/assessor property record."""
     name = (source or "").strip().lower()
     return any(marker in name for marker in _PROPERTY_MARKERS)
+
+
+# Court-record sources: MyCase/JudyRecords/dockets. Their
+# address claims are party addresses on a case, so residency
+# credit requires case identity attribution + subject-party
+# address + a filing date (see module docstring). Marriage
+# licenses and registries are tier-1 but not court party
+# records, so they stay outside this gate.
+_COURT_MARKERS: Tuple[str, ...] = (
+    "mycase", "judyrecords", "judy records", "court", "docket",
+)
+
+
+def is_court_source(source: str) -> bool:
+    """Whether a source is a court/MyCase/JudyRecords record."""
+    name = (source or "").strip().lower()
+    return any(marker in name for marker in _COURT_MARKERS)
+
+
+def _court_attribution(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Court attribution fields from an evidence item.
+
+    Writers that actually read a subject party address off an
+    identity-attributed case stamp ``case_identity_attributed``
+    (bool), ``address_party`` (``"subject"`` for the subject's
+    own party address; anything else is another party's),
+    and ``case_number`` — flat on the evidence item or nested
+    under ``court_attribution``. Absence fails closed.
+    """
+    nested = item.get("court_attribution")
+    bag: Dict[str, Any] = dict(nested) if isinstance(nested, dict) else {}
+    for key in (
+        "case_identity_attributed", "identity_attributed",
+        "court_identity_attributed", "address_party",
+        "party_role", "address_party_role", "case_number",
+    ):
+        if item.get(key) is not None:
+            bag[key] = item[key]
+    identity = any(
+        bag.get(key) in (True, "true", "True", 1)
+        for key in (
+            "case_identity_attributed", "identity_attributed",
+            "court_identity_attributed",
+        )
+    )
+    party = str(
+        bag.get("address_party")
+        or bag.get("address_party_role")
+        or bag.get("party_role")
+        or ""
+    ).strip().lower()
+    return {
+        "identity_attributed": identity,
+        "address_party": party,
+        "case_number": str(bag.get("case_number") or ""),
+    }
+
+
+_COURT_ATTRIBUTION_KEYS: Tuple[str, ...] = (
+    "case_identity_attributed", "identity_attributed",
+    "court_identity_attributed", "address_party",
+    "party_role", "address_party_role", "case_number",
+    "court_attribution",
+)
+
+
+def _attribution_fields(bag: Any) -> Dict[str, Any]:
+    """Court attribution fields present on one evidence bag."""
+    if not isinstance(bag, dict):
+        return {}
+    return {
+        key: bag[key]
+        for key in _COURT_ATTRIBUTION_KEYS
+        if bag.get(key) is not None
+    }
 
 
 _OWNER_TEXT_KEYS: Tuple[str, ...] = (
@@ -307,10 +395,16 @@ def _source_unit_key(source: str) -> str:
 
     DLGF, IGIO, Beacon, and the parcel enrichers all read the
     same county property record: one official unit per record,
-    however many of those names appear on the evidence.
+    however many of those names appear on the evidence. Court
+    sources (MyCase/JudyRecords) likewise collapse to one
+    court-record unit.
     """
     if is_property_source(source):
         return "official_property_record"
+    if is_court_source(source):
+        # MyCase and JudyRecords read the same court record;
+        # counting both manufactures independence.
+        return "court_record"
     return source.strip().lower()
 
 
@@ -672,6 +766,50 @@ def score_address_evidence(
         item_subject_names = item.get("subject_names") or subject_names
         context_only = False
         context_reason = ""
+        if is_court_source(source) and not is_seed_source(source):
+            # Court-credit gate (Scott Stevens verdict,
+            # 2026-12-19): indiana_mycase counted as a tier-1
+            # unit for 1911 Spang Ave with a null reported
+            # date — a subject-copy observation stamped with
+            # the enricher's source, not a party address read
+            # off an attributed case. Court address evidence
+            # counts only when (a) the case is
+            # identity-attributed to the subject, (b) the
+            # address is the subject party's own party
+            # address, and (c) it is dated by the filing /
+            # party-address date. Wrong-person/unattributed
+            # cases, other-party/counsel/court addresses, and
+            # undated court claims contribute zero.
+            attribution = _court_attribution(item)
+            case_ref = (
+                f"case {attribution['case_number']} "
+                if attribution["case_number"] else ""
+            )
+            if not attribution["identity_attributed"]:
+                context_only = True
+                context_reason = (
+                    f"court record {case_ref}is not "
+                    "identity-attributed to the subject; not "
+                    "subject residency evidence"
+                )
+            elif attribution["address_party"] not in (
+                "subject", "subject_party", "self",
+            ):
+                context_only = True
+                context_reason = (
+                    f"court record {case_ref}address is not "
+                    "documented as the subject party's own "
+                    "party address; not subject residency "
+                    "evidence"
+                )
+            elif reported is None:
+                context_only = True
+                context_reason = (
+                    f"court record {case_ref}party address "
+                    "carries no filing/party-address date; "
+                    "undated court evidence never creates a "
+                    "current tier-1 unit"
+                )
         if is_property_source(source):
             # Fail closed: empty owner text is NOT a match.
             # Inline/observation property evidence frequently
@@ -692,7 +830,8 @@ def score_address_evidence(
                 else:
                     context_reason = (
                         "property record carries no documented "
-                        "owner/mailing/occupant name match for "
+                        "owner-name match (owner/mailing/"
+                        "occupant) for "
                         "the subject; not subject residency "
                         "evidence"
                     )
@@ -711,9 +850,13 @@ def score_address_evidence(
         # Prefer the longest (fullest) display form of the address.
         if len(address) > len(group["address"]):
             group["address"] = address
-        if not context_only and item.get("is_current") in (
-            True, "true", "True"
+        if (
+            not context_only
+            and not is_court_source(source)
+            and item.get("is_current") in (True, "true", "True")
         ):
+            # Court party addresses are as-of the filing date;
+            # they never assert current residence beyond it.
             group["is_current_flag"] = True
         dedup = (
             source.lower(),
@@ -743,6 +886,19 @@ def score_address_evidence(
     candidates: List[Dict[str, Any]] = []
     for group in groups.values():
         sources = group["sources"]
+        # The same source+date may arrive twice: once
+        # attributed (edge bag) and once unattributed (node
+        # source union). The attributed copy already scored;
+        # the unattributed twin is not separate context.
+        scoring_keys = {
+            (src["source"].lower(), src["reported_date"])
+            for src in sources
+        }
+        group["context_sources"] = [
+            ctx for ctx in group["context_sources"]
+            if (ctx["source"].lower(), ctx["reported_date"])
+            not in scoring_keys
+        ]
         # Seed evidence is provenance only: excluded from tier,
         # independence, and recency so a historical seed address
         # can never corroborate its own currency.
@@ -768,6 +924,19 @@ def score_address_evidence(
         dated = [d for d in dated if d is not None]
         latest = max(dated) if dated else None
         recent_dated = bool(latest and (today - latest).days <= 366)
+        # Verification recency must come from a non-aggregator
+        # source: a recent aggregator claim plus a historical
+        # tier-1 record (e.g. a 2020 court party address)
+        # proves past residence + a recycled current claim,
+        # not verified current residence.
+        recent_nonaggregator = any(
+            s["tier"] <= 2
+            and s["reported_date"]
+            and (parsed := parse_reported_date(s["reported_date"]))
+            is not None
+            and (today - parsed).days <= 366
+            for s in scoring_sources
+        )
         score = _recency_points(latest, today, group["is_current_flag"])
         score += min(independent, 4) * 10
         score += {1: 20, 2: 12, 3: 5}[best_tier] if scoring_sources else 0
@@ -788,6 +957,7 @@ def score_address_evidence(
                 "best_tier": best_tier,
                 "latest_reported_date": latest.isoformat() if latest else None,
                 "recent_dated": recent_dated,
+                "recent_nonaggregator": recent_nonaggregator,
                 "is_current_flag": group["is_current_flag"],
                 "stale_flag": False,
                 "sources": sorted(
@@ -876,7 +1046,7 @@ def score_address_evidence(
     aggregator_only = top["best_tier"] == 3
     verified = bool(
         top["independent_sources"] >= 2
-        and top["recent_dated"]
+        and top["recent_nonaggregator"]
         and not aggregator_only
         and not newer_conflicting
         and conflict_with is None
@@ -931,18 +1101,22 @@ def score_address_evidence(
         )
 
     for ctx in top.get("context_sources") or []:
-        if ctx.get("owner_name"):
+        if ctx.get("context_reason"):
+            detail = ctx["context_reason"]
+        elif ctx.get("owner_name"):
             detail = (
-                f"names {ctx['owner_name']} as owner"
+                f"property record names {ctx['owner_name']} as "
+                "owner; not subject residency evidence"
             )
         else:
             detail = (
-                "carries no documented owner-name match "
-                "for the subject"
+                "property record carries no documented "
+                "owner-name match for the subject; not subject "
+                "residency evidence"
             )
         rationale.append(
             f"Context only: {ctx['source']} record for this "
-            f"address {detail} — counted as "
+            f"address — {detail}. Counted as "
             "contradiction/context, not as subject residency "
             "corroboration, and its date does not support "
             "the aggregator claim."
@@ -1242,6 +1416,19 @@ def gather_address_evidence(
                     "owner_match": bool(
                         rel == "OWNS" and person_is_source
                     ),
+                    # Court attribution rides the bag that
+                    # carries the source name, like dates: an
+                    # edge stamped by the court enricher with
+                    # case attribution proves a subject party
+                    # address; a Location node merely touched
+                    # by that source does not.
+                    **(
+                        _attribution_fields(ep)
+                        if name in edge_names
+                        else _attribution_fields(np)
+                        if name in node_names
+                        else {}
+                    ),
                 }
             )
 
@@ -1295,6 +1482,10 @@ def gather_address_evidence(
                         "collected_at": props.get("collected_at"),
                         "owner_name": owner_text,
                         **entry_dates,
+                        **(
+                            _attribution_fields(entry)
+                            if isinstance(entry, dict) else {}
+                        ),
                     }
                 )
 
@@ -1334,6 +1525,12 @@ def gather_address_evidence(
                 "collected_at": obs.get("collected_at"),
                 "is_current": "current" in prop_name,
                 "owner_name": _owner_text(payload),
+                # A bare subject-copy observation stamped with
+                # a court source carries no attribution and
+                # fails the court gate in scoring; only a
+                # payload documenting an attributed subject
+                # party address passes.
+                **_attribution_fields(payload),
             }
         )
     return evidence
@@ -1420,6 +1617,7 @@ def verdict_from_dossier_addresses(
                     "collected_at": entry.get("collected_at"),
                     "is_current": bool(entry.get("is_current")),
                     "owner_name": _owner_text(entry),
+                    **_attribution_fields(entry),
                 }
             )
     return score_address_evidence(
