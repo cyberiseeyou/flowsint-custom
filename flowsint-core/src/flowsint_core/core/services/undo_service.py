@@ -145,7 +145,15 @@ def _apply_node_snapshot(
         if value != (current.get("scalars") or {}).get(field):
             updates[field] = value
     if updates:
-        graph_service.update_node(element_id=element_id, updates=updates)
+        # Undo restores a prior snapshot exactly, including a
+        # less precise birth_date the investigator is reverting
+        # to; the precision-monotonicity guard would otherwise
+        # refuse the downgrade.
+        graph_service.update_node(
+            element_id=element_id,
+            updates=updates,
+            allow_precision_replacement=True,
+        )
 
 
 def _simulate_node_edit(

@@ -97,6 +97,16 @@ class GraphService:
         # variant-duplicate guard sees subjects created earlier in
         # the same (possibly batched) unit of work.
         self._pending_person_writes: List[Dict[str, Any]] = []
+        # Precision-date values queued in the current batch, by
+        # (node type, label, field). Batched writes are guarded
+        # against the database state at queue time, so without
+        # this a stale subject copy queued after a precision
+        # extension (1963-11) would flush last and downgrade
+        # the node back to the seed precision (1963) — the FTN
+        # fold-persistence defect, 2026-12-19. Only tracked
+        # while batching; immediate writes land in the database
+        # and are guarded against it directly.
+        self._pending_precision_dates: Dict[Any, str] = {}
         # Injected session (caller owns close) or factory for
         # post-write hooks; defaults preserve legacy behavior.
         self._db_session = db_session
@@ -643,54 +653,397 @@ class GraphService:
         except Exception:
             return
 
-    @staticmethod
-    def _is_birth_date_extension(seed_value: str, incoming_value: str) -> bool:
-        """True when incoming strictly extends seed birth-date precision.
+    # Partial-date fields whose precision is monotonic at the
+    # write boundary: a value may fill or strictly extend
+    # (1963 -> 1963-11 -> 1963-11-15) but never downgrade,
+    # erase, or silently replace. Audited 2026-12-19: these
+    # are the person date fields enrichers report at partial
+    # precision; birth_year is a derived year and edge period
+    # fields (valid_from/valid_until) are relationship props,
+    # not node identity, so they stay out of this guard.
+    _PRECISION_DATE_FIELDS = ("birth_date", "death_date")
 
-        Both values must be normalized ``YYYY[-MM[-DD]]`` with
-        valid month/day ranges, and incoming must start with the
-        seed value on a ``-`` boundary (``1963`` -> ``1963-11``
-        or ``1963-11-15``; ``1963-11`` -> ``1963-11-15``).
-        Replacement (``1963`` -> ``1964-01-01``), downgrade, and
-        malformed values are not extensions.
+    @staticmethod
+    def _normalize_precision_date(value: Any) -> Optional[str]:
+        """Normalize a partial date to ``YYYY[-MM[-DD]]`` or None.
+
+        Accepts int years, ISO partial dates/datetimes, US
+        numeric (``11/15/1963``, ``11/1963``), and month-name
+        forms (``Nov 1963``, ``Nov 15, 1963``). Partial input
+        stays partial — a missing month/day is never invented —
+        and invalid calendar dates return None. Mirrors
+        ``osint_common.normalize_birth_date`` (core cannot
+        import the enrichers package); the graph guard must
+        judge stored/incoming shapes itself because a stored
+        seed value in a non-ISO shape previously read as a
+        conflict instead of an extension base.
         """
         import calendar
         import re as _re
 
-        pattern = r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$"
-        seed_match = _re.match(pattern, seed_value.strip())
-        incoming_match = _re.match(pattern, incoming_value.strip())
-        if not seed_match or not incoming_match:
-            return False
-        seed_norm = seed_value.strip()
-        incoming_norm = incoming_value.strip()
-        if not incoming_norm.startswith(seed_norm + "-"):
-            return False
-        year = int(incoming_match.group(1))
-        month = incoming_match.group(2)
-        day = incoming_match.group(3)
-        if month is not None and not (1 <= int(month) <= 12):
-            return False
-        if day is not None:
-            if month is None:
-                return False
-            if not (1 <= int(day) <= calendar.monthrange(year, int(month))[1]):
-                return False
-        return True
+        if value in (None, "") or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            year = int(value)
+            return f"{year:04d}" if 1700 <= year <= 2100 else None
+        text = _re.sub(r"\s+", " ", str(value).strip())
+        if not text:
+            return None
+        months = {
+            "january": 1, "february": 2, "march": 3, "april": 4,
+            "may": 5, "june": 6, "july": 7, "august": 8,
+            "september": 9, "october": 10, "november": 11,
+            "december": 12, "jan": 1, "feb": 2, "mar": 3,
+            "apr": 4, "jun": 6, "jul": 7, "aug": 8, "sep": 9,
+            "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+
+        def _compose(
+            year: Any, month: Any = None, day: Any = None
+        ) -> Optional[str]:
+            try:
+                year_int = int(str(year).strip())
+            except (TypeError, ValueError):
+                return None
+            if not 1700 <= year_int <= 2100:
+                return None
+            month_int: Optional[int] = None
+            if month not in (None, ""):
+                if isinstance(month, str) and month.strip().isalpha():
+                    month_int = months.get(month.strip().lower())
+                    if month_int is None:
+                        return None
+                else:
+                    try:
+                        month_int = int(str(month).strip())
+                    except (TypeError, ValueError):
+                        return None
+                if not 1 <= month_int <= 12:
+                    return None
+            day_int: Optional[int] = None
+            if day not in (None, "") and month_int is not None:
+                try:
+                    day_int = int(str(day).strip())
+                except (TypeError, ValueError):
+                    return None
+                if not (
+                    1
+                    <= day_int
+                    <= calendar.monthrange(year_int, month_int)[1]
+                ):
+                    return None
+            out = f"{year_int:04d}"
+            if month_int is not None:
+                out += f"-{month_int:02d}"
+                if day_int is not None:
+                    out += f"-{day_int:02d}"
+            return out
+
+        match = _re.match(
+            r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?(?:[T ].*)?$", text
+        )
+        if match:
+            return _compose(match.group(1), match.group(2), match.group(3))
+        match = _re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", text)
+        if match:
+            return _compose(match.group(3), match.group(1), match.group(2))
+        match = _re.match(r"^(\d{1,2})/(\d{4})$", text)
+        if match:
+            return _compose(match.group(2), match.group(1))
+        match = _re.match(
+            r"^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$",
+            text,
+        )
+        if match and match.group(1).lower() in months:
+            return _compose(match.group(3), match.group(1), match.group(2))
+        match = _re.match(
+            r"^(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?\s+(\d{4})$",
+            text,
+        )
+        if match and match.group(2).lower() in months:
+            return _compose(match.group(3), match.group(2), match.group(1))
+        match = _re.match(r"^([A-Za-z]{3,9})\.?\s+(\d{4})$", text)
+        if match and match.group(1).lower() in months:
+            return _compose(match.group(2), match.group(1))
+        return None
+
+    @classmethod
+    def _precision_date_relation(
+        cls, stored: Any, incoming: Any
+    ) -> str:
+        """Relation of incoming to stored partial date.
+
+        One of ``fill`` (nothing stored), ``extend`` (strict
+        precision extension), ``unchanged``, ``downgrade``
+        (incoming is a compatible prefix of stored),
+        ``conflict`` (incompatible), or ``invalid`` (incoming
+        unparseable while a valid value is stored).
+        """
+        stored_norm = cls._normalize_precision_date(stored)
+        incoming_norm = cls._normalize_precision_date(incoming)
+        if incoming_norm is None:
+            return "invalid" if stored_norm else "fill"
+        if stored_norm is None:
+            return "fill"
+        if stored_norm == incoming_norm:
+            return "unchanged"
+        if incoming_norm.startswith(stored_norm + "-"):
+            return "extend"
+        if stored_norm.startswith(incoming_norm + "-"):
+            return "downgrade"
+        return "conflict"
+
+    @staticmethod
+    def _is_birth_date_extension(seed_value: str, incoming_value: str) -> bool:
+        """True when incoming strictly extends seed birth-date precision.
+
+        Both values are normalized first (``1963`` ->
+        ``1963-11`` or ``1963-11-15``; ``1963-11`` ->
+        ``1963-11-15``). Replacement, downgrade, and malformed
+        values are not extensions.
+        """
+        return (
+            GraphService._precision_date_relation(seed_value, incoming_value)
+            == "extend"
+        )
+
+    def _pending_precision_key(
+        self, neo4j_dict: Dict[str, Any], field: str
+    ) -> Any:
+        """Batch-pending key for one node's precision field."""
+        return (
+            str(neo4j_dict.get("nodeType") or ""),
+            str(neo4j_dict.get("nodeLabel") or ""),
+            field,
+        )
+
+    def _record_pending_precision(
+        self, neo4j_dict: Dict[str, Any]
+    ) -> None:
+        """Remember precision values queued in this batch.
+
+        Callers invoke this only for batched writes; immediate
+        writes are guarded against the database itself on the
+        next write.
+        """
+        for field in self._PRECISION_DATE_FIELDS:
+            value = self._normalize_precision_date(
+                neo4j_dict.get(f"nodeProperties.{field}")
+            )
+            if value:
+                self._pending_precision_dates[
+                    self._pending_precision_key(neo4j_dict, field)
+                ] = value
+
+    def _guard_precision_fields(
+        self,
+        flat: Dict[str, Any],
+        existing: Optional[Dict[str, Any]],
+        *,
+        enricher_path: bool,
+        seeded: bool,
+        incoming_source: str,
+        entity: Optional[Any] = None,
+        use_pending: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Enforce precision monotonicity on a flattened write.
+
+        ``flat`` is mutated in place (node create dict or
+        flattened update). Fill/extend pass with the normalized
+        value; a downgrade or empty value never erases stored
+        precision (the stored value is rewritten into the
+        write, or the key dropped when the write is a partial
+        update — see ``partial`` handling via key presence);
+        a conflict/replacement keeps the stored value and is
+        returned as a conflict record when the node is seeded
+        or the write is an enricher write. An investigator
+        write to a non-seeded node may still correct a wrong
+        date. Returns conflict records for seed_conflicts.
+        """
+        from datetime import datetime, timezone
+
+        conflicts: List[Dict[str, Any]] = []
+        now = datetime.now(timezone.utc).isoformat()
+        for field in self._PRECISION_DATE_FIELDS:
+            key = f"nodeProperties.{field}"
+            if key not in flat and field not in flat:
+                continue
+            write_key = key if key in flat else field
+            incoming_raw = flat.get(write_key)
+            stored_raw = (
+                self._flat_prop(existing, field)
+                if existing is not None
+                else None
+            )
+            stored = self._normalize_precision_date(stored_raw)
+            if use_pending:
+                pending = self._pending_precision_dates.get(
+                    self._pending_precision_key(flat, field)
+                )
+                if pending:
+                    relation = self._precision_date_relation(
+                        stored, pending
+                    )
+                    if relation in ("fill", "extend"):
+                        stored = pending
+            incoming = self._normalize_precision_date(incoming_raw)
+            if incoming_raw in (None, ""):
+                # A null in a SET += write deletes the stored
+                # property in Neo4j; an absent fact in a copy
+                # must never erase recorded precision.
+                if stored:
+                    flat[write_key] = stored
+                continue
+            if incoming is None:
+                # Unparseable incoming never replaces a valid
+                # stored date; with nothing stored it passes
+                # untouched (legacy shapes stay readable).
+                if stored:
+                    flat[write_key] = stored
+                    if seeded or enricher_path:
+                        conflicts.append({
+                            "field": field,
+                            "seed_value": stored,
+                            "incoming_value": str(incoming_raw),
+                            "source": incoming_source or "unknown",
+                            "at": now,
+                        })
+                continue
+            relation = self._precision_date_relation(stored, incoming)
+            if relation in ("fill", "extend", "unchanged"):
+                flat[write_key] = incoming
+                if entity is not None and hasattr(entity, field):
+                    try:
+                        setattr(entity, field, incoming)
+                    except Exception:
+                        pass
+            elif relation == "downgrade":
+                # Compatible but less precise (stale copy /
+                # snapshot): precision already recorded wins,
+                # silently — the values agree.
+                flat[write_key] = stored
+                if entity is not None and hasattr(entity, field):
+                    try:
+                        setattr(entity, field, stored)
+                    except Exception:
+                        pass
+            elif relation == "conflict":
+                if seeded or enricher_path:
+                    flat[write_key] = stored
+                    conflicts.append({
+                        "field": field,
+                        "seed_value": stored,
+                        "incoming_value": incoming,
+                        "source": incoming_source or "unknown",
+                        "at": now,
+                    })
+                    if entity is not None and hasattr(entity, field):
+                        try:
+                            setattr(entity, field, stored)
+                        except Exception:
+                            pass
+                else:
+                    flat[write_key] = incoming
+        return conflicts
+
+    def _append_seed_conflicts(
+        self,
+        flat: Dict[str, Any],
+        existing: Optional[Dict[str, Any]],
+        conflicts: List[Dict[str, Any]],
+        incoming_source: str,
+    ) -> None:
+        """Append conflict records to seed_conflicts + observations."""
+        if not conflicts:
+            return
+        import json as _json
+        from datetime import datetime, timezone
+
+        prior_conflicts: List[Dict[str, Any]] = []
+        raw_prior = (
+            existing.get("nodeProperties.seed_conflicts")
+            if existing is not None
+            else None
+        )
+        if isinstance(raw_prior, str) and raw_prior.strip():
+            try:
+                parsed = _json.loads(raw_prior)
+                if isinstance(parsed, list):
+                    prior_conflicts = [
+                        c for c in parsed if isinstance(c, dict)
+                    ]
+            except ValueError:
+                prior_conflicts = []
+        # A write may itself carry seed_conflicts (enricher
+        # merge_birth_date_into appends on the entity); union
+        # rather than clobber.
+        raw_incoming = flat.get("nodeProperties.seed_conflicts")
+        if isinstance(raw_incoming, str) and raw_incoming.strip():
+            try:
+                parsed_incoming = _json.loads(raw_incoming)
+                if isinstance(parsed_incoming, list):
+                    prior_conflicts.extend(
+                        c for c in parsed_incoming if isinstance(c, dict)
+                    )
+            except ValueError:
+                pass
+        flat["nodeProperties.seed_conflicts"] = _json.dumps(
+            (prior_conflicts + conflicts)[-50:], default=str
+        )
+        node_uuid = existing.get("uuid") if existing is not None else None
+        if node_uuid and self.record_observations:
+            try:
+                from flowsint_core.core.services.observation_service import (
+                    record_node_write_observations,
+                )
+
+                now = datetime.now(timezone.utc).isoformat()
+                observation_props: Dict[str, Any] = {
+                    c["field"]: c["incoming_value"] for c in conflicts
+                }
+                observation_props["source"] = (
+                    incoming_source
+                    or self._effective_observation_source()
+                )
+                observation_props["collected_at"] = now
+                record_node_write_observations(
+                    self._sketch_id,
+                    str(node_uuid),
+                    observation_props,
+                    default_source=observation_props["source"],
+                )
+            except Exception:
+                pass
 
     def _protect_seed_identity(
         self,
         neo4j_dict: Dict[str, Any],
         entity: Optional[Any] = None,
+        *,
+        enricher_path: bool = False,
+        track_pending: bool = False,
     ) -> None:
-        """Restore investigator-seeded identity fields before a write.
+        """Guard identity + precision fields before a node write.
 
-        When the node being written already exists with
-        ``investigator_seed`` provenance and the incoming write is
-        not itself investigator-seeded, identity fields keep their
-        seed values. Conflicting incoming values are preserved as
-        observations (so contradiction review surfaces them) and
-        appended to the node's ``seed_conflicts`` JSON prop.
+        Central write guard for every node upsert (create,
+        enricher fan-out, batch import):
+
+        * Precision-date fields (birth_date/death_date) are
+          monotonic on EVERY node, seeded or not: fill/extend
+          persist, downgrade/empty never erases recorded
+          precision, conflict keeps the stored value and
+          records seed_conflicts (seeded or enricher writes).
+          Batched writes are also guarded against precision
+          values queued earlier in the same batch, so a stale
+          subject copy flushing after an extension cannot
+          revert it (FTN fold persistence, 2026-12-19).
+        * Other investigator-seeded identity fields keep their
+          seed values on non-seed writes; conflicting incoming
+          values are preserved as observations and appended to
+          ``seed_conflicts``. An empty incoming identity value
+          restores the seed value instead of deleting it via
+          the null in a ``SET +=`` write.
+
         Best-effort: any failure leaves the write unchanged.
         """
         import json as _json
@@ -704,11 +1057,11 @@ class GraphService:
             lookup = getattr(
                 self._repository, "get_node_by_type_label", None
             )
-            if lookup is None:
-                return
-            existing = lookup(node_type, node_label, self._sketch_id)
-            if not existing:
-                return
+            existing = (
+                lookup(node_type, node_label, self._sketch_id)
+                if lookup is not None
+                else None
+            )
 
             def _sources_of(props: Dict[str, Any]) -> List[str]:
                 out: List[str] = []
@@ -720,132 +1073,121 @@ class GraphService:
                     out.append(str(single))
                 return out
 
-            existing_sources = _sources_of(existing)
-            if "investigator_seed" not in existing_sources:
-                return
             incoming_source = str(
                 neo4j_dict.get("nodeProperties.source") or ""
             )
             if incoming_source == "investigator_seed":
+                # The investigator's own seed write is
+                # authoritative, including corrections.
+                if track_pending:
+                    self._record_pending_precision(neo4j_dict)
                 return
-
-            now = datetime.now(timezone.utc).isoformat()
-            conflicts: List[Dict[str, Any]] = []
-            for field in self._SEED_IDENTITY_FIELDS:
-                key = f"nodeProperties.{field}"
-                seed_value = existing.get(key)
-                incoming_value = neo4j_dict.get(key)
-                if seed_value in (None, "") or incoming_value in (None, ""):
-                    continue
-                if str(seed_value) == str(incoming_value):
-                    continue
-                if field == "birth_date" and self._is_birth_date_extension(
-                    str(seed_value), str(incoming_value)
-                ):
-                    # Precision extension is not a replacement:
-                    # seed "1963" + enricher "1963-11-15" keeps
-                    # the seed fact and adds month/day (Mat
-                    # 2026-12-19 MyCase/FTN DOB defect). A
-                    # differing year/month still reverts below.
-                    continue
-                neo4j_dict[key] = seed_value
-                conflicts.append({
-                    "field": field,
-                    "seed_value": str(seed_value),
-                    "incoming_value": str(incoming_value),
-                    "source": incoming_source or "unknown",
-                    "at": now,
-                })
-                if entity is not None and hasattr(entity, field):
-                    try:
-                        setattr(entity, field, seed_value)
-                    except Exception:
-                        pass
-            for prefix in self._SEED_IDENTITY_PREFIXES:
-                flat_prefix = f"nodeProperties.{prefix}"
-                seed_group = {
-                    k: v for k, v in existing.items()
-                    if k == flat_prefix or k.startswith(flat_prefix + ".")
-                }
-                incoming_group = {
-                    k: v for k, v in neo4j_dict.items()
-                    if k == flat_prefix or k.startswith(flat_prefix + ".")
-                }
-                if not seed_group or not incoming_group:
-                    continue
-                if seed_group == incoming_group:
-                    continue
-                for key in list(neo4j_dict.keys()):
-                    if key == flat_prefix or key.startswith(flat_prefix + "."):
-                        del neo4j_dict[key]
-                neo4j_dict.update(seed_group)
-                conflicts.append({
-                    "field": prefix,
-                    "seed_value": _json.dumps(seed_group, default=str)[:500],
-                    "incoming_value": _json.dumps(
-                        incoming_group, default=str
-                    )[:500],
-                    "source": incoming_source or "unknown",
-                    "at": now,
-                })
-
-            # Provenance union: a write must never drop the
-            # investigator_seed marker from sources.
-            merged_sources = sorted(
-                set(existing_sources) | set(_sources_of(neo4j_dict))
+            existing_sources = (
+                _sources_of(existing) if existing is not None else []
             )
-            if merged_sources:
-                neo4j_dict["nodeProperties.sources"] = merged_sources
-                if entity is not None and hasattr(entity, "sources"):
-                    try:
-                        entity.sources = merged_sources
-                    except Exception:
-                        pass
+            seeded = "investigator_seed" in existing_sources
 
-            # Surname-variant union (Track J): enrichers may ADD
-            # variants with provenance, but a seeded variant is
-            # never dropped by a write that omits it.
-            self._union_seed_variants(existing, neo4j_dict, entity)
-
-            if not conflicts:
-                return
-            prior_conflicts: List[Dict[str, Any]] = []
-            raw_prior = existing.get("nodeProperties.seed_conflicts")
-            if isinstance(raw_prior, str) and raw_prior.strip():
-                try:
-                    parsed = _json.loads(raw_prior)
-                    if isinstance(parsed, list):
-                        prior_conflicts = [
-                            c for c in parsed if isinstance(c, dict)
-                        ]
-                except ValueError:
-                    prior_conflicts = []
-            neo4j_dict["nodeProperties.seed_conflicts"] = _json.dumps(
-                (prior_conflicts + conflicts)[-50:], default=str
+            conflicts = self._guard_precision_fields(
+                neo4j_dict,
+                existing,
+                enricher_path=enricher_path,
+                seeded=seeded,
+                incoming_source=incoming_source,
+                entity=entity,
+                use_pending=track_pending,
             )
-            node_uuid = existing.get("uuid")
-            if node_uuid and self.record_observations:
-                try:
-                    from flowsint_core.core.services.observation_service import (
-                        record_node_write_observations,
-                    )
 
-                    observation_props: Dict[str, Any] = {
-                        c["field"]: c["incoming_value"] for c in conflicts
+            if existing is not None and seeded:
+                now = datetime.now(timezone.utc).isoformat()
+                for field in self._SEED_IDENTITY_FIELDS:
+                    if field in self._PRECISION_DATE_FIELDS:
+                        continue
+                    key = f"nodeProperties.{field}"
+                    seed_value = existing.get(key)
+                    incoming_value = neo4j_dict.get(key)
+                    if seed_value in (None, ""):
+                        continue
+                    if incoming_value in (None, ""):
+                        # Null in a SET += write deletes the
+                        # stored prop; a copy lacking the fact
+                        # must not erase the seed identity.
+                        if key in neo4j_dict:
+                            neo4j_dict[key] = seed_value
+                        continue
+                    if str(seed_value) == str(incoming_value):
+                        continue
+                    neo4j_dict[key] = seed_value
+                    conflicts.append({
+                        "field": field,
+                        "seed_value": str(seed_value),
+                        "incoming_value": str(incoming_value),
+                        "source": incoming_source or "unknown",
+                        "at": now,
+                    })
+                    if entity is not None and hasattr(entity, field):
+                        try:
+                            setattr(entity, field, seed_value)
+                        except Exception:
+                            pass
+                for prefix in self._SEED_IDENTITY_PREFIXES:
+                    flat_prefix = f"nodeProperties.{prefix}"
+                    seed_group = {
+                        k: v for k, v in existing.items()
+                        if k == flat_prefix
+                        or k.startswith(flat_prefix + ".")
                     }
-                    observation_props["source"] = (
-                        incoming_source
-                        or self._effective_observation_source()
-                    )
-                    observation_props["collected_at"] = now
-                    record_node_write_observations(
-                        self._sketch_id,
-                        str(node_uuid),
-                        observation_props,
-                        default_source=observation_props["source"],
-                    )
-                except Exception:
-                    pass
+                    incoming_group = {
+                        k: v for k, v in neo4j_dict.items()
+                        if k == flat_prefix
+                        or k.startswith(flat_prefix + ".")
+                    }
+                    if not seed_group or not incoming_group:
+                        continue
+                    if seed_group == incoming_group:
+                        continue
+                    for key in list(neo4j_dict.keys()):
+                        if key == flat_prefix or key.startswith(
+                            flat_prefix + "."
+                        ):
+                            del neo4j_dict[key]
+                    neo4j_dict.update(seed_group)
+                    conflicts.append({
+                        "field": prefix,
+                        "seed_value": _json.dumps(
+                            seed_group, default=str
+                        )[:500],
+                        "incoming_value": _json.dumps(
+                            incoming_group, default=str
+                        )[:500],
+                        "source": incoming_source or "unknown",
+                        "at": now,
+                    })
+
+                # Provenance union: a write must never drop the
+                # investigator_seed marker from sources.
+                merged_sources = sorted(
+                    set(existing_sources)
+                    | set(_sources_of(neo4j_dict))
+                )
+                if merged_sources:
+                    neo4j_dict["nodeProperties.sources"] = merged_sources
+                    if entity is not None and hasattr(entity, "sources"):
+                        try:
+                            entity.sources = merged_sources
+                        except Exception:
+                            pass
+
+                # Surname-variant union (Track J): enrichers may
+                # ADD variants with provenance, but a seeded
+                # variant is never dropped by a write that
+                # omits it.
+                self._union_seed_variants(existing, neo4j_dict, entity)
+
+            self._append_seed_conflicts(
+                neo4j_dict, existing, conflicts, incoming_source
+            )
+            if track_pending:
+                self._record_pending_precision(neo4j_dict)
         except Exception:
             # Seed protection is best-effort provenance safety; it
             # must never fail the graph write itself.
@@ -1358,7 +1700,9 @@ class GraphService:
         # Track K2: investigator-path creation of a variant
         # duplicate is refused with a redirect.
         self._guard_variant_duplicate(neo4j_node_dict, enricher_path=False)
-        self._protect_seed_identity(neo4j_node_dict)
+        self._protect_seed_identity(
+            neo4j_node_dict, track_pending=self._enable_batching
+        )
         self._derive_maiden_variants_flat(neo4j_node_dict)
         self._union_source_urls(neo4j_node_dict)
         self._track_pending_person_write(neo4j_node_dict)
@@ -1409,7 +1753,10 @@ class GraphService:
         # Track K2: enricher writes stamp suspected variant
         # duplicates for review instead of failing the job.
         self._guard_variant_duplicate(neo4j_node_dict, enricher_path=True)
-        self._protect_seed_identity(neo4j_node_dict, entity=node_obj)
+        self._protect_seed_identity(
+            neo4j_node_dict, entity=node_obj,
+            enricher_path=True, track_pending=self._enable_batching,
+        )
         self._derive_maiden_variants_flat(neo4j_node_dict, entity=node_obj)
         self._union_source_urls(neo4j_node_dict, entity=node_obj)
         self._track_pending_person_write(neo4j_node_dict)
@@ -1556,7 +1903,21 @@ class GraphService:
         updates: Dict[str, Any],
         *,
         allow_identity_markers: bool = False,
+        allow_precision_replacement: bool = False,
     ) -> str | None:
+        """Update a node by element ID.
+
+        Precision-date fields are monotonic here too: system
+        full-props snapshot writes (property sync,
+        reconciliation, post-enrichment review) previously
+        reverted a birth-date extension by rewriting a stale
+        snapshot over it. A downgrade/empty value never erases
+        recorded precision; a conflicting replacement on a
+        seeded node is blocked into seed_conflicts.
+        ``allow_precision_replacement`` is the explicit
+        investigator-undo exemption (restore a prior snapshot
+        exactly); ordinary edits and system writes never set it.
+        """
         flatten_updates = GraphSerializer.flatten(updates)
         if not allow_identity_markers:
             # deleted_at/merged_into are lifecycle markers
@@ -1576,12 +1937,41 @@ class GraphService:
             canonical = self._canonical_for_deleted(existing)
             if canonical and canonical.get("_element_id"):
                 element_id = str(canonical["_element_id"])
+                existing = canonical
         self._normalize_person_name_updates(flatten_updates)
         # Track K5: maiden-name updates derive variants in the
-        # same write. (Creation is guarded; updates are the
-        # investigator's repair path and stay unguarded.)
+        # same write.
         self._derive_maiden_variants_update(element_id, flatten_updates)
-        """Update a node by its element ID."""
+        if existing is not None and not allow_precision_replacement:
+            try:
+                sources: List[str] = []
+                raw_sources = existing.get("nodeProperties.sources")
+                if isinstance(raw_sources, (list, tuple)):
+                    sources.extend(str(s) for s in raw_sources if s)
+                if existing.get("nodeProperties.source"):
+                    sources.append(
+                        str(existing["nodeProperties.source"])
+                    )
+                incoming_source = str(
+                    flatten_updates.get("nodeProperties.source") or ""
+                )
+                if incoming_source != "investigator_seed":
+                    conflicts = self._guard_precision_fields(
+                        flatten_updates,
+                        existing,
+                        enricher_path=False,
+                        seeded="investigator_seed" in sources,
+                        incoming_source=incoming_source,
+                        use_pending=False,
+                    )
+                    self._append_seed_conflicts(
+                        flatten_updates, existing, conflicts,
+                        incoming_source,
+                    )
+            except Exception:
+                # Precision guard is provenance safety; it must
+                # never fail the update itself.
+                pass
         result = self._repository.update_node(
             element_id=element_id,
             updates=flatten_updates,
@@ -1688,13 +2078,24 @@ class GraphService:
                 )
                 continue
             self._guard_variant_duplicate(node_dict, enricher_path=False)
+            # Identity/precision guard applies to batch import
+            # too (it previously bypassed seed protection
+            # entirely); pending tracking makes an extension
+            # earlier in the batch win over a stale copy later
+            # in the same batch.
+            self._protect_seed_identity(
+                node_dict, track_pending=True
+            )
             self._derive_maiden_variants_flat(node_dict)
             self._track_pending_person_write(node_dict)
             kept.append(node_dict)
-        result = self._repository.batch_create_nodes(
-            nodes=kept,
-            sketch_id=self._sketch_id,
-        )
+        try:
+            result = self._repository.batch_create_nodes(
+                nodes=kept,
+                sketch_id=self._sketch_id,
+            )
+        finally:
+            self._pending_precision_dates.clear()
         if skipped_deleted:
             result = dict(result)
             result["skipped_deleted"] = skipped_deleted
@@ -1722,7 +2123,10 @@ class GraphService:
     def flush(self) -> None:
         """Flush any pending batch operations."""
         if self._enable_batching:
-            self._repository.flush_batch()
+            try:
+                self._repository.flush_batch()
+            finally:
+                self._pending_precision_dates.clear()
 
     def query(self, cypher: str, parameters: Dict[str, Any] = None) -> list:
         """
