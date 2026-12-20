@@ -3439,6 +3439,241 @@ def formal_first_name(first: str) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Birth-date precision (Mat 2026-12-19: MyCase/FTN DOB defect)
+#
+# Sources report birth dates at different precisions: MyCase party
+# DOB is a full date, FamilyTreeNow/ThatsThem/FPS give month+year,
+# a seed may carry only a year. Precision must never be fabricated
+# (no invented January, no invented day) and never silently dropped
+# or overwritten: an incoming value may fill an empty birth_date or
+# strictly extend its precision (1963 -> 1963-11 -> 1963-11-15);
+# anything else is a conflict for review, not a write.
+# ---------------------------------------------------------------------------
+
+_BIRTH_MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
+    "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _valid_birth_parts(
+    year: int, month: Optional[int], day: Optional[int]
+) -> bool:
+    """True when year[/month[/day]] is a real calendar date prefix."""
+    if not (1700 <= year <= 2100):
+        return False
+    if month is None:
+        return day is None
+    if not (1 <= month <= 12):
+        return False
+    if day is None:
+        return True
+    import calendar
+
+    return 1 <= day <= calendar.monthrange(year, month)[1]
+
+
+def birth_date_from_parts(
+    year: Any, month: Any = None, day: Any = None
+) -> Optional[str]:
+    """Compose ``YYYY[-MM[-DD]]`` from parts; never fabricate.
+
+    Args:
+        year: Birth year (int or digit string).
+        month: Birth month (1-12, digit string, or month name).
+        day: Birth day of month; used only when a month is known
+            (a day without a month cannot be placed, so the result
+            stays year-precision rather than inventing a month).
+
+    Returns:
+        Normalized birth date at the precision the parts support,
+        or None when the year is missing/invalid.
+    """
+    try:
+        year_int = int(str(year).strip())
+    except (TypeError, ValueError):
+        return None
+    month_int: Optional[int] = None
+    if month not in (None, ""):
+        if isinstance(month, str) and month.strip().isalpha():
+            month_int = _BIRTH_MONTHS.get(month.strip().lower())
+            if month_int is None:
+                return None
+        else:
+            try:
+                month_int = int(str(month).strip())
+            except (TypeError, ValueError):
+                return None
+    day_int: Optional[int] = None
+    if day not in (None, "") and month_int is not None:
+        try:
+            day_int = int(str(day).strip())
+        except (TypeError, ValueError):
+            return None
+    if not _valid_birth_parts(year_int, month_int, day_int):
+        return None
+    out = f"{year_int:04d}"
+    if month_int is not None:
+        out += f"-{month_int:02d}"
+        if day_int is not None:
+            out += f"-{day_int:02d}"
+    return out
+
+
+def normalize_birth_date(value: Any) -> Optional[str]:
+    """Normalize a reported birth date to ``YYYY[-MM[-DD]]``.
+
+    Accepts ISO (``1963``, ``1963-11``, ``1963-11-15``, datetimes),
+    US numeric (``11/15/1963``, ``11/1963``), and month-name forms
+    (``Nov 1963``, ``Nov 15, 1963``, ``15 Nov 1963``). Partial
+    input stays partial — a missing month/day is never invented.
+    Invalid calendar dates (``02/30/1963``, ``1963-13``) and
+    unparseable values return None.
+
+    Args:
+        value: Raw birth-date value from a source payload.
+
+    Returns:
+        Normalized ``YYYY[-MM[-DD]]`` string, or None.
+    """
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return birth_date_from_parts(int(value))
+    text = re.sub(r"\s+", " ", str(value).strip())
+    if not text:
+        return None
+    # ISO date / datetime prefix.
+    m = re.match(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?(?:[T ].*)?$", text)
+    if m:
+        return birth_date_from_parts(m.group(1), m.group(2), m.group(3))
+    # US numeric: MM/DD/YYYY or MM/YYYY.
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", text)
+    if m:
+        return birth_date_from_parts(m.group(3), m.group(1), m.group(2))
+    m = re.match(r"^(\d{1,2})/(\d{4})$", text)
+    if m:
+        return birth_date_from_parts(m.group(2), m.group(1))
+    # Month name forms.
+    m = re.match(
+        r"^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$",
+        text,
+    )
+    if m and m.group(1).lower() in _BIRTH_MONTHS:
+        return birth_date_from_parts(m.group(3), m.group(1), m.group(2))
+    m = re.match(
+        r"^(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?\s+(\d{4})$",
+        text,
+    )
+    if m and m.group(2).lower() in _BIRTH_MONTHS:
+        return birth_date_from_parts(m.group(3), m.group(2), m.group(1))
+    m = re.match(r"^([A-Za-z]{3,9})\.?\s+(\d{4})$", text)
+    if m and m.group(1).lower() in _BIRTH_MONTHS:
+        return birth_date_from_parts(m.group(2), m.group(1))
+    return None
+
+
+def birth_date_precision(value: Any) -> int:
+    """Precision of a birth date: 0 none, 1 year, 2 month, 3 day."""
+    normalized = normalize_birth_date(value)
+    if not normalized:
+        return 0
+    return normalized.count("-") + 1
+
+
+def birth_dates_compatible(a: Any, b: Any) -> bool:
+    """True when two birth dates agree at their shared precision.
+
+    One normalized value must be a strict prefix (on a ``-``
+    boundary) of the other, or they must be equal. ``1963`` is
+    compatible with ``1963-11-15``; ``1963-11`` is not compatible
+    with ``1963-12-01``.
+    """
+    na = normalize_birth_date(a)
+    nb = normalize_birth_date(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    shorter, longer = (na, nb) if len(na) < len(nb) else (nb, na)
+    return longer.startswith(shorter + "-")
+
+
+def apply_birth_date_precision(
+    existing: Any, incoming: Any
+) -> Tuple[Optional[str], str]:
+    """Merge an incoming birth date into an existing one by precision.
+
+    Returns:
+        ``(result, action)`` where action is one of ``fill``
+        (existing empty), ``extend`` (incoming strictly more
+        precise and prefix-consistent), ``unchanged`` (equal),
+        ``downgrade_refused`` (incoming less precise, compatible),
+        ``conflict`` (incompatible; existing kept), or ``invalid``
+        (incoming unparseable; existing kept).
+    """
+    current = normalize_birth_date(existing)
+    new = normalize_birth_date(incoming)
+    if new is None:
+        return current, "invalid"
+    if current is None:
+        return new, "fill"
+    if current == new:
+        return current, "unchanged"
+    if new.startswith(current + "-"):
+        return new, "extend"
+    if current.startswith(new + "-"):
+        return current, "downgrade_refused"
+    return current, "conflict"
+
+
+def merge_birth_date_into(
+    node: Any, incoming: Any, source: str = ""
+) -> str:
+    """Apply a birth date to a node by precision; return the action.
+
+    Fill/extend writes ``birth_date`` (plus ``birth_date_source``
+    when a source is named). A conflict never overwrites: it is
+    appended to the node's ``seed_conflicts`` JSON prop so
+    contradiction review surfaces it, mirroring the graph layer's
+    seed-identity protection.
+    """
+    existing = _get_prop(node, "birth_date")
+    result, action = apply_birth_date_precision(existing, incoming)
+    if action in ("fill", "extend") and result:
+        _set_prop(node, "birth_date", result)
+        if source:
+            _set_prop(node, "birth_date_source", source)
+    elif action == "conflict":
+        conflicts: List[Dict[str, Any]] = []
+        raw_prior = _get_prop(node, "seed_conflicts")
+        if isinstance(raw_prior, str) and raw_prior.strip():
+            try:
+                parsed = json.loads(raw_prior)
+                if isinstance(parsed, list):
+                    conflicts = [c for c in parsed if isinstance(c, dict)]
+            except ValueError:
+                conflicts = []
+        elif isinstance(raw_prior, list):
+            conflicts = [c for c in raw_prior if isinstance(c, dict)]
+        conflicts.append({
+            "field": "birth_date",
+            "seed_value": str(normalize_birth_date(existing) or existing),
+            "incoming_value": str(normalize_birth_date(incoming) or incoming),
+            "source": source or "unknown",
+            "at": now_iso(),
+        })
+        _set_prop(
+            node, "seed_conflicts",
+            json.dumps(conflicts[-50:], default=str),
+        )
+    return action
+
+
 def born_to_yyyy_mm(born: Optional[str]) -> Optional[str]:
     """Convert a TPS 'born' value ("Month YYYY") to "YYYY-MM"."""
     if not born:

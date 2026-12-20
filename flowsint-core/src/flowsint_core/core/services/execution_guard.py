@@ -11,9 +11,14 @@ The guard is additive to the Wave 1 launch authorization gate:
 authorization runs first at the endpoints, then this settled-pair
 check. Both are always enforced.
 
-The one sanctioned exception is an investigator retry of a
-FAILED job (``assert_retryable`` + ``create_job(retry_of=...)``).
-Chat/AI paths have no retry route and always hit this guard.
+The sanctioned exceptions are investigator retries via
+``assert_retryable`` + ``create_job(retry_of=...)``: a FAILED
+job, an INCOMPLETE job with a recorded reason, or — narrow
+tool-defect path (Mat 2026-12-19) — a SUCCEEDED job whose
+success was itself the defect (e.g. a host error swallowed as
+succeeded-empty), only with an explicit ``tool_defect`` flag
+plus a non-empty recorded reason. Chat/AI paths have no retry
+route and always hit this guard.
 """
 from __future__ import annotations
 
@@ -55,7 +60,7 @@ class AlreadyExecutedError(Exception):
 
 
 class RetryNotAllowedError(Exception):
-    """A retry targeted a job that is not FAILED."""
+    """A retry targeted a job that is not retryable."""
 
     def __init__(self, job: Any):
         status = str(getattr(getattr(job, "status", ""), "value", getattr(job, "status", "")) or "")
@@ -65,8 +70,11 @@ class RetryNotAllowedError(Exception):
             "enricher": str(getattr(job, "enricher_name", "") or ""),
             "last_status": status.lower(),
             "detail": (
-                "Only failed jobs can be retried, or incomplete "
-                "jobs with a recorded investigator rerun reason. "
+                "Only failed jobs can be retried, incomplete "
+                "jobs with a recorded investigator rerun reason, "
+                "or succeeded jobs under the narrow tool-defect "
+                "path (explicit tool_defect flag plus a recorded "
+                "reason). "
                 f"This job ended '{status.lower() or 'unknown'}'; "
                 "its pair is settled and will not re-run."
             ),
@@ -317,7 +325,9 @@ def partition_targets(
 
 
 def assert_retryable(
-    job: Any, investigator_reason: Optional[str] = None
+    job: Any,
+    investigator_reason: Optional[str] = None,
+    tool_defect: bool = False,
 ) -> None:
     """Raise RetryNotAllowedError unless the job may be retried.
 
@@ -325,17 +335,25 @@ def assert_retryable(
     INCOMPLETE jobs may be rerun only with a recorded
     investigator reason (Mat 2026-12-11: a tool defect that
     caused the incomplete outcome, since fixed, must not
-    permanently settle the pair). Succeeded, cancelled,
-    queued, and running jobs are always settled. AI/chat
-    paths never reach this function with a reason.
+    permanently settle the pair). SUCCEEDED jobs are settled
+    except under the narrow tool-defect path (Mat 2026-12-19):
+    an explicit ``tool_defect=True`` flag AND a non-empty
+    recorded reason, for a success that was itself the defect
+    (host error swallowed as succeeded-empty; extraction that
+    dropped the requested field). Either alone still raises.
+    Cancelled, queued, and running jobs are always settled.
+    AI/chat paths never reach this function with a reason.
     """
     status = str(
         getattr(getattr(job, "status", ""), "value", getattr(job, "status", ""))
         or ""
     ).strip().lower()
+    reason = str(investigator_reason or "").strip()
     if status == "failed":
         return
-    if status == "incomplete" and str(investigator_reason or "").strip():
+    if status == "incomplete" and reason:
+        return
+    if status == "succeeded" and tool_defect is True and reason:
         return
     raise RetryNotAllowedError(job)
 

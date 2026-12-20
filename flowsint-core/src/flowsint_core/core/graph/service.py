@@ -643,6 +643,41 @@ class GraphService:
         except Exception:
             return
 
+    @staticmethod
+    def _is_birth_date_extension(seed_value: str, incoming_value: str) -> bool:
+        """True when incoming strictly extends seed birth-date precision.
+
+        Both values must be normalized ``YYYY[-MM[-DD]]`` with
+        valid month/day ranges, and incoming must start with the
+        seed value on a ``-`` boundary (``1963`` -> ``1963-11``
+        or ``1963-11-15``; ``1963-11`` -> ``1963-11-15``).
+        Replacement (``1963`` -> ``1964-01-01``), downgrade, and
+        malformed values are not extensions.
+        """
+        import calendar
+        import re as _re
+
+        pattern = r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$"
+        seed_match = _re.match(pattern, seed_value.strip())
+        incoming_match = _re.match(pattern, incoming_value.strip())
+        if not seed_match or not incoming_match:
+            return False
+        seed_norm = seed_value.strip()
+        incoming_norm = incoming_value.strip()
+        if not incoming_norm.startswith(seed_norm + "-"):
+            return False
+        year = int(incoming_match.group(1))
+        month = incoming_match.group(2)
+        day = incoming_match.group(3)
+        if month is not None and not (1 <= int(month) <= 12):
+            return False
+        if day is not None:
+            if month is None:
+                return False
+            if not (1 <= int(day) <= calendar.monthrange(year, int(month))[1]):
+                return False
+        return True
+
     def _protect_seed_identity(
         self,
         neo4j_dict: Dict[str, Any],
@@ -703,6 +738,15 @@ class GraphService:
                 if seed_value in (None, "") or incoming_value in (None, ""):
                     continue
                 if str(seed_value) == str(incoming_value):
+                    continue
+                if field == "birth_date" and self._is_birth_date_extension(
+                    str(seed_value), str(incoming_value)
+                ):
+                    # Precision extension is not a replacement:
+                    # seed "1963" + enricher "1963-11-15" keeps
+                    # the seed fact and adds month/day (Mat
+                    # 2026-12-19 MyCase/FTN DOB defect). A
+                    # differing year/month still reverts below.
                     continue
                 neo4j_dict[key] = seed_value
                 conflicts.append({

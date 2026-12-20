@@ -32,6 +32,8 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     attach_record_url,
+    birth_date_from_parts,
+    merge_birth_date_into,
     direct_url_for,
     fan_out_family,
     graph_subject_facts,
@@ -215,9 +217,19 @@ class IndividualToThatsThemEnricher(Enricher):
                     individual, record_url,
                     enricher="individual_to_thatsthem", source=SOURCE,
                 )
-            if chosen.get("birth_year") and not individual.birth_date:
-                month = chosen.get("birth_month") or 1
-                individual.birth_date = f"{chosen['birth_year']}-{int(month):02d}"
+            if chosen.get("birth_year"):
+                # Never fabricate January: a year-only source
+                # stays year-precision; precision merge fills or
+                # extends, never overwrites (2026-12-19).
+                merge_birth_date_into(
+                    individual,
+                    birth_date_from_parts(
+                        chosen.get("birth_year"),
+                        chosen.get("birth_month"),
+                        chosen.get("birth_day"),
+                    ),
+                    source=SOURCE,
+                )
             if chosen.get("age") is not None and individual.age is None:
                 individual.age = chosen["age"]
             aliases = [a for a in chosen.get("aliases") or [] if a]

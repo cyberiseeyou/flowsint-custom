@@ -30,6 +30,10 @@ from flowsint_types import CourtCase, Document, Individual
 
 from flowsint_enrichers.osint_common import (
     CLASS_INFERRED,
+    birth_dates_compatible,
+    merge_birth_date_into,
+    normalize_birth_date,
+    note_host_failure,
     ROLE_ORGANIZATION_CONTACT,
     ROLE_RELATED_PERSON,
     RelationshipTracker,
@@ -263,6 +267,112 @@ def _looks_like_person(name: str) -> bool:
     return not any(hint in lowered for hint in _ORG_HINTS)
 
 
+def _subject_party_detail(
+    case_data: Dict[str, Any], subject_party: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """The party_details row for the identified subject party."""
+    if not subject_party:
+        return None
+    target = _normalize_party_name(subject_party)
+    for party in case_data.get("party_details") or []:
+        raw = str(party.get("name") or "")
+        if raw and (
+            _normalize_party_name(raw) == target
+            or _same_person(raw, subject_party)
+        ):
+            return party
+    return None
+
+
+def _norm_place_text(value: Any) -> str:
+    """Lowercase alphanumeric text for place matching."""
+    return re.sub(r"[^a-z0-9 ]+", " ", str(value or "").lower()).strip()
+
+
+def _dob_anchors(
+    individual: Any,
+    case_data: Dict[str, Any],
+    party: Dict[str, Any],
+    normalized_dob: str,
+    facts: Dict[str, Any],
+) -> List[str]:
+    """Corroborating anchors for a subject-party DOB write.
+
+    A name match alone never writes a birth date (wrong-person
+    prevention): at least one anchor must corroborate — the DOB
+    is prefix-consistent with the known birth_date, the party
+    address street/city matches subject facts, or the party
+    middle initial agrees with county/court consistency.
+    """
+    anchors: List[str] = []
+    known_birth = normalize_birth_date(
+        getattr(individual, "birth_date", None)
+    )
+    if known_birth and birth_dates_compatible(known_birth, normalized_dob):
+        anchors.append(f"birth_date_prefix:{known_birth}")
+    address_text = _norm_place_text(party.get("address"))
+    if address_text:
+        for street in facts.get("streets") or []:
+            street_text = _norm_place_text(street)
+            tokens = street_text.split()
+            house = tokens[0] if tokens and tokens[0].isdigit() else ""
+            street_word = next(
+                (t for t in tokens[1:] if len(t) > 2), ""
+            ) if house else ""
+            if house and street_word and (
+                f"{house} {street_word}" in address_text
+            ):
+                anchors.append(f"party_address_street:{street}")
+                break
+        if not any(a.startswith("party_address_street") for a in anchors):
+            for city in facts.get("cities") or []:
+                city_text = _norm_place_text(city)
+                if city_text and city_text in address_text:
+                    anchors.append(f"party_address_city:{city}")
+                    break
+    # Middle-initial + county/court consistency.
+    party_tokens = re.findall(
+        r"[a-z]+", _normalize_party_name(str(party.get("name") or "")).lower()
+    )
+    party_middles = {
+        token[0] for token in party_tokens[1:-1]
+        if token not in _NAME_SUFFIXES
+    }
+    subject_middles = set()
+    for middle in name_parts_for(individual).get("middles") or []:
+        if middle:
+            subject_middles.add(str(middle)[0].lower())
+    for attr in ("middle_name", "middle_initial"):
+        value = getattr(individual, attr, None)
+        if value:
+            subject_middles.add(str(value)[0].lower())
+    if party_middles and subject_middles and (
+        party_middles & subject_middles
+    ):
+        court_text = _norm_place_text(
+            f"{case_data.get('court') or ''} "
+            f"{case_data.get('county_code') or ''}"
+        )
+        known_counties = []
+        for attr in ("county", "counties", "known_counties"):
+            value = getattr(individual, attr, None)
+            if isinstance(value, (list, tuple)):
+                known_counties.extend(str(v) for v in value if v)
+            elif value:
+                known_counties.append(str(value))
+        court_consistent = any(
+            _norm_place_text(county) in court_text
+            for county in known_counties if _norm_place_text(county)
+        ) or any(
+            _norm_place_text(city) in court_text
+            for city in facts.get("cities") or []
+            if _norm_place_text(city)
+        )
+        if court_consistent:
+            anchors.append("middle_initial+court")
+    return anchors
+
+
 @flowsint_enricher
 class IndividualToMyCaseEnricher(Enricher):
     """[Indiana Courts] Takes an individual and searches Indiana courts (mycase.in.gov)."""
@@ -380,15 +490,22 @@ class IndividualToMyCaseEnricher(Enricher):
         status, data = host_api_post("/trigger-mycase", payload, timeout=300)
         if status == 200:
             note_direct_fetch(self, data, source=SOURCE)
-            if data.get("error"):
-                Logger.error(self.sketch_id, {"message": f"[MyCase] API returned error: {data['error']}"})
-                return None
+            if data.get("error") or data.get("status") == "error":
+                # A 200 carrying an error is a host failure, not
+                # an empty result (2026-12-19: swallowed as
+                # succeeded-empty for Scott Stevens).
+                error = data.get("error") or "host returned error status"
+                Logger.error(self.sketch_id, {"message": f"[MyCase] API returned error: {error}"})
+                return {"host_error": error, "host_status": status}
             return data
         Logger.error(
             self.sketch_id,
             {"message": f"[MyCase] API request failed with status {status}: {data.get('error', '')}"},
         )
-        return None
+        return {
+            "host_error": data.get("error") or f"host status {status}",
+            "host_status": status,
+        }
 
     async def scan(self, data: List[InputType]) -> List[OutputType]:
         cases: List[OutputType] = []
@@ -406,6 +523,14 @@ class IndividualToMyCaseEnricher(Enricher):
                     location_param = f"{individual.current_address.city}, {individual.current_address.state}"
 
             outcome = self.__run_on_host(individual, location_param)
+            if outcome and "host_status" in outcome:
+                note_host_failure(
+                    self, "MyCase",
+                    individual.full_name or individual.first_name or "",
+                    outcome.get("host_status"),
+                    outcome.get("host_error"),
+                )
+                continue
             if outcome and outcome.get("direct_fetch") and not outcome.get("processed"):
                 # The stored case no longer names the subject as
                 # a party: flag the URL suspect, graph nothing.
@@ -415,8 +540,35 @@ class IndividualToMyCaseEnricher(Enricher):
                     SOURCE, "MyCase", None,
                 )
                 continue
-            if not outcome or not outcome.get("processed"):
+            if not outcome or "processed" not in outcome:
+                # Malformed host payload: the source was not
+                # verifiably checked, so this is incomplete,
+                # never a silent succeeded-empty.
+                note_host_failure(
+                    self, "MyCase",
+                    individual.full_name or individual.first_name or "",
+                    "malformed",
+                    "host response carried no processed list",
+                )
+                continue
+            if not outcome.get("processed"):
                 Logger.info(self.sketch_id, {"message": f"[MyCase] No match found for {individual.full_name}"})
+                # Genuine checked-empty: the host searched and
+                # returned zero cases. Succeeded, explicitly.
+                if not isinstance(
+                    getattr(self, "_job_outcome", None), dict
+                ):
+                    self._job_outcome = {
+                        "status": "succeeded",
+                        "reason": (
+                            "MyCase checked for "
+                            f"{individual.full_name}: 0 cases returned"
+                        ),
+                        "sources_checked": [SOURCE],
+                        "sources_unchecked": [],
+                        "suggested_prerequisites": [],
+                        "checked_zero": True,
+                    }
                 continue
 
             mark_subject(individual)
@@ -448,6 +600,23 @@ class IndividualToMyCaseEnricher(Enricher):
                 # investigator can read the whole case from the node.
                 docket_text = case_data.get("docket_text") or ""
                 if docket_text:
+                    # Defense in depth (host also redacts): party
+                    # DOBs travel only in structured party_details
+                    # where attribution is gated; never in
+                    # free-text evidence on the case node.
+                    for party in case_data.get("party_details") or []:
+                        raw_dob = str(party.get("dob") or "").strip()
+                        if raw_dob:
+                            docket_text = docket_text.replace(
+                                raw_dob, "[DOB redacted]"
+                            )
+                        normalized_dob = normalize_birth_date(
+                            party.get("dob")
+                        )
+                        if normalized_dob and len(normalized_dob) == 10:
+                            docket_text = docket_text.replace(
+                                normalized_dob, "[DOB redacted]"
+                            )
                     case_obj.evidence = docket_text[:6000]
                 stamp(
                     case_obj,
@@ -517,6 +686,206 @@ class IndividualToMyCaseEnricher(Enricher):
                 "suggested_prerequisites": [],
             }
 
+    def _record_dob_outcome(self, report: Dict[str, Any]) -> None:
+        """Fold the subject-DOB report into the job outcome."""
+        if not report:
+            return
+        existing = getattr(self, "_job_outcome", None)
+        if isinstance(existing, dict):
+            existing.setdefault("dob", []).append(report)
+            if existing.get("status") not in ("incomplete", "failed"):
+                existing["status"] = "succeeded"
+            reason = str(existing.get("reason") or "")
+            note = str(report.get("reason") or "")
+            if note and note not in reason:
+                existing["reason"] = (
+                    f"{reason}; {note}" if reason else note
+                )
+            return
+        self._job_outcome = {
+            "status": "succeeded",
+            "reason": str(report.get("reason") or "MyCase DOB checked"),
+            "sources_checked": [SOURCE],
+            "sources_unchecked": [],
+            "suggested_prerequisites": [],
+            "dob": [report],
+        }
+
+    def _apply_subject_dobs(self) -> None:
+        """Gate + write subject birth dates from MyCase party DOBs.
+
+        Runs as a pre-pass over every extracted case before any
+        node write, so the subject node carries the result.
+        Rules (Mat 2026-12-19):
+
+        * Only a subject party identified on a primary/variant
+          basis can write; dissolution_context is a lead only.
+        * At least one anchor must corroborate (see
+          ``_dob_anchors``); a bare name match never writes.
+        * Multiple gated cases must agree on one DOB (compatible
+          precisions merge to the most precise); disagreement
+          writes nothing and records a conflict.
+        * The write itself is a precision fill/extend; a DOB
+          conflicting with the known birth_date never overwrites.
+        """
+        by_individual: Dict[int, Dict[str, Any]] = {}
+        for extraction in self._extracted_data:
+            individual = extraction["individual"]
+            entry = by_individual.setdefault(
+                id(individual),
+                {"individual": individual, "cases": []},
+            )
+            entry["cases"].append(extraction)
+        for entry in by_individual.values():
+            individual = entry["individual"]
+            try:
+                facts = graph_subject_facts(self, individual)
+            except Exception:  # noqa: BLE001 - facts are best-effort
+                facts = {}
+            gated: List[Dict[str, Any]] = []
+            leads: List[Dict[str, Any]] = []
+            for extraction in entry["cases"]:
+                case = extraction["case"]
+                case_data = extraction["case_data"]
+                case_type_text = (
+                    f"{case_data.get('case_type') or ''} "
+                    f"{case_data.get('subtype') or ''}"
+                ).lower()
+                is_dissolution = any(
+                    hint in case_type_text for hint in _DISSOLUTION_HINTS
+                )
+                subject_party, basis = _identify_subject_party(
+                    case_data, individual, is_dissolution
+                )
+                party = _subject_party_detail(case_data, subject_party)
+                if not party:
+                    continue
+                normalized = normalize_birth_date(party.get("dob"))
+                if not normalized:
+                    continue
+                record = {
+                    "case_number": str(case.case_number),
+                    "party": str(party.get("name") or ""),
+                    "basis": basis,
+                    "dob": normalized,
+                    "dob_raw": str(party.get("dob") or ""),
+                }
+                if basis not in ("primary", "variant"):
+                    record["reason"] = (
+                        "dissolution_context identification is a "
+                        "lead only; DOB not written"
+                    )
+                    leads.append(record)
+                    continue
+                anchors = _dob_anchors(
+                    individual, case_data, party, normalized, facts
+                )
+                record["anchors"] = anchors
+                if not anchors:
+                    record["reason"] = (
+                        "no corroborating anchor (birth-date "
+                        "prefix, party address, or middle-initial "
+                        "+ court); DOB not written"
+                    )
+                    leads.append(record)
+                    continue
+                gated.append(record)
+            if not gated and not leads:
+                continue
+            report: Dict[str, Any] = {
+                "subject": individual.full_name or "",
+                "gated_cases": gated,
+                "leads": leads,
+                "written": None,
+                "conflicts": [],
+            }
+            if gated:
+                dobs = [record["dob"] for record in gated]
+                disagree = any(
+                    not birth_dates_compatible(a, b)
+                    for i, a in enumerate(dobs) for b in dobs[i + 1:]
+                )
+                if disagree:
+                    report["conflicts"].append({
+                        "reason": (
+                            "gated cases disagree on DOB; "
+                            "nothing written"
+                        ),
+                        "dobs": sorted(set(dobs)),
+                        "cases": [
+                            record["case_number"] for record in gated
+                        ],
+                    })
+                    report["reason"] = (
+                        "MyCase gated cases disagree on subject "
+                        f"DOB ({', '.join(sorted(set(dobs)))}); "
+                        "birth_date not written"
+                    )
+                else:
+                    chosen = max(dobs, key=len)
+                    before = normalize_birth_date(
+                        getattr(individual, "birth_date", None)
+                    )
+                    action = merge_birth_date_into(
+                        individual, chosen, source=SOURCE
+                    )
+                    if action in ("fill", "extend", "unchanged"):
+                        try:
+                            individual.birth_date_cases = [
+                                record["case_number"]
+                                for record in gated
+                                if record["dob"] == chosen
+                                or chosen.startswith(record["dob"] + "-")
+                            ]
+                            individual.birth_date_anchors = sorted({
+                                anchor
+                                for record in gated
+                                for anchor in record.get("anchors") or []
+                            })
+                        except Exception:
+                            pass
+                        report["written"] = {
+                            "birth_date": chosen,
+                            "action": action,
+                            "before": before,
+                            "cases": [
+                                record["case_number"]
+                                for record in gated
+                            ],
+                        }
+                        report["reason"] = (
+                            f"MyCase subject DOB {chosen} "
+                            f"({action}) from "
+                            f"{len(gated)} gated case(s)"
+                        )
+                    else:
+                        report["conflicts"].append({
+                            "reason": (
+                                f"DOB {chosen} conflicts with known "
+                                f"birth_date {before}; not written"
+                            ),
+                            "dobs": [chosen],
+                            "cases": [
+                                record["case_number"]
+                                for record in gated
+                            ],
+                        })
+                        report["reason"] = (
+                            f"MyCase subject DOB {chosen} conflicts "
+                            f"with known birth_date {before}; "
+                            "not written"
+                        )
+            else:
+                report["reason"] = (
+                    "MyCase subject-party DOB present but ungated "
+                    f"({len(leads)} lead(s)); birth_date not written"
+                )
+            Logger.info(
+                self.sketch_id,
+                {"message": f"[MyCase] {report['reason']}"},
+            )
+            self._record_dob_outcome(report)
+
     def postprocess(self, results: List[OutputType], original_input: List[InputType]) -> List[OutputType]:
         if not self._graph_service:
             return results
@@ -524,6 +893,9 @@ class IndividualToMyCaseEnricher(Enricher):
         tracker = RelationshipTracker()
         prov = provenance(SOURCE)
         variant_writeback: Dict[str, Any] = {}
+        # Subject DOB gate runs before any node write so the
+        # subject node carries the gated birth_date.
+        self._apply_subject_dobs()
         for extraction in self._extracted_data:
             individual = extraction["individual"]
             case = extraction["case"]
@@ -687,6 +1059,22 @@ class IndividualToMyCaseEnricher(Enricher):
                 # have no legal name to record).
                 if _looks_like_person(party_name):
                     set_legal_name(party_ind, party_name, "mycase")
+                    # Non-subject party DOB stays on that party's
+                    # own (restricted/family) node with
+                    # provenance. Child/minor parties never get
+                    # one (handled above); attorneys and
+                    # organizations are excluded by role/person
+                    # checks (Mat 2026-12-19).
+                    if role == ROLE_RELATED_PERSON:
+                        party_dob = normalize_birth_date(
+                            party.get("dob")
+                        )
+                        if party_dob:
+                            party_ind.birth_date = party_dob
+                            party_ind.birth_date_source = SOURCE
+                            party_ind.birth_date_case = str(
+                                case.case_number
+                            )
                 # A dissolution counterparty is a former spouse —
                 # family, unrestricted. Other parties stay restricted.
                 if is_dissolution and role == ROLE_RELATED_PERSON:
@@ -697,6 +1085,10 @@ class IndividualToMyCaseEnricher(Enricher):
                 pkey = person_key(party_name, None)
                 if not tracker.node_seen(pkey):
                     tracker.mark_node(pkey)
+                    self.create_node(stamp(party_ind, source=SOURCE))
+                elif getattr(party_ind, "birth_date", None):
+                    # A later case supplied this party's DOB;
+                    # write it back onto the existing node.
                     self.create_node(stamp(party_ind, source=SOURCE))
                 if tracker.should_create_relationship(pkey, case_key, "INVOLVED_IN"):
                     self.create_relationship(

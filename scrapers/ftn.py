@@ -129,16 +129,87 @@ def _parse_name(raw: str) -> Dict[str, str]:
     return out
 
 
+_BORN_MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5,
+    "june": 6, "july": 7, "august": 8, "september": 9,
+    "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
+    "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_BORN_MONTH_ABBR = (
+    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
 def _parse_born(raw: str) -> Dict[str, Optional[Any]]:
-    """Parse 'Jan 1956' / 'Aug 1990' into month + year."""
-    out: Dict[str, Optional[Any]] = {"birth_month": None, "birth_year": None}
-    m = re.search(r"([A-Za-z]{3,9})\s+(\d{4})", _clean(raw))
+    """Parse a Born value into birth_month / birth_day / birth_year.
+
+    FamilyTreeNow prints month+year ("Nov 1963") today, but the
+    parser must not drop or mangle a day if the source ever
+    prints one (Mat 2026-12-19): "Nov 15, 1963", "15 Nov 1963",
+    and "11/15/1963" all yield birth_day=15. Partial input stays
+    partial — a missing month/day is never invented, and an
+    invalid day (Nov 31) is dropped rather than stored.
+    """
+    import calendar
+
+    out: Dict[str, Optional[Any]] = {
+        "birth_month": None, "birth_day": None, "birth_year": None,
+    }
+    text = _clean(raw)
+    if not text:
+        return out
+
+    def _set(year: int, month: Optional[int], day: Optional[int]) -> None:
+        if month is not None and not (1 <= month <= 12):
+            return
+        if day is not None:
+            if month is None:
+                day = None
+            elif not (1 <= day <= calendar.monthrange(year, month)[1]):
+                day = None
+        out["birth_year"] = year
+        out["birth_month"] = _BORN_MONTH_ABBR[month] if month else None
+        out["birth_day"] = day
+
+    m = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text)
     if m:
-        out["birth_month"] = m.group(1)[:3].title()
-        try:
-            out["birth_year"] = int(m.group(2))
-        except ValueError:
-            pass
+        _set(int(m.group(3)), int(m.group(1)), int(m.group(2)))
+        return out
+    m = re.search(
+        r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
+        text,
+    )
+    if m and m.group(1).lower() in _BORN_MONTHS:
+        _set(
+            int(m.group(3)),
+            _BORN_MONTHS[m.group(1).lower()],
+            int(m.group(2)),
+        )
+        return out
+    m = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?\s+(\d{4})\b",
+        text,
+    )
+    if m and m.group(2).lower() in _BORN_MONTHS:
+        _set(
+            int(m.group(3)),
+            _BORN_MONTHS[m.group(2).lower()],
+            int(m.group(1)),
+        )
+        return out
+    m = re.search(r"\b([A-Za-z]{3,9})\.?\s+(\d{4})\b", text)
+    if m and m.group(1).lower() in _BORN_MONTHS:
+        _set(int(m.group(2)), _BORN_MONTHS[m.group(1).lower()], None)
+        return out
+    m = re.search(r"\b(\d{1,2})/(\d{4})\b", text)
+    if m:
+        _set(int(m.group(2)), int(m.group(1)), None)
+        return out
+    m = re.search(r"\b(1[7-9]\d{2}|20\d{2})\b", text)
+    if m:
+        _set(int(m.group(1)), None, None)
     return out
 
 
@@ -195,6 +266,7 @@ def parse_search_html(html: str) -> List[Dict[str, Any]]:
             "middle": _parse_name(name)["middle"],
             "last": _parse_name(name)["last"],
             "birth_month": born["birth_month"],
+            "birth_day": born["birth_day"],
             "birth_year": born["birth_year"],
             "age": _parse_age(fields.get("Age", "")),
             "city": "",
@@ -281,7 +353,8 @@ def _parse_person_line(text: str) -> Dict[str, Any]:
     txt = _clean(text)
     person: Dict[str, Any] = {
         "name": "", "first": "", "middle": "", "last": "",
-        "age": None, "birth_month": None, "birth_year": None,
+        "age": None, "birth_month": None, "birth_day": None,
+        "birth_year": None,
     }
     m = re.match(r"(.+?)\s+Age\s+(\d+),?\s*Born\s+(.+)", txt, re.IGNORECASE)
     if m:
@@ -289,6 +362,7 @@ def _parse_person_line(text: str) -> Dict[str, Any]:
         person["age"] = _parse_age(m.group(2))
         born = _parse_born(m.group(3))
         person["birth_month"] = born["birth_month"]
+        person["birth_day"] = born["birth_day"]
         person["birth_year"] = born["birth_year"]
     else:
         person["name"] = txt
@@ -302,7 +376,8 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
     tree = lxml_html.fromstring(html)
     out: Dict[str, Any] = {
         "name": "", "first": "", "middle": "", "last": "",
-        "birth_month": None, "birth_year": None, "age": None,
+        "birth_month": None, "birth_day": None, "birth_year": None,
+        "age": None,
         "aliases": [], "current_address": None, "past_addresses": [],
         "phones": [], "relatives": [], "associates": [],
         "collected_at": None,
@@ -315,10 +390,21 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
         out.update(_parse_name(name_part))
     # Header fields: Born / Age (in the top summary block).
     body_text = _clean(tree.xpath("//body")[0].text_content()) if tree.xpath("//body") else ""
-    m = re.search(r"Born\s*([A-Za-z]{3,9}\s+\d{4})", body_text)
+    m = re.search(
+        r"Born\s*:?\s*("
+        r"[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+        r"|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?\s+\d{4}"
+        r"|[A-Za-z]{3,9}\.?\s+\d{4}"
+        r"|\d{1,2}/\d{1,2}/\d{4}"
+        r"|\d{1,2}/\d{4}"
+        r"|\d{4}"
+        r")",
+        body_text,
+    )
     if m:
         born = _parse_born(m.group(1))
         out["birth_month"] = born["birth_month"]
+        out["birth_day"] = born["birth_day"]
         out["birth_year"] = born["birth_year"]
     m = re.search(r"Age\s*\n?\s*(\d{1,3})", body_text)
     if m:
@@ -382,7 +468,12 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
         text = _clean(sec.text_content())
         # Split on name boundaries: a name is followed by "Age N, Born ...".
         for m in re.finditer(
-            r"([A-Z][A-Za-z .'-]+?)\s+Age\s+(\d+),?\s*Born\s+([A-Za-z]{3,9}\s+\d{4})",
+            r"([A-Z][A-Za-z .'-]+?)\s+Age\s+(\d+),?\s*Born\s+("
+            r"[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+            r"|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?\s+\d{4}"
+            r"|[A-Za-z]{3,9}\.?\s+\d{4}"
+            r"|\d{1,2}/\d{1,2}/\d{4}"
+            r")",
             text,
         ):
             name = m.group(1).strip()

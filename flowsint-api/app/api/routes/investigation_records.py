@@ -155,19 +155,23 @@ def retry_job(
         require_sketch_access(("update",))
     ),
 ):
-    """Investigator retry of a FAILED job (Track H1).
+    """Investigator retry of a settled job (Track H1).
 
     The only re-execution path in the system, and
     investigator-initiated only. FAILED jobs retry directly.
     INCOMPLETE jobs rerun only with a recorded investigator
     reason in the request body ({"reason": "..."}) — the
-    tool-defect escape hatch (Mat 2026-12-11); the reason is
-    stamped on the new job and audited. Succeeded, cancelled,
+    tool-defect escape hatch (Mat 2026-12-11). SUCCEEDED jobs
+    rerun only under the narrow tool-defect path (Mat
+    2026-12-19): {"reason": "...", "tool_defect": true}, for a
+    success that was itself the defect. The reason/flag are
+    stamped on the new job outcome and audited. Cancelled,
     queued, and running jobs are settled and return 409
     retry_not_allowed. The pair stays settled for
     AI/next-steps regardless of the retry's outcome.
     """
     rerun_reason = str((payload or {}).get("reason") or "").strip() or None
+    tool_defect = (payload or {}).get("tool_defect") is True
     try:
         from flowsint_core.core.celery import celery
         from flowsint_core.core.graph import create_graph_service
@@ -187,7 +191,11 @@ def retry_job(
         if job.sketch_id != sketch_id:
             raise NotFoundError("Enrichment job not found in sketch")
         try:
-            assert_retryable(job, investigator_reason=rerun_reason)
+            assert_retryable(
+                job,
+                investigator_reason=rerun_reason,
+                tool_defect=tool_defect,
+            )
         except RetryNotAllowedError as exc:
             return JSONResponse(status_code=409, content=exc.payload)
         graph_service = create_graph_service(
@@ -220,6 +228,7 @@ def retry_job(
                 created_by=current_user.id,
                 retry_of=job_id,
                 rerun_reason=rerun_reason,
+                tool_defect=tool_defect,
             )
         except RetryNotAllowedError as exc:
             return JSONResponse(status_code=409, content=exc.payload)
@@ -232,7 +241,8 @@ def retry_job(
         )
         job_service.attach_task(new_job.id, task.id)
         return {"id": task.id, "job_id": str(new_job.id),
-                "retry_of": str(job_id)}
+                "retry_of": str(job_id),
+                "tool_defect": tool_defect}
     except Exception as e:
         _handle_errors(e)
 

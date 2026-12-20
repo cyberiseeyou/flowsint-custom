@@ -950,6 +950,120 @@ def _case_number_from_url(url: Optional[str]) -> Optional[str]:
     return match.group(0) if match else None
 
 
+def _party_field(party: Dict[str, Any], *keys: str) -> Any:
+    """First present non-empty value among candidate raw keys."""
+    for key in keys:
+        value = party.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _party_address_text(value: Any) -> str:
+    """Flatten a raw MyCase party Address (string or dict) to text."""
+    if value in (None, ""):
+        return ""
+    if isinstance(value, dict):
+        parts = [
+            str(value.get(key) or "").strip()
+            for key in (
+                "AddressLine1", "AddressLine2", "Street", "City",
+                "State", "Zip", "ZipCode", "PostalCode",
+            )
+        ]
+        text = ", ".join(part for part in parts if part)
+        if text:
+            return text
+        return ", ".join(
+            str(v).strip() for v in value.values()
+            if v not in (None, "")
+        )
+    return str(value).strip()
+
+
+def _mycase_party_detail(party: Dict[str, Any]) -> Dict[str, Any]:
+    """One party_details row: identity fields the enricher gates on.
+
+    The raw summary Parties[] carries DOB/DOD/Description/Address;
+    dropping them here was the 2026-12-19 DOB defect — the
+    enricher could never return a birth date it never received.
+    DOB passes through raw (the enricher normalizes + gates
+    attribution); it is redacted from docket/evidence text by
+    ``_redact_party_dobs`` so it only lands where gated.
+    """
+    return {
+        "name": party.get("Name") or "",
+        "role": party.get("ExtConnCodeDesc") or "",
+        "warrants": party.get("ActiveWarrants") or 0,
+        "dob": _party_field(
+            party, "DOB", "Dob", "DateOfBirth", "BirthDate"
+        ),
+        "dod": _party_field(
+            party, "DOD", "Dod", "DateOfDeath", "DeathDate"
+        ),
+        "address": _party_address_text(
+            _party_field(party, "Address", "PartyAddress", "MailingAddress")
+        ),
+        "description": str(
+            _party_field(party, "Description", "PartyDescription") or ""
+        ),
+        "extended_name": str(
+            _party_field(
+                party, "ExtendedName", "ExtName", "ExtendedPartyName"
+            ) or ""
+        ),
+        "party_key": str(
+            _party_field(
+                party, "PartyKey", "PartyID", "PartyId", "ID", "Id"
+            ) or ""
+        ),
+    }
+
+
+def _dob_text_variants(raw: Any) -> List[str]:
+    """Text forms a raw DOB may take inside docket/evidence text."""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    variants = {text}
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})", text)
+    if m:
+        month, day, year = int(m.group(1)), int(m.group(2)), m.group(3)
+        variants.add(f"{month:02d}/{day:02d}/{year}")
+        variants.add(f"{month}/{day}/{year}")
+        variants.add(f"{year}-{month:02d}-{day:02d}")
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", text)
+    if m:
+        year, month, day = m.group(1), int(m.group(2)), int(m.group(3))
+        variants.add(f"{month:02d}/{day:02d}/{year}")
+        variants.add(f"{month}/{day}/{year}")
+        variants.add(f"{year}-{month:02d}-{day:02d}")
+    return sorted(variants, key=len, reverse=True)
+
+
+def _redact_party_dobs(text: Any, parties: Any) -> str:
+    """Redact every party DOB from docket/evidence text.
+
+    Party DOBs travel only in structured ``party_details``,
+    where the enricher gates subject attribution and keeps
+    non-subject DOBs on that party's own restricted node. The
+    same values inside free-text docket/evidence would leak
+    onto the CourtCase node ungated, so they are replaced.
+    """
+    out = str(text or "")
+    if not out or not isinstance(parties, list):
+        return out
+    for party in parties:
+        if not isinstance(party, dict):
+            continue
+        raw = _party_field(
+            party, "DOB", "Dob", "DateOfBirth", "BirthDate", "dob"
+        )
+        for variant in _dob_text_variants(raw):
+            out = out.replace(variant, "[DOB redacted]")
+    return out
+
+
 def _handle_mycase(body: Dict[str, Any], _token: Optional[str]) -> Dict[str, Any]:
     """POST /trigger-mycase: Indiana MyCase party search.
 
@@ -1065,11 +1179,7 @@ def _handle_mycase(body: Dict[str, Any], _token: Optional[str]) -> Dict[str, Any
             "cross_refs": cross_refs if isinstance(cross_refs, list) else [],
             "parties": parties_named,
             "party_details": [
-                {
-                    "name": p.get("Name") or "",
-                    "role": p.get("ExtConnCodeDesc") or "",
-                    "warrants": p.get("ActiveWarrants") or 0,
-                }
+                _mycase_party_detail(p)
                 for p in (parties if isinstance(parties, list) else [])
                 if p.get("Name")
             ],
@@ -1078,8 +1188,11 @@ def _handle_mycase(body: Dict[str, Any], _token: Optional[str]) -> Dict[str, Any
                 for ch in (charges if isinstance(charges, list) else [])
             ],
             "docket_events": len(events) if isinstance(events, list) else 0,
-            "docket_text": mycase.case_summary_to_text(
-                summary, case_token=item.get("case_token")
+            "docket_text": _redact_party_dobs(
+                mycase.case_summary_to_text(
+                    summary, case_token=item.get("case_token")
+                ),
+                parties,
             ),
             "documents": docs,
             "detail_url": item.get("detail_url") or "",
@@ -1138,8 +1251,11 @@ def _handle_mycase_case(body: Dict[str, Any], _token: Optional[str]) -> Dict[str
             })
     return {
         "case_number": case_number,
-        "docket_text": mycase.case_summary_to_text(
-            summary, case_token=item.get("case_token")
+        "docket_text": _redact_party_dobs(
+            mycase.case_summary_to_text(
+                summary, case_token=item.get("case_token")
+            ),
+            summary.get("Parties") or summary.get("parties") or [],
         ),
         "documents": docs,
     }

@@ -37,6 +37,8 @@ from flowsint_enrichers.registry import flowsint_enricher
 from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     attach_record_url,
+    birth_date_from_parts,
+    merge_birth_date_into,
     direct_url_for,
     note_direct_fetch,
     note_host_failure,
@@ -213,10 +215,18 @@ class IndividualToFastPeopleSearchEnricher(Enricher):
                     source=SOURCE,
                 )
             detail = chosen.get("detail") or {}
-            if detail.get("birth_year") and not individual.birth_date:
-                month = detail.get("birth_month") or 1
-                individual.birth_date = (
-                    f"{detail['birth_year']}-{int(month):02d}"
+            if detail.get("birth_year"):
+                # Never fabricate January: a year-only source
+                # stays year-precision; precision merge fills or
+                # extends, never overwrites (2026-12-19).
+                merge_birth_date_into(
+                    individual,
+                    birth_date_from_parts(
+                        detail.get("birth_year"),
+                        detail.get("birth_month"),
+                        detail.get("birth_day"),
+                    ),
+                    source=SOURCE,
                 )
             age = detail.get("age") or chosen.get("age")
             if age is not None and individual.age is None:

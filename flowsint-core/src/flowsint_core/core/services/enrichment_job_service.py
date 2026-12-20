@@ -123,17 +123,20 @@ class EnrichmentJobService(BaseService):
         clear_stop: bool = True,
         retry_of: Optional[UUID] = None,
         rerun_reason: Optional[str] = None,
+        tool_defect: bool = False,
     ) -> EnrichmentJob:
         """Create a queued job, or return the identical active job.
 
         No-rerun guard (Track H1): a pair with any execution
         record is refused with ``AlreadyExecutedError`` before
         anything is created — this is the backstop under every
-        launch endpoint. The single exception is an investigator
-        retry of a FAILED job, passed as ``retry_of``; the
-        original job is re-validated as failed here, and the new
-        job is stamped with its retry provenance. The pair stays
-        settled for AI/next-step purposes either way.
+        launch endpoint. The exception is an investigator retry
+        passed as ``retry_of``; the original job is re-validated
+        here (FAILED, INCOMPLETE with reason, or SUCCEEDED only
+        under the narrow ``tool_defect`` flag + recorded reason,
+        Mat 2026-12-19), and the new job is stamped with its
+        retry provenance. The pair stays settled for
+        AI/next-step purposes either way.
 
         Manual launches clear the sketch stop flag (the investigator
         explicitly started new work); automatic workflow launches
@@ -144,7 +147,9 @@ class EnrichmentJobService(BaseService):
             from .execution_guard import assert_retryable
 
             assert_retryable(
-                self._get(retry_of), investigator_reason=rerun_reason
+                self._get(retry_of),
+                investigator_reason=rerun_reason,
+                tool_defect=tool_defect is True,
             )
         elif target_node_uuids:
             from .execution_guard import guard_launch
@@ -187,6 +192,10 @@ class EnrichmentJobService(BaseService):
                         {"rerun_reason": str(rerun_reason).strip()}
                         if str(rerun_reason or "").strip() else {}
                     ),
+                    **(
+                        {"tool_defect": True}
+                        if tool_defect is True else {}
+                    ),
                 }
                 if retry_of is not None else None
             ),
@@ -214,6 +223,10 @@ class EnrichmentJobService(BaseService):
                         {"rerun_reason": str(rerun_reason).strip()}
                         if str(rerun_reason or "").strip() else {}
                     ),
+                    **(
+                        {"tool_defect": True}
+                        if tool_defect is True else {}
+                    ),
                 }
                 if retry_of is not None else None
             ),
@@ -226,8 +239,18 @@ class EnrichmentJobService(BaseService):
                 sketch_id=sketch_id,
                 target_type="enrichment_job",
                 target_id=str(job.id),
-                details={"enricher": enricher_name,
-                         "targets": list(target_node_uuids or [])},
+                details={
+                    "enricher": enricher_name,
+                    "targets": list(target_node_uuids or []),
+                    **(
+                        {
+                            "retry_of": str(retry_of),
+                            "rerun_reason": str(rerun_reason or "").strip(),
+                            "tool_defect": tool_defect is True,
+                        }
+                        if retry_of is not None else {}
+                    ),
+                },
             )
         return job
 

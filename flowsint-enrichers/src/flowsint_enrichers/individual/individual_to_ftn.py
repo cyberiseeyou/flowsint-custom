@@ -29,6 +29,9 @@ from flowsint_enrichers.osint_common import (
     RelationshipTracker,
     age_from_yyyy_mm,
     attach_record_url,
+    birth_date_from_parts,
+    merge_birth_date_into,
+    normalize_birth_date,
     direct_url_for,
     graph_subject_facts,
     host_api_post,
@@ -200,22 +203,19 @@ class IndividualToFtnEnricher(Enricher):
                 ind.age = int(person["age"])
             except (TypeError, ValueError):
                 pass
-        # Birth date: FTN gives birth month + year; store as "YYYY-MM".
-        born_month = person.get("birth_month")
-        born_year = person.get("birth_year")
-        if born_year:
-            months = {
-                "january": "01", "february": "02", "march": "03", "april": "04",
-                "may": "05", "june": "06", "july": "07", "august": "08",
-                "september": "09", "october": "10", "november": "11", "december": "12",
-                "jan": "01", "feb": "02", "mar": "03", "apr": "04",
-                "jun": "06", "jul": "07", "aug": "08", "sep": "09",
-                "oct": "10", "nov": "11", "dec": "12",
-            }
-            mm = months.get(str(born_month).lower(), "") if born_month else ""
-            ind.birth_date = f"{born_year}-{mm}" if mm else str(born_year)
-            if not ind.age and mm:
-                computed = age_from_yyyy_mm(ind.birth_date)
+        # Birth date: FTN gives birth month + year today
+        # ("YYYY-MM"); compose YYYY-MM-DD when the source ever
+        # prints a day, and stay partial otherwise — precision
+        # is never fabricated (Mat 2026-12-19).
+        composed = birth_date_from_parts(
+            person.get("birth_year"),
+            person.get("birth_month"),
+            person.get("birth_day"),
+        ) or normalize_birth_date(person.get("birth_date"))
+        if composed:
+            ind.birth_date = composed
+            if not ind.age and len(composed) >= 7:
+                computed = age_from_yyyy_mm(composed[:7])
                 if computed is not None:
                     ind.age = computed
         return ind
@@ -288,8 +288,14 @@ class IndividualToFtnEnricher(Enricher):
             profile_ind = self._person_to_individual(person)
             if profile_ind.age and not ind.age:
                 ind.age = profile_ind.age
-            if profile_ind.birth_date and not ind.birth_date:
-                ind.birth_date = profile_ind.birth_date
+            if profile_ind.birth_date:
+                # Precision upgrade, not fill-only: seed "1963"
+                # + FTN "1963-11" extends to "1963-11"; a
+                # conflict records seed_conflicts, never
+                # overwrites (Mat 2026-12-19).
+                merge_birth_date_into(
+                    ind, profile_ind.birth_date, source=SOURCE
+                )
             found_name = (person.get("name") or "").strip()
             seed_name = (ind.full_name or "").strip()
             if ind.aliases is None:
