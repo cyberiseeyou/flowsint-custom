@@ -307,3 +307,48 @@ def test_host_endpoint_contract() -> None:
         )
     assert payload["status"] == "incomplete"
     assert payload["cause"] == "missing_full_dob"
+
+
+MYHOME_TEXT = """Welcome JANE Q PUBLIC!
+You are registered to vote in VIGO County at 123 Main St, Terre Haute, IN 47805-1234.
+Voting Status : Active
+Township : Harrison
+Precinct : HARRISON-A
+Election Districts
+STATEWIDE:\tINDIANA
+CONGRESSIONAL:\t8
+STATE SENATE:\t38
+STATE HOUSE:\t43
+COUNTY:\tVIGO
+PRECINCT:\tHARRISON-A
+"""
+
+PORTAL_NOT_FOUND_TEXT = """Search Results
+error_outlineWe could not find voter registration from the information you entered.
+Information Entered
+JANE
+PUBLIC
+VIGO
+"""
+
+
+def test_parse_myhome_record_page() -> None:
+    """MyHome layout (live 2026-12-26) parses as found."""
+    parsed = voter.parse_result_text(MYHOME_TEXT)
+    assert parsed["found"] is True
+    record = parsed["record"]
+    assert record["voter_name"] == "JANE Q PUBLIC"
+    assert record["registration_status"] == "Active"
+    assert record["county"] == "Vigo"
+    assert record["residence_address"].startswith("123 Main St")
+    assert record["precinct"] == "HARRISON-A"
+    assert record["congressional_district"] == "8"
+    assert record["state_senate_district"] == "38"
+    assert record["state_house_district"] == "43"
+
+
+def test_parse_portal_not_found_wording() -> None:
+    """Portal no-match wording is not_found, never found."""
+    parsed = voter.parse_result_text(PORTAL_NOT_FOUND_TEXT)
+    assert parsed["found"] is False
+    assert parsed["not_found"] is True

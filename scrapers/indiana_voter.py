@@ -89,6 +89,10 @@ _LABEL_FIELDS: Dict[str, str] = {
     "registration status": "registration_status",
     "status": "registration_status",
     "voter status": "registration_status",
+    "voting status": "registration_status",
+    "congressional": "congressional_district",
+    "state senate": "state_senate_district",
+    "state house": "state_house_district",
     "registration date": "registration_date",
     "date registered": "registration_date",
     "registered date": "registration_date",
@@ -121,6 +125,7 @@ _NOT_FOUND_MARKERS: Tuple[str, ...] = (
     "not found",
     "unable to locate",
     "could not be found",
+    "could not find voter registration",
     "does not match",
     "no matching",
     "not registered",
@@ -283,6 +288,23 @@ def parse_result_text(text: str) -> Dict[str, Any]:
             record.setdefault(field_name, cleaned)
         elif key and len(cleaned) <= 300:
             extra.setdefault(key, cleaned)
+    # MyHome record page header lines (live-verified 2026-12-26):
+    #   "Welcome SCOTT C CLAMPITT!"
+    #   "You are registered to vote in VIGO County at <address>."
+    welcome = re.search(r"(?im)^\s*Welcome\s+(.+?)!\s*$", body)
+    if welcome:
+        record.setdefault(
+            "voter_name", _clean_value(welcome.group(1))
+        )
+    registered = re.search(
+        r"(?im)registered to vote in\s+([A-Za-z. ]+?)\s+County\s+at\s+(.+?)\.?\s*$",
+        body,
+    )
+    if registered:
+        record.setdefault("county", _clean_value(registered.group(1)))
+        record.setdefault(
+            "residence_address", _clean_value(registered.group(2))
+        )
     not_found = any(marker in lowered for marker in _NOT_FOUND_MARKERS)
     found = bool(
         not blocked
@@ -492,18 +514,61 @@ def _lookup_in_page(
             f"registration form controls not fillable: {exc}",
         ) from exc
     page.click("#btnSubmitInfor", timeout=10000)
-    # Result renders in-page or navigates; wait for either a
-    # status/address label or a not-found message to appear.
+    # Live flow (verified 2026-12-26): submit opens a Search
+    # Results grid modal (#modal_SearchResultGrid). A matched
+    # record shows one grid row + Continue; no match shows
+    # "We could not find voter registration...". Homepage text
+    # already contains "registration status", so waiting on
+    # page-text markers returns instantly with homepage text
+    # and a false not_found -- wait on the modal instead.
     try:
         page.wait_for_function(
             """() => {
-              const t = (document.body && document.body.innerText) || "";
-              const l = t.toLowerCase();
-              return l.includes("registration status")
-                || l.includes("residence address")
-                || l.includes("no record")
-                || l.includes("not found")
-                || l.includes("captcha");
+              const m = document.querySelector(
+                '#modal_SearchResultGrid');
+              if (!m || getComputedStyle(m).display === 'none') {
+                return false;
+              }
+              const t = (m.innerText || '').toLowerCase();
+              return t.includes('could not find voter registration')
+                || !!m.querySelector('table tbody tr')
+                || t.includes('captcha');
+            }""",
+            timeout=30000,
+        )
+    except Exception:  # noqa: BLE001 - parse whatever rendered
+        page.wait_for_timeout(3000)
+    modal_text = ""
+    try:
+        modal_text = page.evaluate(
+            "() => { const m = document.querySelector("
+            "'#modal_SearchResultGrid');"
+            " return m ? (m.innerText || '') : ''; }"
+        )
+    except Exception:  # noqa: BLE001
+        modal_text = ""
+    if "could not find voter registration" in modal_text.lower():
+        text = page.evaluate(
+            "() => (document.body && document.body.innerText) || ''"
+        )
+        return redact_dob(str(text or ""), dob)
+    # Matched: Continue -> optional-2FA welcome -> Proceed ->
+    # /MyHome/Index record page.
+    try:
+        page.click("#btnVoterInformationContinue", timeout=10000)
+        page.wait_for_timeout(3000)
+        try:
+            page.get_by_text(
+                "Click Here To Proceed To Your Portal"
+            ).first.click(timeout=10000)
+        except Exception:  # noqa: BLE001 - maybe already on record
+            pass
+        page.wait_for_function(
+            """() => {
+              const t = (document.body && document.body.innerText)
+                || '';
+              return t.includes('You are registered to vote in')
+                || t.toLowerCase().includes('voting status');
             }""",
             timeout=30000,
         )
@@ -512,7 +577,15 @@ def _lookup_in_page(
     text = page.evaluate(
         "() => (document.body && document.body.innerText) || ''"
     )
-    return redact_dob(str(text or ""), dob)
+    result = redact_dob(str(text or ""), dob)
+    # End the portal session so the shared Chrome profile does
+    # not stay logged in as this voter for the next lookup.
+    try:
+        page.get_by_text("End Session").first.click(timeout=5000)
+        page.wait_for_timeout(2000)
+    except Exception:  # noqa: BLE001 - best effort cleanup
+        pass
+    return result
 
 
 def lookup_voter(
