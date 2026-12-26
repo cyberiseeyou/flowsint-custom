@@ -1297,6 +1297,215 @@ def person_subject_names(person: Dict[str, Any]) -> List[str]:
     return names
 
 
+
+def _party_name_matches(name: str, subject_names: Sequence[str]) -> bool:
+    """Whether a court party name is a subject name form.
+
+    Comma form (``STEVENS, SCOTT``), roll form, and plain form
+    all match on first + surname; a middle initial present on
+    both sides must agree. Surname or first name alone never
+    matches.
+    """
+    tokens = _name_tokens(name)
+    if len(tokens) < 2:
+        return False
+    for form in _subject_name_forms(subject_names):
+        if form["first"] not in tokens or form["surname"] not in tokens:
+            continue
+        party_middles = {
+            t[0] for t in tokens
+            if t not in (form["first"], form["surname"])
+        }
+        if (
+            form["middle_initial"] and party_middles
+            and form["middle_initial"] not in party_middles
+        ):
+            continue
+        return True
+    return False
+
+
+def _parse_courtcase_parties(evidence_text: str) -> List[Dict[str, str]]:
+    """Party rows (name + address) from MyCase evidence text.
+
+    Rows look like ``2. Name=STEVENS, SCOTT; PartyKey=...;
+    Address={'Line1': '6429 N Fruitridge St', 'City': ...}``.
+    Deterministic parse only; rows without an address dict are
+    returned with an empty address.
+    """
+    parties: List[Dict[str, str]] = []
+    for match in re.finditer(
+        r"Name=([^;\n]+);(?:\s*PartyKey=[^;\n]+;)?\s*"
+        r"Address=(\{[^}]*\}|None)?",
+        evidence_text or "",
+    ):
+        name = match.group(1).strip()
+        blob = match.group(2) or ""
+        fields: Dict[str, str] = {}
+        for key in ("Line1", "Line2", "City", "State", "Zip"):
+            found = re.search(
+                rf"['\"]{key}['\"]\s*:\s*['\"]([^'\"]*)['\"]",
+                blob,
+            )
+            if found and found.group(1).strip():
+                fields[key] = found.group(1).strip()
+        address = ", ".join(
+            fields[k] for k in ("Line1", "City", "State", "Zip")
+            if fields.get(k)
+        )
+        parties.append({"name": name, "address": address})
+    return parties
+
+
+def _courtcase_party_evidence(
+    nodes: Sequence[Dict[str, Any]],
+    edges: Sequence[Dict[str, Any]],
+    person: Dict[str, Any],
+    person_aliases: set,
+    by_id: Dict[str, Dict[str, Any]],
+    known_address_keys: set,
+) -> List[Dict[str, Any]]:
+    """Subject party-address evidence from adjacent court cases.
+
+    The MyCase writer stamps a LIVED_AT edge when its identity
+    gate passes at enrichment time, but legacy cases (and cases
+    whose gate anchors were absent then) carry the party
+    address only inside the CourtCase node evidence text, so
+    the verdict never saw it (Scott Stevens Fruitridge,
+    2026-12-26: MyCase 2023 party address + voter 2026 scored
+    as voter-only). This gather path reads that text under a
+    strict identity gate: subject INVOLVED_IN the case, the
+    party row name matches a subject name form, a filing date
+    is present, AND an identity corroborator beyond the name
+    — another party who is a graph-linked relative/spouse of
+    the subject, or the party address independently recorded
+    for the subject by a non-court source. Without a
+    corroborator the item is emitted unattributed and scoring
+    treats it as context only (wrong-person prevention).
+    """
+    subject_names = person_subject_names(person)
+    if not subject_names:
+        return []
+    # Graph-linked relatives/spouses (live edges only).
+    related_names: List[str] = []
+    for edge in edges:
+        rel = str(edge.get("label") or "").upper()
+        if rel not in (
+            "MARRIED_TO", "RELATED_TO", "FAMILY_MEMBER",
+            "SPOUSE", "PARENT_OF", "CHILD_OF", "SIBLING_OF",
+        ):
+            continue
+        source_id = str(edge.get("source") or "")
+        target_id = str(edge.get("target") or "")
+        if not ({source_id, target_id} & person_aliases):
+            continue
+        ep = (
+            edge.get("props") or edge.get("properties")
+            or edge.get("relationshipProperties") or {}
+        )
+        if ep.get("deleted_at"):
+            continue
+        other = by_id.get(
+            target_id if source_id in person_aliases else source_id
+        )
+        if other is None or _node_type(other) != "individual":
+            continue
+        if _props(other).get("deleted_at"):
+            continue
+        for key in ("full_name", "legal_name", "preferred_name"):
+            value = str(_props(other).get(key) or "").strip()
+            if value:
+                related_names.append(value)
+        label = str(other.get("label") or other.get("nodeLabel") or "")
+        if label.strip():
+            related_names.append(label.strip())
+
+    evidence: List[Dict[str, Any]] = []
+    seen_cases = set()
+    for edge in edges:
+        source_id = str(edge.get("source") or "")
+        target_id = str(edge.get("target") or "")
+        if not ({source_id, target_id} & person_aliases):
+            continue
+        other = by_id.get(
+            target_id if source_id in person_aliases else source_id
+        )
+        if other is None or _node_type(other) != "courtcase":
+            continue
+        case_id = _node_id(other)
+        if case_id in seen_cases:
+            continue
+        seen_cases.add(case_id)
+        ep = (
+            edge.get("props") or edge.get("properties")
+            or edge.get("relationshipProperties") or {}
+        )
+        if ep.get("deleted_at"):
+            continue
+        np = _props(other)
+        if np.get("deleted_at"):
+            continue
+        source_names = _source_names(np) or _source_names(ep)
+        court_source = next(
+            (n for n in source_names if is_court_source(n)), ""
+        )
+        if not court_source:
+            continue
+        filing_date = (
+            np.get("filing_date") or np.get("source_reported_at")
+            or ep.get("source_reported_at")
+        )
+        parties = _parse_courtcase_parties(
+            str(np.get("evidence") or "")
+        )
+        subject_rows = [
+            row for row in parties
+            if row["address"]
+            and _party_name_matches(row["name"], subject_names)
+        ]
+        if not subject_rows:
+            continue
+        other_parties = [
+            row["name"] for row in parties
+            if not _party_name_matches(row["name"], subject_names)
+        ]
+        for row in subject_rows:
+            anchors: List[str] = []
+            for party_name in other_parties:
+                if any(
+                    _party_name_matches(party_name, [related])
+                    for related in related_names
+                ):
+                    anchors.append(
+                        f"counterparty_is_linked_relative:{party_name}"
+                    )
+                    break
+            address_key = _address_key(
+                normalize_address(row["address"])
+            )
+            if address_key and address_key in known_address_keys:
+                anchors.append(
+                    "party_address_corroborated_by_non_court_source"
+                )
+            item: Dict[str, Any] = {
+                "address": row["address"],
+                "source": court_source,
+                "reported_date": filing_date,
+                "source_reported_at": filing_date,
+                "collected_at": np.get("collected_at"),
+                "is_current": False,
+                "relation": "INVOLVED_IN",
+                "url": np.get("url") or np.get("source_url"),
+                "case_number": str(np.get("case_number") or ""),
+                "address_party": "subject",
+            }
+            if anchors and filing_date:
+                item["case_identity_attributed"] = True
+                item["identity_anchors"] = anchors
+            evidence.append(item)
+    return evidence
+
+
 def gather_address_evidence(
     nodes: Sequence[Dict[str, Any]],
     edges: Sequence[Dict[str, Any]],
@@ -1432,6 +1641,17 @@ def gather_address_evidence(
                 }
             )
 
+    known_keys = {
+        _address_key(normalize_address(str(item.get("address") or "")))
+        for item in evidence
+        if not is_court_source(str(item.get("source") or ""))
+    } - {""}
+    evidence.extend(
+        _courtcase_party_evidence(
+            nodes, edges, person, person_aliases, by_id, known_keys
+        )
+    )
+
     props = _props(person)
     for prop_key, is_current in (
         ("current_address", True),
@@ -1509,10 +1729,27 @@ def gather_address_evidence(
         # empty owner text fails closed in scoring. Payload
         # dates belong to the observation's own source.
         payload = value if isinstance(value, dict) else {}
+        obs_source = str(obs.get("source") or "unknown")
+        if "voter" in obs_source.lower() and not (
+            prop_name == "voter_residence_address"
+            or any(
+                "voter" in name.lower()
+                for name in _source_names(payload)
+            )
+        ):
+            # Snapshot leakage: the observation writer restamps
+            # every person prop with the running enricher's
+            # source, so a current_address snapshot stamped
+            # indiana_voter_registration would credit the voter
+            # record to an address it never reported (Scott
+            # Stevens Spang Ave, 2026-12-26). The voter claim
+            # itself rides voter_residence_address / the
+            # REGISTERED_AT edge.
+            continue
         evidence.append(
             {
                 "address": address,
-                "source": str(obs.get("source") or "unknown"),
+                "source": obs_source,
                 "source_reported_at": obs.get("source_reported_at"),
                 "reported_date": payload.get("reported_date"),
                 "last_reported": payload.get("last_reported"),
